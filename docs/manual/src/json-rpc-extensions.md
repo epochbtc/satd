@@ -339,6 +339,9 @@ nodes counted apart, and how many closed-early addresses have a retry
 pending or none left. Counts only. `getcrawlnodes [verbose]` returns one row per address in the crawl's
 book (a closed-early one with its retry count and next due time), so its
 output holds raw peer addresses; it is operator control.
+`getcrawluseragents [count]` lists the user agents of the reachable nodes
+the crawl counts as unknown, the `count` most common (default 10, at most
+100) with the rest summed; peer text, so operator control too.
 `dumpcrawlsnapshot [raw]` returns the crawl's reachable set shaped as a
 Bitnodes snapshot: keyed by default (clearnet nodes by an HMAC node ID, no
 address or port), raw addresses only with `raw=true`; operator control. See

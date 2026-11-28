@@ -324,6 +324,15 @@ impl RpcClient {
         self.call("getcrawlinfo", &[]).await
     }
 
+    /// satd's `getcrawluseragents`: the user agents of the crawl's
+    /// unknown addresses, the `count` most common. Peer text, and the
+    /// operator's: the read-only listener and a token without `rpc:write`
+    /// refuse it.
+    pub async fn get_crawl_user_agents(&self, count: usize) -> Result<serde_json::Value, RpcError> {
+        self.call("getcrawluseragents", &[serde_json::json!(count)])
+            .await
+    }
+
     pub async fn get_network_info(&self) -> Result<serde_json::Value, RpcError> {
         self.call("getnetworkinfo", &[]).await
     }

@@ -550,7 +550,8 @@ fn non_core_line(pct: f64) -> Line<'static> {
 /// The Network crawl panel, `width` cells inside its border: the state
 /// (with every hold reason), the reachable count, a bar per family
 /// (observed and claimed, as the survey's; the eight largest, then
-/// `other`) and the non-Core share.
+/// `other`), the non-Core share, and the unknown addresses' most common
+/// user agents where the node serves them.
 pub fn crawl_left_lines(c: &crate::crawl::Crawl, width: u16) -> Vec<Line<'static>> {
     use crate::crawl::CrawlState;
     let color = match c.state {
@@ -578,6 +579,44 @@ pub fn crawl_left_lines(c: &crate::crawl::Crawl, width: u16) -> Vec<Line<'static
     }
     lines.extend(family_bar_lines(c.family_bars(), |n| c.pct(n), width));
     lines.push(non_core_line(c.non_core_pct()));
+    if let Some(agents) = c.user_agents.as_ref().filter(|a| !a.listed.is_empty()) {
+        lines.extend(unknown_agent_lines(agents, width));
+    }
+    lines
+}
+
+/// The unknown addresses' most common user agents, `width` cells inside
+/// the panel's border: a heading, then each user agent cut to fit beside
+/// its count, the counts right-aligned in one column, and `other` for the
+/// rest where there is any.
+fn unknown_agent_lines(agents: &crate::crawl::UserAgents, width: u16) -> Vec<Line<'static>> {
+    let mut rows: Vec<(String, u64)> = agents.listed.clone();
+    if agents.other > 0 {
+        rows.push(("other".into(), agents.other));
+    }
+    let count_width = rows
+        .iter()
+        .map(|(_, n)| format_num(*n).chars().count())
+        .max()
+        .unwrap_or(1);
+    // Four-cell indent, user agent, space, count.
+    let ua_width = (width as usize).saturating_sub(4 + 1 + count_width).max(4);
+    let mut lines = vec![Line::from(Span::styled(
+        "  unknown user agents",
+        Style::default().fg(Color::Gray),
+    ))];
+    for (ua, n) in rows {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("    {:<ua_width$} ", truncate(&ua, ua_width)),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled(
+                format!("{:>count_width$}", format_num(n)),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
     lines
 }
 
@@ -1268,6 +1307,52 @@ mod tests {
             line_text(&crawl_left_lines(&held, 38)[0]),
             "  stopped (a crawl task panicked)"
         );
+
+        // The unknown addresses' user agents, under the non-Core share:
+        // each cut to fit beside its count, the counts in one column, then
+        // `other`. None listed, or none served: no heading.
+        let mut with_agents = c.clone();
+        with_agents.user_agents = Some(crate::crawl::UserAgents {
+            listed: vec![
+                ("/Foo:1.0/".into(), 1_234),
+                (format!("/{}/", "x".repeat(60)), 56),
+                ("(none)".into(), 3),
+            ],
+            other: 7,
+        });
+        let left: Vec<String> = crawl_left_lines(&with_agents, 38)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert_eq!(left[11], "  non-Core 1.4 %", "{left:?}");
+        assert_eq!(
+            left[12..],
+            [
+                "  unknown user agents".to_string(),
+                format!("    {:<28} 1,234", "/Foo:1.0/"),
+                format!("    /{}…    56", "x".repeat(26)),
+                format!("    {:<28}     3", "(none)"),
+                format!("    {:<28}     7", "other"),
+            ],
+            "{left:?}"
+        );
+        for l in &left[13..] {
+            assert_eq!(l.chars().count(), 38, "fills the panel: {l:?}");
+        }
+        for empty in [
+            None,
+            Some(crate::crawl::UserAgents {
+                listed: Vec::new(),
+                other: 0,
+            }),
+        ] {
+            with_agents.user_agents = empty;
+            let left: Vec<String> = crawl_left_lines(&with_agents, 38)
+                .iter()
+                .map(line_text)
+                .collect();
+            assert_eq!(left.len(), 12, "{left:?}");
+        }
 
         // A crawl that has reached nobody yet.
         let empty = crate::crawl::Crawl::default();

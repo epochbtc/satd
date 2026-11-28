@@ -243,6 +243,9 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         // reached. Kept off the read-only listener and away from read-only
         // tokens, as the survey's rows are.
         | "getcrawlnodes"
+        // The user agents of the crawl's unknown addresses: peer text, kept
+        // where `getcrawlnodes` is.
+        | "getcrawluseragents"
         // The crawl's export, keyed or raw. Raw, it is every reachable
         // node's address. Keyed, it is the deliberate act of publishing the
         // crawl, it creates the export key on first use, and every ID it
@@ -340,6 +343,7 @@ mod tests {
             "getblockfrompeer",
             "getpeersurvey",
             "getcrawlnodes",
+            "getcrawluseragents",
             "dumpcrawlsnapshot",
             "prioritisetransaction",
             "getprioritisedtransactions",
