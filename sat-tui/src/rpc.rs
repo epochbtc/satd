@@ -318,6 +318,17 @@ impl RpcClient {
         self.call("getpeersurvey", &[]).await
     }
 
+    /// satd's `getpeersurveyuseragents`: the user agents of the survey's
+    /// unknown records, the `count` most common. Peer text, and the
+    /// operator's, as `getcrawluseragents` is.
+    pub async fn get_peer_survey_user_agents(
+        &self,
+        count: usize,
+    ) -> Result<serde_json::Value, RpcError> {
+        self.call("getpeersurveyuseragents", &[serde_json::json!(count)])
+            .await
+    }
+
     /// satd's `getcrawlinfo`: the crawl's state and counts, never an
     /// address. A node without it answers "method not found".
     pub async fn get_crawl_info(&self) -> Result<serde_json::Value, RpcError> {

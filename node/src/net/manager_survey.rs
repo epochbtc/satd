@@ -895,6 +895,17 @@ impl PeerManager {
         }
     }
 
+    /// `getpeersurveyuseragents`: the user agents of the survey's unknown
+    /// records, the `count` most common first
+    /// ([`survey::user_agents_json`]). Nothing listed with the survey off.
+    /// Tallied under the lock in one pass rather than copying the store.
+    pub fn get_peer_survey_user_agents(&self, count: usize) -> serde_json::Value {
+        match self.survey.get() {
+            Some(run) => survey::user_agents_json(&run.store.lock(), count),
+            None => survey::user_agents_json(&SurveyStore::default(), count),
+        }
+    }
+
     /// The survey's counts for the metrics; `None` with the survey off.
     pub fn survey_metrics(&self) -> Option<SurveyMetrics> {
         let run = self.survey.get()?;

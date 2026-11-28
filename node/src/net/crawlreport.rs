@@ -324,43 +324,25 @@ pub fn aggregate_json(agg: &Aggregate, max_entries: usize) -> serde_json::Value 
 }
 
 /// The most user agents `getcrawluseragents` lists.
-pub const MAX_USER_AGENTS: usize = 100;
+pub const MAX_USER_AGENTS: usize = survey::MAX_USER_AGENTS;
 
 /// `getcrawluseragents`: the user agents of the reachable addresses the
 /// aggregate counts as `unknown` (no row matched and the user agent names
-/// no family), the `count` most common first, ties by user agent.
-/// `unknown` is the aggregate's count, and `other` the unknown addresses
-/// under a user agent past the first `count`, so the listed counts and
-/// `other` sum to `unknown`. An address with no observation yet has no
-/// user agent: it is listed under `null`.
+/// no family), in [`survey::top_user_agents_json`]'s form, so the listed
+/// counts and `other` sum to `unknown`. An address with no observation
+/// yet has no user agent: it is listed under `null`.
 ///
 /// The user agents are peer text (sanitized as `getpeerinfo.subver` is),
 /// so this is not part of the counts-only aggregate: like `getcrawlnodes`,
 /// the RPC serves it behind the operator's authentication and off the
 /// read-only listener.
 pub fn user_agents_json(book: &CrawlBook, now: u64, count: usize) -> serde_json::Value {
-    let mut tally: std::collections::HashMap<Option<&str>, usize> =
-        std::collections::HashMap::new();
-    for (_, e) in book.snapshot(now) {
-        if verdict_of(e) == (Verdict::Classified, Fingerprint::Unknown) {
-            let ua = e.observation.as_ref().map(|o| o.user_agent.as_str());
-            *tally.entry(ua).or_default() += 1;
-        }
-    }
-    let unknown: usize = tally.values().sum();
-    let mut rows: Vec<(Option<&str>, usize)> = tally.into_iter().collect();
-    rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let listed: Vec<serde_json::Value> = rows
-        .iter()
-        .take(count)
-        .map(|(ua, n)| serde_json::json!({ "subver": ua, "count": n }))
-        .collect();
-    let other: usize = rows.iter().skip(count).map(|(_, n)| n).sum();
-    serde_json::json!({
-        "unknown": unknown,
-        "user_agents": listed,
-        "other": other,
-    })
+    survey::top_user_agents_json(
+        book.snapshot(now)
+            .filter(|(_, e)| verdict_of(e) == (Verdict::Classified, Fingerprint::Unknown))
+            .map(|(_, e)| e.observation.as_ref().map(|o| o.user_agent.as_str())),
+        count,
+    )
 }
 
 /// An address as the rows print it: `ip:port`, `[ipv6]:port`,

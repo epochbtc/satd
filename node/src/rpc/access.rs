@@ -239,6 +239,9 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         // peer the survey reached. An operator's diagnostic, kept off the
         // read-only listener and away from read-only tokens.
         | "getpeersurvey"
+        // The user agents of the survey's unknown records: peer text, kept
+        // where the survey's rows are.
+        | "getpeersurveyuseragents"
         // The crawl's book: the raw address of every node it learned or
         // reached. Kept off the read-only listener and away from read-only
         // tokens, as the survey's rows are.
@@ -342,6 +345,7 @@ mod tests {
             "logging",
             "getblockfrompeer",
             "getpeersurvey",
+            "getpeersurveyuseragents",
             "getcrawlnodes",
             "getcrawluseragents",
             "dumpcrawlsnapshot",

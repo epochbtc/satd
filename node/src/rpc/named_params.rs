@@ -208,6 +208,8 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         "getpeerinfo" => &[],
         // SATD_ONLY: getpeersurvey
         "getpeersurvey" => &[("verbose", false)],
+        // SATD_ONLY: getpeersurveyuseragents
+        "getpeersurveyuseragents" => &[("count", false)],
         "getpolicyinfo" => &[],
         "getprioritisedtransactions" => &[],
         "getquarantineentry" => &[("txid", false)],
@@ -444,6 +446,7 @@ pub(crate) const ALL_METHODS: &[&str] = &[
     "getpeerbehavior",
     "getpeerinfo",
     "getpeersurvey",
+    "getpeersurveyuseragents",
     "getpolicyinfo",
     "getprioritisedtransactions",
     "getquarantineentry",

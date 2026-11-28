@@ -59,6 +59,7 @@ It includes every fix shipped in 0.7.1:
 - sat-tui: on a node running the crawl, the Chain view gains a Network crawl row: state (running, held and why, stopped), reachable addresses by network, transport (v2 and v1, v1 only, v1 with v2 not advertised, v2 only, unchecked) and observed family, the non-Core share, sessions, sessions open and the book; one line on a short terminal. The survey row becomes one "superseded by the crawl" line. Counts only, from `getcrawlinfo`; hidden against a node without it.
 - sat-tui: the survey and crawl family bars show each family's count next to its name.
 - RPC: `getcrawluseragents [count]` lists the user agents of the reachable nodes the crawl counts as unknown, the `count` most common (default 10, at most 100) and the rest summed; peer text, so operator control. sat-tui's Network crawl panel lists the five most common under its bars.
+- RPC: `getpeersurveyuseragents [count]`, the same list for the network survey's unknown records (operator control; never in `getpeersurvey`'s aggregate, which MCP's read-only profile serves). sat-tui's Network survey panel lists the five most common.
 - P2P: the node's own disconnects are no longer logged as `reason="rpc_request"` (#1152).
 - P2P: onion peers are logged by their `.onion` address, not `0.0.0.0` (#1165).
 - P2P: during initial sync, blocks are downloaded no more than `-maxahead` above the tip, so a pruned node prunes during IBD instead of filling its disk (#1154).

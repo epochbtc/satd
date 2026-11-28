@@ -615,7 +615,9 @@ preserved; the satd extension is opt-in per request or per flag.
   budget and left out of `getpeerinfo`, to an address drawn uniformly from
   the address book, recording the implementation family it runs in
   `peersurvey.dat`. With `-peersurveyprobes` (on with the survey) it sends a
-  few probes Core neither punishes nor disconnects for. Core has no survey.
+  few probes Core neither punishes nor disconnects for.
+  `getpeersurveyuseragents [count]` lists the unknown records' most common
+  user agents. Core has no survey.
 
 - **`-crawl`** — an opt-in network crawl: short sessions as a declared
   crawler (`/satd:<version>(crawler)/`, services 0, relay off), BIP 324

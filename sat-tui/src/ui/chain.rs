@@ -686,7 +686,8 @@ pub fn crawl_right_lines(c: &crate::crawl::Crawl) -> Vec<Line<'static>> {
 
 /// The Network survey panel, `width` cells inside its border: the
 /// addresses and the window, a bar per family (observed and claimed; the
-/// eight largest, then `other`), and the non-Core share.
+/// eight largest, then `other`), the non-Core share, and the unknown
+/// records' most common user agents where the node serves them.
 pub fn survey_left_lines(s: &crate::survey::Survey, width: u16) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(Span::styled(
         format!(
@@ -705,6 +706,9 @@ pub fn survey_left_lines(s: &crate::survey::Survey, width: u16) -> Vec<Line<'sta
     }
     lines.extend(family_bar_lines(s.family_bars(), |n| s.pct(n), width));
     lines.push(non_core_line(s.non_core_pct()));
+    if let Some(agents) = s.user_agents.as_ref().filter(|a| !a.listed.is_empty()) {
+        lines.extend(unknown_agent_lines(agents, width));
+    }
     lines
 }
 
@@ -1036,6 +1040,29 @@ mod tests {
         for l in &left {
             assert!(l.chars().count() <= 38, "fits the panel: {l:?}");
         }
+        // The unknown records' user agents, under the non-Core share, as
+        // the crawl panel lists them; none listed, no heading.
+        let mut with_agents = s.clone();
+        with_agents.user_agents = Some(crate::crawl::UserAgents {
+            listed: vec![("/Foo:1.0/".into(), 4)],
+            other: 1,
+        });
+        let agents: Vec<String> = survey_left_lines(&with_agents, 38)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert_eq!(agents[..11], left[..]);
+        assert_eq!(
+            agents[11..],
+            [
+                "  unknown user agents".to_string(),
+                format!("    {:<32} 4", "/Foo:1.0/"),
+                format!("    {:<32} 1", "other"),
+            ],
+            "{agents:?}"
+        );
+        with_agents.user_agents = Some(crate::crawl::UserAgents::default());
+        assert_eq!(survey_left_lines(&with_agents, 38).len(), 11);
 
         let right: Vec<String> = survey_right_lines(s, 1_790_000_042)
             .iter()

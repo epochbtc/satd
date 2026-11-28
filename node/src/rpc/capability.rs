@@ -663,8 +663,8 @@ mod tests {
 
     /// A read-only token sees the crawl's counts (`getcrawlinfo`) and not
     /// its book (`getcrawlnodes`), whose rows are raw peer addresses, nor
-    /// the unknown addresses' user agents (`getcrawluseragents`); the
-    /// operator sees all three.
+    /// the unknown addresses' user agents (`getcrawluseragents`, and the
+    /// survey's `getpeersurveyuseragents`); the operator sees them all.
     #[tokio::test]
     async fn read_token_gets_the_crawl_counts_and_not_its_addresses() {
         let (svc, dispatched) = filter();
@@ -708,6 +708,24 @@ mod tests {
             .await;
         assert!(rp.is_success());
         assert_eq!(dispatched.load(Ordering::SeqCst), 3);
+        // The survey's are the operator's too.
+        let rp = svc
+            .call(req_with("getpeersurveyuseragents", Some(read_only_token())))
+            .await;
+        assert!(rp.is_error());
+        assert_eq!(
+            dispatched.load(Ordering::SeqCst),
+            3,
+            "getpeersurveyuseragents never reached the handler"
+        );
+        let rp = svc
+            .call(req_with(
+                "getpeersurveyuseragents",
+                Some(Principal::operator()),
+            ))
+            .await;
+        assert!(rp.is_success());
+        assert_eq!(dispatched.load(Ordering::SeqCst), 4);
     }
 
     /// A read-only token cannot export the crawl, keyed (the default) or
