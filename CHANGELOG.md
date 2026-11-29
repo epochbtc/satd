@@ -11,6 +11,11 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+Bound for **0.7.3**; written up in full in
+[`docs/release-notes/0.7.3-pre.md`](docs/release-notes/0.7.3-pre.md).
+
+- Esplora, Electrum: during a reorg, a coin spent by a disconnected transaction no longer reads as unspent while the transaction is being returned to the mempool; pinned requests wait, or answer `chain view moved` (#1418).
+
 ## Releases
 
 | Version | Date | Notes |

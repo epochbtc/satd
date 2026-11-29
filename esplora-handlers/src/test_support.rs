@@ -110,6 +110,44 @@ pub fn regtest_state() -> (EsploraState, tempfile::TempDir) {
 /// A coinbase-only regtest block on `parent` at `height`. `salt` goes into
 /// the coinbase, so two blocks at one height on one parent differ.
 pub fn regtest_block(parent: BlockHash, height: u32, salt: u32) -> Block {
+    let payout = TxOut {
+        value: Amount::from_sat(1_000),
+        script_pubkey: ScriptBuf::new_op_return([]),
+    };
+    build_block(parent, height, salt, payout, Vec::new())
+}
+
+/// The script [`spendable_block`]'s coinbase pays: P2WSH of `OP_TRUE`,
+/// standard, and spent by [`anyone_can_spend_witness`].
+pub fn anyone_can_spend() -> ScriptBuf {
+    ScriptBuf::new_p2wsh(&ScriptBuf::from_bytes(vec![0x51]).wscript_hash())
+}
+
+/// The witness that spends [`anyone_can_spend`].
+pub fn anyone_can_spend_witness() -> Witness {
+    Witness::from_slice(&[vec![0x51u8]])
+}
+
+/// A regtest block whose coinbase pays the height's subsidy to
+/// [`anyone_can_spend`], then `txs`.
+pub fn spendable_block(parent: BlockHash, height: u32, salt: u32, txs: Vec<Transaction>) -> Block {
+    let payout = TxOut {
+        value: Amount::from_sat(node::chain::connect::block_subsidy(
+            Network::Regtest,
+            height,
+        )),
+        script_pubkey: anyone_can_spend(),
+    };
+    build_block(parent, height, salt, payout, txs)
+}
+
+fn build_block(
+    parent: BlockHash,
+    height: u32,
+    salt: u32,
+    payout: TxOut,
+    txs: Vec<Transaction>,
+) -> Block {
     let time = 1_708_000_000 + 600 * height + salt;
     let coinbase = Transaction {
         version: transaction::Version(2),
@@ -124,11 +162,10 @@ pub fn regtest_block(parent: BlockHash, height: u32, salt: u32) -> Block {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::new_op_return([]),
-        }],
+        output: vec![payout],
     };
+    let mut txdata = vec![coinbase];
+    txdata.extend(txs);
     let mut block = Block {
         header: Header {
             version: Version::from_consensus(4),
@@ -138,8 +175,27 @@ pub fn regtest_block(parent: BlockHash, height: u32, salt: u32) -> Block {
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,
         },
-        txdata: vec![coinbase],
+        txdata,
     };
+    if block
+        .txdata
+        .iter()
+        .skip(1)
+        .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()))
+    {
+        // BIP 141: the coinbase commits to the witnesses, with an all-zero
+        // reserved value as its own witness.
+        let reserved = [0u8; 32];
+        block.txdata[0].input[0].witness = Witness::from_slice(&[reserved]);
+        let root = block.witness_root().expect("txdata is not empty");
+        let commitment = Block::compute_witness_commitment(&root, &reserved);
+        let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+        script.extend_from_slice(commitment.as_ref());
+        block.txdata[0].output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(script),
+        });
+    }
     block.header.merkle_root = block.compute_merkle_root().unwrap();
     let target = block.header.target();
     while !target.is_met_by(block.block_hash()) {
