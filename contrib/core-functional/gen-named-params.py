@@ -314,6 +314,7 @@ SATD_ONLY = {
     "getpeersurveyuseragents": [["count", False]],
     "getcrawlnodes": [["verbose", False]],
     "getcrawluseragents": [["count", False]],
+    "checkcrawlnode": [["address", False], ["requester", False]],
     "dumpcrawlsnapshot": [["raw", False]],
     "getsilentpaymentblockdata": [
         ["blockhash", False], ["verbosity", False], ["dust_limit", False],

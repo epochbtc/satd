@@ -580,7 +580,7 @@ impl BookParams {
 
     /// Whether an IP address may enter the book: public unicast, or under
     /// [`Self::allow_local`] any address that names a host.
-    fn admits_ip(&self, ip: IpAddr) -> bool {
+    pub fn admits_ip(&self, ip: IpAddr) -> bool {
         is_public_unicast(ip) || (self.allow_local && crate::net::is_valid(ip))
     }
 }

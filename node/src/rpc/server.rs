@@ -51,6 +51,32 @@ const HELP_CATEGORIES: [&str; 7] = [
 /// belongs here: an operator who cannot find a method in `help` has no way to
 /// learn it exists. satd-only methods take the category of their closest Core
 /// analogue, since Core has none to copy.
+/// `help checkcrawlnode`: satd cannot verify `requester`, so the help says
+/// who may hold the capability.
+const CHECKCRAWLNODE_HELP: &str = "checkcrawlnode \"address\" ( \"requester\" )
+
+Dial one address under the crawl's rules and report what the dial saw:
+reachable, transport (v2 or v1), family. A node v1 does not reach is tried
+once over BIP 324, so a v2-only node is reported reachable. Only when \"requester\" is given
+and equals the address's IP, the answer also carries the crawl book's
+record of the address, with the node ID the keyed crawl export gives it.
+Writes nothing to the crawl book and counts toward no crawl metric.
+At most 4 checks at once node-wide, and one check per IP every 10 minutes
+(any port; an onion: per host).
+
+Arguments:
+1. address      (string, required) ip:port, an IP (the network's port), or
+                host.onion[:port]
+2. requester    (string, optional) the IP of the visitor the caller acts for
+
+The node cannot verify \"requester\": it trusts the caller, so whoever can
+call this RPC can learn the node ID of any clearnet address by naming its
+IP. Grant crawl:check only to a site gateway's server-side token, never to
+a browser or a third party, and treat that token like the export key. The
+gateway must take the visitor's address from its own socket or from a
+trusted proxy's header, never from a header the client can set.
+";
+
 const HELP_METHODS: &[(&str, &str)] = &[
     // == Blockchain ==
     ("dumptxoutset", "Blockchain"),
@@ -146,6 +172,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("getcrawlinfo", "Network"),
     ("getcrawlnodes", "Network"),
     ("getcrawluseragents", "Network"),
+    ("checkcrawlnode", "Network"),
     ("dumpcrawlsnapshot", "Network"),
     ("getnettotals", "Network"),
     ("getnetworkinfo", "Network"),
@@ -3262,6 +3289,36 @@ pub async fn start(
         Ok(ctx.peer_manager.get_crawl_user_agents(count as usize))
     })?;
 
+    // satd: a live dial of one address under the crawl's rules, and only
+    // for the requester's own address the crawl book's record and keyed
+    // node ID (`crawl:check`; see `net::crawlcheck`). Neither address is
+    // logged. `requester` is the caller's word: see CHECKCRAWLNODE_HELP.
+    module.register_async_method("checkcrawlnode", |params, ctx, _extensions| async move {
+        use crate::net::crawlcheck::CheckError;
+        let mut args = Args::new(&params);
+        let address: String = args.required("address")?;
+        let requester: Option<String> = args.optional("requester")?;
+        args.check()?;
+        let requester = match requester {
+            Some(r) => Some(r.trim().parse::<std::net::IpAddr>().map_err(|_| {
+                ErrorObjectOwned::owned(-8, "requester is not an IP address", None::<()>)
+            })?),
+            None => None,
+        };
+        ctx.peer_manager
+            .check_crawl_node(&address, requester)
+            .await
+            .map_err(|e| match e {
+                CheckError::InvalidParameter(m) => ErrorObjectOwned::owned(-8, m, None::<()>),
+                CheckError::Refused(m) => ErrorObjectOwned::owned(-1, m, None::<()>),
+                CheckError::TooSoon { retry_after_secs } => ErrorObjectOwned::owned(
+                    -1,
+                    format!("This address was checked recently: try again in {retry_after_secs} s"),
+                    Some(serde_json::json!({ "retry_after_secs": retry_after_secs })),
+                ),
+            })
+    })?;
+
     // satd: the crawl's reachable set now, shaped as a Bitnodes snapshot:
     // keyed node IDs unless `raw`.
     module.register_method("dumpcrawlsnapshot", |params, ctx, _extensions| {
@@ -4030,6 +4087,9 @@ pub async fn start(
                 return Ok::<_, ErrorObjectOwned>(serde_json::json!(
                     "generate\n\nhas been replaced by the -generate cli option. Refer to -help for more information.\n"
                 ));
+            }
+            if cmd == "checkcrawlnode" {
+                return Ok::<_, ErrorObjectOwned>(serde_json::json!(CHECKCRAWLNODE_HELP));
             }
             if cmd == "logging" {
                 // The help text for `logging` must include the sorted list

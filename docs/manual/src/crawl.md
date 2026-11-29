@@ -410,6 +410,10 @@ behind the RPC's authentication:
 - `dumpcrawlsnapshot` exports the reachable set keyed by default: no
   clearnet address and no port number in it. Only `raw=true` gives
   addresses. Both forms are operator control.
+- `checkcrawlnode` dials an address it is given and, only for the
+  requester's own address, returns that address's node ID. It takes its own
+  capability, `crawl:check`; see [the RPC](#checkcrawlnode)
+  for why that token must stay server-side.
 
 Treat `crawlbook.dat`, the snapshots in `crawl/`, `getcrawlnodes` and
 `dumpcrawlsnapshot raw=true` output, and any copy of them, as personal data
@@ -613,6 +617,69 @@ is operator control: refused on the read-only listener, and a bearer token
 needs `rpc:write` for it. With the crawl off it lists nothing.
 [sat-tui](tui.md#network-crawl--crawl-detail) draws the five most common
 in its Network crawl panel.
+
+## `checkcrawlnode`
+
+`checkcrawlnode` answers "is my node counted?" for a site's form: a live
+dial of `address` under the crawl's rules (a `getaddr` and, under
+`-crawlprobes`, the probes, all over v1; then a BIP 324 handshake if the
+node's `version` advertised `NODE_P2P_V2`, or if v1 did not reach it at
+all, so a v2-only node is reported reachable over `v2`), and, only when `requester` is
+given and equals the address's IP (an IPv4-mapped address matches its IPv4
+form), the crawl book's record of the address. `address` is `ip:port`, an
+IP (the network's port) or `host.onion[:port]`; an onion is never anyone's
+own address. `requester` is the IP of the visitor the caller acts for.
+A check waits at most 15 s for the `getaddr` answer and the probes (the
+crawl waits 90 s), and the whole check is bounded by the crawl's session
+cap, so an answer comes within a minute.
+
+```json
+{
+  "address": "192.0.2.7:8333",
+  "network": "ipv4",
+  "own": true,
+  "check": {
+    "reachable": true, "transport": "v2", "v2_advertised": true,
+    "family": "core", "fingerprint": "core/high"
+  },
+  "record": {
+    "id": "3f0c…", "counted": true,
+    "last_reachable": 1795000000, "last_dialled": 1795000000,
+    "transport": "v2_and_v1", "family": "core", "fingerprint": "core/high",
+    "user_agent": "/Satoshi:32.1.0/", "height": 925000
+  }
+}
+```
+
+`check` is what this dial saw: `transport` is `v2`, `v1` or null when
+unreached. `record` is present only for an own address, null when the book
+does not hold it. Its `id` is the node ID a keyed `dumpcrawlsnapshot`
+gives the address (under the same key, created on first use; null when
+the crawl keeps no files), and `counted` whether the address is in the
+reachable set an export lists now. Any other check (no `requester`, another
+IP, an onion) has no `record`: the crawl book is not read for it, and the
+dial takes no hint from it.
+
+A check never writes the book (no answer admitted, no result recorded),
+counts toward no session or traffic figure in `getcrawlinfo` or the
+metrics, and no log line at any level names the address or the requester.
+It needs the crawl running (not off, held or stopped) and an address the
+crawl would dial: public (any host on regtest), on a network it dials, not
+a bad port, not banned, not the node's own. Node-wide, at most 4 checks
+dial at once (a fifth is refused as busy) and one check per IP every 10
+minutes, whatever the port (an onion: per host; refused with `retry_after_secs` in the error's data). Each
+token's `rate_limit` applies on top. Errors are `-8` for an address or
+requester that does not parse, `-1` otherwise.
+
+**The node cannot verify `requester`: it trusts the caller.** Whoever can
+call `checkcrawlnode` can learn the node ID of any clearnet address by
+naming its IP as `requester`. So it needs its own capability,
+`crawl:check` (implied by `rpc:write`, never by `rpc:read`), and is refused
+on the read-only listener. Grant `crawl:check` only to a site gateway's
+server-side token, never to a browser or a third party, and treat that
+token like the export key. The gateway must take the visitor's address
+from its own socket, or from a header set by a proxy it trusts, never from
+a header the client can set.
 
 ## Snapshots and export
 

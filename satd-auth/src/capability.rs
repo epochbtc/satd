@@ -65,11 +65,20 @@ pub enum Capability {
     /// able to reshape the node's peer set. Must be granted explicitly in
     /// `auth.toml`.
     TestNet,
+    /// `checkcrawlnode` only: a live dial of one address under the crawl's
+    /// rules, and the crawl book's record of it only when it is the
+    /// requester's own address.
+    ///
+    /// Meant for a site's gateway that answers "is my node counted?": it
+    /// can hold `crawl:check` (with `rpc:read`, or alone) and never node
+    /// control. Implied by [`Capability::RpcWrite`]. A read-only token
+    /// never reaches it.
+    CrawlCheck,
 }
 
 /// Every capability, in bit order. The single source of truth used to derive
 /// [`CapabilitySet::ALL`] and to render a set for logging.
-pub(crate) const ALL_CAPS: [Capability; 10] = [
+pub(crate) const ALL_CAPS: [Capability; 11] = [
     Capability::RpcRead,
     Capability::RpcWrite,
     Capability::RpcSubmit,
@@ -80,6 +89,7 @@ pub(crate) const ALL_CAPS: [Capability; 10] = [
     Capability::TestClock,
     Capability::TestNet,
     Capability::McpRead,
+    Capability::CrawlCheck,
 ];
 
 impl Capability {
@@ -96,6 +106,7 @@ impl Capability {
             Capability::McpRead => "mcp:read",
             Capability::TestClock => "test:clock",
             Capability::TestNet => "test:net",
+            Capability::CrawlCheck => "crawl:check",
         }
     }
 
@@ -145,7 +156,8 @@ impl CapabilitySet {
                 | Capability::McpAll.bit()
                 | Capability::TestClock.bit()
                 | Capability::TestNet.bit()
-                | Capability::McpRead.bit(),
+                | Capability::McpRead.bit()
+                | Capability::CrawlCheck.bit(),
         )
     };
 
@@ -163,16 +175,19 @@ impl CapabilitySet {
     ///
     /// This is the single check every surface reaches through
     /// `Principal::has`, so the implications in the vocabulary live here:
-    /// [`Capability::RpcWrite`] grants [`Capability::RpcSubmit`], and
-    /// [`Capability::McpAll`] grants [`Capability::McpRead`]. Neither holds
-    /// the other way: a set with only `rpc:submit` does **not** satisfy
-    /// `rpc:write`, and one with only `mcp:read` does not satisfy `mcp:*`.
+    /// [`Capability::RpcWrite`] grants [`Capability::RpcSubmit`] and
+    /// [`Capability::CrawlCheck`], and [`Capability::McpAll`] grants
+    /// [`Capability::McpRead`]. None holds the other way: a set with only
+    /// `rpc:submit` or `crawl:check` does **not** satisfy `rpc:write`, and
+    /// one with only `mcp:read` does not satisfy `mcp:*`.
     pub const fn contains(self, c: Capability) -> bool {
         if self.0 & c.bit() != 0 {
             return true;
         }
         match c {
-            Capability::RpcSubmit => self.0 & Capability::RpcWrite.bit() != 0,
+            Capability::RpcSubmit | Capability::CrawlCheck => {
+                self.0 & Capability::RpcWrite.bit() != 0
+            }
             Capability::McpRead => self.0 & Capability::McpAll.bit() != 0,
             _ => false,
         }
@@ -275,6 +290,40 @@ mod tests {
         assert_eq!(format!("{submit_only:?}"), r#"["rpc:submit"]"#);
         assert!(CapabilitySet::EMPTY.is_empty());
         assert!(!CapabilitySet::EMPTY.contains(Capability::RpcSubmit));
+    }
+
+    #[test]
+    fn crawl_check_roundtrips_and_parses() {
+        assert_eq!(
+            Capability::parse("crawl:check"),
+            Some(Capability::CrawlCheck)
+        );
+        assert_eq!(Capability::CrawlCheck.as_str(), "crawl:check");
+        let set = CapabilitySet::from_strs(["crawl:check"]).unwrap();
+        assert!(set.contains(Capability::CrawlCheck));
+        assert_eq!(format!("{set:?}"), r#"["crawl:check"]"#);
+    }
+
+    #[test]
+    fn write_implies_crawl_check_but_not_the_converse() {
+        let write_only = CapabilitySet::from_strs(["rpc:write"]).unwrap();
+        assert!(write_only.contains(Capability::CrawlCheck));
+        assert_eq!(format!("{write_only:?}"), r#"["rpc:write"]"#);
+        // A check token reads nothing and controls nothing.
+        let check_only = CapabilitySet::from_strs(["crawl:check"]).unwrap();
+        for c in [
+            Capability::RpcRead,
+            Capability::RpcWrite,
+            Capability::RpcSubmit,
+            Capability::McpRead,
+        ] {
+            assert!(!check_only.contains(c), "{}", c.as_str());
+        }
+        // Nor does reading, submitting or MCP grant a check.
+        for s in ["rpc:read", "rpc:submit", "mcp:*", "esplora:read"] {
+            let set = CapabilitySet::from_strs([s]).unwrap();
+            assert!(!set.contains(Capability::CrawlCheck), "{s}");
+        }
     }
 
     #[test]

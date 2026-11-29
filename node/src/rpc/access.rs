@@ -249,6 +249,11 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         // The user agents of the crawl's unknown addresses: peer text, kept
         // where `getcrawlnodes` is.
         | "getcrawluseragents"
+        // A live dial of an address the caller names, and for the
+        // requester's own address the crawl book's record: it opens
+        // connections, and its node ID is only as safe as the export key.
+        // Off the read-only listener; `crawl:check` for a bearer token.
+        | "checkcrawlnode"
         // The crawl's export, keyed or raw. Raw, it is every reachable
         // node's address. Keyed, it is the deliberate act of publishing the
         // crawl, it creates the export key on first use, and every ID it
@@ -348,6 +353,7 @@ mod tests {
             "getpeersurveyuseragents",
             "getcrawlnodes",
             "getcrawluseragents",
+            "checkcrawlnode",
             "dumpcrawlsnapshot",
             "prioritisetransaction",
             "getprioritisedtransactions",

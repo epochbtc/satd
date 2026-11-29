@@ -412,6 +412,8 @@ pub static SATD_CONVERT_PARAMS: &[Param] = &[
     p("estimatefees", 1, "mode", Str),
     p("getcrawlnodes", 0, "verbose", Json),
     p("getcrawluseragents", 0, "count", Json),
+    p("checkcrawlnode", 0, "address", Str),
+    p("checkcrawlnode", 1, "requester", Str),
     p("dumpcrawlsnapshot", 0, "raw", Json),
     p("getmempoolhistory", 0, "since_secs", Json),
     p("getmempoolsummary", 0, "top_n", Json),
@@ -492,7 +494,7 @@ pub static CORE_METHODS: &[&str] = &[
 /// (`index_name`), `getquarantineentry` (`txid`), `policytest` (`rawtx`).
 #[rustfmt::skip]
 pub static SATD_METHODS: &[&str] = &[
-    "backfillindex", "cancelindex", "createnapattestation", "dumpcrawlsnapshot", "estimatefees", "exportnapsnapshot",
+    "backfillindex", "cancelindex", "checkcrawlnode", "createnapattestation", "dumpcrawlsnapshot", "estimatefees", "exportnapsnapshot",
     "getaddressbalance", "getaddresshistory", "getaddressutxos", "getblockfileaudit", "getconfig",
     "getcrawlinfo", "getcrawlnodes", "getcrawluseragents", "getibdprogress", "getmempoolhistory", "getmempoolsummary", "getnapreport",
     "getopreturnpruneinfo", "getorphaninfo", "getpeerbehavior", "getpeersurvey", "getpeersurveyuseragents", "getpolicyinfo", "getquarantineentry",
