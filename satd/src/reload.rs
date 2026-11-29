@@ -1006,7 +1006,11 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("electrummaxsubsperconn", electrum_max_subs_per_conn),
         restart!("electrumrequesttimeout", electrum_request_timeout),
         restart!("electrummaxbatchrequests", electrum_max_batch_requests),
-        restart!("electrummaxbroadcastpackagetxs", electrum_max_broadcast_package_txs),
+        restart!("electrummaxreplybytes", electrum_max_reply_bytes),
+        restart!(
+            "electrummaxbroadcastpackagetxs",
+            electrum_max_broadcast_package_txs
+        ),
         restart!("electrumfeehistogramttl", electrum_fee_histogram_ttl),
         restart!("electrumbanner", electrum_banner),
         restart!("electrumservername", electrum_server_name),

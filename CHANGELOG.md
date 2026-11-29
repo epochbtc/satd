@@ -11,6 +11,11 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+Bound for **0.7.3**; written up in
+[`docs/release-notes/0.7.3-pre.md`](docs/release-notes/0.7.3-pre.md).
+
+- Electrum: a batch reply over `-electrummaxreplybytes` (default 16 MiB) is answered with one `response too large` error (#1413); a batch over `-electrummaxbatchrequests` is refused while it is read, before it is built (#1419).
+
 ## Releases
 
 | Version | Date | Notes |
