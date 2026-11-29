@@ -288,11 +288,15 @@ connection whatever the cap:
   therefore check an announced status by hashing the `get_history` answer
   as received.
 
-Status notifications are computed after every block for every subscribed
-scripthash, and after every mempool change for the subscribed scripthashes
-it touches, by reading each history from the index. That work runs on the
-blocking pool, never on a runtime worker, and block events that arrive while
-one pass is running share the next pass.
+Status notifications are computed by reading each history from the index:
+after a connected block for the subscribed scripthashes it touched (the
+scripts its outputs pay, the scripts its inputs spend, and those of mempool
+transactions spending its outputs), and after every mempool change for the
+subscribed scripthashes it touches. A disconnected block, a reorg, a run of
+more than 16 queued blocks, or a block whose data cannot be read recomputes
+every subscribed scripthash. That work runs on the blocking pool, never on a
+runtime worker, and block events that arrive while one pass is running share
+the next pass.
 
 ### Subscription limits
 
