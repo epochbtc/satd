@@ -10953,7 +10953,7 @@ mod tests {
         assert!(!build("restoreopreturns=0\npruneopreturn=all\n", &[]).unwrap().restore_opreturns);
         let err = build("", &["--restoreopreturns", "--allowteststrip"]).unwrap_err();
         assert!(err.contains("-allowteststrip"), "{err}");
-        assert!(build("restoreopreturns=maybe\n", &[]).unwrap_err().contains("0 or 1"));
+        assert!(build("restoreopreturns=maybe\n", &[]).unwrap_err().contains("expected empty, an integer"));
     }
 
     #[test]
