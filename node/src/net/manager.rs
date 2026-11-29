@@ -71,10 +71,10 @@ enum MisbehaviourAction {
     /// Neither disconnected nor punished. Names the kind of peer, as Core's
     /// log line does.
     Keep(&'static str),
-    /// Disconnected; its address is not banned.
+    /// Disconnected; its address is not discouraged.
     Disconnect,
-    /// Disconnected, and the address it names banned for `-bantime`.
-    Ban(crate::net::ban::BanTarget),
+    /// Disconnected, and the address it names discouraged.
+    Discourage(crate::net::ban::DiscourageKey),
 }
 
 /// Keepalive cadence: how often each peer is sent a `ping` when none is
@@ -1680,15 +1680,20 @@ pub struct PeerManager {
     /// host) would be hot-dialed every 10s with no backoff.
     onion_reconnect_backoff: RwLock<HashMap<String, ReconnectState>>,
     /// Subnet-level ban list with wall-clock expiry times and JSON
-    /// persistence. Replaces the old `HashMap<SocketAddr, Instant>`: bans
-    /// are keyed by normalised subnet string, survive restarts, and respond
-    /// to `setmocktime`.
+    /// persistence: the operator's `setban` entries only. Bans are keyed by
+    /// normalised subnet string, survive restarts, and respond to
+    /// `setmocktime`.
     ban_list: RwLock<crate::net::ban::BanList>,
+    /// Core's `BanMan::m_discouraged`: the addresses of peers that
+    /// misbehaved, in memory only, bounded at
+    /// [`crate::net::ban::DISCOURAGED_MAX`]. Not persisted and not in
+    /// `listbanned`.
+    discouraged: RwLock<crate::net::ban::DiscourageSet>,
     /// Core's `DumpBanlist` `dump_mutex` (`src/banman.cpp`): serialises the
     /// whole snapshot-then-write, not just the snapshot.
     ///
     /// Without it two flushes race, and both outcomes lose data. `setban`
-    /// runs on an RPC thread while the automatic-ban path runs on the manager
+    /// runs on an RPC thread while the expiry prune runs on the manager
     /// event loop, so this is reachable, not theoretical:
     ///
     /// - **Lost update.** A slow flush snapshots `{A}`, is preempted, a fast
@@ -2134,6 +2139,7 @@ impl PeerManager {
             reconnect_backoff: RwLock::new(HashMap::new()),
             onion_reconnect_backoff: RwLock::new(HashMap::new()),
             ban_list: RwLock::new(crate::net::ban::BanList::default()),
+            discouraged: RwLock::new(crate::net::ban::DiscourageSet::default()),
             banlist_dump: parking_lot::Mutex::new(()),
             shutdown,
             stop_at_height,
@@ -2982,7 +2988,7 @@ impl PeerManager {
             .read()
             .get_addr(GETADDR_MAX_ADDRS, GETADDR_MAX_PCT, unix_now)
             .into_iter()
-            .filter(|e| !self.is_peer_addr_banned(&e.addr))
+            .filter(|e| !self.is_peer_addr_banned_or_discouraged(&e.addr))
             .map(|e| GetAddrEntry {
                 addr: e.addr,
                 time: u32::try_from(e.last_seen).unwrap_or(u32::MAX),
@@ -4253,6 +4259,7 @@ impl PeerManager {
             inbound: bool,
             inbound_onion: bool,
             noban: bool,
+            prefer_evict: bool,
             relay_txs: bool,
             connected: u64,
             has_all_wanted_services: bool,
@@ -4278,6 +4285,7 @@ impl PeerManager {
                     inbound: h.info.conn_type == ConnType::Inbound,
                     inbound_onion: h.info.inbound_onion,
                     noban: h.info.permissions.noban,
+                    prefer_evict: h.info.prefer_evict,
                     relay_txs: h.info.tx_relay_requested,
                     connected: h
                         .info
@@ -4337,7 +4345,7 @@ impl PeerManager {
                             self.netgroup_key.1,
                             &group,
                         ),
-                        prefer_evict: false,
+                        prefer_evict: p.prefer_evict,
                         is_local: crate::net::is_local(ip),
                         network,
                         noban: p.noban,
@@ -5200,8 +5208,8 @@ impl PeerManager {
     ) -> Result<(), String> {
         // An automatic connection is not opened to a banned address, as in
         // Core; a peer the operator named is dialled regardless.
-        if !self.is_manual_target(addr) && self.is_peer_addr_banned(addr) {
-            return Err(format!("{addr} is banned"));
+        if !self.is_manual_target(addr) && self.is_peer_addr_banned_or_discouraged(addr) {
+            return Err(format!("{addr} is banned or discouraged"));
         }
         match addr {
             PeerAddr::Socket(sa) => self.connect_outbound(*sa).await,
@@ -5272,6 +5280,13 @@ impl PeerManager {
             tracing::debug!("connection from {addr} dropped (banned)");
             return;
         }
+        // A discouraged address is still admitted, but only while inbound
+        // slots are free, and is the first evicted (Core: "Only accept
+        // connections from discouraged peers if our inbound slots aren't
+        // (almost) full", then `prefer_evict = discouraged`). An inbound
+        // onion peer's socket address is where Tor dialled from, never
+        // discouraged (see `misbehaviour_action`).
+        let discouraged = !perms.noban && !inbound_onion && self.is_addr_discouraged(&addr);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Whether a peer was already evicted to make room for this one.
         let mut evicted = false;
@@ -5325,6 +5340,10 @@ impl PeerManager {
                 // `max_inbound() == 0`, never find one, and dropping the
                 // newcomer then would cost an inbound peer for nothing. The
                 // overshoot is one peer per listener accepting at once.
+                if discouraged && inbound_count + 1 >= self.max_inbound() {
+                    tracing::debug!("connection from {addr} dropped (discouraged)");
+                    return;
+                }
                 if !evicted && inbound_count >= self.max_inbound() {
                     drop(peers);
                     let still_full = |peers: &HashMap<PeerId, PeerHandle>| {
@@ -5352,6 +5371,7 @@ impl PeerManager {
             let mut info = PeerInfo::new(id, addr, Direction::Inbound);
             info.permissions = perms;
             info.inbound_onion = inbound_onion;
+            info.prefer_evict = discouraged;
             // `getpeerinfo`'s `addrbind`: which of our listeners this peer
             // reached us on. Distinct from `-bind` config, since a node may
             // listen on several addresses.
@@ -5711,7 +5731,9 @@ impl PeerManager {
         }))
     }
 
-    /// Get the list of currently banned addresses with expiry times.
+    /// Get the list of currently banned addresses with expiry times: the
+    /// operator's `setban` entries, as Core's `listbanned` shows. A
+    /// misbehaving peer is discouraged, which this does not list.
     pub fn list_banned(&self) -> Vec<serde_json::Value> {
         let now = crate::time::now_secs();
         let ban_list = self.ban_list.read();
@@ -5725,7 +5747,6 @@ impl PeerManager {
                     "banned_until": entry.banned_until,
                     "ban_duration": entry.ban_duration(),
                     "time_remaining": entry.time_remaining(now),
-                    "ban_reason": "node misbehaving",
                 })
             })
             .collect()
@@ -5757,9 +5778,8 @@ impl PeerManager {
     }
 
     /// Core's `setban add` duplicate pre-check. Separate from
-    /// [`crate::net::ban::BanList::add`] because the automatic misbehaviour
-    /// path must be able to re-arm and extend bans, while an operator asking
-    /// twice gets `-23`.
+    /// [`crate::net::ban::BanList::add`], which re-arms and extends, as
+    /// Core's `BanMan::Ban` does, while an operator asking twice gets `-23`.
     pub fn is_already_banned(&self, target: &crate::net::ban::BanTarget, is_subnet: bool) -> bool {
         self.ban_list
             .read()
@@ -5835,9 +5855,10 @@ impl PeerManager {
     /// released before the write so a concurrent `is_addr_banned` — on the
     /// inbound-accept path — does not wait on a disk write.
     ///
-    /// The write is still a blocking syscall on whichever thread calls this,
-    /// which for the automatic-ban path is the manager event loop. That is
-    /// unchanged by this split and is a separate problem.
+    /// The write is still a blocking syscall on whichever thread calls this.
+    /// A misbehaving peer no longer reaches it: it is discouraged in memory
+    /// (#1415), so the event loop writes only when an expired `setban`
+    /// entry is pruned.
     pub fn flush_banlist(&self) {
         let _dumping = self.banlist_dump.lock();
         let pending = self.ban_list.write().take_pending_dump();
@@ -6911,7 +6932,7 @@ impl PeerManager {
                 if dialled.contains(&target)
                     || self.is_manual_target(&target)
                     || !self.may_dial(&target)
-                    || self.is_peer_addr_banned(&target)
+                    || self.is_peer_addr_banned_or_discouraged(&target)
                     || !self.redial_due(&target, now)
                 {
                     return Ok(false);
@@ -7364,7 +7385,7 @@ impl PeerManager {
         let target = &c.addr;
         if self.is_manual_target(target)
             || !self.may_dial(target)
-            || self.is_peer_addr_banned(target)
+            || self.is_peer_addr_banned_or_discouraged(target)
             || !self.redial_due(target, now)
         {
             return false;
@@ -7928,22 +7949,51 @@ impl PeerManager {
         })
     }
 
-    /// Check if an address is currently banned.
+    /// Check if an address is currently banned (`setban`).
     fn is_addr_banned(&self, addr: &SocketAddr) -> bool {
         let now = crate::time::now_secs();
         self.ban_list.read().is_banned(&addr.ip(), now)
     }
 
-    /// Whether `addr` is banned: a socket address by its IP (and any subnet
-    /// holding it), an onion one by its host.
-    fn is_peer_addr_banned(&self, addr: &PeerAddr) -> bool {
+    /// Whether an address is discouraged: a peer at it misbehaved (Core's
+    /// `BanMan::IsDiscouraged`).
+    fn is_addr_discouraged(&self, addr: &SocketAddr) -> bool {
+        self.discouraged
+            .read()
+            .contains(&crate::net::ban::DiscourageKey::ip(addr.ip()))
+    }
+
+    /// Core's `IsDiscouraged(addr) || IsBanned(addr)`, which every automatic
+    /// dial, every received `addr` entry and every `getaddr` answer checks.
+    fn is_addr_banned_or_discouraged(&self, addr: &SocketAddr) -> bool {
+        self.is_addr_discouraged(addr) || self.is_addr_banned(addr)
+    }
+
+    /// Whether an onion host is discouraged.
+    fn is_onion_discouraged(&self, host: &str) -> bool {
+        self.discouraged
+            .read()
+            .contains(&crate::net::ban::DiscourageKey::Onion(host.to_string()))
+    }
+
+    /// Whether `addr` is banned or discouraged: a socket address by its IP
+    /// (and, for a ban, any subnet holding it), an onion one by its host.
+    fn is_peer_addr_banned_or_discouraged(&self, addr: &PeerAddr) -> bool {
         match addr {
-            PeerAddr::Socket(sa) => self.is_addr_banned(sa),
-            PeerAddr::Onion { host, .. } => self
-                .ban_list
-                .read()
-                .is_onion_banned(host, crate::time::now_secs()),
+            PeerAddr::Socket(sa) => self.is_addr_banned_or_discouraged(sa),
+            PeerAddr::Onion { host, .. } => {
+                self.is_onion_discouraged(host)
+                    || self
+                        .ban_list
+                        .read()
+                        .is_onion_banned(host, crate::time::now_secs())
+            }
         }
+    }
+
+    /// Number of addresses discouraged.
+    pub fn discouraged_count(&self) -> usize {
+        self.discouraged.read().len()
     }
 
     /// Add ban score to a peer. Once the score reaches [`BAN_THRESHOLD`] the
@@ -7985,15 +8035,15 @@ impl PeerManager {
                 );
                 None
             }
-            MisbehaviourAction::Ban(target) => {
+            MisbehaviourAction::Discourage(key) => {
                 tracing::warn!(
                     id,
                     addr = %handle.info.addr_string(),
                     score = handle.info.ban_score,
                     reason,
-                    "Banning peer"
+                    "Disconnecting and discouraging peer {id}!"
                 );
-                Some(target)
+                Some(key)
             }
         };
         // Signal, for the same reason `disconnect_by_id` does: dropping
@@ -8004,15 +8054,13 @@ impl PeerManager {
         if let Some(handle) = peers.remove(&id) {
             handle.disconnect.notify_one();
         }
-        if let Some(target) = ban {
-            drop(peers); // release peers lock before acquiring ban_list lock
-            let now = crate::time::now_secs();
-            let duration = self.ban_duration_secs.load(Ordering::Relaxed);
-            // Best-effort: misbehaviour bans are fire-and-forget; if the
-            // entry already exists (e.g. repeated misbehaviour) the add
-            // fails silently.
-            let _ = self.ban_list.write().add(&target, now, now + duration);
-            self.flush_banlist();
+        if let Some(key) = ban {
+            drop(peers); // release peers lock before taking the discourage lock
+            // Core's `BanMan::Discourage`: in memory, bounded, never written
+            // to `banlist.json`. It used to be a `-bantime` ban, persisted
+            // and rewritten to disk on the event loop at every misbehaviour,
+            // in a list with no bound that every `addr` entry scanned.
+            self.discouraged.write().insert(key);
         }
     }
 
@@ -8026,8 +8074,7 @@ impl PeerManager {
     ///   dialled from, usually loopback, as does every local integration.
     ///   satd treats an inbound onion peer this way whatever that address
     ///   is (see below);
-    /// - anyone else is disconnected and its address punished. Core
-    ///   discourages it; satd bans it for `-bantime`.
+    /// - anyone else is disconnected and its address discouraged.
     ///
     /// satd went straight to the last step for every peer but `noban` ones.
     /// One misbehaving inbound onion peer banned 127.0.0.1, which refused
@@ -8045,7 +8092,9 @@ impl PeerManager {
         // onion peers share. Core's address for it is the onion host, which
         // is not a local one, and is what it punishes.
         if let Some(host) = &info.onion_host {
-            return MisbehaviourAction::Ban(crate::net::ban::BanTarget::Onion(host.clone()));
+            return MisbehaviourAction::Discourage(crate::net::ban::DiscourageKey::Onion(
+                host.clone(),
+            ));
         }
         // Core tests the address alone (`pnode.addr.IsLocal()`), and names
         // an inbound onion peer only in its log line: Tor on this host dials
@@ -8057,9 +8106,7 @@ impl PeerManager {
         if crate::net::is_local(info.addr.ip()) || info.inbound_onion {
             return MisbehaviourAction::Disconnect;
         }
-        MisbehaviourAction::Ban(crate::net::ban::BanTarget::Net(ipnet::IpNet::from(
-            info.addr.ip(),
-        )))
+        MisbehaviourAction::Discourage(crate::net::ban::DiscourageKey::ip(info.addr.ip()))
     }
 
     /// Run the main event loop. Returns when shutdown signal is received.
@@ -8750,7 +8797,7 @@ impl PeerManager {
                     let sock_addr = addr.socket_addr().ok();
                     // Core looks no further at a banned address, and does
                     // not count it processed.
-                    if sock_addr.is_some_and(|sa| self.is_addr_banned(&sa)) {
+                    if sock_addr.is_some_and(|sa| self.is_addr_banned_or_discouraged(&sa)) {
                         continue;
                     }
                     processed += 1;
@@ -8877,10 +8924,11 @@ impl PeerManager {
                             if onion_routing && addr_msg.port != 0 =>
                         {
                             let host = crate::net::peer::torv3_to_onion_host(pubkey);
-                            if self
-                                .ban_list
-                                .read()
-                                .is_onion_banned(&host, crate::time::now_secs())
+                            if self.is_onion_discouraged(&host)
+                                || self
+                                    .ban_list
+                                    .read()
+                                    .is_onion_banned(&host, crate::time::now_secs())
                             {
                                 continue;
                             }
@@ -8902,7 +8950,7 @@ impl PeerManager {
                         _ => {
                             let sock_addr = addr_msg.socket_addr().ok();
                             // As for `addr`.
-                            if sock_addr.is_some_and(|sa| self.is_addr_banned(&sa)) {
+                            if sock_addr.is_some_and(|sa| self.is_addr_banned_or_discouraged(&sa)) {
                                 continue;
                             }
                             processed += 1;
@@ -9363,7 +9411,7 @@ impl PeerManager {
             let source = addr.to_string();
             if !puller.due(&source, now)
                 || self.is_addr_connected(&addr)
-                || self.is_addr_banned(&addr)
+                || self.is_addr_banned_or_discouraged(&addr)
                 || !self.reachable.read().contains_socket(&addr)
             {
                 continue;
@@ -20458,7 +20506,7 @@ mod tests {
             }
 
             assert!(
-                !pm.is_addr_banned(&addr),
+                !pm.is_addr_banned_or_discouraged(&addr),
                 "an oversized locator must disconnect, not ban (getheaders={use_getheaders})"
             );
         }

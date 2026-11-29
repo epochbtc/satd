@@ -43,9 +43,8 @@ pub struct EvictionCandidate {
     /// The peer's network group under a per-node secret key
     /// (`nKeyedNetGroup`).
     pub keyed_net_group: u64,
-    /// Evict this peer before the others (`prefer_evict`). Core sets it for
-    /// a discouraged inbound peer; satd refuses banned peers outright and has
-    /// no discouraged state, so it is false in the node.
+    /// Evict this peer before the others (`prefer_evict`): an inbound peer
+    /// whose address was discouraged when it connected.
     pub prefer_evict: bool,
     /// Loopback or `0.0.0.0/8` (`m_is_local`, Core's `CNetAddr::IsLocal`).
     pub is_local: bool,

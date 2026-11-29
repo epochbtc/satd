@@ -928,7 +928,7 @@ impl PeerManager {
         };
         reachable
             && !crate::net::is_bad_port(addr.port())
-            && !self.is_peer_addr_banned(addr)
+            && !self.is_peer_addr_banned_or_discouraged(addr)
             && !self.is_own_address(addr)
     }
 

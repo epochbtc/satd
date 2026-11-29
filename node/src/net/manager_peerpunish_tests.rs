@@ -72,22 +72,22 @@ fn add_peer(pm: &PeerManager, info: PeerInfo) -> mpsc::Receiver<NetworkMessage> 
 /// What became of a peer after it misbehaved.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// Still connected, nothing banned.
+    /// Still connected, nothing discouraged.
     Kept,
-    /// Disconnected, nothing banned.
+    /// Disconnected, nothing discouraged.
     Disconnected,
-    /// Disconnected, and a ban entry added.
-    Banned,
+    /// Disconnected, and its address discouraged.
+    Discouraged,
 }
 
 fn outcome(pm: &PeerManager, id: PeerId) -> Outcome {
     let connected = pm.peers.read().contains_key(&id);
-    let banned = !pm.list_banned().is_empty();
+    let banned = pm.discouraged_count() > 0;
     match (connected, banned) {
         (true, false) => Outcome::Kept,
         (false, false) => Outcome::Disconnected,
-        (false, true) => Outcome::Banned,
-        (true, true) => panic!("peer {id} is still connected, but something was banned"),
+        (false, true) => Outcome::Discouraged,
+        (true, true) => panic!("peer {id} is still connected, but something was discouraged"),
     }
 }
 
@@ -120,18 +120,18 @@ fn misbehaviour_follows_cores_ladder() {
         (
             "an inbound peer",
             peer(1, "10.62.0.1:50000", Direction::Inbound),
-            Outcome::Banned,
+            Outcome::Discouraged,
         ),
         (
             "an outbound peer",
             peer(1, "10.62.0.2:8333", Direction::Outbound),
-            Outcome::Banned,
+            Outcome::Discouraged,
         ),
         // Private, but not local: Core's `IsLocal` is loopback and 0.0.0.0/8.
         (
             "a peer on a private network",
             peer(1, "192.168.7.5:8333", Direction::Inbound),
-            Outcome::Banned,
+            Outcome::Discouraged,
         ),
         (
             "a noban peer",
@@ -199,10 +199,10 @@ fn misbehaviour_follows_cores_ladder() {
 
 /// An outbound onion peer's socket address is the `0.0.0.0` placeholder all
 /// onion peers share, not its address. Core punishes the onion address
-/// itself, which is not a local one; satd bans that host, and leaves the
+/// itself, which is not a local one; satd discourages that host, and leaves the
 /// placeholder alone.
 #[test]
-fn a_misbehaving_outbound_onion_peer_is_banned_by_its_onion_host() {
+fn a_misbehaving_outbound_onion_peer_is_discouraged_by_its_onion_host() {
     let host = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
     let (pm, _dir) = mk_pm();
     let mut info = peer(1, "0.0.0.0:8333", Direction::Outbound);
@@ -216,11 +216,15 @@ fn a_misbehaving_outbound_onion_peer_is_banned_by_its_onion_host() {
     );
     let now = crate::time::now_secs();
     assert!(
-        pm.ban_list.read().is_onion_banned(host, now),
-        "its onion host is banned"
+        pm.is_onion_discouraged(host),
+        "its onion host is discouraged"
     );
     assert!(
-        !pm.is_addr_banned(&"0.0.0.0:8333".parse().unwrap()),
+        !pm.ban_list.read().is_onion_banned(host, now),
+        "and not banned"
+    );
+    assert!(
+        !pm.is_addr_banned_or_discouraged(&"0.0.0.0:8333".parse().unwrap()),
         "the shared placeholder is not a peer's address"
     );
 }
@@ -257,15 +261,15 @@ fn kept_peers_stay_however_often_they_misbehave() {
     pm.add_ban_score(1, BAN_THRESHOLD - 1, "test");
     assert_eq!(outcome(&pm, 1), Outcome::Kept, "under the threshold");
     pm.add_ban_score(1, 1, "test");
-    assert_eq!(outcome(&pm, 1), Outcome::Banned, "at the threshold");
+    assert_eq!(outcome(&pm, 1), Outcome::Discouraged, "at the threshold");
 }
 
 /// The case that matters most, through the message handler: a `getblocktxn`
 /// naming an index past the end of the block is `Misbehaving` in Core
 /// (`SendBlockTransactions`, "getblocktxn with out-of-bounds tx indices").
-/// From an inbound onion peer it disconnects that peer and bans nothing, so
+/// From an inbound onion peer it disconnects that peer and discourages nothing, so
 /// the next onion peer still gets in; from an ordinary peer the address is
-/// banned as before.
+/// discouraged.
 #[test]
 fn an_out_of_range_getblocktxn_from_an_inbound_onion_peer_bans_nothing() {
     let (pm, _dir) = mk_pm();
@@ -297,9 +301,9 @@ fn an_out_of_range_getblocktxn_from_an_inbound_onion_peer_bans_nothing() {
         !pm.peers.read().contains_key(&1),
         "the onion peer is disconnected"
     );
-    assert!(pm.list_banned().is_empty(), "and nothing is banned");
+    assert_eq!(pm.discouraged_count(), 0, "and nothing is discouraged");
     assert!(
-        !pm.is_addr_banned(&"127.0.0.1:50001".parse().unwrap()),
+        !pm.is_addr_banned_or_discouraged(&"127.0.0.1:50001".parse().unwrap()),
         "the next onion peer is not refused"
     );
 
@@ -310,7 +314,14 @@ fn an_out_of_range_getblocktxn_from_an_inbound_onion_peer_bans_nothing() {
         !pm.peers.read().contains_key(&2),
         "the ordinary peer is disconnected"
     );
-    assert!(pm.is_addr_banned(&ordinary), "and its address banned");
+    assert!(
+        pm.is_addr_discouraged(&ordinary),
+        "and its address discouraged"
+    );
+    assert!(
+        pm.list_banned().is_empty(),
+        "which listbanned does not show"
+    );
 }
 
 /// Core #35832: a `getblocktxn` naming no index has no legitimate use, and
@@ -450,7 +461,7 @@ fn the_source_of_a_block_that_fails_to_connect_is_charged() {
     );
 
     pm.punish_block_source(&bad, "block-script-verify-flag-failed");
-    assert_eq!(outcome(&pm, 1), Outcome::Banned);
+    assert_eq!(outcome(&pm, 1), Outcome::Discouraged);
 }
 
 /// Which refusals in the block processor charge the sender: Core's
@@ -633,5 +644,122 @@ fn a_header_forking_below_the_last_checkpoint_bans_its_sender() {
     let fork = build_test_block(h1, 2, 1_707_100_002);
     pm.handle_headers(1, vec![fork.header]);
     assert!(pm.chain_state.get_block_index(&fork.block_hash()).is_none());
-    assert_eq!(outcome(&pm, 1), Outcome::Banned);
+    assert_eq!(outcome(&pm, 1), Outcome::Discouraged);
+}
+
+fn v6_peer(id: PeerId, i: u32) -> PeerInfo {
+    let mut b = [0u8; 16];
+    b[..2].copy_from_slice(&[0x20, 0x01]);
+    b[12..].copy_from_slice(&i.to_be_bytes());
+    let addr = SocketAddr::new(std::net::IpAddr::from(b), 8333);
+    peer(id, &addr.to_string(), Direction::Inbound)
+}
+
+/// #1415: a misbehaving peer is discouraged in memory, as in Core, not banned
+/// into `banlist.json`. A stream of misbehaving peers from fresh addresses
+/// leaves the set at its cap and never writes the file, and `listbanned`
+/// (the operator's bans) stays empty. satd banned each address for
+/// `-bantime` into an unbounded list and rewrote the file at every one.
+#[test]
+fn many_misbehaving_peers_stay_at_the_cap_and_never_write_the_banlist() {
+    let (pm, dir) = mk_pm();
+    let (recreated, _) = pm.load_banlist(dir.path());
+    assert!(recreated);
+    let path = dir.path().join("banlist.json");
+    assert!(path.exists(), "the load writes the empty list");
+    std::fs::remove_file(&path).unwrap();
+
+    let n = crate::net::ban::DISCOURAGED_MAX as u32 + 10_000;
+    for i in 0..n {
+        let id = PeerId::from(i) + 1;
+        let _rx = add_peer(&pm, v6_peer(id, i));
+        pm.add_ban_score(id, BAN_THRESHOLD, "test");
+        assert!(!pm.peers.read().contains_key(&id));
+    }
+    assert_eq!(pm.discouraged_count(), crate::net::ban::DISCOURAGED_MAX);
+    assert!(pm.ban_list.read().is_empty(), "nothing is banned");
+    assert!(pm.list_banned().is_empty());
+    pm.flush_banlist();
+    assert!(!path.exists(), "and banlist.json is never written");
+
+    let newest = v6_peer(0, n - 1).addr;
+    let oldest = v6_peer(0, 0).addr;
+    assert!(pm.is_addr_discouraged(&newest));
+    assert!(!pm.is_addr_discouraged(&oldest), "the oldest is forgotten");
+}
+
+/// The operator's `setban` is still persisted and matches every address in
+/// the subnet, after a restart too.
+#[test]
+fn a_manual_ban_persists_and_matches_by_subnet() {
+    let (pm, dir) = mk_pm();
+    pm.load_banlist(dir.path());
+    let now = crate::time::now_secs();
+    let target = crate::net::ban::parse_ban_target("10.64.0.0/16").unwrap();
+    pm.set_ban_subnet(&target, true, now, now + 3600).unwrap();
+
+    let (pm2, _dir2) = mk_pm();
+    let (recreated, _) = pm2.load_banlist(dir.path());
+    assert!(!recreated);
+    assert_eq!(pm2.list_banned().len(), 1);
+    assert!(pm2.is_addr_banned(&"10.64.3.4:8333".parse().unwrap()));
+    assert!(!pm2.is_addr_banned(&"10.65.0.1:8333".parse().unwrap()));
+    assert!(!pm2.is_addr_discouraged(&"10.64.3.4:8333".parse().unwrap()));
+}
+
+/// A discouraged address is not dialled automatically, and its `addr`
+/// entries are not learned, as Core skips `IsDiscouraged || IsBanned`.
+#[tokio::test]
+async fn a_discouraged_address_is_not_dialled() {
+    let (pm, _dir) = mk_pm();
+    let addr: SocketAddr = "10.66.0.1:8333".parse().unwrap();
+    pm.discouraged
+        .write()
+        .insert(crate::net::ban::DiscourageKey::ip(addr.ip()));
+    let err = pm
+        .connect_peer_addr_automatic(&PeerAddr::Socket(addr))
+        .await
+        .expect_err("a discouraged address is not dialled");
+    assert!(err.contains("discouraged"), "{err}");
+    assert!(pm.is_peer_addr_banned_or_discouraged(&PeerAddr::Socket(addr)));
+}
+
+/// Core admits a discouraged inbound peer only while inbound slots are not
+/// (almost) full, and marks it to be evicted first (`prefer_evict`).
+#[tokio::test]
+async fn a_discouraged_inbound_peer_is_admitted_only_with_slots_free() {
+    use crate::net::permissions::NetPermissions;
+    let (pm, _dir) = mk_pm();
+    pm.set_max_connections(pm.max_automatic_outbound() + 2);
+    assert_eq!(pm.max_inbound(), 2);
+    pm.discouraged
+        .write()
+        .insert(crate::net::ban::DiscourageKey::ip(
+            "127.0.0.1".parse().unwrap(),
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut keep = Vec::new();
+    let accept = || async {
+        let dialer = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (dialed, accepted) = tokio::join!(dialer, listener.accept());
+        let (accepted, peer_addr) = accepted.unwrap();
+        pm.accept_inbound_with_perms(accepted, peer_addr, NetPermissions::NONE, false);
+        dialed.unwrap()
+    };
+    keep.push(accept().await);
+    {
+        let peers = pm.peers.read();
+        assert_eq!(peers.len(), 1, "admitted while slots are free");
+        assert!(peers.values().all(|h| h.info.prefer_evict));
+    }
+    keep.push(accept().await);
+    assert_eq!(pm.peers.read().len(), 1, "refused with one slot left");
+
+    // The must-succeed half: the same address, not discouraged, takes the
+    // last slot.
+    *pm.discouraged.write() = crate::net::ban::DiscourageSet::default();
+    keep.push(accept().await);
+    let peers = pm.peers.read();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers.values().filter(|h| h.info.prefer_evict).count(), 1);
 }
