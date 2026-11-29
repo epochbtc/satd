@@ -131,6 +131,11 @@ pub async fn tx_broadcast(
         .map_err(|e| EsploraError::BadRequest(format!("bad hex: {e}")))?;
     let tx: Transaction = deserialize(&bytes)
         .map_err(|e| EsploraError::BadRequest(format!("decode: {e}")))?;
+    // `sendrawtransaction`'s default `maxburnamount` and `maxfeerate`, which
+    // upstream Esplora's `POST /tx` gets by forwarding to Core with the
+    // defaults. Refused as a mempool reject.
+    node::rpc::rawtx::broadcast_default_checks(&state.chain, &state.mempool, &tx)
+        .map_err(|(_code, msg)| EsploraError::BadRequest(format!("mempool reject: {msg}")))?;
     // Accept + announce in one step so the tx actually propagates — a bare
     // mempool accept leaves it sitting on this node, unannounced.
     let txid = state

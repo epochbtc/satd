@@ -116,8 +116,8 @@ exactly as in the Electrum protocol.
 | `blockchain.transaction.get` | Raw transaction by txid (verbose decode optional). Needs `--txindex`. |
 | `blockchain.transaction.get_merkle` | Merkle inclusion proof for a confirmed tx. Needs `--txindex`. |
 | `blockchain.transaction.id_from_pos` | Txid at a `(height, position)`, optionally with a merkle proof. Needs `--txindex`. |
-| `blockchain.transaction.broadcast` | Submit a raw transaction to the network. |
-| `blockchain.transaction.broadcast_package` | Submit a package of transactions (bounded by `--electrummaxbroadcastpackagetxs`). |
+| `blockchain.transaction.broadcast` | Submit a raw transaction to the network, with `sendrawtransaction`'s default limits: a fee above 0.10 BTC/kvB or any value sent to an unspendable output is refused as `mempool reject: <reason>`. |
+| `blockchain.transaction.broadcast_package` | Submit a package of transactions (bounded by `--electrummaxbroadcastpackagetxs`). A member sending value to an unspendable output refuses the whole call; each member is held to the 0.10 BTC/kvB default fee-rate limit. |
 
 ### Fees
 

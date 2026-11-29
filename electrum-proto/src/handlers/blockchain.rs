@@ -1032,6 +1032,11 @@ pub fn transaction_broadcast(state: &ElectrumState, params: Value) -> Result<Val
         .map_err(|e| JsonRpcError::invalid_params(format!("bad hex: {e}")))?;
     let tx: Transaction =
         deserialize(&bytes).map_err(|e| JsonRpcError::invalid_params(format!("decode: {e}")))?;
+    // `sendrawtransaction`'s default `maxburnamount` and `maxfeerate`: the
+    // wire protocol carries neither, and a server that forwards to Core's
+    // `sendrawtransaction` gets its defaults. Refused as a mempool reject.
+    node::rpc::rawtx::broadcast_default_checks(&state.chain, &state.mempool, &tx)
+        .map_err(|(_code, msg)| JsonRpcError::bad_request(format!("mempool reject: {msg}")))?;
     // Accept + announce in one step so the tx actually propagates — a bare
     // mempool accept leaves it sitting on this node, unannounced.
     let txid = state
@@ -1090,6 +1095,14 @@ pub fn transaction_broadcast_package(
             .map_err(|e| JsonRpcError::invalid_params(format!("decode: {e}")))?;
         decoded.push(tx);
     }
+    // `submitpackage`'s default `maxburnamount`, 0, checked per member after
+    // decoding as Core checks it: an error for the whole call, before any
+    // member is submitted.
+    for tx in &decoded {
+        node::rpc::rawtx::check_max_burn_amount(tx, 0).map_err(|(_code, msg)| {
+            JsonRpcError::bad_request(format!("the tx package was rejected by network rules.\n\n{msg}"))
+        })?;
+    }
 
     // Accept + announce each tx so accepted ones propagate; a bare
     // mempool accept would leave them sitting on this node. Submit in
@@ -1105,12 +1118,27 @@ pub fn transaction_broadcast_package(
         let mut next_pending: Vec<usize> = Vec::new();
         let mut pass_errors: Vec<(usize, String)> = Vec::new();
         for &i in &pending {
-            if let Err(e) = state
-                .tx_broadcaster
-                .submit_and_announce(decoded[i].clone(), node::mempool::pool::TxSource::Electrum, false)
-            {
+            // Each member is broadcast on its own, so it gets the single
+            // broadcast's default `maxfeerate` (and confirmed) check. A
+            // child whose parent is not yet admitted cannot be priced and
+            // passes; it is checked again on the pass that admits it.
+            let submitted = node::rpc::rawtx::send_raw_transaction_preflight(
+                &state.chain,
+                &state.mempool,
+                &decoded[i],
+                node::rpc::rawtx::DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB,
+            )
+            .map_err(|(_code, msg)| msg)
+            .and_then(|()| {
+                state
+                    .tx_broadcaster
+                    .submit_and_announce(decoded[i].clone(), node::mempool::pool::TxSource::Electrum, false)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            });
+            if let Err(e) = submitted {
                 next_pending.push(i);
-                pass_errors.push((i, e.to_string()));
+                pass_errors.push((i, e));
             }
         }
         if next_pending.len() == pending.len() {

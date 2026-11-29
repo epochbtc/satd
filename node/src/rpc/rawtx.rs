@@ -1781,6 +1781,50 @@ pub fn send_raw_transaction_preflight(
     Ok(())
 }
 
+/// Core's `DEFAULT_MAX_RAW_TX_FEE_RATE` (src/node/transaction.h): 0.10
+/// BTC/kvB, `sendrawtransaction`'s and `submitpackage`'s default
+/// `maxfeerate`, in sat/kvB.
+pub const DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB: u64 = 10_000_000;
+
+/// Core's reason for an unspendable output above `maxburnamount`
+/// (`sendrawtransaction` and `submitpackage`, src/rpc/mempool.cpp).
+pub const MAX_BURN_EXCEEDED: &str =
+    "Unspendable output exceeds maximum configured by user (maxburnamount)";
+
+/// The `maxburnamount` check of `sendrawtransaction` and `submitpackage`:
+/// any one unspendable output (see [`is_burn_output`]) worth more than
+/// `max_burn_sat` refuses the transaction, `-25`.
+pub fn check_max_burn_amount(tx: &Transaction, max_burn_sat: u64) -> Result<(), (i32, String)> {
+    if tx
+        .output
+        .iter()
+        .any(|out| is_burn_output(out) && out.value.to_sat() > max_burn_sat)
+    {
+        return Err((-25, MAX_BURN_EXCEEDED.to_string()));
+    }
+    Ok(())
+}
+
+/// `sendrawtransaction`'s checks with its default arguments, for a surface
+/// that has no way to pass them: Electrum `blockchain.transaction.broadcast`
+/// and Esplora `POST /tx`. A wallet pointed at a server that forwards to
+/// Core's `sendrawtransaction` with its defaults gets these refusals, and
+/// gets them from satd too: `maxburnamount` 0, then the confirmed check and
+/// `maxfeerate` 0.10 BTC/kvB of [`send_raw_transaction_preflight`].
+pub fn broadcast_default_checks(
+    chain_state: &ChainState,
+    mempool: &Mempool,
+    tx: &Transaction,
+) -> Result<(), (i32, String)> {
+    check_max_burn_amount(tx, 0)?;
+    send_raw_transaction_preflight(
+        chain_state,
+        mempool,
+        tx,
+        DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB,
+    )
+}
+
 /// True when an output should be counted toward the burn amount for the
 /// `sendrawtransaction` `maxburnamount` check. Matches Core's
 /// `(out.scriptPubKey.IsUnspendable() || !out.scriptPubKey.HasValidOps())`

@@ -11,6 +11,11 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+Bound for **0.7.3**, if one is cut; detail in
+[`docs/release-notes/0.7.3-pre.md`](docs/release-notes/0.7.3-pre.md).
+
+- Electrum and Esplora: `blockchain.transaction.broadcast` and `POST /tx` refuse a fee above 0.10 BTC/kvB and any value sent to an unspendable output, `sendrawtransaction`'s defaults; `broadcast_package` refuses the burn, and holds each member to the fee-rate limit (#1416).
+
 ## Releases
 
 | Version | Date | Notes |
