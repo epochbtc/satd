@@ -645,9 +645,11 @@ fn process_request(
                         Value::Null,
                         JsonRpcError::response_too_large(max_reply_bytes),
                     );
+                    // A closing answer still closes the connection,
+                    // even when its reply is replaced by the error.
                     return Processed {
                         reply: serde_json::to_string(&resp).ok(),
-                        close: false,
+                        close,
                     };
                 }
                 if answered > 0 {
@@ -856,6 +858,35 @@ mod tests {
         assert_eq!(reply[1]["error"]["message"], "bye");
         let single = process_request(&mut dispatch, r#"{"id":1,"method":"a"}"#, 10, usize::MAX);
         assert!(!single.close);
+    }
+
+    /// A closing answer that crosses the reply budget still closes the
+    /// connection: the error replaces the reply, not the close.
+    /// Perturbation: return `close: false` from the over-budget branch.
+    #[test]
+    fn a_closing_answer_over_the_budget_still_closes() {
+        let mut dispatch = (closing_factory())(1).0;
+        let batch = json!([
+            {"id": 1, "method": "a"},
+            {"id": 2, "method": "close.me"},
+            {"id": 3, "method": "b"},
+        ]);
+        // Room for the first answer (as a one-element batch reply, plus
+        // the separator the check reserves), not the second.
+        let first = process_request(&mut dispatch, r#"[{"id":1,"method":"a"}]"#, 10, usize::MAX)
+            .reply
+            .unwrap()
+            .len();
+        let out = process_request(&mut dispatch, &batch.to_string(), 10, first + 1);
+        assert!(out.close, "the closing answer must still close");
+        let reply: Value = serde_json::from_str(&out.reply.unwrap()).unwrap();
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("response too large"),
+            "{reply}"
+        );
     }
 
     /// A dispatch that answers `tx.get` with `params[0]` bytes of hex, the
