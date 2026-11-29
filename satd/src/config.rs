@@ -12834,7 +12834,7 @@ mod tests {
         assert!(
             build("restoreopreturns=maybe\n", &[])
                 .unwrap_err()
-                .contains("0 or 1")
+                .contains("expected empty, an integer")
         );
     }
 
