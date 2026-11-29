@@ -364,6 +364,10 @@ async fn with_the_survey_off_nothing_is_dialled() {
     let json = pm.get_peer_survey(true);
     assert_eq!(json["enabled"], false);
     assert_eq!(json["addresses"], 0);
+    assert_eq!(
+        pm.get_peer_survey_user_agents(10),
+        serde_json::json!({ "unknown": 0, "user_agents": [], "other": 0 })
+    );
     assert!(pm.survey_metrics().is_none());
     assert!(
         json.get("connections").is_none(),
@@ -635,6 +639,28 @@ async fn a_survey_records_the_peer_and_marks_its_address_good() {
     assert_eq!(json["connections"]["last"]["result"], "completed");
     let when = json["connections"]["last"]["time"].as_u64().unwrap();
     assert!(crate::time::now_secs().abs_diff(when) < 60, "{json}");
+}
+
+/// A peer whose shape no row matches, under a user agent naming no family,
+/// is unknown: `getpeersurveyuseragents` lists its user agent, and
+/// `getpeersurvey`'s aggregate carries none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_survey_lists_its_user_agent() {
+    let mut script = core_script();
+    script.user_agent = "/Mystery:0.1/";
+    script.after_verack = vec![NetworkMessage::Inv(Vec::new())];
+    let (_got, pm, _target, _dir) = survey_one(script, None).await;
+    let json = pm.get_peer_survey(false);
+    assert_eq!(json["families"]["unknown"]["count"], 1, "{json}");
+    assert!(!json.to_string().contains("Mystery"), "{json}");
+    assert_eq!(
+        pm.get_peer_survey_user_agents(10),
+        serde_json::json!({
+            "unknown": 1,
+            "user_agents": [{ "subver": "/Mystery:0.1/", "count": 1 }],
+            "other": 0,
+        })
+    );
 }
 
 /// A peer whose shape no row matches, under a user agent naming a family,

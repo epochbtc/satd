@@ -327,7 +327,10 @@ the families claimed by user agent alone, the fake and closed-early
 records, how many closed-early addresses have a retry pending or none
 left, mismatches, BIP 324 share and the busiest autonomous systems. With
 `verbose`, one row per address (a closed-early one with its retry count
-and next due time), so its output holds peer addresses. See
+and next due time), so its output holds peer addresses.
+`getpeersurveyuseragents [count]` lists the user agents of the records it
+counts as unknown, the `count` most common with the rest summed; peer
+text, so operator control. See
 [Network survey](peer-behavior.md#network-survey).
 
 `getcrawlinfo` reports the opt-in network crawl (`-crawl`): whether it runs

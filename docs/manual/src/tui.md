@@ -502,7 +502,9 @@ A fourth row, drawn only on a node running the
 [network survey](./peer-behavior.md#network-survey) (`-peersurvey=1`).
 The TUI polls `getpeersurvey` for its aggregate, about every 5 seconds,
 and never asks for the per-address rows (`getpeersurvey true`), which
-hold peer addresses.
+hold peer addresses. With it, it asks for `getpeersurveyuseragents 5`,
+the unknown records' most common user agents: peer text, drawn printable
+ASCII only, and left out where the node refuses it.
 
 Network survey:
 
@@ -518,6 +520,9 @@ Network survey:
 - **non-Core**: the share whose handshake matched a family other than
   Core's. Core's forks, Knots among them, share its networking code and
   count as Core; `unknown` and claimed families are not counted.
+- **unknown user agents**: the five most common user agents of the
+  records in the `unknown` bar, with their counts, then `other`, from
+  `getpeersurveyuseragents`, drawn as the crawl row draws its own.
 
 Survey detail:
 
@@ -763,7 +768,7 @@ even when RPC is slow.
 |---|---|
 | **1.5 s** | `getblockchaininfo`, `getpeerinfo`, `getmempoolinfo`, `getconnectioncount`, `getsysteminfo`, `getwarnings`. |
 | **3 s** | `getibdprogress`. During IBD only; the reply is heavy (full bitmap and per-peer breakdown). |
-| **~5 s** | `getsatdindexinfo`, `getserverstatus`, `getnetworkinfo`, `getpeerbehavior`, `getpeersurvey` and `getcrawlinfo` (all three also during IBD), plus the steady-state batch (`estimatefees`, `getmininginfo`, `getchaintxstats`, `uptime`, `getblockstats`, `getmempoolsummary`, `gettxoutsetinfo`, `getreorghistory`, `getmempoolhistory`, `getpolicyinfo`), and `getquarantineinfo` while `getpolicyinfo` reports a loaded ruleset; and `listnapattestations` and `getnapreport`, which also tell the TUI whether NAP is on. |
+| **~5 s** | `getsatdindexinfo`, `getserverstatus`, `getnetworkinfo`, `getpeerbehavior`, `getpeersurvey` and `getcrawlinfo` (all three also during IBD, each with its `getpeersurveyuseragents` or `getcrawluseragents`), plus the steady-state batch (`estimatefees`, `getmininginfo`, `getchaintxstats`, `uptime`, `getblockstats`, `getmempoolsummary`, `gettxoutsetinfo`, `getreorghistory`, `getmempoolhistory`, `getpolicyinfo`), and `getquarantineinfo` while `getpolicyinfo` reports a loaded ruleset; and `listnapattestations` and `getnapreport`, which also tell the TUI whether NAP is on. |
 | **per epoch** | `getblockhash` + `getblockheader` to anchor the current 2,016-block epoch's start time. Refreshed only when the epoch floor advances. |
 
 If a steady-state RPC has not returned within about 3 s, the title bar

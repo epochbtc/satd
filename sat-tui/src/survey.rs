@@ -165,6 +165,9 @@ pub struct Survey {
     /// The crawl is on and the survey opens no connection: the counts are
     /// the store the survey kept.
     pub superseded: bool,
+    /// The unknown records' user agents from `getpeersurveyuseragents`;
+    /// `None` where the node does not serve or refuses it.
+    pub user_agents: Option<crate::crawl::UserAgents>,
 }
 
 /// How one poll of `getpeersurvey` moves the TUI's copy.
@@ -201,6 +204,19 @@ pub fn classify(res: Result<Value, RpcError>) -> Poll {
             Poll::Hidden
         }
         Err(e) => Poll::Failed(e.to_string()),
+    }
+}
+
+/// [`classify`] one `getpeersurvey` result, with the unknown records' user
+/// agents from `getpeersurveyuseragents` attached when the survey is
+/// shown. Any error from the second leaves the list out, as the crawl's.
+pub fn classify_with_agents(res: Result<Value, RpcError>, agents: Result<Value, RpcError>) -> Poll {
+    match classify(res) {
+        Poll::On(s) => Poll::On(Survey {
+            user_agents: crate::crawl::user_agents(agents),
+            ..s
+        }),
+        other => other,
     }
 }
 
@@ -264,6 +280,7 @@ pub fn parse(v: &Value) -> Option<Survey> {
         failed: conns.map(|c| count(c, "failed")).unwrap_or(0),
         last,
         superseded: false,
+        user_agents: None,
     })
 }
 
@@ -632,5 +649,41 @@ pub(crate) mod tests {
     fn family_names_are_escaped() {
         let v = json!({"addresses": 1, "enabled": true, "families": {"co\x1b[2Jre": {"count": 1}}});
         assert_eq!(parse(&v).unwrap().families, [("co?[2Jre".to_string(), 1)]);
+    }
+
+    /// `getpeersurveyuseragents` is attached to a survey that is shown;
+    /// any error leaves the list out without failing the row, and a
+    /// survey that is off stays hidden.
+    #[test]
+    fn the_unknown_user_agents_attach_to_the_survey() {
+        let agents = json!({
+            "unknown": 3,
+            "user_agents": [{ "subver": "/Foo:1.0/", "count": 2 }],
+            "other": 1,
+        });
+        let Poll::On(s) = classify_with_agents(Ok(reply()), Ok(agents.clone())) else {
+            panic!("the survey is on");
+        };
+        assert_eq!(
+            s.user_agents,
+            Some(crate::crawl::UserAgents {
+                listed: vec![("/Foo:1.0/".into(), 2)],
+                other: 1,
+            })
+        );
+        let refused = RpcError::Rpc {
+            code: READONLY_REJECT_CODE,
+            message: "no".into(),
+        };
+        let Poll::On(s) = classify_with_agents(Ok(reply()), Err(refused)) else {
+            panic!("the survey row stays");
+        };
+        assert_eq!(s.user_agents, None);
+        let mut off = reply();
+        off["enabled"] = json!(false);
+        assert!(matches!(
+            classify_with_agents(Ok(off), Ok(agents)),
+            Poll::Hidden
+        ));
     }
 }

@@ -153,6 +153,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("getorphaninfo", "Network"),
     ("getpeerbehavior", "Network"),
     ("getpeersurvey", "Network"),
+    ("getpeersurveyuseragents", "Network"),
     ("getpeerinfo", "Network"),
     ("listbanned", "Network"),
     ("ping", "Network"),
@@ -3207,6 +3208,24 @@ pub async fn start(
         let verbose: Option<bool> = args.optional("verbose")?;
         args.check()?;
         Ok::<_, ErrorObjectOwned>(ctx.peer_manager.get_peer_survey(verbose.unwrap_or(false)))
+    })?;
+
+    // satd: the user agents of the survey's unknown records, the `count`
+    // most common (default 10). Peer text, so the operator's, as
+    // `getpeersurvey verbose` is; never in `getpeersurvey`'s aggregate.
+    module.register_method("getpeersurveyuseragents", |params, ctx, _extensions| {
+        use crate::net::survey::MAX_USER_AGENTS;
+        let mut args = Args::new(&params);
+        let count: u64 = args.optional_or("count", 10)?;
+        args.check()?;
+        if count > MAX_USER_AGENTS as u64 {
+            return Err(ErrorObjectOwned::owned(
+                -8,
+                format!("count out of range (0-{MAX_USER_AGENTS})"),
+                None::<()>,
+            ));
+        }
+        Ok(ctx.peer_manager.get_peer_survey_user_agents(count as usize))
     })?;
 
     // satd: the network crawl (`-crawl`): its state and aggregate, counts

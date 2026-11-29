@@ -292,14 +292,26 @@ fn the_survey_aggregate_matches_the_families_it_reached() {
         "{named}"
     );
 
+    // No unknown record, so no user agent listed; `count` is refused past
+    // its maximum.
+    let agents = node
+        .rpc_call_with_named_params("getpeersurveyuseragents", json!({"count": 5}))
+        .unwrap();
+    assert_eq!(
+        agents["result"],
+        json!({ "unknown": 0, "user_agents": [], "other": 0 }),
+        "{agents}"
+    );
+    let refused = node
+        .rpc_call_with_params("getpeersurveyuseragents", vec![json!(101)])
+        .unwrap();
+    assert_eq!(refused["error"]["code"], -8, "{refused}");
+
     // No survey connection is a peer.
     assert_eq!(node.rpc_ok("getconnectioncount", vec![]), 0);
-    assert!(
-        node.rpc_ok("help", vec![])
-            .as_str()
-            .unwrap()
-            .contains("getpeersurvey")
-    );
+    let help = node.rpc_ok("help", vec![]);
+    let help = help.as_str().unwrap();
+    assert!(help.contains("getpeersurvey") && help.contains("getpeersurveyuseragents"));
 
     let body = reqwest::blocking::get(format!("http://127.0.0.1:{metrics_port}/metrics"))
         .unwrap()

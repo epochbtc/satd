@@ -311,6 +311,7 @@ SATD_ONLY = {
     "getreorghistory": [["since_secs", False]],
     "getpeerbehavior": [["peer_id", False]],
     "getpeersurvey": [["verbose", False]],
+    "getpeersurveyuseragents": [["count", False]],
     "getcrawlnodes": [["verbose", False]],
     "getcrawluseragents": [["count", False]],
     "dumpcrawlsnapshot": [["raw", False]],

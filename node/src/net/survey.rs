@@ -1246,6 +1246,58 @@ pub fn survey_json(
     out
 }
 
+/// The most user agents `getcrawluseragents` and `getpeersurveyuseragents`
+/// list.
+pub const MAX_USER_AGENTS: usize = 100;
+
+/// The user agents of a set of unknown addresses, one item each (`None`
+/// for an address with no user agent known), as `getcrawluseragents` and
+/// `getpeersurveyuseragents` give them: the `count` most common first,
+/// ties by user agent, `None` before any; `unknown`, every address; and
+/// `other`, the addresses under a user agent past the first `count`. The
+/// listed counts and `other` sum to `unknown`.
+pub fn top_user_agents_json<'a>(
+    agents: impl IntoIterator<Item = Option<&'a str>>,
+    count: usize,
+) -> serde_json::Value {
+    let mut tally: HashMap<Option<&str>, usize> = HashMap::new();
+    for ua in agents {
+        *tally.entry(ua).or_default() += 1;
+    }
+    let unknown: usize = tally.values().sum();
+    let mut rows: Vec<(Option<&str>, usize)> = tally.into_iter().collect();
+    rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let listed: Vec<serde_json::Value> = rows
+        .iter()
+        .take(count)
+        .map(|(ua, n)| serde_json::json!({ "subver": ua, "count": n }))
+        .collect();
+    let other: usize = rows.iter().skip(count).map(|(_, n)| n).sum();
+    serde_json::json!({
+        "unknown": unknown,
+        "user_agents": listed,
+        "other": other,
+    })
+}
+
+/// `getpeersurveyuseragents`: the user agents of the records the
+/// aggregate counts as `unknown` (no row matched and the user agent names
+/// no family), in [`top_user_agents_json`]'s form, so the listed counts
+/// and `other` sum to the aggregate's `unknown`. Peer text, so the RPC is
+/// the operator's and never part of `getpeersurvey`'s aggregate, which a
+/// read-only MCP token can read.
+pub fn user_agents_json(store: &SurveyStore, count: usize) -> serde_json::Value {
+    top_user_agents_json(
+        store
+            .rows()
+            .filter(|(_, r)| {
+                r.verdict == Verdict::Classified && r.fingerprint == Fingerprint::Unknown
+            })
+            .map(|(_, r)| Some(r.user_agent.as_str())),
+        count,
+    )
+}
+
 /// [`survey_json`] without the rows, from an aggregate already taken.
 pub fn aggregate_json(agg: &Aggregate, settings: &serde_json::Value) -> serde_json::Value {
     let share = |n: usize| {
@@ -2504,5 +2556,69 @@ mod tests {
             );
             assert!(!KNOWN_COMMANDS.contains(&s));
         }
+    }
+
+    /// `getpeersurveyuseragents` lists the user agents of exactly the
+    /// records the aggregate counts as `unknown`, most common first, ties
+    /// by user agent, the rest in `other`: the listed counts and `other`
+    /// add up to the aggregate's `unknown`. Claimed, fake, closed-early and
+    /// observed records are not listed.
+    #[test]
+    fn the_user_agents_are_those_of_the_unknown_records() {
+        let mut store = SurveyStore::default();
+        let with = |fp: Fingerprint, verdict: Verdict, ua: &str| SurveyRecord {
+            user_agent: ua.to_string(),
+            verdict,
+            ..record(fp, NOW)
+        };
+        let unknown = |ua: &str| with(Fingerprint::Unknown, Verdict::Classified, ua);
+        for (i, ua) in [
+            (1, "/Foo:1.0/"),
+            (2, "/Foo:1.0/"),
+            (3, "/Foo:1.0/"),
+            (4, "/Bar:2.0/"),
+            (5, "/Bar:2.0/"),
+            (6, "/Aaa:0.1/"),
+            (7, "/Aaa:0.1/"),
+            (8, "/Zed/"),
+        ] {
+            store.insert(v4(i), unknown(ua), NOW);
+        }
+        let lead = "/Lead:9.9/";
+        let claimed = Fingerprint::Known(Family::Core, Confidence::Claimed);
+        let core = Fingerprint::Known(Family::Core, Confidence::High);
+        store.insert(v4(10), with(claimed, Verdict::Classified, lead), NOW);
+        store.insert(
+            v4(11),
+            with(claimed, Verdict::Fake(Family::Core), lead),
+            NOW,
+        );
+        store.insert(
+            v4(12),
+            with(Fingerprint::Unknown, Verdict::ClosedEarly, lead),
+            NOW,
+        );
+        store.insert(v4(13), with(core, Verdict::Classified, lead), NOW);
+
+        assert_eq!(store.aggregate().unknown, 8);
+        assert_eq!(
+            user_agents_json(&store, 2),
+            serde_json::json!({
+                "unknown": 8,
+                "user_agents": [
+                    { "subver": "/Foo:1.0/", "count": 3 },
+                    { "subver": "/Aaa:0.1/", "count": 2 },
+                ],
+                "other": 3,
+            })
+        );
+        let all = user_agents_json(&store, MAX_USER_AGENTS);
+        assert_eq!(all["user_agents"].as_array().unwrap().len(), 4);
+        assert_eq!(all["other"], 0);
+        assert!(!all.to_string().contains(lead), "{all}");
+        assert_eq!(
+            user_agents_json(&SurveyStore::default(), 10),
+            serde_json::json!({ "unknown": 0, "user_agents": [], "other": 0 })
+        );
     }
 }

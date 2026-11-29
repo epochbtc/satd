@@ -392,6 +392,23 @@ survey connection ends.
 The RPC is operator control: it is refused on the read-only listener, and
 for a bearer token it needs `rpc:write`.
 
+### `getpeersurveyuseragents`
+
+`getpeersurveyuseragents [count]` lists the user agents of the records
+`getpeersurvey` counts as `unknown` (no handshake row matched and the user
+agent names no family), in the same form as the crawl's
+[`getcrawluseragents`](crawl.md#getcrawluseragents-count): the `count` most
+common (default 10, at most 100, a larger one refused), largest first,
+ties in user agent order, and `other`, the rest, so the listed counts and
+`other` add up to `unknown`. Claimed, fake and closed-early records are not
+listed.
+
+A user agent is text the peer chose, and an uncommon one can single out a
+node, so it is never part of `getpeersurvey`'s aggregate, which a
+read-only MCP token can read. The RPC is operator control in the same way
+as `getpeersurvey`. [sat-tui](tui.md) draws the five most common in its
+Network survey panel.
+
 ### The store
 
 `peersurvey.dat` (format `satdsrv4`) keeps one record per address: the
