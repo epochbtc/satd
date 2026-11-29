@@ -205,6 +205,67 @@ async fn stamped_answers_name_the_pinned_tip_on_every_connection() {
     );
 }
 
+/// A reorg takes its spends out of the chain, and so out of the spend
+/// index, before it offers them back to the mempool. While it does, a coin
+/// one of them spent would read as unspent, so the scripthash methods answer
+/// `chain view moved` instead of a balance or a UTXO list (#1418).
+#[tokio::test]
+async fn scripthash_methods_are_refused_while_a_reorg_returns_spends_to_the_mempool() {
+    let (state, _dir) = electrum_state(100);
+    state.chain.set_mempool(state.mempool.clone());
+    let (tx, _rx) = mpsc::channel(8);
+    let mut subs = Subscriptions::new(tx, 10);
+    let methods = [
+        "blockchain.scripthash.listunspent",
+        "blockchain.scripthash.get_balance",
+    ];
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    state
+        .chain
+        .set_reorg_readd_hook(Some(std::sync::Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        })));
+    let chain = state.chain.clone();
+    let tip = chain.tip_hash();
+    let reorg = std::thread::spawn(move || chain.invalidate_block(tip));
+    entered_rx.recv().unwrap();
+
+    for method in methods {
+        let resp = dispatch_with_subscriptions(
+            &state,
+            &mut subs,
+            state.chain.as_ref(),
+            state.electrum_extras.clone(),
+            request(method),
+        );
+        let err = resp
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("{method} answered mid-reorg: {resp:?}"));
+        assert_eq!(err.message, node::chain::pin::CHAIN_VIEW_MOVED, "{method}");
+    }
+
+    release_tx.send(()).unwrap();
+    reorg.join().unwrap().unwrap();
+    state.chain.set_reorg_readd_hook(None);
+    for method in methods {
+        let wire = serde_json::to_value(dispatch_with_subscriptions(
+            &state,
+            &mut subs,
+            state.chain.as_ref(),
+            state.electrum_extras.clone(),
+            request(method),
+        ))
+        .unwrap();
+        assert!(wire.get("error").is_none(), "{method}: {wire}");
+        assert_eq!(wire["chain_tip_height"], TIP_HEIGHT - 1, "{method}");
+    }
+}
+
 fn spend(prev: bitcoin::OutPoint, value: u64) -> bitcoin::Transaction {
     bitcoin::Transaction {
         version: bitcoin::transaction::Version(2),

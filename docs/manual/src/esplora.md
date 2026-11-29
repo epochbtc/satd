@@ -268,6 +268,12 @@ the blocks the answer covers, so the request is run again at the new tip. One
 that a disconnect interrupts eight times in a row answers 503
 `chain view moved` with no tip headers.
 
+A reorg is not over for these routes until its disconnected transactions
+have been offered back to the mempool: until then a spend it took out of the
+chain is in neither, and its coin would read as unspent. A request arriving
+then waits for that to finish, up to half a second, and otherwise answers 503
+`chain view moved`.
+
 The mempool part of an answer (unconfirmed transactions, mempool stats and
 UTXOs, mempool spends) is read as it is when the request reads it.
 
