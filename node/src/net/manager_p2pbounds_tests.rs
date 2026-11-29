@@ -117,7 +117,7 @@ fn inv_and_getdata_past_max_inv_sz_are_misbehaviour() {
         let _rx_over = add_peer(&pm, over.into(), addr(over), 8);
         deliver(&pm, over.into(), make(vec![entry; MAX_INV_PER_MSG + 1]));
         assert!(!connected(&pm, over.into()), "{name} of {} entries disconnects", MAX_INV_PER_MSG + 1);
-        assert!(pm.is_addr_banned(&addr(over)), "{name} past MAX_INV_SZ is misbehaviour");
+        assert!(pm.is_addr_discouraged(&addr(over)), "{name} past MAX_INV_SZ is misbehaviour");
     }
 }
 
@@ -135,7 +135,7 @@ fn headers_past_max_headers_results_are_misbehaviour() {
     let _rx = add_peer(&pm, 2, addr(2), 8);
     deliver(&pm, 2, NetworkMessage::Headers(vec![genesis; 2001]));
     assert!(!connected(&pm, 2), "2001 headers disconnect");
-    assert!(pm.is_addr_banned(&addr(2)), "2001 headers are misbehaviour");
+    assert!(pm.is_addr_discouraged(&addr(2)), "2001 headers are misbehaviour");
 }
 
 /// Core's `MAX_ADDR_TO_SEND`: an `addr` or `addrv2` of more than 1000 entries
@@ -175,7 +175,7 @@ fn addr_and_addrv2_past_max_addr_to_send_are_misbehaviour() {
         let _rx = add_peer(&pm, over.into(), addr(over), 8);
         deliver(&pm, over.into(), make(1001));
         assert!(!connected(&pm, over.into()), "case {i}: 1001 addresses disconnect");
-        assert!(pm.is_addr_banned(&addr(over)), "case {i}: 1001 addresses are misbehaviour");
+        assert!(pm.is_addr_discouraged(&addr(over)), "case {i}: 1001 addresses are misbehaviour");
     }
 }
 
@@ -486,7 +486,7 @@ mod bip157 {
             let mut rx = add_peer(&pm, id, addr(10 + i as u8), 8);
             deliver(&pm, id, msg);
             assert!(!connected(&pm, id), "{case}: the peer is disconnected");
-            assert!(!pm.is_addr_banned(&addr(10 + i as u8)), "{case}: disconnected, not banned");
+            assert!(!pm.is_addr_discouraged(&addr(10 + i as u8)), "{case}: disconnected, not banned");
             assert!(rx.try_recv().is_err(), "{case}: nothing is served");
         }
     }
