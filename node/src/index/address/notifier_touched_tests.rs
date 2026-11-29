@@ -195,6 +195,43 @@ fn a_connected_block_plans_the_scripts_it_pays_and_spends() {
     );
 }
 
+/// A mempool transaction spending an output of the block goes from height
+/// -1 to 0, which changes the status of every script it touches: the one it
+/// pays and the one its other input spends, neither of them in the block.
+#[test]
+fn a_mempool_child_of_the_block_is_touched() {
+    let dir = tempfile::tempdir().unwrap();
+    let cs = chain(dir.path());
+    let mempool = Mempool::new(8 * 1024 * 1024, 1);
+    let (a, b, c) = (script(1), script(2), script(3));
+    let b1 = connect_paying(&cs, genesis(), 1, &b);
+    let b2 = connect_paying(&cs, b1.block_hash(), 2, &a);
+    let spend = |block: &Block| bitcoin::TxIn {
+        previous_output: OutPoint {
+            txid: block.txdata[0].compute_txid(),
+            vout: 0,
+        },
+        ..Default::default()
+    };
+    let child = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![spend(&b2), spend(&b1)],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: c.clone(),
+        }],
+    };
+    mempool.insert_entry_for_test(child.compute_txid(), child, 1_000);
+
+    let mut want: Vec<_> = [&a, &b, &c].map(|s| scripthash_of(s)).into();
+    want.sort_unstable();
+    assert_eq!(
+        plan_chain_pass(&cs, &mempool, &[connected(&b2, 2)], false),
+        ChainPass::Only(want)
+    );
+}
+
 /// Two subscriptions, a block paying one: only that one is recomputed and
 /// pushed. A reorg still recomputes both.
 ///
@@ -232,34 +269,22 @@ async fn a_block_recomputes_only_the_subscriptions_it_touched() {
         "a subscription the block did not touch is not recomputed"
     );
 
-    // A reorg recomputes everyone.
+    // A real reorg that touches only A, reported by the chain itself,
+    // recomputes both.
     make_dirty(&registry, &mut rx_a, sh_a);
     make_dirty(&registry, &mut rx_b, sh_b);
-    chain_tx
-        .send(ChainEvent::Reorg {
-            from_height: 3,
-            old_tip: b3.block_hash(),
-            to_height: 3,
-            new_tip: b3.block_hash(),
-        })
-        .unwrap();
+    cs.set_chain_event_sender(chain_tx);
+    let mut fork = b2.block_hash();
+    for h in 3..=4 {
+        let mut f = build_test_block(fork, h, BASE + 50_000 + 600 * h);
+        f.txdata[0].output[0].script_pubkey = a.clone();
+        remine(&mut f);
+        cs.accept_block(&f).expect("fork block is accepted");
+        fork = f.block_hash();
+    }
+    assert_eq!(cs.tip_hash(), fork, "the fork won");
     assert!(pushed(&mut rx_a).await, "a reorg recomputes the first");
     assert!(pushed(&mut rx_b).await, "a reorg recomputes the second");
-
-    // So does a disconnect.
-    make_dirty(&registry, &mut rx_a, sh_a);
-    make_dirty(&registry, &mut rx_b, sh_b);
-    chain_tx
-        .send(ChainEvent::BlockDisconnected {
-            hash: b3.block_hash(),
-            height: 3,
-        })
-        .unwrap();
-    assert!(pushed(&mut rx_a).await, "a disconnect recomputes the first");
-    assert!(
-        pushed(&mut rx_b).await,
-        "a disconnect recomputes the second"
-    );
 
     sd_tx.send(true).unwrap();
     let _ = task.await;

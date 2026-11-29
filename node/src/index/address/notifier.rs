@@ -283,6 +283,11 @@ pub async fn recompute_after_chain_events(
     events: Vec<ChainEvent>,
     lagged: bool,
 ) {
+    // Nobody to notify: do not read the blocks. A subscriber that joins after
+    // this computes its first status itself, from the index as it then is.
+    if registry.active_count() == 0 {
+        return;
+    }
     let pass = tokio::task::spawn_blocking(move || {
         match plan_chain_pass(&chain, &mempool, &events, lagged) {
             ChainPass::All => recompute_all_active(&index, &registry, &mempool),
