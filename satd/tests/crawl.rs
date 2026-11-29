@@ -1192,7 +1192,8 @@ fn the_crawl_dials_clearnet_through_the_crawl_proxy() {
 /// `checkcrawlnode` on a running crawler. The requester's own address (the
 /// seed, crawled; the requester `127.0.0.1`) is answered with the book's
 /// record and the node ID the keyed export gives it; another address (a
-/// real satd node the crawl never learned) with a live dial alone, over
+/// real satd node the crawl never learned, reached at `127.0.0.2` since the
+/// limit is one check per IP) with a live dial alone, over
 /// v2 since that node advertises it, and no ID. The book and the session
 /// counts are the same after both, the other node never enters the book,
 /// and a second check of it within ten minutes is refused with the seconds
@@ -1263,7 +1264,7 @@ fn checkcrawlnode_answers_an_id_only_for_the_own_address() {
     let other = c
         .rpc_call_with_named_params(
             "checkcrawlnode",
-            json!({ "address": format!("127.0.0.1:{xp}") }),
+            json!({ "address": format!("127.0.0.2:{xp}") }),
         )
         .unwrap();
     let other = &other["result"];
@@ -1282,7 +1283,7 @@ fn checkcrawlnode_answers_an_id_only_for_the_own_address() {
     assert_eq!(sessions(&c), sessions_before, "no crawl session counted");
 
     let again = c
-        .rpc_call_with_params("checkcrawlnode", vec![json!(format!("127.0.0.1:{xp}"))])
+        .rpc_call_with_params("checkcrawlnode", vec![json!(format!("127.0.0.2:{xp}"))])
         .unwrap();
     assert_eq!(again["error"]["code"], -1, "{again}");
     let retry = again["error"]["data"]["retry_after_secs"].as_u64().unwrap();
@@ -1306,7 +1307,7 @@ fn checkcrawlnode_answers_an_id_only_for_the_own_address() {
             .json()
             .unwrap()
     };
-    let target = json!([format!("127.0.0.1:{dead}"), "192.0.2.7"]);
+    let target = json!([format!("127.0.0.3:{dead}"), "192.0.2.7"]);
     let denied = call("satd-test-crawlcheck-ro-token-v1", target.clone());
     assert_eq!(denied["error"]["code"], -32004, "{denied}");
     assert!(
@@ -1328,8 +1329,8 @@ fn checkcrawlnode_answers_an_id_only_for_the_own_address() {
 
     let log = std::fs::read_to_string(&c.stderr_log).unwrap();
     for needle in [
-        format!("127.0.0.1:{xp}"),
-        format!("127.0.0.1:{dead}"),
+        format!("127.0.0.2:{xp}"),
+        format!("127.0.0.3:{dead}"),
         "192.0.2.7".to_string(),
     ] {
         assert!(!log.contains(&needle), "{needle} is in the log");

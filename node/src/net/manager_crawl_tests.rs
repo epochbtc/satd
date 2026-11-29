@@ -3009,10 +3009,11 @@ async fn an_own_address_check_carries_the_record_and_the_exports_id() {
     assert_eq!(other["own"], false);
     assert!(other.get("record").is_none(), "{other}");
 
-    // Own, and not in the book: a null record, no ID.
-    let (stranger, _log) = scripted("127.0.0.1", core_script()).await;
+    // Own, and not in the book: a null record, no ID. (Another IP: the
+    // limit is per IP.)
+    let (stranger, _log) = scripted("127.0.0.3", core_script()).await;
     let got = pm
-        .check_crawl_node(&stranger.to_string(), Some("127.0.0.1".parse().unwrap()))
+        .check_crawl_node(&stranger.to_string(), Some("127.0.0.3".parse().unwrap()))
         .await
         .unwrap();
     assert_eq!(got["own"], true);
@@ -3040,6 +3041,102 @@ async fn a_check_tries_v2_only_where_the_node_advertises_it() {
     let conns = log.lock().clone();
     assert_eq!(conns.len(), 2, "the v1 session, then the v2 attempt");
     assert!(conns[1].is_empty(), "the second opened with v2 bytes");
+}
+
+/// A node that speaks BIP 324 alone: it closes a connection that opens with
+/// the network magic, and completes a v2 handshake (advertising
+/// `NODE_P2P_V2`). Counts the v1 connections it closed and the v2
+/// handshakes it completed.
+async fn v2_only_peer(ip: &str) -> (PeerAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (v1, v2) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (v1c, v2c) = (v1.clone(), v2.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (v1c, v2c) = (v1c.clone(), v2c.clone());
+            tokio::spawn(async move {
+                let mut first = [0u8; 4];
+                if stream.peek(&mut first).await.is_err() {
+                    return;
+                }
+                if first == Magic::REGTEST.to_bytes() {
+                    v1c.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let Ok((cipher, leftover)) = crate::net::v2transport::responder_handshake(
+                    &mut stream,
+                    bitcoin::Network::Regtest,
+                    &[],
+                    1,
+                    None,
+                )
+                .await
+                else {
+                    return;
+                };
+                let mut conn = Connection::v2(crate::net::v2transport::V2Connection::new(
+                    stream, cipher, leftover,
+                ));
+                let services = ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::P2P_V2;
+                let zero: SocketAddr = "0.0.0.0:0".parse().unwrap();
+                while let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_secs(10), conn.recv()).await
+                {
+                    match msg {
+                        NetworkMessage::Version(_) => {
+                            let _ = conn
+                                .send(NetworkMessage::Version(VersionMessage {
+                                    version: 70016,
+                                    services,
+                                    timestamp: crate::time::now_secs() as i64,
+                                    receiver: Address::new(&zero, ServiceFlags::NONE),
+                                    sender: Address::new(&zero, services),
+                                    nonce: 0x5eed,
+                                    user_agent: "/Satoshi:32.1.0/".into(),
+                                    start_height: 0,
+                                    relay: true,
+                                }))
+                                .await;
+                            let _ = conn.send(NetworkMessage::WtxidRelay).await;
+                            let _ = conn.send(NetworkMessage::SendAddrV2).await;
+                            let _ = conn.send(NetworkMessage::Verack).await;
+                        }
+                        NetworkMessage::Verack => {
+                            v2c.fetch_add(1, Ordering::SeqCst);
+                        }
+                        NetworkMessage::Ping(n) => {
+                            let _ = conn.send(NetworkMessage::Pong(n)).await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (PeerAddr::Socket(addr), v1, v2)
+}
+
+/// A node v1 does not reach is tried once over BIP 324 anyway: a v2-only
+/// node is reported reachable over `v2`, after one refused v1 connection.
+/// Perturbation: try v2 only after a v1 success, and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_v2_only_node_is_reachable_over_v2() {
+    let (pm, _dir) = mk_pm_with(None);
+    enable(&pm, config());
+    let (target, v1, v2) = v2_only_peer("127.0.0.5").await;
+    let got = pm
+        .check_crawl_node(&target.to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(got["check"]["reachable"], true, "{got}");
+    assert_eq!(got["check"]["transport"], "v2", "{got}");
+    assert_eq!(v1.load(Ordering::SeqCst), 1, "v1 first, once");
+    assert_eq!(v2.load(Ordering::SeqCst), 1, "then one v2 handshake");
+    assert_eq!(pm.crawl_book().unwrap().len(), 0, "nothing written");
 }
 
 /// An unreachable address is an answer, not an error: reachable false, no
@@ -3099,6 +3196,11 @@ async fn checks_are_limited_node_wide() {
     let got = pm.check_crawl_node(&a, None).await.unwrap();
     assert_eq!(got["check"]["reachable"], true, "{got}");
     assert_eq!(run.checks.lock().in_flight(), 0, "the slot went back");
+    // Another port of the same IP is the same target.
+    match pm.check_crawl_node("127.0.0.1:18444", None).await {
+        Err(CheckError::TooSoon { .. }) => {}
+        other => panic!("{other:?}"),
+    }
     match pm.check_crawl_node(&a, None).await {
         Err(CheckError::TooSoon { retry_after_secs }) => {
             assert!(
@@ -3201,7 +3303,8 @@ async fn a_check_logs_neither_address() {
     let (good, _log) = scripted("127.0.0.1", core_script()).await;
     let mut garbage = core_script();
     garbage.garbage = true;
-    let (bad, _log) = scripted("127.0.0.1", garbage).await;
+    // Another IP than `good`'s: the limit is per IP.
+    let (bad, _log) = scripted("127.0.0.4", garbage).await;
     let requester: IpAddr = "192.0.2.77".parse().unwrap();
     let got = pm
         .check_crawl_node(&good.to_string(), Some(requester))

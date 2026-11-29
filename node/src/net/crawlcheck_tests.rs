@@ -118,10 +118,11 @@ fn at_most_four_checks_dial_at_once() {
     l.try_start(&sock("192.0.2.99:8333"), now).unwrap();
 }
 
-/// One check of an address per [`PER_TARGET_SECS`], with the seconds left
-/// rounded up; another port of the same IP is another address.
+/// One check of an IP per [`PER_TARGET_SECS`], whatever the port, an
+/// IPv4-mapped address counting as its IPv4 address and an onion by its
+/// host; the seconds left are rounded up.
 #[test]
-fn one_check_per_address_per_ten_minutes() {
+fn one_check_per_ip_per_ten_minutes() {
     let mut l = Limits::default();
     let t0 = Instant::now();
     let a = sock("192.0.2.7:8333");
@@ -139,13 +140,40 @@ fn one_check_per_address_per_ten_minutes() {
             retry_after_secs: 1
         })
     );
-    l.try_start(&sock("192.0.2.7:8334"), t0).unwrap();
+    // Another port of the same IP, in either form, is the same target: no
+    // sweep of a host's ports.
+    for same in ["192.0.2.7:8334", "192.0.2.7:22", "[::ffff:192.0.2.7]:8335"] {
+        assert!(
+            matches!(l.try_start(&sock(same), t0), Err(Refusal::TooSoon { .. })),
+            "{same}"
+        );
+    }
+    // Another IP is not.
+    l.try_start(&sock("192.0.2.8:8333"), t0).unwrap();
     l.finish();
-    l.try_start(&a, t0 + Duration::from_secs(PER_TARGET_SECS))
-        .unwrap();
+    l.try_start(
+        &sock("192.0.2.7:8334"),
+        t0 + Duration::from_secs(PER_TARGET_SECS),
+    )
+    .unwrap();
     l.finish();
-    // The same limit holds while the first check still dials.
+    // An onion by its host, whatever the port.
+    let onion = |port| PeerAddr::Onion {
+        host: ONION.into(),
+        port,
+    };
+    l.try_start(&onion(8333), t0).unwrap();
+    l.finish();
+    assert!(matches!(
+        l.try_start(&onion(9333), t0),
+        Err(Refusal::TooSoon { .. })
+    ));
+    // The same limit holds while the first check still dials, and a
+    // forgotten target has its turn back.
     let mut l = Limits::default();
     l.try_start(&a, t0).unwrap();
     assert!(matches!(l.try_start(&a, t0), Err(Refusal::TooSoon { .. })));
+    l.finish();
+    l.forget(&sock("192.0.2.7:9999"));
+    l.try_start(&a, t0).unwrap();
 }

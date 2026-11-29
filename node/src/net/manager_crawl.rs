@@ -934,13 +934,15 @@ impl PeerManager {
         // The `getaddr` answer is dropped: a check admits nothing.
         let obs = out.result.observation;
         let v1 = out.result.v1 == Attempt::Ok;
-        // BIP 324 only to a node whose own `version` advertised it, as the
-        // crawl dials: no v2 bytes to any other.
         let v2_advertised = obs
             .as_ref()
             .is_some_and(|o| ServiceFlags::from(o.services).has(ServiceFlags::P2P_V2));
-        let v2 = v1
-            && v2_advertised
+        // BIP 324 after v1 only to a node whose own `version` advertised
+        // it, as the crawl dials. A node v1 did not reach gets one v2
+        // attempt anyway: the visitor asked for it to be checked, and a
+        // v2-only node is reachable over nothing else.
+        let try_v2 = if v1 { v2_advertised } else { true };
+        let v2 = try_v2
             && tokio::time::timeout_at(deadline, self.crawl_check_v2(&target))
                 .await
                 .unwrap_or(false);
@@ -956,7 +958,7 @@ impl PeerManager {
             "network": crawl::network_of(&target).name(),
             "own": own,
             "check": {
-                "reachable": v1,
+                "reachable": v1 || v2,
                 "transport": transport,
                 "v2_advertised": obs.as_ref().map(|_| v2_advertised),
                 "family": obs.as_ref().and_then(Observation::observed_family).map(|f| f.name()),

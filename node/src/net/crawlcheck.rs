@@ -25,7 +25,8 @@
 //!
 //! The limits here are node-wide, on top of each bearer token's own rate
 //! limit: at most [`MAX_IN_FLIGHT`] checks dialling at once, and one check
-//! of an address per [`PER_TARGET_SECS`].
+//! of an IP (an onion's host) per [`PER_TARGET_SECS`], whatever the port, so
+//! that no caller sweeps a host's ports.
 
 use crate::net::peer::PeerAddr;
 use std::collections::HashMap;
@@ -42,8 +43,8 @@ pub const DISCOVERY_WAIT: Duration = Duration::from_secs(15);
 /// Checks dialling at once, node-wide.
 pub const MAX_IN_FLIGHT: usize = 4;
 
-/// One check of an address (`ip:port`, or an onion and its port) per this
-/// many seconds, node-wide.
+/// One check of an IP (canonical, an IPv4-mapped address as IPv4) or of an
+/// onion's host per this many seconds, node-wide, whatever the port.
 pub const PER_TARGET_SECS: u64 = 600;
 
 /// The most addresses the per-address limit remembers; past it, a check is
@@ -58,7 +59,7 @@ pub enum Refusal {
     /// [`MAX_IN_FLIGHT`] checks are dialling (or the address memory is
     /// full).
     Busy,
-    /// The address was checked less than [`PER_TARGET_SECS`] ago: the next
+    /// The IP (or onion host) was checked less than [`PER_TARGET_SECS`] ago: the next
     /// check may dial in this many seconds.
     TooSoon { retry_after_secs: u64 },
 }
@@ -80,8 +81,25 @@ pub enum CheckError {
 #[derive(Debug, Default)]
 pub struct Limits {
     in_flight: usize,
-    /// When each address was last dialled by a check.
-    last: HashMap<PeerAddr, Instant>,
+    /// When each IP or onion host was last dialled by a check.
+    last: HashMap<LimitKey, Instant>,
+}
+
+/// What the per-target limit is keyed on: the IP, or the onion's host,
+/// never the port.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LimitKey {
+    Ip(IpAddr),
+    Onion(String),
+}
+
+impl LimitKey {
+    fn of(target: &PeerAddr) -> Self {
+        match target {
+            PeerAddr::Socket(sa) => LimitKey::Ip(sa.ip().to_canonical()),
+            PeerAddr::Onion { host, .. } => LimitKey::Onion(host.to_ascii_lowercase()),
+        }
+    }
 }
 
 impl Limits {
@@ -89,7 +107,8 @@ impl Limits {
     /// refused check takes nothing: neither a slot nor the address's turn.
     pub fn try_start(&mut self, target: &PeerAddr, now: Instant) -> Result<(), Refusal> {
         let window = Duration::from_secs(PER_TARGET_SECS);
-        if let Some(at) = self.last.get(target) {
+        let key = LimitKey::of(target);
+        if let Some(at) = self.last.get(&key) {
             let since = now.saturating_duration_since(*at);
             if since < window {
                 // Rounded up: a retry at the time given is never refused.
@@ -109,7 +128,7 @@ impl Limits {
             return Err(Refusal::Busy);
         }
         self.in_flight += 1;
-        self.last.insert(target.clone(), now);
+        self.last.insert(key, now);
         Ok(())
     }
 
@@ -121,7 +140,7 @@ impl Limits {
     /// Give `target` its turn back: its check learned nothing of it (the
     /// crawl proxy failed the dial).
     pub fn forget(&mut self, target: &PeerAddr) {
-        self.last.remove(target);
+        self.last.remove(&LimitKey::of(target));
     }
 
     /// Checks dialling now.

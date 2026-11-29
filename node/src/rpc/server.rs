@@ -56,11 +56,13 @@ const HELP_CATEGORIES: [&str; 7] = [
 const CHECKCRAWLNODE_HELP: &str = "checkcrawlnode \"address\" ( \"requester\" )
 
 Dial one address under the crawl's rules and report what the dial saw:
-reachable, transport (v2 or v1), family. Only when \"requester\" is given
+reachable, transport (v2 or v1), family. A node v1 does not reach is tried
+once over BIP 324, so a v2-only node is reported reachable. Only when \"requester\" is given
 and equals the address's IP, the answer also carries the crawl book's
 record of the address, with the node ID the keyed crawl export gives it.
 Writes nothing to the crawl book and counts toward no crawl metric.
-At most 4 checks at once node-wide, and one per address per 10 minutes.
+At most 4 checks at once node-wide, and one check per IP every 10 minutes
+(any port; an onion: per host).
 
 Arguments:
 1. address      (string, required) ip:port, an IP (the network's port), or

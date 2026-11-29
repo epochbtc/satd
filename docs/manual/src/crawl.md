@@ -623,7 +623,8 @@ in its Network crawl panel.
 `checkcrawlnode` answers "is my node counted?" for a site's form: a live
 dial of `address` under the crawl's rules (a `getaddr` and, under
 `-crawlprobes`, the probes, all over v1; then a BIP 324 handshake if the
-node's `version` advertised `NODE_P2P_V2`), and, only when `requester` is
+node's `version` advertised `NODE_P2P_V2`, or if v1 did not reach it at
+all, so a v2-only node is reported reachable over `v2`), and, only when `requester` is
 given and equals the address's IP (an IPv4-mapped address matches its IPv4
 form), the crawl book's record of the address. `address` is `ip:port`, an
 IP (the network's port) or `host.onion[:port]`; an onion is never anyone's
@@ -665,8 +666,8 @@ metrics, and no log line at any level names the address or the requester.
 It needs the crawl running (not off, held or stopped) and an address the
 crawl would dial: public (any host on regtest), on a network it dials, not
 a bad port, not banned, not the node's own. Node-wide, at most 4 checks
-dial at once (a fifth is refused as busy) and one address is checked once
-per 10 minutes (refused with `retry_after_secs` in the error's data). Each
+dial at once (a fifth is refused as busy) and one check per IP every 10
+minutes, whatever the port (an onion: per host; refused with `retry_after_secs` in the error's data). Each
 token's `rate_limit` applies on top. Errors are `-8` for an address or
 requester that does not parse, `-1` otherwise.
 
