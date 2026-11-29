@@ -19,6 +19,7 @@ Bound for **0.7.3**; written up in
 - P2P: a misbehaving peer is discouraged, as in Core: kept in memory (at most 50,000 addresses, oldest forgotten first), not written to `banlist.json` and not in `listbanned`, which shows only `setban` bans and no longer has `ban_reason`; a discouraged address is not dialled, its `addr` entries are ignored, and it is admitted inbound only while slots are free (#1415).
 - Electrum and Esplora: `blockchain.transaction.broadcast` and `POST /tx` refuse a fee above 0.10 BTC/kvB and any value sent to an unspendable output, `sendrawtransaction`'s defaults; `broadcast_package` refuses the burn, and holds each member to the fee-rate limit (#1416).
 - Esplora, Electrum: during a reorg, a coin spent by a disconnected transaction no longer reads as unspent while the transaction is being returned to the mempool; pinned requests wait, or answer `chain view moved` (#1418).
+- P2P: BIP 157 requests (`getcfilters`, `getcfheaders`, `getcfcheckpt`) are answered off the P2P loop, one peer's in order, and nothing more is read from the peer meanwhile, as in Core (#1420).
 
 ## Releases
 

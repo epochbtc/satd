@@ -8,6 +8,8 @@ pub mod block_source;
 pub mod compact;
 pub mod connection;
 pub mod dns;
+#[cfg(feature = "block-filter-index")]
+pub mod filter_serve;
 pub mod flow;
 pub mod ibd;
 pub mod limits;

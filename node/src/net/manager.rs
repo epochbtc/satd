@@ -917,7 +917,7 @@ struct PeerHandle {
     ///
     /// Dropping this handle closes `msg_rx`, which the write loop already
     /// treats as "the manager dropped us" -- but only once the *last* sender
-    /// is gone, and `handle_get_cfilters` clones one into a task that may hold
+    /// is gone, and the peer's BIP 157 filter queue holds one in a task that may hold
     /// it for up to 1000 awaited sends. Without an explicit signal a
     /// `disconnectnode` issued mid-`getcfilters` reports success while the
     /// socket stays open and the peer keeps feeding the node.
@@ -932,6 +932,17 @@ struct PeerHandle {
     /// across tasks, and this is what lets the pong wait for it. See
     /// [`crate::net::flow`].
     flow: Arc<crate::net::flow::PeerFlow>,
+}
+
+/// A BIP 157 request, which is served off the manager loop while the write
+/// loop reads nothing more from the peer.
+fn is_filter_request(msg: &NetworkMessage) -> bool {
+    matches!(
+        msg,
+        NetworkMessage::GetCFilters(_)
+            | NetworkMessage::GetCFHeaders(_)
+            | NetworkMessage::GetCFCheckpt(_)
+    )
 }
 
 /// A message's type as Core names it in a log line. A type satd does not
@@ -1560,6 +1571,10 @@ pub struct PeerManager {
     /// `is_complete()` say yes.
     #[cfg(feature = "block-filter-index")]
     filter_index: std::sync::OnceLock<Arc<dyn node_filter_index::FilterIndex>>,
+    /// Each peer's queue of BIP 157 requests, answered in order off this
+    /// loop. See [`crate::net::filter_serve`].
+    #[cfg(feature = "block-filter-index")]
+    filter_queues: crate::net::filter_serve::FilterQueues,
     /// Whether the operator opted into advertising and serving the BIP
     /// 157 P2P service (`--peerblockfilters=1`). Defaults to false; set
     /// alongside `set_filter_index` from the satd binary.
@@ -1791,6 +1806,8 @@ impl PeerManager {
             block_sources: parking_lot::Mutex::new(Default::default()),
             #[cfg(feature = "block-filter-index")]
             filter_index: std::sync::OnceLock::new(),
+            #[cfg(feature = "block-filter-index")]
+            filter_queues: Default::default(),
             #[cfg(feature = "block-filter-index")]
             peer_serve_filters: std::sync::atomic::AtomicBool::new(false),
             blocksonly: std::sync::atomic::AtomicBool::new(false),
@@ -4342,6 +4359,9 @@ impl PeerManager {
                 // between iterations -- or parked in a `send` -- has to be
                 // stored as a permit rather than dropped for want of a waiter.
                 handle.disconnect.notify_one();
+                // Requests still waiting on its filter queue go unanswered.
+                #[cfg(feature = "block-filter-index")]
+                self.filter_queues.forget(id);
                 tracing::info!(
                     id,
                     addr = %handle.info.addr_string(),
@@ -6175,6 +6195,8 @@ impl PeerManager {
             }
         }
         drop(peers);
+        #[cfg(feature = "block-filter-index")]
+        self.filter_queues.forget(id);
         self.nap_limits.lock().forget(id);
         if let Some(puller) = self.nap_puller.read().as_ref() {
             puller.forget(id);
@@ -6226,6 +6248,12 @@ impl PeerManager {
         // A NAP pull connection carries the pull and nothing else: what the
         // publisher announces or asks for over it is not taken up.
         if self.conn_type_of(id) == ConnType::NapPull {
+            // Not taken up, but the write loop must read on.
+            if is_filter_request(&msg)
+                && let Some(sender) = self.peer_sender(id)
+            {
+                sender.queue().note_getdata_handled();
+            }
             return;
         }
         match msg {
@@ -6624,11 +6652,20 @@ impl PeerManager {
             // Each request is checked as Core's `PrepareBlockFilterRequest`
             // does, including whether filters are served at all.
             #[cfg(feature = "block-filter-index")]
-            NetworkMessage::GetCFilters(req) => self.handle_get_cfilters(id, req),
+            NetworkMessage::GetCFilters(req) => {
+                let ticket = self.filter_ticket(id, in_flight);
+                self.handle_get_cfilters(id, req, ticket);
+            }
             #[cfg(feature = "block-filter-index")]
-            NetworkMessage::GetCFHeaders(req) => self.handle_get_cfheaders(id, req),
+            NetworkMessage::GetCFHeaders(req) => {
+                let ticket = self.filter_ticket(id, in_flight);
+                self.handle_get_cfheaders(id, req, ticket);
+            }
             #[cfg(feature = "block-filter-index")]
-            NetworkMessage::GetCFCheckpt(req) => self.handle_get_cfcheckpt(id, req),
+            NetworkMessage::GetCFCheckpt(req) => {
+                let ticket = self.filter_ticket(id, in_flight);
+                self.handle_get_cfcheckpt(id, req, ticket);
+            }
             // Built without filters: no filter type is served, and Core
             // disconnects a peer that asks for one it does not serve.
             #[cfg(not(feature = "block-filter-index"))]
@@ -11539,157 +11576,137 @@ impl PeerManager {
             })
     }
 
-    /// `getcfilters` handler per BIP 157, checked by
-    /// [`Self::prepare_block_filter_request`]. Replies with one `CFilter` per
-    /// height in the requested range (BIP 157 specifies per-height
-    /// responses, not a batched form).
+    /// Queue a checked BIP 157 request on the peer's filter queue, which
+    /// answers it off this loop. See [`crate::net::filter_serve`].
     #[cfg(feature = "block-filter-index")]
-    fn handle_get_cfilters(&self, id: PeerId, req: bitcoin::p2p::message_filter::GetCFilters) {
-        use crate::index::filter::lookups::MAX_GETCFILTERS_SIZE;
-        let bitcoin::p2p::message_filter::GetCFilters {
-            filter_type,
-            start_height,
-            stop_hash,
-        } = req;
-        let Some((stop_height, idx)) =
-            self.prepare_block_filter_request(id, filter_type, start_height, stop_hash, MAX_GETCFILTERS_SIZE)
-        else {
-            return;
+    fn queue_filter_request(
+        &self,
+        id: PeerId,
+        request: crate::net::filter_serve::FilterRequest,
+        index: Arc<dyn node_filter_index::FilterIndex>,
+        ticket: crate::net::filter_serve::Ticket,
+    ) {
+        use crate::net::filter_serve::{FilterJob, QueueError};
+        let job = FilterJob {
+            request,
+            index,
+            ticket,
         };
-        // Stream responses via an async task with backpressure. The
-        // 256-slot per-peer mpsc channel cannot fit a full
-        // 1000-message response; `try_send` would silently drop the
-        // tail (review 2026-05-04 H3). Spawn a task that holds the
-        // peer's `Sender` clone and `await`s each send so the slow-
-        // consumer/queue-full case naturally backpressures instead of
-        // truncating the protocol response.
-        let msg_tx = {
-            let peers = self.peers.read();
-            peers.get(&id).map(|h| h.msg_tx.clone())
-        };
-        let Some(msg_tx) = msg_tx else {
-            return;
-        };
-        let chain_state = self.chain_state.clone();
-        tokio::spawn(async move {
-            for h in start_height..=stop_height {
-                let Some(block_hash) = chain_state.get_block_hash_by_height(h) else {
-                    return;
-                };
-                let Ok(filter) = idx.filter_at(filter_type, h) else {
-                    return;
-                };
-                if msg_tx
-                    .send(NetworkMessage::CFilter(
-                        bitcoin::p2p::message_filter::CFilter {
-                            filter_type,
-                            block_hash,
-                            filter,
-                        },
-                    ))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
+        let pushed = self
+            .filter_queues
+            .push(id, job, &self.chain_state, || self.peer_sender(id));
+        if pushed == Err(QueueError::Full) {
+            tracing::debug!("too many block filter requests waiting, disconnecting peer={id}");
+            self.disconnect_peer(id, "too-many-filter-requests");
+        }
     }
 
-    /// `getcfheaders` handler per BIP 157, checked by
-    /// [`Self::prepare_block_filter_request`].
-    /// Replies with a single `CFHeaders` carrying
-    /// `previous_filter_header` plus per-height filter hashes (computed
-    /// on the fly from the stored filter blob — see plan §"Filter-hash
-    /// CF for getcfheaders recompute" for why we don't persist a third
-    /// CF).
+    /// The write loop stopped reading this peer when it handed the filter
+    /// request over; dropping the ticket lets it read again.
     #[cfg(feature = "block-filter-index")]
-    fn handle_get_cfheaders(&self, id: PeerId, req: bitcoin::p2p::message_filter::GetCFHeaders) {
-        use crate::index::filter::lookups::MAX_GETCFHEADERS_SIZE;
-        use bitcoin::bip158::FilterHash;
-        use bitcoin::hashes::Hash;
-        let bitcoin::p2p::message_filter::GetCFHeaders {
-            filter_type,
-            start_height,
-            stop_hash,
-        } = req;
-        // Bitcoin Core / BIP 157 cap getcfheaders at 2000, not the 1000
-        // that applies to getcfilters. Review 2026-05-04 M1.
+    fn filter_ticket(
+        &self,
+        id: PeerId,
+        in_flight: crate::net::flow::InFlight,
+    ) -> crate::net::filter_serve::Ticket {
+        crate::net::filter_serve::Ticket {
+            in_flight,
+            hold: crate::net::filter_serve::ReadHold::adopt(self.peer_sender(id)),
+        }
+    }
+
+    /// `getcfilters` handler per BIP 157, checked by
+    /// [`Self::prepare_block_filter_request`]. Replies with one
+    /// `CFilter` per height (BIP 157 specifies no batched form).
+    #[cfg(feature = "block-filter-index")]
+    fn handle_get_cfilters(
+        &self,
+        id: PeerId,
+        req: bitcoin::p2p::message_filter::GetCFilters,
+        ticket: crate::net::filter_serve::Ticket,
+    ) {
+        use crate::net::filter_serve::{FilterRequest, FilterRequestKind};
+        let start_height = req.start_height;
         let Some((stop_height, idx)) = self.prepare_block_filter_request(
             id,
-            filter_type,
+            req.filter_type,
             start_height,
-            stop_hash,
-            MAX_GETCFHEADERS_SIZE,
+            req.stop_hash,
+            crate::index::filter::lookups::MAX_GETCFILTERS_SIZE,
         ) else {
             return;
         };
-        // previous_filter_header: header at start_height - 1, or all-zeros for height 0.
-        let previous_filter_header = if start_height == 0 {
-            bitcoin::bip158::FilterHeader::from_byte_array([0u8; 32])
-        } else {
-            let Ok(prev) = idx.header_at(filter_type, start_height - 1) else {
-                return;
-            };
-            bitcoin::bip158::FilterHeader::from_byte_array(prev)
+        let request = FilterRequest {
+            kind: FilterRequestKind::CFilters,
+            filter_type: req.filter_type,
+            start_height,
+            stop_height,
+            stop_hash: req.stop_hash,
         };
-        // filter_hashes: sha256d(filter_blob) per height.
-        let mut filter_hashes = Vec::with_capacity((stop_height - start_height + 1) as usize);
-        for h in start_height..=stop_height {
-            let Ok(blob) = idx.filter_at(filter_type, h) else {
-                return;
-            };
-            let hash = bitcoin::hashes::sha256d::Hash::hash(&blob).to_byte_array();
-            filter_hashes.push(FilterHash::from_byte_array(hash));
-        }
-        self.send_to_peer(
-            id,
-            NetworkMessage::CFHeaders(bitcoin::p2p::message_filter::CFHeaders {
-                filter_type,
-                stop_hash,
-                previous_filter_header,
-                filter_hashes,
-            }),
-        );
+        self.queue_filter_request(id, request, idx, ticket);
     }
 
-    /// `getcfcheckpt` handler per BIP 157 — filter headers at every
-    /// 1000-block boundary up to (and including) the highest 1000-block
-    /// boundary ≤ `stop_height`. Checked by
-    /// [`Self::prepare_block_filter_request`] with no range limit, as Core
-    /// does.
+    /// `getcfheaders` handler per BIP 157, checked by
+    /// [`Self::prepare_block_filter_request`]. Replies with one
+    /// `CFHeaders`: `previous_filter_header` and each height's filter hash.
+    /// Core caps it at 2000 heights, not the 1000 of `getcfilters`.
     #[cfg(feature = "block-filter-index")]
-    fn handle_get_cfcheckpt(&self, id: PeerId, req: bitcoin::p2p::message_filter::GetCFCheckpt) {
-        use bitcoin::hashes::Hash;
-        let bitcoin::p2p::message_filter::GetCFCheckpt {
-            filter_type,
-            stop_hash,
-        } = req;
-        let Some((stop_height, idx)) =
-            self.prepare_block_filter_request(id, filter_type, 0, stop_hash, u32::MAX)
-        else {
+    fn handle_get_cfheaders(
+        &self,
+        id: PeerId,
+        req: bitcoin::p2p::message_filter::GetCFHeaders,
+        ticket: crate::net::filter_serve::Ticket,
+    ) {
+        use crate::net::filter_serve::{FilterRequest, FilterRequestKind};
+        let start_height = req.start_height;
+        let Some((stop_height, idx)) = self.prepare_block_filter_request(
+            id,
+            req.filter_type,
+            start_height,
+            req.stop_hash,
+            crate::index::filter::lookups::MAX_GETCFHEADERS_SIZE,
+        ) else {
             return;
         };
-        let max_idx = stop_height / 1000;
-        let mut filter_headers = Vec::with_capacity(max_idx as usize);
-        for i in 1..=max_idx {
-            let h = i * 1000;
-            if h > stop_height {
-                break;
-            }
-            let Ok(header) = idx.header_at(filter_type, h) else {
-                return;
-            };
-            filter_headers.push(bitcoin::bip158::FilterHeader::from_byte_array(header));
-        }
-        self.send_to_peer(
+        let request = FilterRequest {
+            kind: FilterRequestKind::CFHeaders,
+            filter_type: req.filter_type,
+            start_height,
+            stop_height,
+            stop_hash: req.stop_hash,
+        };
+        self.queue_filter_request(id, request, idx, ticket);
+    }
+
+    /// `getcfcheckpt` handler per BIP 157, checked by
+    /// [`Self::prepare_block_filter_request`]. Replies with the
+    /// filter header at every 1000th height, with no range limit, as Core does.
+    #[cfg(feature = "block-filter-index")]
+    fn handle_get_cfcheckpt(
+        &self,
+        id: PeerId,
+        req: bitcoin::p2p::message_filter::GetCFCheckpt,
+        ticket: crate::net::filter_serve::Ticket,
+    ) {
+        use crate::net::filter_serve::{FilterRequest, FilterRequestKind};
+        let start_height = 0;
+        let Some((stop_height, idx)) = self.prepare_block_filter_request(
             id,
-            NetworkMessage::CFCheckpt(bitcoin::p2p::message_filter::CFCheckpt {
-                filter_type,
-                stop_hash,
-                filter_headers,
-            }),
-        );
+            req.filter_type,
+            start_height,
+            req.stop_hash,
+            u32::MAX,
+        ) else {
+            return;
+        };
+        let request = FilterRequest {
+            kind: FilterRequestKind::CFCheckpt,
+            filter_type: req.filter_type,
+            start_height,
+            stop_height,
+            stop_hash: req.stop_hash,
+        };
+        self.queue_filter_request(id, request, idx, ticket);
     }
 
     /// Height of the fork point between a peer's locator and our active
@@ -14177,8 +14194,10 @@ impl PeerManager {
                                 flow.queued();
                             }
                             // Nothing more is read until the manager has
-                            // served a `getdata` (`reading_paused`).
-                            let getdata = matches!(msg, NetworkMessage::GetData(_));
+                            // served a `getdata` or a BIP 157 request
+                            // (`reading_paused`).
+                            let getdata = matches!(msg, NetworkMessage::GetData(_))
+                                || is_filter_request(&msg);
                             if let (true, Some(q)) = (getdata, &send_queue) {
                                 q.note_getdata_forwarded();
                             }
