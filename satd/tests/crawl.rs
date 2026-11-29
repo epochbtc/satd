@@ -1188,3 +1188,152 @@ fn the_crawl_dials_clearnet_through_the_crawl_proxy() {
     c.stop();
     x.stop();
 }
+
+/// `checkcrawlnode` on a running crawler. The requester's own address (the
+/// seed, crawled; the requester `127.0.0.1`) is answered with the book's
+/// record and the node ID the keyed export gives it; another address (a
+/// real satd node the crawl never learned) with a live dial alone, over
+/// v2 since that node advertises it, and no ID. The book and the session
+/// counts are the same after both, the other node never enters the book,
+/// and a second check of it within ten minutes is refused with the seconds
+/// left. A `rpc:read` bearer token is refused with -32004; a `crawl:check`
+/// token is answered. No log line, at trace, names an address only a check
+/// touched, or the requester.
+#[test]
+fn checkcrawlnode_answers_an_id_only_for_the_own_address() {
+    let mut x = TestNode::start(&[]);
+    let xp = x.p2p_port.unwrap();
+    let (l1, s1) = bind();
+    scripted(l1, core(vec![]));
+    let dead = closed_port();
+    let fixture = common::write_authfile(&[
+        common::TokenSpec {
+            id: "ro",
+            token: "satd-test-crawlcheck-ro-token-v1",
+            capabilities: &["rpc:read"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+        common::TokenSpec {
+            id: "check",
+            token: "satd-test-crawlcheck-check-token-v1",
+            capabilities: &["crawl:check"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+    ]);
+    let args = [
+        "--maxconnections=0".to_string(),
+        "--crawl=1".to_string(),
+        format!("--crawlseed=127.0.0.1:{s1}"),
+        "--loglevel=trace".to_string(),
+        format!("--authfile={}", fixture.authfile.display()),
+        "--rpcauthbearer=1".to_string(),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut c = TestNode::start(&args);
+    c.rpc_ok("generatetoaddress", vec![json!(1), json!(ADDR)]);
+    wait_for("the seed's crawl session", 180, || {
+        sessions_done(&c, s1) >= 1
+    });
+
+    let keyed = c.rpc_ok("dumpcrawlsnapshot", vec![]);
+    let ids: Vec<String> = keyed["nodes"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(ids.len(), 1, "{keyed}");
+    let book = |c: &TestNode| c.rpc_ok("getcrawlnodes", vec![json!(true)]);
+    let sessions = |c: &TestNode| c.rpc_ok("getcrawlinfo", vec![])["sessions"].clone();
+    let (book_before, sessions_before) = (book(&c), sessions(&c));
+
+    let own = c.rpc_ok(
+        "checkcrawlnode",
+        vec![json!(format!("127.0.0.1:{s1}")), json!("127.0.0.1")],
+    );
+    assert_eq!(own["own"], true, "{own}");
+    assert_eq!(own["record"]["id"], json!(ids[0]), "the export's ID: {own}");
+    assert_eq!(own["record"]["counted"], true);
+    assert_eq!(own["record"]["user_agent"], "/Satoshi:32.1.0/");
+    assert_eq!(own["check"]["reachable"], true);
+    assert_eq!(own["check"]["transport"], "v1");
+
+    let other = c
+        .rpc_call_with_named_params(
+            "checkcrawlnode",
+            json!({ "address": format!("127.0.0.1:{xp}") }),
+        )
+        .unwrap();
+    let other = &other["result"];
+    assert_eq!(other["own"], false, "{other}");
+    assert!(other.get("record").is_none(), "no record: {other}");
+    assert!(!other.to_string().contains(&ids[0]));
+    assert_eq!(other["check"]["reachable"], true, "{other}");
+    assert_eq!(other["check"]["transport"], "v2", "{other}");
+    assert_eq!(other["check"]["family"], "satd", "{other}");
+
+    assert_eq!(book(&c), book_before, "the book is unchanged");
+    assert!(
+        !book(&c).to_string().contains(&format!(":{xp}\"")),
+        "the other node is not in the book"
+    );
+    assert_eq!(sessions(&c), sessions_before, "no crawl session counted");
+
+    let again = c
+        .rpc_call_with_params("checkcrawlnode", vec![json!(format!("127.0.0.1:{xp}"))])
+        .unwrap();
+    assert_eq!(again["error"]["code"], -1, "{again}");
+    let retry = again["error"]["data"]["retry_after_secs"].as_u64().unwrap();
+    assert!(retry > 500 && retry <= 600, "{again}");
+
+    // Bearer tokens.
+    let url = format!("http://127.0.0.1:{}/", c.rpcport);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap();
+    let call = |bearer: &str, params: serde_json::Value| -> serde_json::Value {
+        let body =
+            json!({ "jsonrpc": "2.0", "id": "t", "method": "checkcrawlnode", "params": params });
+        client
+            .post(&url)
+            .json(&body)
+            .bearer_auth(bearer)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let target = json!([format!("127.0.0.1:{dead}"), "192.0.2.7"]);
+    let denied = call("satd-test-crawlcheck-ro-token-v1", target.clone());
+    assert_eq!(denied["error"]["code"], -32004, "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("crawl:check")
+    );
+    let answered = call("satd-test-crawlcheck-check-token-v1", target);
+    let answered = &answered["result"];
+    assert_eq!(answered["own"], false, "{answered}");
+    assert_eq!(answered["check"]["reachable"], false, "{answered}");
+
+    let help = c.rpc_ok("help", vec![json!("checkcrawlnode")]);
+    assert!(
+        help.as_str().unwrap().contains("trusts the caller"),
+        "{help}"
+    );
+
+    let log = std::fs::read_to_string(&c.stderr_log).unwrap();
+    for needle in [
+        format!("127.0.0.1:{xp}"),
+        format!("127.0.0.1:{dead}"),
+        "192.0.2.7".to_string(),
+    ] {
+        assert!(!log.contains(&needle), "{needle} is in the log");
+    }
+    c.stop();
+    x.stop();
+}

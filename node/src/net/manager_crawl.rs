@@ -114,6 +114,7 @@ use crate::net::crawlbook::{
     Attempt, BookParams, CrawlAddr, CrawlBook, GetaddrResult, Network, Observation, SessionKind,
     SessionResult, UnknownShape,
 };
+use crate::net::crawlcheck;
 use crate::net::crawlreport;
 use crate::net::crawlsnapshot::{self, SnapshotStore};
 use crate::net::fingerprint::{AddrKind, CrawlFeatures};
@@ -160,6 +161,8 @@ pub(super) struct CrawlRun {
     pub(super) aggregate: parking_lot::Mutex<Option<(Instant, crawlreport::Aggregate)>>,
     /// The hourly snapshots; `None` without a data directory.
     snapshots: Option<parking_lot::Mutex<SnapshotStore>>,
+    /// `checkcrawlnode`'s node-wide limits.
+    pub(super) checks: parking_lot::Mutex<crawlcheck::Limits>,
     /// Every target dialled, in order: for tests.
     #[cfg(test)]
     pub(super) dialled: parking_lot::Mutex<Vec<PeerAddr>>,
@@ -305,6 +308,19 @@ pub struct CrawlMetrics {
     pub bytes_recv: u64,
 }
 
+/// The timings a session of `whom` runs under: a check waits at most
+/// [`crawlcheck::DISCOVERY_WAIT`] for the `getaddr` answer and the probes,
+/// since someone waits on its answer and the answer itself is dropped.
+fn crawl_check_timings(t: crawl::Timings, whom: SessionFor) -> crawl::Timings {
+    match whom {
+        SessionFor::Crawl => t,
+        SessionFor::Check => crawl::Timings {
+            discovery: t.discovery.min(crawlcheck::DISCOVERY_WAIT),
+            ..t
+        },
+    }
+}
+
 /// Removes a session's nonce once its handshake is over, however it ends.
 struct NonceGuard<'a>(&'a parking_lot::Mutex<HashSet<u64>>, u64);
 
@@ -321,6 +337,20 @@ pub(super) enum DialFailure {
     Target(String),
     /// `-crawlproxy`'s: nothing is known of the target.
     Proxy(String),
+}
+
+/// Whom a session runs for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionFor {
+    /// The crawl: the book's transport hint and last probes are read, the
+    /// traffic is the crawl's, `-crawlproxy`'s state follows the dial, and
+    /// the debug log names the target.
+    Crawl,
+    /// `checkcrawlnode` ([`crawlcheck`]): nothing is read from the book (v1
+    /// first, as for an address with no hint), the traffic is counted
+    /// nowhere, `-crawlproxy`'s state is neither moved nor counted, and no
+    /// log line names the target.
+    Check,
 }
 
 /// How one transport attempt went.
@@ -454,6 +484,7 @@ impl PeerManager {
             proxy_silent_streak: std::sync::atomic::AtomicU32::new(0),
             aggregate: parking_lot::Mutex::new(None),
             snapshots,
+            checks: Default::default(),
             #[cfg(test)]
             dialled: Default::default(),
             #[cfg(test)]
@@ -803,6 +834,192 @@ impl PeerManager {
         Ok(crawlsnapshot::export_json(&run.book.lock(), &ctx, &mode))
     }
 
+    /// `checkcrawlnode` ([`crawlcheck`]): a live dial of `address`, and,
+    /// only when it is the `requester`'s own clearnet address, the book's
+    /// record of it with its keyed node ID. Writes nothing to the book,
+    /// counts nothing, logs neither address.
+    pub async fn check_crawl_node(
+        &self,
+        address: &str,
+        requester: Option<IpAddr>,
+    ) -> Result<serde_json::Value, crawlcheck::CheckError> {
+        use crawlcheck::CheckError;
+        let run = self
+            .crawl
+            .get()
+            .ok_or_else(|| CheckError::Refused("The crawl is off (-crawl)".into()))?;
+        if run.stopped.load(Ordering::Relaxed) {
+            return Err(CheckError::Refused("The crawl has stopped".into()));
+        }
+        let holds = self.crawl_holds();
+        if !holds.is_empty() {
+            let names: Vec<&str> = holds.iter().map(|h| h.name()).collect();
+            return Err(CheckError::Refused(format!(
+                "The crawl is held ({}): no check dials now",
+                names.join(", ")
+            )));
+        }
+        let default_port = crate::net::peer::default_p2p_port(self.chain_state.network);
+        let target = crawlcheck::parse_target(address, default_port)
+            .map_err(CheckError::InvalidParameter)?;
+        // The crawl's own dial rules: an address its book would admit, on a
+        // network it dials, not a bad port, not banned, not the node's own.
+        let params = *run.book.lock().params();
+        let admitted = match &target {
+            PeerAddr::Socket(sa) => params.admits_ip(sa.ip()),
+            PeerAddr::Onion { .. } => true,
+        };
+        if !admitted || !self.crawl_may_dial(&target) {
+            return Err(CheckError::Refused(
+                "The crawl does not dial this address (not public, a network it does not dial, a bad port, banned, or the node's own)".into(),
+            ));
+        }
+        let own = crawlcheck::is_own(&target, requester);
+        // The key as the keyed export loads it, before any dial: an
+        // own-address answer without its ID would be no answer.
+        let key = match (&run.config.export_key, own) {
+            (Some(source), true) => Some(crawlsnapshot::load_key(source).map_err(|e| {
+                tracing::warn!("checkcrawlnode: the crawl's export key does not read: {e}");
+                CheckError::Refused("The crawl's export key does not read".into())
+            })?),
+            _ => None,
+        };
+        let refused = run.checks.lock().try_start(&target, Instant::now());
+        match refused {
+            Ok(()) => {}
+            Err(crawlcheck::Refusal::Busy) => {
+                return Err(CheckError::Refused(format!(
+                    "The check is busy ({} in flight): try again later",
+                    crawlcheck::MAX_IN_FLIGHT
+                )));
+            }
+            Err(crawlcheck::Refusal::TooSoon { retry_after_secs }) => {
+                return Err(CheckError::TooSoon { retry_after_secs });
+            }
+        }
+        // The slot goes back however the check ends, a dropped call too.
+        struct Slot<'a>(&'a parking_lot::Mutex<crawlcheck::Limits>);
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                self.0.lock().finish();
+            }
+        }
+        let _slot = Slot(&run.checks);
+
+        // Bounded as a whole by a discovery session's cap: the v1 session,
+        // then the v2 handshake within what is left.
+        let cap = crawl_check_timings(run.config.timings, SessionFor::Check).session_cap(
+            SessionKind::Discovery,
+            target.is_onion(),
+            run.config.proxy.is_some(),
+        );
+        let deadline = tokio::time::Instant::now() + cap;
+        let out = tokio::time::timeout_at(
+            deadline,
+            self.crawl_session_for(&target, SessionKind::Discovery, SessionFor::Check),
+        )
+        .await
+        .unwrap_or(SessionOutput {
+            result: SessionResult::default(),
+            answer: None,
+            proxy_failed: false,
+        });
+        if out.proxy_failed {
+            run.checks.lock().forget(&target);
+            return Err(CheckError::Refused(
+                "The crawl proxy failed the dial: nothing is known of the address, try again later"
+                    .into(),
+            ));
+        }
+        // The `getaddr` answer is dropped: a check admits nothing.
+        let obs = out.result.observation;
+        let v1 = out.result.v1 == Attempt::Ok;
+        // BIP 324 only to a node whose own `version` advertised it, as the
+        // crawl dials: no v2 bytes to any other.
+        let v2_advertised = obs
+            .as_ref()
+            .is_some_and(|o| ServiceFlags::from(o.services).has(ServiceFlags::P2P_V2));
+        let v2 = v1
+            && v2_advertised
+            && tokio::time::timeout_at(deadline, self.crawl_check_v2(&target))
+                .await
+                .unwrap_or(false);
+        let transport = if v2 {
+            Some("v2")
+        } else if v1 {
+            Some("v1")
+        } else {
+            None
+        };
+        let mut answer = serde_json::json!({
+            "address": target.to_string(),
+            "network": crawl::network_of(&target).name(),
+            "own": own,
+            "check": {
+                "reachable": v1,
+                "transport": transport,
+                "v2_advertised": obs.as_ref().map(|_| v2_advertised),
+                "family": obs.as_ref().and_then(Observation::observed_family).map(|f| f.name()),
+                "fingerprint": obs.as_ref().map(Observation::fingerprint_text),
+            },
+        });
+        if own {
+            answer["record"] = self.crawl_check_record(run, &target, key.as_ref());
+        }
+        Ok(answer)
+    }
+
+    /// Whether a BIP 324 handshake with `target` completes, for a check:
+    /// the key exchange and the `version` handshake, then the close.
+    async fn crawl_check_v2(&self, target: &PeerAddr) -> bool {
+        let (Opened::Open(mut conn, Some(_)), deadline) =
+            self.crawl_open(target, true, SessionFor::Check).await
+        else {
+            return false;
+        };
+        let ok = self
+            .crawl_handshake(&mut conn, target, deadline)
+            .await
+            .is_ok();
+        let (_reader, mut writer) = conn.split();
+        let _ = tokio::time::timeout_at(deadline, writer.shutdown()).await;
+        ok
+    }
+
+    /// An own-address check's record: the book's entry for `target`, its
+    /// node ID under `key` as the keyed export gives it; `null` when the
+    /// book does not hold it.
+    fn crawl_check_record(
+        &self,
+        run: &CrawlRun,
+        target: &PeerAddr,
+        key: Option<&crawlsnapshot::ExportKey>,
+    ) -> serde_json::Value {
+        let now = crate::time::now_secs();
+        let book = run.book.lock();
+        let Some(e) = book.get(&CrawlAddr::Peer(target.clone())) else {
+            return serde_json::Value::Null;
+        };
+        let since = now.saturating_sub(book.params().liveness_secs);
+        let id = match (target, key) {
+            (PeerAddr::Socket(sa), Some(key)) => Some(crawlsnapshot::node_id(key, sa)),
+            _ => None,
+        };
+        let o = e.observation.as_ref();
+        serde_json::json!({
+            "id": id,
+            // In the reachable set an export lists now.
+            "counted": e.last_success.is_some_and(|s| s >= since),
+            "last_reachable": e.last_success,
+            "last_dialled": e.last_attempt,
+            "transport": e.last_success.map(|_| crawlreport::Transport::of(e).name()),
+            "family": o.and_then(Observation::observed_family).map(|f| f.name()),
+            "fingerprint": o.map(Observation::fingerprint_text),
+            "user_agent": o.map(|o| o.user_agent.as_str()),
+            "height": o.map(|o| o.height),
+        })
+    }
+
     /// The crawl's counts for the metrics and the status page; `None` with
     /// the crawl off. The aggregate is reused for up to
     /// [`AGGREGATE_MAX_AGE`].
@@ -1124,10 +1341,25 @@ impl PeerManager {
     /// and `target` is clearnet, else directly from `-crawlbind`'s address
     /// for its family; an onion through the proxy with credentials of its
     /// own.
+    #[cfg(test)]
     pub(super) async fn crawl_dial(
         &self,
         target: &PeerAddr,
         connect: Duration,
+    ) -> Result<TcpStream, DialFailure> {
+        self.crawl_dial_for(target, connect, SessionFor::Crawl)
+            .await
+    }
+
+    /// [`Self::crawl_dial`] for `whom`: a check's dial leaves
+    /// `-crawlproxy`'s state and failure count alone, so a check neither
+    /// pauses the crawl's proxied dials nor resumes them, and is not in
+    /// `getcrawlinfo`'s `proxy.failures`.
+    async fn crawl_dial_for(
+        &self,
+        target: &PeerAddr,
+        connect: Duration,
+        whom: SessionFor,
     ) -> Result<TcpStream, DialFailure> {
         let Some(run) = self.crawl.get() else {
             return Err(DialFailure::Target("the crawl is off".into()));
@@ -1144,14 +1376,23 @@ impl PeerManager {
                     // direct.
                     // The proxy's accept and greeting have a budget of
                     // their own; `connect` starts after them.
-                    return match proxy::connect_socks5_staged(
+                    let dialled = proxy::connect_socks5_staged(
                         proxy_addr,
                         sa,
                         run.config.timings.proxy_greeting,
                         connect,
                     )
-                    .await
-                    {
+                    .await;
+                    if whom == SessionFor::Check {
+                        return match dialled {
+                            Ok(stream) => Ok(stream),
+                            Err(proxy::Socks5Failure::Proxy(e)) => Err(DialFailure::Proxy(e)),
+                            Err(
+                                proxy::Socks5Failure::Refused(e) | proxy::Socks5Failure::Target(e),
+                            ) => Err(DialFailure::Target(e)),
+                        };
+                    }
+                    return match dialled {
                         Ok(stream) => {
                             run.proxy_answered();
                             Ok(stream)
@@ -1229,7 +1470,12 @@ impl PeerManager {
 
     /// One transport attempt: the dial, then the BIP 324 key exchange when
     /// `v2`. Returns the connection and the handshake's deadline.
-    async fn crawl_open(&self, target: &PeerAddr, v2: bool) -> (Opened, tokio::time::Instant) {
+    async fn crawl_open(
+        &self,
+        target: &PeerAddr,
+        v2: bool,
+        whom: SessionFor,
+    ) -> (Opened, tokio::time::Instant) {
         let run = self.crawl.get().expect("the crawl is on");
         let t = run.config.timings;
         let (connect, handshake) = if target.is_onion() {
@@ -1237,7 +1483,7 @@ impl PeerManager {
         } else {
             (t.connect, t.handshake)
         };
-        let stream = self.crawl_dial(target, connect).await;
+        let stream = self.crawl_dial_for(target, connect, whom).await;
         let deadline = tokio::time::Instant::now() + handshake;
         let mut stream = match stream {
             Ok(s) => s,
@@ -1252,7 +1498,7 @@ impl PeerManager {
                 deadline,
             );
         }
-        let stats = PeerStats::new(run.totals.clone());
+        let stats = PeerStats::new(self.crawl_totals(run, whom));
         let exchange = tokio::time::timeout_at(
             deadline,
             crate::net::v2transport::initiator_handshake_observed(
@@ -1360,9 +1606,32 @@ impl PeerManager {
         target: &PeerAddr,
         kind: SessionKind,
     ) -> SessionOutput {
+        self.crawl_session_for(target, kind, SessionFor::Crawl)
+            .await
+    }
+
+    /// The traffic counters a session of `whom` adds to: the crawl's, or for
+    /// a check fresh ones nothing reads.
+    fn crawl_totals(&self, run: &CrawlRun, whom: SessionFor) -> Arc<NetTotals> {
+        match whom {
+            SessionFor::Crawl => run.totals.clone(),
+            SessionFor::Check => NetTotals::new(),
+        }
+    }
+
+    /// [`Self::crawl_session`] for `whom`. For a check nothing is read from
+    /// the book: v1 alone, as to an address with no hint, and the session
+    /// is judged on its own probes.
+    pub(super) async fn crawl_session_for(
+        &self,
+        target: &PeerAddr,
+        kind: SessionKind,
+        whom: SessionFor,
+    ) -> SessionOutput {
         let run = self.crawl.get().expect("the crawl is on");
         let mut result = SessionResult::default();
         let v2_first = kind != SessionKind::V1Recheck
+            && whom == SessionFor::Crawl
             && run
                 .book
                 .lock()
@@ -1374,13 +1643,13 @@ impl PeerManager {
             proxy_failed: true,
         };
         let opened = if !v2_first {
-            match self.crawl_open(target, false).await {
+            match self.crawl_open(target, false, whom).await {
                 (Opened::Open(c, g), d) => Some((*c, g, d)),
                 (Opened::ProxyFailed, _) => return proxy_failed(),
                 _ => None,
             }
         } else {
-            match self.crawl_open(target, true).await {
+            match self.crawl_open(target, true, whom).await {
                 (Opened::Open(c, g), d) => Some((*c, g, d)),
                 (Opened::ProxyFailed, _) => return proxy_failed(),
                 (Opened::NoDial, _) => None,
@@ -1390,7 +1659,7 @@ impl PeerManager {
                 }
                 (Opened::V1Only, _) => {
                     result.v2 = Attempt::Failed;
-                    match self.crawl_open(target, false).await {
+                    match self.crawl_open(target, false, whom).await {
                         (Opened::Open(c, g), d) => Some((*c, g, d)),
                         // The v1 redial says nothing of the target either.
                         (Opened::ProxyFailed, _) => return proxy_failed(),
@@ -1415,7 +1684,10 @@ impl PeerManager {
                 hs
             }
             Err(e) => {
-                tracing::debug!(%target, v2, "crawl handshake failed: {e}");
+                // A check's target is never logged.
+                if whom == SessionFor::Crawl {
+                    tracing::debug!(%target, v2, "crawl handshake failed: {e}");
+                }
                 *slot = Attempt::Failed;
                 return SessionOutput {
                     result,
@@ -1426,7 +1698,7 @@ impl PeerManager {
         };
 
         let (mut reader, mut writer) = conn.split();
-        let stats = PeerStats::new(run.totals.clone());
+        let stats = PeerStats::new(self.crawl_totals(run, whom));
         reader.set_counters(stats.clone());
         writer.set_counters(stats);
         let (read_tx, mut read_rx) = mpsc::channel::<NetworkMessage>(64);
@@ -1475,7 +1747,7 @@ impl PeerManager {
         let mut probes = ProbeResults::default();
         let mut chain_check = None;
         if kind == SessionKind::Discovery && !closed {
-            let deadline = tokio::time::Instant::now() + t.discovery;
+            let deadline = tokio::time::Instant::now() + crawl_check_timings(t, whom).discovery;
             let (got, was_closed) = self
                 .crawl_getaddr(&mut writer, &mut read_rx, &abort, deadline)
                 .await;
@@ -1536,7 +1808,7 @@ impl PeerManager {
 
         // A session that sent no probe keeps the last one's answers in the
         // book, and is judged with them.
-        let judged_probes = if probes.any() {
+        let judged_probes = if probes.any() || whom == SessionFor::Check {
             probes
         } else {
             run.book

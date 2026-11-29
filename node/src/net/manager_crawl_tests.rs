@@ -2890,3 +2890,337 @@ async fn a_proxy_ruling_out_every_target_trips_the_silent_streak() {
         "0x02 does not end the outage"
     );
 }
+
+// ---- checkcrawlnode ----
+
+use crate::net::crawlcheck::{CheckError, MAX_IN_FLIGHT, PER_TARGET_SECS};
+
+/// The book as every RPC shows it, for comparing before and after a check.
+fn book_view(pm: &PeerManager) -> String {
+    pm.get_crawl_nodes(true).to_string()
+}
+
+/// A check of an address that is not the requester's own is a live dial
+/// alone: v1 first even to an address the book says advertises v2, the
+/// `getaddr` answer dropped, no record and no ID in the answer, and the
+/// book, the session counters and the crawl's traffic exactly as before.
+/// Perturbation: let a check take the book's v2 hint, admit its answer,
+/// record its result or count it, and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_of_another_address_is_a_dial_alone_and_writes_nothing() {
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let mut script = core_script();
+    script.answer = Some(answer(3));
+    let (target, log) = scripted("127.0.0.1", script).await;
+    // In the book, advertised with NODE_P2P_V2: the crawl would dial v2.
+    seed_v2(&pm, &target);
+    let before = book_view(&pm);
+    let len = pm.crawl_book().unwrap().len();
+
+    for requester in [None, Some("127.0.0.2".parse().unwrap())] {
+        run.checks.lock().forget(&target);
+        let got = pm
+            .check_crawl_node(&target.to_string(), requester)
+            .await
+            .unwrap();
+        assert_eq!(got["own"], false, "{got}");
+        assert!(got.get("record").is_none(), "no record: {got}");
+        assert!(!got.to_string().contains("\"id\""), "no ID: {got}");
+        assert_eq!(got["check"]["reachable"], true, "{got}");
+        assert_eq!(got["check"]["transport"], "v1");
+        assert_eq!(got["check"]["v2_advertised"], false);
+        assert_eq!(got["check"]["family"], "core");
+        assert_eq!(got["address"], target.to_string());
+    }
+    // Each check one v1 connection, opened with the network magic (a v2
+    // dial would have left an empty transcript), sent a getaddr.
+    let conns = log.lock().clone();
+    assert_eq!(conns.len(), 2, "{conns:?}");
+    for c in &conns {
+        assert!(
+            matches!(c.first(), Some(NetworkMessage::Version(_))),
+            "{c:?}"
+        );
+        assert!(c.iter().any(|m| matches!(m, NetworkMessage::GetAddr)));
+    }
+    assert_eq!(book_view(&pm), before, "the book is unchanged");
+    assert_eq!(pm.crawl_book().unwrap().len(), len, "no answer admitted");
+    let info = pm.get_crawl_info();
+    assert_eq!(info["sessions"]["reached"], 0, "{info}");
+    assert_eq!(info["sessions"]["unreached"], 0);
+    assert_eq!(
+        info["totals"]["totalbytessent"], 0,
+        "not the crawl's traffic"
+    );
+    assert_eq!(info["totals"]["totalbytesrecv"], 0);
+    assert_eq!(pm.net_totals().bytes_sent(), 0, "nor the node's");
+}
+
+/// A check of the requester's own address answers with the book's record
+/// and the node ID the keyed export gives the address, under the key the
+/// export loads; the record is read, never written. The same address
+/// checked for another requester, and an own address the book does not
+/// hold, carry no ID.
+/// Perturbation: give the record to any requester, or compute the ID over
+/// another form of the address, and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_address_check_carries_the_record_and_the_exports_id() {
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let (target, _log) = scripted("127.0.0.1", core_script()).await;
+    assert!(
+        run.book
+            .lock()
+            .seed(target.clone(), 0, crate::time::now_secs())
+    );
+    pm.run_crawl_session(target.clone(), SessionKind::Liveness, None)
+        .await;
+    let keyed = pm.dump_crawl_snapshot(false).unwrap();
+    let ids: Vec<&String> = keyed["nodes"].as_object().unwrap().keys().collect();
+    assert_eq!(ids.len(), 1, "{keyed}");
+    let before = book_view(&pm);
+
+    // The requester as an IPv4-mapped IPv6 address is the same IP.
+    let got = pm
+        .check_crawl_node(
+            &target.to_string(),
+            Some("::ffff:127.0.0.1".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got["own"], true, "{got}");
+    let record = &got["record"];
+    assert_eq!(record["id"], *ids[0], "{got}");
+    assert_eq!(record["counted"], true);
+    assert_eq!(record["transport"], "v1_v2_untried");
+    assert_eq!(record["family"], "core");
+    assert_eq!(record["user_agent"], "/Satoshi:32.1.0/");
+    assert_eq!(record["height"], 0);
+    assert!(record["last_reachable"].as_u64().is_some());
+    assert_eq!(got["check"]["reachable"], true);
+    assert_eq!(book_view(&pm), before, "the record is read, not written");
+
+    run.checks.lock().forget(&target);
+    let other = pm
+        .check_crawl_node(&target.to_string(), Some("127.0.0.2".parse().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(other["own"], false);
+    assert!(other.get("record").is_none(), "{other}");
+
+    // Own, and not in the book: a null record, no ID.
+    let (stranger, _log) = scripted("127.0.0.1", core_script()).await;
+    let got = pm
+        .check_crawl_node(&stranger.to_string(), Some("127.0.0.1".parse().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(got["own"], true);
+    assert!(got["record"].is_null(), "{got}");
+    assert_eq!(got["check"]["reachable"], true);
+    assert_eq!(book_view(&pm), before, "nor is a stranger added");
+}
+
+/// A node whose own `version` advertises NODE_P2P_V2 is tried over BIP 324
+/// after the v1 session; one that fails it is reported v1. A node that does
+/// not advertise it gets no v2 bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_tries_v2_only_where_the_node_advertises_it() {
+    let (pm, _dir) = mk_pm_with(None);
+    enable(&pm, config());
+    let mut script = core_script();
+    script.services = ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::P2P_V2;
+    let (says_v2, log) = scripted("127.0.0.1", script).await;
+    let got = pm
+        .check_crawl_node(&says_v2.to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(got["check"]["v2_advertised"], true, "{got}");
+    assert_eq!(got["check"]["transport"], "v1", "a v1-only script fails v2");
+    let conns = log.lock().clone();
+    assert_eq!(conns.len(), 2, "the v1 session, then the v2 attempt");
+    assert!(conns[1].is_empty(), "the second opened with v2 bytes");
+}
+
+/// An unreachable address is an answer, not an error: reachable false, no
+/// transport or family.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_address_is_answered_unreachable() {
+    let (pm, _dir) = mk_pm_with(None);
+    enable(&pm, config());
+    let closed = {
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        l.local_addr().unwrap()
+    };
+    let got = pm
+        .check_crawl_node(&closed.to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(got["check"]["reachable"], false, "{got}");
+    assert!(got["check"]["transport"].is_null());
+    assert!(got["check"]["family"].is_null());
+    assert_eq!(pm.crawl_book().unwrap().len(), 0);
+}
+
+/// The node-wide limits: with four checks dialling a fifth is busy, and an
+/// address checked once is refused for ten minutes with the seconds left.
+/// A refusal by the dial rules or the busy limit costs the address no
+/// turn. Perturbation: drop either limit and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checks_are_limited_node_wide() {
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let (target, _log) = scripted("127.0.0.1", core_script()).await;
+    let a = target.to_string();
+    let now = Instant::now();
+    for i in 0..MAX_IN_FLIGHT {
+        let other = PeerAddr::Socket(SocketAddr::from(([127, 0, 8, i as u8], 8333)));
+        run.checks.lock().try_start(&other, now).unwrap();
+    }
+    match pm.check_crawl_node(&a, None).await {
+        Err(CheckError::Refused(m)) => assert!(m.contains("busy"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    for _ in 0..MAX_IN_FLIGHT {
+        run.checks.lock().finish();
+    }
+    // Refused by the dial rules: a bad port.
+    match pm.check_crawl_node("127.0.0.1:22", None).await {
+        Err(CheckError::Refused(m)) => assert!(m.contains("does not dial"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    match pm.check_crawl_node("example.com", None).await {
+        Err(CheckError::InvalidParameter(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    // The busy refusal took no turn: this one dials.
+    let got = pm.check_crawl_node(&a, None).await.unwrap();
+    assert_eq!(got["check"]["reachable"], true, "{got}");
+    assert_eq!(run.checks.lock().in_flight(), 0, "the slot went back");
+    match pm.check_crawl_node(&a, None).await {
+        Err(CheckError::TooSoon { retry_after_secs }) => {
+            assert!(
+                retry_after_secs > PER_TARGET_SECS - 60 && retry_after_secs <= PER_TARGET_SECS,
+                "{retry_after_secs}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// With the crawl off a check is refused, and with it held (initial block
+/// download) too: no dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_needs_the_crawl_running() {
+    let (pm, _dir) = mk_pm_with(None);
+    match pm.check_crawl_node("127.0.0.1:18444", None).await {
+        Err(CheckError::Refused(m)) => assert!(m.contains("crawl is off"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let run = enable(&pm, config());
+    run.out_of_ibd.store(false, Ordering::Relaxed);
+    match pm.check_crawl_node("127.0.0.1:18444", None).await {
+        Err(CheckError::Refused(m)) => assert!(m.contains("held"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(run.dialled.lock().is_empty());
+}
+
+/// A check's dial that `-crawlproxy` fails is an error that says nothing of
+/// the address, leaves the proxy's state and failure count alone (the
+/// crawl's proxied dials do not pause for it), and gives the address its
+/// turn back. Perturbation: let a check's dial move the proxy's state, and
+/// this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_leaves_the_crawl_proxys_state_alone() {
+    let (pm, _dir) = mk_pm_with(None);
+    let proxy = down_proxy().await;
+    let run = enable(&pm, with_crawl_proxy(proxy));
+    let target = loopback_target(7);
+    for _ in 0..2 {
+        match pm.check_crawl_node(&target.to_string(), None).await {
+            Err(CheckError::Refused(m)) => assert!(m.contains("proxy"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(run.proxy_failures.load(Ordering::Relaxed), 0);
+    assert!(!run.proxy_down.load(Ordering::Relaxed));
+    assert!(pm.crawl_may_dial(&target), "no pause");
+}
+
+/// Log capture for one thread: every event at every level, as text.
+#[derive(Clone, Default)]
+struct Captured(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).into_owned()
+    }
+}
+
+/// No log line at any level names a check's address or its requester: a
+/// check that reaches its node, one whose handshake fails, one refused as
+/// too soon. The crawl's own session to the failing address does log it,
+/// which shows the capture sees those lines.
+/// Perturbation: run a check's session as the crawl's (`SessionFor::Crawl`)
+/// and this fails.
+#[tokio::test]
+async fn a_check_logs_neither_address() {
+    let cap = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(cap.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // Another test's thread can cache a callsite's interest while no
+    // subscriber wants it; recompute it now that this one does. The control
+    // at the end fails rather than let a lost line pass for a quiet one.
+    tracing::callsite::rebuild_interest_cache();
+    let (pm, _dir) = mk_pm_with(None);
+    enable(&pm, config());
+    let (good, _log) = scripted("127.0.0.1", core_script()).await;
+    let mut garbage = core_script();
+    garbage.garbage = true;
+    let (bad, _log) = scripted("127.0.0.1", garbage).await;
+    let requester: IpAddr = "192.0.2.77".parse().unwrap();
+    let got = pm
+        .check_crawl_node(&good.to_string(), Some(requester))
+        .await
+        .unwrap();
+    assert_eq!(got["check"]["reachable"], true, "{got}");
+    tracing::callsite::rebuild_interest_cache();
+    let got = pm
+        .check_crawl_node(&bad.to_string(), Some(requester))
+        .await
+        .unwrap();
+    assert_eq!(got["check"]["reachable"], false, "{got}");
+    assert!(pm.check_crawl_node(&good.to_string(), None).await.is_err());
+    let text = cap.text();
+    for needle in [good.to_string(), bad.to_string(), requester.to_string()] {
+        assert!(!text.contains(&needle), "{needle} logged:\n{text}");
+    }
+    // The capture works: the crawl's session to the failing address logs it.
+    tracing::callsite::rebuild_interest_cache();
+    pm.crawl_session(&bad, SessionKind::Liveness).await;
+    assert!(cap.text().contains(&bad.to_string()), "{}", cap.text());
+}
