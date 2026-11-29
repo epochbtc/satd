@@ -18,6 +18,8 @@ pub mod crawlreport;
 pub mod crawlsnapshot;
 pub mod dns;
 pub mod eviction;
+#[cfg(feature = "block-filter-index")]
+pub mod filter_serve;
 pub mod fingerprint;
 pub mod flags;
 pub mod flow;

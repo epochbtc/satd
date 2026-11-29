@@ -590,17 +590,26 @@ mod bip157 {
         })
     }
 
+    /// The next reply on the peer's queue, which the peer's filter queue
+    /// sends from its own task.
+    async fn reply(rx: &mut mpsc::Receiver<NetworkMessage>) -> NetworkMessage {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a reply in time")
+            .expect("the queue is open")
+    }
+
     /// The request is answered and the peer kept: the must-succeed half of
     /// every refusal below.
-    #[test]
-    fn a_valid_request_is_served() {
+    #[tokio::test]
+    async fn a_valid_request_is_served() {
         let (pm, _dir) = serving_pm();
         let chain = mine_big(&pm, 5, 10);
         let mut rx = add_peer(&pm, 1, addr(1), 8);
         deliver(&pm, 1, cfheaders(1, chain[4]));
         assert!(connected(&pm, 1));
-        match rx.try_recv() {
-            Ok(NetworkMessage::CFHeaders(h)) => assert_eq!(h.filter_hashes.len(), 5),
+        match reply(&mut rx).await {
+            NetworkMessage::CFHeaders(h) => assert_eq!(h.filter_hashes.len(), 5),
             other => panic!("expected cfheaders, got {other:?}"),
         }
         deliver(
@@ -611,8 +620,338 @@ mod bip157 {
                 stop_hash: chain[4],
             }),
         );
-        assert!(matches!(rx.try_recv(), Ok(NetworkMessage::CFCheckpt(_))));
+        assert!(matches!(reply(&mut rx).await, NetworkMessage::CFCheckpt(_)));
         assert!(connected(&pm, 1));
+    }
+
+    /// An index whose filter reads wait for `open`, up to a few seconds, and
+    /// take a while below `slow_below`. Each filter is its height.
+    struct SlowFilters {
+        open: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
+        slow_below: u32,
+    }
+
+    impl SlowFilters {
+        fn new(open: bool, slow_below: u32) -> Arc<Self> {
+            Arc::new(Self {
+                open: open.into(),
+                reads: 0.into(),
+                slow_below,
+            })
+        }
+        fn open(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl FilterIndex for SlowFilters {
+        fn filter_at(&self, _: u8, h: u32) -> Result<Vec<u8>, IndexError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.reads.fetch_add(1, SeqCst);
+            let start = std::time::Instant::now();
+            while !self.open.load(SeqCst) {
+                if start.elapsed() > Duration::from_secs(3) {
+                    return Err(IndexError::NotFound(h));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if h < self.slow_below {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Ok(h.to_le_bytes().to_vec())
+        }
+        fn header_at(&self, _: u8, _: u32) -> Result<[u8; 32], IndexError> {
+            Ok([0u8; 32])
+        }
+        fn headers_range(&self, _: u8, _: u32, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn checkpoints_to(&self, _: u8, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn is_complete(&self) -> bool {
+            true
+        }
+    }
+
+    fn slow_pm(index: Arc<SlowFilters>) -> (Arc<PeerManager>, tempfile::TempDir) {
+        let (pm, dir) = mk_pm();
+        pm.set_filter_index(index, true);
+        (pm, dir)
+    }
+
+    fn cfilters(start_height: u32, stop_hash: bitcoin::BlockHash) -> NetworkMessage {
+        NetworkMessage::GetCFilters(GetCFilters {
+            filter_type: 0,
+            start_height,
+            stop_hash,
+        })
+    }
+
+    /// `getcfheaders` reads a filter for every height it covers. Those reads
+    /// happen off the manager loop: handing the request over returns while
+    /// the index is still held up, and the reply follows once it is not.
+    /// Served inline, the hand-over would wait out the held-up reads.
+    #[tokio::test]
+    async fn a_filter_request_is_answered_off_the_manager_loop() {
+        let index = SlowFilters::new(false, 0);
+        let (pm, _dir) = slow_pm(index.clone());
+        let chain = mine_big(&pm, 5, 10);
+        let mut rx = add_peer(&pm, 1, addr(1), 8);
+        let started = std::time::Instant::now();
+        deliver(&pm, 1, cfheaders(1, chain[4]));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the manager did not wait for the index"
+        );
+        assert!(rx.try_recv().is_err(), "nothing is sent before the reads");
+        index.open();
+        match reply(&mut rx).await {
+            NetworkMessage::CFHeaders(h) => assert_eq!(h.filter_hashes.len(), 5),
+            other => panic!("expected cfheaders, got {other:?}"),
+        }
+    }
+
+    /// Two `getcfilters` from one peer, the first slow to read and the second
+    /// quick: the replies come back in the order they were asked, as Core
+    /// sends them, not as the reads finish.
+    #[tokio::test]
+    async fn pipelined_getcfilters_are_answered_in_order() {
+        let index = SlowFilters::new(true, 4);
+        let (pm, _dir) = slow_pm(index);
+        let chain = mine_big(&pm, 6, 10);
+        let mut rx = add_peer(&pm, 1, addr(1), 16);
+        // Heights 1..=3 (slow), then 4..=6 (quick).
+        deliver(&pm, 1, cfilters(1, chain[2]));
+        deliver(&pm, 1, cfilters(4, chain[5]));
+        let mut heights = Vec::new();
+        for _ in 0..6 {
+            match reply(&mut rx).await {
+                NetworkMessage::CFilter(f) => {
+                    let h = u32::from_le_bytes(f.filter.as_slice().try_into().unwrap());
+                    assert_eq!(f.block_hash, chain[h as usize - 1], "height {h}'s block");
+                    heights.push(h);
+                }
+                other => panic!("expected cfilter, got {other:?}"),
+            }
+        }
+        assert_eq!(heights, vec![1, 2, 3, 4, 5, 6]);
+        assert!(connected(&pm, 1));
+    }
+
+    /// Wait until `cond` holds.
+    async fn until(what: &str, cond: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// At most `MAX_CONCURRENT_READS` peers' reads run at once, and the rest
+    /// are answered when those are done.
+    #[tokio::test]
+    async fn reads_are_bounded_over_all_peers() {
+        use crate::net::filter_serve::MAX_CONCURRENT_READS;
+        let index = SlowFilters::new(false, 0);
+        let (pm, _dir) = slow_pm(index.clone());
+        let chain = mine_big(&pm, 1, 10);
+        let mut rxs = Vec::new();
+        for id in 1..=(MAX_CONCURRENT_READS as u8 + 3) {
+            rxs.push(add_peer(&pm, id.into(), addr(id), 8));
+            deliver(&pm, id.into(), cfheaders(1, chain[0]));
+        }
+        until("reads start", || index.reads() == MAX_CONCURRENT_READS).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(index.reads(), MAX_CONCURRENT_READS);
+        index.open();
+        for rx in &mut rxs {
+            assert!(matches!(reply(rx).await, NetworkMessage::CFHeaders(_)));
+        }
+    }
+
+    /// Nothing is read for a peer whose send buffer is over the limit.
+    #[tokio::test]
+    async fn nothing_is_read_while_the_send_buffer_is_full() {
+        let index = SlowFilters::new(true, 0);
+        let (pm, _dir) = slow_pm(index.clone());
+        let chain = mine_big(&pm, 1, 10);
+        let mut rx = add_peer(&pm, 1, addr(1), 8);
+        let sender = pm.peer_sender(1).unwrap();
+        sender.try_send(big(MAX_SEND_BUFFER_BYTES)).unwrap();
+        deliver(&pm, 1, cfheaders(1, chain[0]));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(index.reads(), 0);
+        let msg = reply(&mut rx).await;
+        sender.queue().sent(queued_size(&msg));
+        assert!(matches!(reply(&mut rx).await, NetworkMessage::CFHeaders(_)));
+    }
+
+    /// A disconnect ends the peer's work: the read in progress stops at its
+    /// next row and the requests behind it are never begun.
+    #[tokio::test]
+    async fn a_disconnect_stops_the_peers_requests() {
+        let index = SlowFilters::new(false, 0);
+        let (pm, _dir) = slow_pm(index.clone());
+        let chain = mine_big(&pm, 5, 10);
+        let mut rx = add_peer(&pm, 1, addr(1), 64);
+        deliver(&pm, 1, cfilters(1, chain[4]));
+        until("the first read starts", || index.reads() == 1).await;
+        deliver(&pm, 1, cfheaders(1, chain[4]));
+        pm.disconnect_peer(1, "test");
+        assert!(!pm.filter_queues.has_queue(1));
+        index.open();
+        // `None` is the last sender going, the worker's among them.
+        let end = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(matches!(end, Ok(None)), "nothing is sent, got {end:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(index.reads(), 1, "and nothing more is read");
+    }
+
+    /// A reorg that takes the stop block off the active chain while the
+    /// request is being read leaves it unanswered: the rows are another
+    /// chain's.
+    #[tokio::test]
+    async fn a_reorg_during_the_read_sends_nothing() {
+        for filters in [false, true] {
+            let index = SlowFilters::new(false, 0);
+            let (pm, _dir) = slow_pm(index.clone());
+            let (other, _other_dir) = mk_pm();
+            let chain = mine_big(&pm, 2, 10);
+            let branch = mine_big(&other, 3, 12);
+            let mut rx = add_peer(&pm, 1, addr(1), 8);
+            let msg = if filters {
+                cfilters(1, chain[1])
+            } else {
+                cfheaders(1, chain[1])
+            };
+            deliver(&pm, 1, msg);
+            until("the read starts", || index.reads() == 1).await;
+            for h in &branch {
+                let block = other.chain_state.get_block(h).unwrap();
+                pm.chain_state.accept_block(&block).unwrap();
+            }
+            assert_eq!(pm.chain_state.tip_hash(), branch[2]);
+            index.open();
+            let got = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+            assert!(got.is_err(), "got {got:?}");
+            assert!(connected(&pm, 1));
+        }
+    }
+
+    /// The pause on reading ends with the request, however it ends: served,
+    /// ignored, or on a connection that takes nothing up.
+    #[tokio::test]
+    async fn the_read_pause_ends_with_the_request() {
+        let index = SlowFilters::new(false, 0);
+        let (pm, _dir) = slow_pm(index.clone());
+        let chain = mine_big(&pm, 2, 10);
+        let mut rx = add_peer(&pm, 1, addr(1), 8);
+        let queue = pm.peer_sender(1).unwrap().queue().clone();
+        queue.note_getdata_forwarded();
+        deliver(&pm, 1, cfheaders(1, chain[1]));
+        assert!(queue.reading_paused(), "not yet served");
+        index.open();
+        reply(&mut rx).await;
+        until("read again once served", || !queue.reading_paused()).await;
+
+        pm.peers.write().get_mut(&1).unwrap().info.conn_type = ConnType::NapPull;
+        queue.note_getdata_forwarded();
+        deliver(&pm, 1, cfheaders(1, chain[1]));
+        assert!(!queue.reading_paused(), "not taken up");
+    }
+
+    /// The write loop and the manager together: a `getcfilters` with more
+    /// replies than the peer's channel holds, then a `ping` and a second
+    /// request. The write loop answers a ping only once the peer's earlier
+    /// messages are done, and these are done only once it has drained their
+    /// replies, so reading the ping first would stall both.
+    #[tokio::test]
+    async fn a_ping_behind_a_long_reply_does_not_stall() {
+        let (pm, _dir) = slow_pm(SlowFilters::new(true, 0));
+        let chain = mine_big(&pm, 400, 1);
+        let mut l = run_loop().await;
+        let _rx = add_peer(&pm, 7, addr(7), 1);
+        let flow = l.flow.clone();
+        {
+            let mut peers = pm.peers.write();
+            let handle = peers.get_mut(&7).unwrap();
+            handle.msg_tx = l.msg_tx.clone();
+            handle.flow = flow.clone();
+        }
+        l.read_tx.send(cfilters(1, chain[399])).await.unwrap();
+        l.read_tx.send(NetworkMessage::Ping(42)).await.unwrap();
+        l.read_tx.send(cfheaders(1, chain[1])).await.unwrap();
+        let far = &mut l.far;
+        let drain = async {
+            let mut buf = vec![0u8; 1 << 16];
+            while tokio::io::AsyncReadExt::read(far, &mut buf).await.unwrap() > 0 {}
+        };
+        let serve = async {
+            let mut seen = Vec::new();
+            while seen.len() < 2 {
+                let Some(NetEvent::MessageReceived { id, msg }) = l.event_rx.recv().await else {
+                    panic!("the loop ended");
+                };
+                seen.push(flow.in_flight());
+                pm.handle_message(id, msg, InFlight::adopt(Some(flow.clone())));
+            }
+            while !flow.is_idle() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            seen
+        };
+        let seen = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                seen = serve => seen,
+                _ = drain => panic!("the socket closed"),
+            }
+        })
+        .await
+        .expect("the pong, the replies and the second request all get through");
+        assert_eq!(seen, [1, 1], "the second was read once the first was done");
+        l.disconnect.notify_one();
+    }
+
+    /// The backstop behind the read pause, which `deliver` goes round:
+    /// `MAX_QUEUED_FILTER_REQUESTS` requests may wait behind the one being
+    /// answered; one more disconnects the peer, and its queue goes with it.
+    #[tokio::test]
+    async fn the_per_peer_filter_queue_is_bounded() {
+        use crate::net::filter_serve::MAX_QUEUED_FILTER_REQUESTS;
+        let index = SlowFilters::new(false, 0);
+        let (pm, _dir) = slow_pm(index.clone());
+        let chain = mine_big(&pm, 2, 10);
+        let _rx = add_peer(&pm, 1, addr(1), 64);
+        deliver(&pm, 1, cfilters(1, chain[1]));
+        // Wait for the worker to take the first request up.
+        let started = std::time::Instant::now();
+        while index.reads() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never served");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        for _ in 0..MAX_QUEUED_FILTER_REQUESTS {
+            deliver(&pm, 1, cfilters(1, chain[1]));
+        }
+        assert!(connected(&pm, 1), "a full queue is allowed");
+        assert!(pm.filter_queues.has_queue(1));
+        // A second peer has a queue of its own.
+        let _rx2 = add_peer(&pm, 2, addr(2), 64);
+        deliver(&pm, 2, cfilters(1, chain[1]));
+        assert!(connected(&pm, 2));
+        deliver(&pm, 1, cfilters(1, chain[1]));
+        assert!(!connected(&pm, 1), "one more disconnects the peer");
+        assert!(!pm.is_addr_banned(&addr(1)), "disconnected, not banned");
+        assert!(
+            !pm.filter_queues.has_queue(1),
+            "the queue goes with the peer"
+        );
+        assert!(connected(&pm, 2), "the other peer is untouched");
+        index.open();
     }
 
     /// Core disconnects (`fDisconnect`, no misbehaviour) a request satd cannot
@@ -813,6 +1152,8 @@ struct Loop {
     tx_inv_wake: Arc<tokio::sync::Notify>,
     stats: Arc<PeerStats>,
     far: tokio::net::TcpStream,
+    #[cfg_attr(not(feature = "block-filter-index"), allow(dead_code))]
+    flow: Arc<crate::net::flow::PeerFlow>,
     task: tokio::task::JoinHandle<Result<(), String>>,
 }
 
@@ -826,6 +1167,8 @@ async fn run_loop() -> Loop {
     let drain_now = Arc::new(tokio::sync::Notify::new());
     let queue = msg_tx.queue().clone();
     let tx_inv_wake = Arc::new(tokio::sync::Notify::new());
+    let flow = Arc::new(crate::net::flow::PeerFlow::new());
+    let f = flow.clone();
     let (s, d, w, t) = (
         stats.clone(),
         disconnect.clone(),
@@ -841,7 +1184,7 @@ async fn run_loop() -> Loop {
             &mut msg_rx,
             &mut read_rx,
             Some(s),
-            Some(Arc::new(crate::net::flow::PeerFlow::new())),
+            Some(f),
             Some(w),
             Some(d),
             Some(queue),
@@ -859,6 +1202,7 @@ async fn run_loop() -> Loop {
         tx_inv_wake,
         stats,
         far,
+        flow,
         task,
     }
 }
