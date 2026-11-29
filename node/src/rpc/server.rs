@@ -2006,21 +2006,17 @@ pub async fn start(
         // maxburnamount check: Core checks each output individually — any
         // single unspendable output whose value exceeds maxburnamount is
         // rejected.
-        for txout in &tx.output {
-            if rawtx::is_burn_output(txout) && txout.value.to_sat() > maxburnamount_sat {
-                return Err(ErrorObjectOwned::owned(
-                    -25,
-                    "Unspendable output exceeds maximum configured by user (maxburnamount)",
-                    None::<()>,
-                ));
-            }
-        }
+        rawtx::check_max_burn_amount(&tx, maxburnamount_sat)
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?;
 
         // The bool is satd's `allowquarantined` in the `maxfeerate` slot, and
         // leaves the fee rate at its default.
         let maxfeerate_sat_per_kvb = match &maxfeerate_raw {
-            Some(serde_json::Value::Bool(_)) => 10_000_000,
-            other => parse_fee_rate_arg(other.as_ref(), 10_000_000)?,
+            Some(serde_json::Value::Bool(_)) => rawtx::DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB,
+            other => parse_fee_rate_arg(
+                other.as_ref(),
+                rawtx::DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB,
+            )?,
         };
 
         // Already confirmed (`-27`), and the `maxfeerate` cap.
@@ -2526,16 +2522,8 @@ pub async fn start(
                         None::<()>,
                     )
                 })?;
-            for out in &tx.output {
-                if rawtx::is_burn_output(out) && out.value.to_sat() > maxburnamount_sat {
-                    return Err(ErrorObjectOwned::owned(
-                        -25,
-                        "Unspendable output exceeds maximum configured by user \
-                         (maxburnamount)",
-                        None::<()>,
-                    ));
-                }
-            }
+            rawtx::check_max_burn_amount(&tx, maxburnamount_sat)
+                .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?;
             txs.push(tx);
         }
 
