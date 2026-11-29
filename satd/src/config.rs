@@ -1745,14 +1745,14 @@ impl Config {
             .map(|name| parse_chain_name(name))
             .transpose()?;
         // Bare network selectors in the config-file global scope, matching
-        // Bitcoin Core. Only a true value (`1`/`true`/`yes`) selects; a
-        // false value (e.g. `regtest=0`) is treated as "not selected".
+        // Bitcoin Core. A true value ([`conf_bool`]: `regtest=`, `regtest=1`,
+        // `regtest=2`) selects; a false one (`regtest=0`) does not.
         let file_select = |key: &str| -> bool {
             config_file
                 .as_ref()
                 .and_then(|cf| cf.global.get(key))
                 .and_then(|v| v.last())
-                .and_then(|v| parse_bool(v))
+                .map(|v| conf_bool(v))
                 .unwrap_or(false)
         };
         let mut file_bool_net: Option<Network> = None;
@@ -1843,7 +1843,7 @@ impl Config {
             config_file
                 .as_ref()
                 .and_then(|cf| cf.global.get("allowignoredconf").and_then(|v| v.first()))
-                .and_then(|v| parse_bool(v))
+                .map(|v| conf_bool(v))
                 .unwrap_or(false)
         });
         let mut include_notes: Vec<ConfigNote> = Vec::new();
@@ -1976,7 +1976,7 @@ impl Config {
         // Core refuses an RFC4193 subnet (L bit clear) in `-rpcallowip`.
         let cjdnsreachable_setting = cli
             .cjdnsreachable
-            .or_else(|| file_get("cjdnsreachable").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("cjdnsreachable").map(|v| conf_bool(&v)));
         // Core's `IsArgSet("-cjdnsreachable")`, for `-onlynet=cjdns` below.
         let cjdnsreachable_set = cjdnsreachable_setting.is_some();
         let cjdnsreachable = cjdnsreachable_setting.unwrap_or(false);
@@ -2080,7 +2080,7 @@ impl Config {
         // bearer tokens requires a token table to honor them against.
         let rpc_auth_bearer = cli
             .rpcauthbearer
-            .or_else(|| file_get("rpcauthbearer").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcauthbearer").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if rpc_auth_bearer && authfile.is_none() {
             return Err(
@@ -2215,7 +2215,7 @@ impl Config {
         }
         let rpc_readonly_mtls = cli
             .rpcreadonlymtls
-            .or_else(|| file_get("rpcreadonlymtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcreadonlymtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let rpc_readonly_mtls_client_ca = cli
             .rpcreadonlymtlsclientca
@@ -2317,7 +2317,7 @@ impl Config {
         // defaults to Core's 127.0.0.1:9051 at use time (see main.rs).
         let listenonion_setting = cli
             .listenonion
-            .or_else(|| file_get("listenonion").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("listenonion").map(|v| conf_bool(&v)));
         // Whether the operator named it, so the `-listen=0` interaction below
         // can soft-set it the way Core's `SoftSetBoolArg` does -- lowering the
         // default, never overriding a stated value.
@@ -2338,7 +2338,7 @@ impl Config {
         let onion = onion_raw.filter(|o| !o.is_empty() && o != "0");
         let dnsseed_setting = cli
             .dnsseed
-            .or_else(|| file_get("dnsseed").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("dnsseed").map(|v| conf_bool(&v)));
 
         let rpc_tls_bind = cli.rpctlsbind.or_else(|| file_get("rpctlsbind"));
         let rpc_tls_cert = cli
@@ -2358,7 +2358,7 @@ impl Config {
 
         let rpc_mtls = cli
             .rpcmtls
-            .or_else(|| file_get("rpcmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let rpc_mtls_client_ca = cli
             .rpcmtlsclientca
@@ -2380,7 +2380,7 @@ impl Config {
         };
         let rpc_disable_auth = cli
             .rpcdisableauth
-            .or_else(|| file_get("rpcdisableauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcdisableauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let rpc_tls_handshake_timeout = cli
             .rpctlshandshaketimeout
@@ -2436,24 +2436,24 @@ impl Config {
         // node reachable on the strength of a setting nothing could read.
         let listen_setting = cli
             .listen
-            .or_else(|| file_get("listen").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("listen").map(|v| conf_bool(&v)));
         let listen_explicit = listen_setting.is_some();
         let mut listen = listen_setting.unwrap_or(true);
 
         let blocksonly = cli
             .blocksonly
-            .or_else(|| file_get("blocksonly").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("blocksonly").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // -v2transport defaults on, matching Bitcoin Core since v26.
         let v2transport = cli
             .v2transport
-            .or_else(|| file_get("v2transport").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("v2transport").map(|v| conf_bool(&v)))
             .unwrap_or(true);
         // -v2only is satd-specific and off by default; it implies v2transport.
         let v2only = cli
             .v2only
-            .or_else(|| file_get("v2only").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("v2only").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // -externalip: command line, then config file. Each entry is
@@ -2496,11 +2496,11 @@ impl Config {
         // `perms@` prefix), matching Bitcoin Core.
         let whitelist_relay = cli
             .whitelistrelay
-            .or_else(|| file_get("whitelistrelay").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("whitelistrelay").map(|v| conf_bool(&v)))
             .unwrap_or(true);
         let whitelist_force_relay = cli
             .whitelistforcerelay
-            .or_else(|| file_get("whitelistforcerelay").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("whitelistforcerelay").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         for entry in &mut whitelist {
             entry.apply_global_relay_defaults(whitelist_relay, whitelist_force_relay);
@@ -2978,7 +2978,7 @@ impl Config {
         // Mempool policy: CLI > config file > defaults
         let mempoolfullrbf = cli
             .mempoolfullrbf
-            .or_else(|| file_get("mempoolfullrbf").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mempoolfullrbf").map(|v| conf_bool(&v)))
             .unwrap_or(true); // full RBF on by default (matches Bitcoin Core v28+)
 
         let limitclustersize = resolve_limit_cluster_size(&cli.policy_size_args, &file_get)?;
@@ -3122,7 +3122,7 @@ impl Config {
 
         let datacarrier = cli
             .datacarrier
-            .or_else(|| file_get("datacarrier").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("datacarrier").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         let limitancestorcount = cli
@@ -3193,22 +3193,22 @@ impl Config {
 
         let permitbaremultisig = cli
             .permitbaremultisig
-            .or_else(|| file_get("permitbaremultisig").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("permitbaremultisig").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         let acceptnonstdtxn = cli
             .acceptnonstdtxn
-            .or_else(|| file_get("acceptnonstdtxn").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("acceptnonstdtxn").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         let allowdangerousfilters = cli
             .allowdangerousfilters
-            .or_else(|| file_get("allowdangerousfilters").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("allowdangerousfilters").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         let networkactive = cli
             .networkactive
-            .or_else(|| file_get("networkactive").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("networkactive").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         // Track whether txindex was explicitly disabled via the
@@ -3221,7 +3221,7 @@ impl Config {
         // an old `txindex=0` line is sitting in the config file.
         // Without this, the Esplora hard-fail below would refuse to
         // start despite the operator's clear intent.
-        let txindex_file = file_get("txindex").and_then(|v| parse_bool(&v));
+        let txindex_file = file_get("txindex").map(|v| conf_bool(&v));
         let txindex_explicitly_disabled = cli.txindex == Some(false)
             || (cli.txindex.is_none() && matches!(txindex_file, Some(false)));
         let mut txindex = cli.txindex.unwrap_or_else(|| {
@@ -3234,7 +3234,7 @@ impl Config {
         // pre-clap; see normalize_args) all disable it.
         let addressindex = cli
             .addressindex
-            .or_else(|| file_get("addressindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("addressindex").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         // BIP 352 silent-payment tweak index. Off by default (runtime
@@ -3242,7 +3242,7 @@ impl Config {
         // (PR-3). Defaults byte-identical to a node that never sets it.
         let silentpaymentindex = cli
             .silentpaymentindex
-            .or_else(|| file_get("silentpaymentindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("silentpaymentindex").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // Per-scripthash subscription cap, server-wide. The default (50000)
@@ -3264,7 +3264,7 @@ impl Config {
         // start the listener when addressindex=0 and logs the reason.
         let esplora = cli
             .esplora
-            .or_else(|| file_get("esplora").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("esplora").map(|v| conf_bool(&v)))
             .unwrap_or(true);
         let esplora_bind = cli
             .esplorabind
@@ -3320,7 +3320,7 @@ impl Config {
         }
         let esplora_auth_bearer = cli
             .esploraauthbearer
-            .or_else(|| file_get("esploraauthbearer").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("esploraauthbearer").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if esplora_auth_bearer && authfile.is_none() {
             return Err(
@@ -3331,7 +3331,7 @@ impl Config {
         }
         let events_grpc_auth = cli
             .events_grpc_auth
-            .or_else(|| file_get("eventsgrpcauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("eventsgrpcauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if events_grpc_auth && authfile.is_none() {
             return Err(
@@ -3359,7 +3359,7 @@ impl Config {
         }
         let events_grpc_mtls = cli
             .events_grpc_mtls
-            .or_else(|| file_get("eventsgrpcmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("eventsgrpcmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let events_grpc_mtls_client_ca = cli
             .events_grpc_mtls_client_ca
@@ -3401,7 +3401,7 @@ impl Config {
             return Err("--events-grpc-mtls-client-allow requires --events-grpc-mtls=1".to_string());
         }
         let events_grpc_allow_remote = cli.events_grpc_allow_remote.unwrap_or_else(|| {
-            file_get("eventsgrpcallowremote").and_then(|v| parse_bool(&v)).unwrap_or(false)
+            file_get("eventsgrpcallowremote").map(|v| conf_bool(&v)).unwrap_or(false)
         });
         // A routable events-gRPC bind must be authenticated — without bearer
         // auth or mTLS a public bind is an unauthenticated firehose of
@@ -3439,7 +3439,7 @@ impl Config {
         }
         let streamws_auth = cli
             .streamws_auth
-            .or_else(|| file_get("streamwsauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("streamwsauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if streamws_auth && authfile.is_none() {
             return Err(
@@ -3449,7 +3449,7 @@ impl Config {
             );
         }
         let streamws_allow_remote = cli.streamws_allow_remote.unwrap_or_else(|| {
-            file_get("streamwsallowremote").and_then(|v| parse_bool(&v)).unwrap_or(false)
+            file_get("streamwsallowremote").map(|v| conf_bool(&v)).unwrap_or(false)
         });
         // A routable streamws bind must be authenticated — same rule as the
         // events-gRPC sink. The transport has no TLS of its own, so a public
@@ -3464,7 +3464,7 @@ impl Config {
         }
         let mcp_auth = cli
             .mcpauth
-            .or_else(|| file_get("mcpauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mcpauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if mcp_auth && authfile.is_none() {
             return Err(
@@ -3475,7 +3475,7 @@ impl Config {
         }
         let mcp_allow_remote = cli
             .mcpallowremote
-            .or_else(|| file_get("mcpallowremote").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mcpallowremote").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if mcp_allow_remote && !mcp_auth {
             return Err(
@@ -3496,7 +3496,7 @@ impl Config {
             .or_else(|| file_get("mcpkey").map(std::path::PathBuf::from));
         let mcp_mtls = cli
             .mcpmtls
-            .or_else(|| file_get("mcpmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mcpmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let mcp_mtls_client_ca = cli
             .mcpmtlsclientca
@@ -3578,7 +3578,7 @@ impl Config {
             .or_else(|| file_get("esploratlskey").map(std::path::PathBuf::from));
         let esplora_mtls = cli
             .esploramtls
-            .or_else(|| file_get("esploramtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("esploramtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let esplora_mtls_client_ca = cli
             .esploramtlsclientca
@@ -3636,7 +3636,7 @@ impl Config {
             .or_else(|| file_get("metricstlskey").map(std::path::PathBuf::from));
         let metrics_mtls = cli
             .metricsmtls
-            .or_else(|| file_get("metricsmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("metricsmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let metrics_mtls_client_ca = cli
             .metricsmtlsclientca
@@ -3689,7 +3689,7 @@ impl Config {
         // ── Electrum ─────────────────────────────────────────────
         let electrum = cli
             .electrum
-            .or_else(|| file_get("electrum").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("electrum").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let electrum_bind = cli
             .electrumbind
@@ -3704,7 +3704,7 @@ impl Config {
             .or_else(|| file_get("electrumtlskey").map(std::path::PathBuf::from));
         let electrum_mtls = cli
             .electrummtls
-            .or_else(|| file_get("electrummtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("electrummtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let electrum_mtls_client_ca = cli
             .electrummtlsclientca
@@ -3834,17 +3834,17 @@ impl Config {
         // config compat. `txospenderindex` is served by the address index.
         let coinstatsindex = cli
             .coinstatsindex
-            .or_else(|| file_get("coinstatsindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("coinstatsindex").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let txospenderindex = cli
             .txospenderindex
-            .or_else(|| file_get("txospenderindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("txospenderindex").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // BIP 157 P2P advertisement and serving.
         let peerblockfilters = cli
             .peerblockfilters
-            .or_else(|| file_get("peerblockfilters").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("peerblockfilters").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         // TLS partial-config validation. The server-side `bind` also
         // catches this, but checking here lets us surface a friendlier
@@ -4137,7 +4137,7 @@ impl Config {
             .or_else(|| file_get("metricsport").and_then(|v| v.parse().ok()));
         let statuspage = cli
             .statuspage
-            .or_else(|| file_get("statuspage").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("statuspage").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if statuspage && metricsport.is_none() {
             return Err(
@@ -4248,7 +4248,7 @@ impl Config {
             peertimeout,
             persistmempool: cli
                 .persistmempool
-                .or_else(|| file_get("persistmempool").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("persistmempool").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             permitbaremultisig,
             acceptnonstdtxn,
@@ -4330,24 +4330,22 @@ impl Config {
             // (#840), so an operator who asked for a rebuild there got a
             // normal start instead. As in Core, a file value applies on
             // every start until it is removed.
-            // An empty value is true, as Core's `InterpretBool("")` reads it:
+            // An empty value is true ([`conf_bool`], Core's `InterpretBool`):
             // `reindex=` asks for a rebuild there too.
             reindex: cli
                 .reindex
-                .or_else(|| file_get("reindex").and_then(|v| if v.is_empty() { Some(true) } else { parse_bool(&v) }))
+                .or_else(|| file_get("reindex").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             reindex_chainstate: cli
                 .reindex_chainstate
-                .or_else(|| {
-                    file_get("reindexchainstate").and_then(|v| if v.is_empty() { Some(true) } else { parse_bool(&v) })
-                })
+                .or_else(|| file_get("reindexchainstate").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             // Read from the config file as well as the command line: the
             // app-store packages turn it on in the `bitcoin.conf` they
             // generate.
             upgradechainstate: cli
                 .upgradechainstate
-                .or_else(|| file_get("upgradechainstate").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("upgradechainstate").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             // Three-state on purpose: unset ≠ 0. Unset honors an existing
             // xor.dat (the Core v28+ blocks-dir reuse path needs no config);
@@ -4355,10 +4353,10 @@ impl Config {
             // a keyed dir rather than being accepted-and-ignored.
             blocksxor: cli
                 .blocksxor
-                .or_else(|| file_get("blocksxor").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("blocksxor").map(|v| conf_bool(&v))),
             fastprune: cli
                 .fastprune
-                .or_else(|| file_get("fastprune").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("fastprune").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             // Command line only: a test tool has no business in a config file.
             allow_test_strip: cli.opreturn_prune_args.allowteststrip.unwrap_or(false),
@@ -4370,6 +4368,7 @@ impl Config {
             // elsewhere — on a mainnet index the walk is ~1M point lookups.
             check_block_index: cli
                 .checkblockindex
+                .or_else(|| file_get("checkblockindex").map(|v| conf_bool(&v)))
                 .unwrap_or(network == Network::Regtest),
             maxconnections,
             maxinboundperip: cli
@@ -4434,16 +4433,16 @@ impl Config {
             },
             dns: cli
                 .dns
-                .or_else(|| file_get("dns").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("dns").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             dnsseed,
             forcednsseed: cli
                 .forcednsseed
-                .or_else(|| file_get("forcednsseed").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("forcednsseed").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             fixedseeds: cli
                 .fixedseeds
-                .or_else(|| file_get("fixedseeds").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("fixedseeds").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             bantime: cli
                 .bantime
@@ -4461,7 +4460,7 @@ impl Config {
             proxy,
             proxyrandomize: cli
                 .proxyrandomize
-                .or_else(|| file_get("proxyrandomize").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("proxyrandomize").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             onion,
             torcontrol,
@@ -4478,7 +4477,7 @@ impl Config {
                 .or_else(|| file_get("blockversion").and_then(|v| v.parse().ok())),
             pid: cli.pid.or_else(|| file_get("pid")),
             mcp: cli.mcp.unwrap_or_else(|| {
-                file_get("mcp").and_then(|v| parse_bool(&v)).unwrap_or(false)
+                file_get("mcp").map(|v| conf_bool(&v)).unwrap_or(false)
             }),
             mcp_port: cli
                 .mcpport
@@ -4621,10 +4620,10 @@ impl Config {
                 })
                 .unwrap_or(4),
             server: cli.server.unwrap_or_else(|| {
-                file_get("server").and_then(|v| parse_bool(&v)).unwrap_or(false)
+                file_get("server").map(|v| conf_bool(&v)).unwrap_or(false)
             }),
             daemon: cli.daemon.unwrap_or_else(|| {
-                file_get("daemon").and_then(|v| parse_bool(&v)).unwrap_or(false)
+                file_get("daemon").map(|v| conf_bool(&v)).unwrap_or(false)
             }),
             metricsport,
             statuspage,
@@ -4640,7 +4639,7 @@ impl Config {
             metrics_mtls_client_ca,
             metrics_mtls_client_allow,
             rpc_extended_errors: cli.rpcextendederrors.unwrap_or_else(|| {
-                file_get("rpcextendederrors").and_then(|v| parse_bool(&v)).unwrap_or(false)
+                file_get("rpcextendederrors").map(|v| conf_bool(&v)).unwrap_or(false)
             }),
             max_shutdown_secs: cli
                 .maxshutdownsecs
@@ -4663,15 +4662,15 @@ impl Config {
             },
             log_timestamps: cli
                 .logtimestamps
-                .or_else(|| file_get("logtimestamps").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("logtimestamps").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             log_thread_names: cli
                 .logthreadnames
-                .or_else(|| file_get("logthreadnames").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("logthreadnames").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             log_source_locations: cli
                 .logsourcelocations
-                .or_else(|| file_get("logsourcelocations").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("logsourcelocations").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             debug: {
                 merge_list(cli.debug, file_get_all("debug"), None)
@@ -4684,7 +4683,7 @@ impl Config {
             },
             enforce_checkpoints: cli
                 .checkpoints
-                .or_else(|| file_get("checkpoints").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("checkpoints").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             allow_ignored_conf,
             profile,
@@ -4791,22 +4790,22 @@ impl Config {
             events_zmq_bind: cli.events_zmq_bind.or_else(|| file_get("eventszmqbind")),
             events_zmq_hashtx: cli
                 .events_zmq_hashtx
-                .or_else(|| file_get("eventszmqhashtx").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqhashtx").map(|v| conf_bool(&v))),
             events_zmq_hashblock: cli
                 .events_zmq_hashblock
-                .or_else(|| file_get("eventszmqhashblock").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqhashblock").map(|v| conf_bool(&v))),
             events_zmq_mpevict: cli
                 .events_zmq_mpevict
-                .or_else(|| file_get("eventszmqmpevict").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqmpevict").map(|v| conf_bool(&v))),
             events_zmq_mpreplace: cli
                 .events_zmq_mpreplace
-                .or_else(|| file_get("eventszmqmpreplace").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqmpreplace").map(|v| conf_bool(&v))),
             events_zmq_mpconfirm: cli
                 .events_zmq_mpconfirm
-                .or_else(|| file_get("eventszmqmpconfirm").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqmpconfirm").map(|v| conf_bool(&v))),
             events_zmq_nodeevent: cli
                 .events_zmq_nodeevent
-                .or_else(|| file_get("eventszmqnodeevent").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqnodeevent").map(|v| conf_bool(&v))),
             zmq_pub: zmq.zmq_pub,
             zmq_hwm: zmq.zmq_hwm,
             pending_notes,
@@ -7644,7 +7643,7 @@ impl clap::FromArgMatches for PolicySizeArgs {
 /// reason as [`resolve_bytes_per_sigop`]. Default true: Core's timers.
 #[inline(never)]
 fn resolve_tx_announce_delay(cli: &TxAnnounceArgs, file_get: &dyn Fn(&str) -> Option<String>) -> bool {
-    cli.txannouncedelay.or_else(|| file_get("txannouncedelay").and_then(|v| parse_bool(&v))).unwrap_or(true)
+    cli.txannouncedelay.or_else(|| file_get("txannouncedelay").map(|v| conf_bool(&v))).unwrap_or(true)
 }
 
 /// `-txannouncedelay` (see [`CliArgs::tx_announce_args`]).
@@ -7882,7 +7881,7 @@ fn resolve_opreturn_restore(
     let restore = match (cli.restoreopreturns, file_get("restoreopreturns")) {
         (Some(on), _) => on,
         (None, Some(v)) => {
-            parse_bool(&v).ok_or_else(|| format!("-restoreopreturns must be 0 or 1, not \"{v}\""))?
+            conf_bool_strict(&v).ok_or_else(|| format!("-restoreopreturns must be 0 or 1, not \"{v}\""))?
         }
         (None, None) => false,
     };
@@ -7913,7 +7912,7 @@ fn resolve_opreturn_restore(
 /// false.
 #[inline(never)]
 fn resolve_nap(cli: &Option<bool>, key: &str, file_get: &dyn Fn(&str) -> Option<String>) -> bool {
-    cli.or_else(|| file_get(key).and_then(|v| parse_bool(&v))).unwrap_or(false)
+    cli.or_else(|| file_get(key).map(|v| conf_bool(&v))).unwrap_or(false)
 }
 
 /// `-napmaxattestations` and `-napaggregatormax`, out of `CliArgs` for the
@@ -8322,10 +8321,11 @@ struct StratumFields {
 /// places keeps the intersection. Taking only one source would leave a user
 /// less restricted than the operator's Core config intends.
 ///
-/// An empty `rpcwhitelistdefault=` is true, as Core's `InterpretBool("")`
-/// reads it. An unreadable one is refused rather than falling back to the
-/// default: `rpcwhitelistdefault=on` with no list would otherwise leave every
-/// user unrestricted on a node its operator meant to lock.
+/// The file value reads as Core's `InterpretBool` does ([`conf_bool`]):
+/// empty is true, `2` is true. One that is no boolean at all is refused
+/// rather than read as false: `rpcwhitelistdefault=on` with no list would
+/// otherwise leave every user unrestricted on a node its operator meant to
+/// lock.
 #[inline(never)]
 fn resolve_rpc_whitelist(
     cli: RpcWhitelistArgs,
@@ -8338,11 +8338,10 @@ fn resolve_rpc_whitelist(
         Some(v) => Some(v),
         None => match file_get("rpcwhitelistdefault") {
             None => None,
-            Some(v) if v.is_empty() => Some(true),
-            Some(v) => Some(parse_bool(&v).ok_or_else(|| {
+            Some(v) => Some(conf_bool_strict(&v).ok_or_else(|| {
                 format!(
-                    "Invalid rpcwhitelistdefault value {v:?}: expected one of \
-                     0/1/true/false/yes/no"
+                    "Invalid rpcwhitelistdefault value {v:?}: expected empty, an integer, \
+                     or one of true/false/yes/no"
                 )
             })?),
         },
@@ -8374,7 +8373,7 @@ fn resolve_cmpctblock_prefill(
 ) -> Result<(bool, usize), String> {
     let prefill = cli
         .cmpctblockprefill
-        .or_else(|| file_get("cmpctblockprefill").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("cmpctblockprefill").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     let bytes = match cli.cmpctblockprefillbytes.map(|n| n.to_string()).or_else(|| file_get("cmpctblockprefillbytes")) {
         None => node::net::compact::DEFAULT_CMPCTBLOCK_PREFILL_BYTES,
@@ -8396,7 +8395,7 @@ fn resolve_stratum(
 ) -> Result<StratumFields, String> {
     let stratum = cli
         .stratum
-        .or_else(|| file_get("stratum").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratum").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     let stratum_bind = cli
         .stratumbind
@@ -8411,7 +8410,7 @@ fn resolve_stratum(
         .or_else(|| file_get("stratumtlskey").map(std::path::PathBuf::from));
     let stratum_mtls = cli
         .stratummtls
-        .or_else(|| file_get("stratummtls").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratummtls").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     let stratum_mtls_client_ca = cli
         .stratummtlsclientca
@@ -8449,7 +8448,7 @@ fn resolve_stratum(
         .unwrap_or(64);
     let stratum_allow_plaintext_remote = cli
         .stratumallowplaintextremote
-        .or_else(|| file_get("stratumallowplaintextremote").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratumallowplaintextremote").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     let stratum_v2_bind = cli.stratumv2bind.or_else(|| file_get("stratumv2bind"));
     let stratum_v2_key = cli
@@ -8461,7 +8460,7 @@ fn resolve_stratum(
         .unwrap_or(16);
     let stratum_v2_jd = cli
         .stratumv2jd
-        .or_else(|| file_get("stratumv2jd").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratumv2jd").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     if stratum_v2_jd && stratum_v2_bind.is_none() {
         return Err("--stratumv2jd=1 requires --stratumv2bind".to_string());
@@ -10443,6 +10442,28 @@ fn parse_chain_name(s: &str) -> Result<Network, String> {
     }
 }
 
+/// A boolean read from the config file: Core's `InterpretBool`
+/// ([`core_interpret_bool`]: empty is true, otherwise the leading integer is
+/// nonzero), plus satd's spellings `true` and `yes`, which the command line
+/// also takes. Every config-file boolean goes through here, so `k=` and
+/// `k=2` mean what they mean to Core instead of silently taking the default.
+fn conf_bool(value: &str) -> bool {
+    matches!(value, "true" | "yes") || core_interpret_bool(value)
+}
+
+/// [`conf_bool`] for the keys that refuse a value that is no boolean at all
+/// (`on`, `maybe`) rather than read it as false: `None` unless the value is
+/// empty, one of `true`/`false`/`yes`/`no`, or starts with an integer.
+fn conf_bool_strict(value: &str) -> Option<bool> {
+    let s = value.trim_start();
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let readable = value.is_empty()
+        || matches!(value, "true" | "false" | "yes" | "no")
+        || digits.starts_with(|c: char| c.is_ascii_digit());
+    readable.then(|| conf_bool(value))
+}
+
+/// The command line's boolean spellings, which clap refuses outside this set.
 fn parse_bool(s: &str) -> Option<bool> {
     match s {
         "1" | "true" | "yes" => Some(true),
@@ -15302,11 +15323,11 @@ rpcport=39999
         assert!(cfg.listenonion);
     }
 
-    /// `parse_bool` accepts a narrower set than Core's `atoi`-based
-    /// `InterpretBool`. A value it cannot read must not count as an explicit
-    /// `-listen`: doing so suppressed the `-connect` interaction *and*
-    /// discarded the value, leaving a pinned node reachable on the strength
-    /// of a setting nothing could parse.
+    /// A `listen=` value that is no number reads as Core's `atoi` does, as
+    /// `0`, so `listen=on` is an explicit off. Before the file was read through
+    /// [`conf_bool`] it counted as explicit while its value was discarded,
+    /// leaving a pinned node reachable on the strength of a setting nothing
+    /// could parse.
     #[test]
     fn an_unparseable_listen_value_is_not_explicit() {
         let tmpdir = tempfile::tempdir().unwrap();
@@ -15618,6 +15639,86 @@ mcpallowedhost=node.local
     #[test]
     fn config_file_regtest_selector_selects_regtest() {
         assert_eq!(network_from_conf("regtest=1\n").unwrap(), Network::Regtest);
+    }
+
+    /// Core's `InterpretBool` reads an empty value as true and otherwise the
+    /// leading integer, so `regtest=` selects regtest. It used to select
+    /// nothing, and a conf meant for regtest or signet started mainnet.
+    #[test]
+    fn config_file_empty_or_integer_selector_selects() {
+        assert_eq!(network_from_conf("regtest=\n").unwrap(), Network::Regtest);
+        assert_eq!(network_from_conf("signet=\n").unwrap(), Network::Signet);
+        assert_eq!(
+            network_from_conf("testnet4=2\n").unwrap(),
+            Network::Testnet4
+        );
+        assert_eq!(network_from_conf("regtest=00\n").unwrap(), Network::Bitcoin);
+        let err = network_from_conf("regtest=\nsignet=\n").unwrap_err();
+        assert!(err.contains("more than one network"), "got: {err}");
+    }
+
+    /// [`conf_bool`] is Core's `InterpretBool` plus satd's `true` / `yes`.
+    #[test]
+    fn conf_bool_reads_like_core_interpret_bool() {
+        for v in ["", "1", "2", "-1", "+3", " 4", "2x", "true", "yes"] {
+            assert!(conf_bool(v), "{v:?} is true");
+        }
+        for v in ["0", "00", "-0", "abc", "on", "false", "no", "True", "x1"] {
+            assert!(!conf_bool(v), "{v:?} is false");
+        }
+        assert_eq!(conf_bool_strict(""), Some(true));
+        assert_eq!(conf_bool_strict("2"), Some(true));
+        assert_eq!(conf_bool_strict("no"), Some(false));
+        assert_eq!(conf_bool_strict("-0"), Some(false));
+        assert_eq!(conf_bool_strict("on"), None);
+    }
+
+    /// Every config-file boolean reads through [`conf_bool`]: `k=` and `k=2`
+    /// are true rather than the default, and the network section still beats
+    /// the default scope.
+    #[test]
+    fn config_file_booleans_read_like_core() {
+        let load = |body: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let conf = dir.path().join("bitcoin.conf");
+            std::fs::write(&conf, body).unwrap();
+            parse_negation(&[
+                "satd",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+                "--conf",
+                conf.to_str().unwrap(),
+            ])
+            .unwrap()
+        };
+        assert!(load("regtest=1\ntxindex=\n").txindex, "txindex= enables");
+        assert!(!load("regtest=1\ntxindex=0\nesplora=0\n").txindex);
+        assert!(load("regtest=1\nlisten=2\nconnect=127.0.0.1\n").listen);
+        assert!(load("regtest=1\nlisten=\nconnect=127.0.0.1\n").listen);
+        assert!(!load("regtest=1\nlisten=0\n").listen);
+        assert!(load("regtest=1\nblocksonly=\n").blocksonly);
+        assert!(!load("regtest=1\ndnsseed=0\n").dnsseed);
+        assert!(load("regtest=\nserver=\n").server);
+        // The network section beats the default scope, either way round.
+        assert!(!load("regtest=1\nlisten=\n[regtest]\nlisten=0\n").listen);
+        assert!(load("regtest=1\nlisten=0\nconnect=127.0.0.1\n[regtest]\nlisten=\n").listen);
+        // Another network's section is not read.
+        assert!(load("regtest=1\n[main]\nlisten=0\n").listen);
+        // The command line still beats the file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = dir.path().join("bitcoin.conf");
+        std::fs::write(&conf, "regtest=\nlisten=\n").unwrap();
+        let cfg = parse_negation(&[
+            "satd",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--conf",
+            conf.to_str().unwrap(),
+            "-nolisten",
+        ])
+        .unwrap();
+        assert_eq!(cfg.network, Network::Regtest);
+        assert!(!cfg.listen, "-nolisten beats listen=");
     }
 
     #[test]

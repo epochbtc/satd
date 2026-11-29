@@ -11,6 +11,11 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+Bound for **0.7.3**; written up in full in
+[`docs/release-notes/0.7.3-pre.md`](docs/release-notes/0.7.3-pre.md).
+
+- Config: `bitcoin.conf` booleans read as Core's `InterpretBool`: `regtest=` selects regtest instead of mainnet, and `k=` or `k=2` is true for every boolean key instead of the default (#1417).
+
 ## Releases
 
 | Version | Date | Notes |
