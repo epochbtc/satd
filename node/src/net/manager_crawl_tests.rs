@@ -3313,6 +3313,31 @@ async fn a_v2_dial_the_crawl_proxy_fails_is_the_proxys() {
     assert!(!run.proxy_down.load(Ordering::Relaxed));
 }
 
+/// A check of an onion whose onion proxy is down is refused as the onion
+/// proxy's failure, the onion's host getting its turn back, never answered
+/// unreachable.
+/// Perturbation: take the onion proxy's failure as the onion's, and this
+/// fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_onion_check_with_the_onion_proxy_down_is_the_proxys() {
+    let down = down_proxy().await;
+    let (pm, _dir, _shutdown) = mk_pm_proxies(None, Some(&down.to_string()));
+    let run = enable(&pm, config());
+    let onion = PeerAddr::Onion {
+        host: ONION.into(),
+        port: 18444,
+    };
+    assert!(pm.crawl_may_dial(&onion), "fixture: onions are dialled");
+    match pm.check_crawl_node(&onion.to_string(), None).await {
+        Err(CheckError::Refused(m)) => assert!(m.contains("onion proxy failed"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        run.checks.lock().try_start(&onion, Instant::now()).is_ok(),
+        "the host has its turn back"
+    );
+}
+
 /// A check refused before it dials reads no file: the export key is
 /// neither read nor created for a check refused as too soon, and is
 /// created, as the keyed export creates it, by the first own-address check

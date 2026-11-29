@@ -72,13 +72,64 @@ pub async fn connect_socks5_onion(
         .map_err(|e| format!("SOCKS5 onion connect to {} failed: {}", onion_host, e))
 }
 
-async fn socks5_connect<'t>(
+/// [`connect_socks5_onion`], telling the proxy's failure apart from the
+/// onion's: [`Socks5Failure::Proxy`] when the proxy could not be reached,
+/// did not accept in time, or failed the greeting or authentication (a bad
+/// version, no acceptable method, refused credentials, a command or address
+/// type it does not support); [`Socks5Failure::Refused`] for reply 0x05;
+/// [`Socks5Failure::Target`] for everything else (a reply saying the onion
+/// is unreachable, its TTL expired, a general failure, no reply in time).
+/// The messages name no host.
+pub async fn connect_socks5_onion_classified(
     proxy_addr: &str,
-    target: impl IntoTargetAddr<'t>,
+    onion_host: &str,
+    port: u16,
     cred: SocksCred<'_>,
     timeouts: DialTimeouts,
-) -> Result<TcpStream, String> {
-    let socket = tokio::time::timeout(timeouts.proxy_connect, TcpStream::connect(proxy_addr))
+) -> Result<TcpStream, Socks5Failure> {
+    let socket = proxy_socket(proxy_addr, timeouts)
+        .await
+        .map_err(|_| Socks5Failure::Proxy("the onion proxy could not be reached".into()))?;
+    let exchange = async {
+        match cred {
+            Some((user, pass)) => {
+                Socks5Stream::connect_with_password_and_socket(
+                    socket,
+                    (onion_host, port),
+                    user,
+                    pass,
+                )
+                .await
+            }
+            None => Socks5Stream::connect_with_socket(socket, (onion_host, port)).await,
+        }
+    };
+    match tokio::time::timeout(timeouts.exchange, exchange).await {
+        Err(_) => Err(Socks5Failure::Target("no SOCKS reply in time".into())),
+        Ok(Ok(stream)) => Ok(stream.into_inner()),
+        Ok(Err(e)) => {
+            use tokio_socks::Error as E;
+            Err(match e {
+                E::InvalidResponseVersion
+                | E::NoAcceptableAuthMethods
+                | E::UnknownAuthMethod
+                | E::PasswordAuthFailure(_)
+                | E::InvalidAuthValues(_)
+                | E::AuthorizationRequired
+                | E::CommandNotSupported
+                | E::AddressTypeNotSupported => {
+                    Socks5Failure::Proxy(format!("the onion proxy failed the greeting: {e}"))
+                }
+                E::ConnectionRefused => Socks5Failure::Refused(e.to_string()),
+                e => Socks5Failure::Target(e.to_string()),
+            })
+        }
+    }
+}
+
+/// The TCP connection to the proxy itself, within `timeouts.proxy_connect`.
+async fn proxy_socket(proxy_addr: &str, timeouts: DialTimeouts) -> Result<TcpStream, String> {
+    tokio::time::timeout(timeouts.proxy_connect, TcpStream::connect(proxy_addr))
         .await
         .map_err(|_| {
             format!(
@@ -86,7 +137,16 @@ async fn socks5_connect<'t>(
                 timeouts.proxy_connect.as_millis()
             )
         })?
-        .map_err(|e| format!("proxy {proxy_addr} unreachable: {e}"))?;
+        .map_err(|e| format!("proxy {proxy_addr} unreachable: {e}"))
+}
+
+async fn socks5_connect<'t>(
+    proxy_addr: &str,
+    target: impl IntoTargetAddr<'t>,
+    cred: SocksCred<'_>,
+    timeouts: DialTimeouts,
+) -> Result<TcpStream, String> {
+    let socket = proxy_socket(proxy_addr, timeouts).await?;
     let exchange = async {
         match cred {
             Some((user, pass)) => {

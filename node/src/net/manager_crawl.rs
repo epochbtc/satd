@@ -955,10 +955,14 @@ impl PeerManager {
         });
         let proxy_failed = || {
             run.checks.lock().forget(&target);
-            Err(CheckError::Refused(
-                "The crawl proxy failed the dial: nothing is known of the address, try again later"
-                    .into(),
-            ))
+            let which = if target.is_onion() {
+                "The onion proxy"
+            } else {
+                "The crawl proxy"
+            };
+            Err(CheckError::Refused(format!(
+                "{which} failed the dial: nothing is known of the address, try again later"
+            )))
         };
         if out.proxy_failed {
             return proxy_failed();
@@ -1495,6 +1499,30 @@ impl PeerManager {
                     })?;
                 // A circuit of its own, whatever -proxyrandomize says.
                 let token = format!("{:016x}", rand::random::<u64>());
+                if whom == SessionFor::Check {
+                    // A check tells the onion proxy's failure from the
+                    // onion's, as it does `-crawlproxy`'s: nothing is
+                    // known of the onion when the proxy failed.
+                    return match tokio::time::timeout(
+                        connect,
+                        proxy::connect_socks5_onion_classified(
+                            proxy_addr,
+                            host,
+                            *port,
+                            Some((&token, &token)),
+                            self.socks_dial_timeouts(),
+                        ),
+                    )
+                    .await
+                    {
+                        Err(_) => Err(timed_out()),
+                        Ok(Ok(stream)) => Ok(stream),
+                        Ok(Err(proxy::Socks5Failure::Proxy(e))) => Err(DialFailure::Proxy(e)),
+                        Ok(Err(
+                            proxy::Socks5Failure::Target(e) | proxy::Socks5Failure::Refused(e),
+                        )) => Err(DialFailure::Target(e)),
+                    };
+                }
                 tokio::time::timeout(
                     connect,
                     proxy::connect_socks5_onion(
