@@ -663,6 +663,42 @@ async fn an_unknown_survey_lists_its_user_agent() {
     );
 }
 
+/// A surveyed peer's user agent is sanitized as the handshake takes it
+/// (`limits::accept_version`): the stored record, `getpeersurvey true` and
+/// `getpeersurveyuseragents` carry Core's `cleanSubVer`, never the line
+/// break, escape sequence or bidi override it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hostile_user_agent_is_sanitized_before_the_survey_keeps_it() {
+    use crate::net::limits::{HOSTILE_USER_AGENT, HOSTILE_USER_AGENT_CLEAN};
+    let mut script = core_script();
+    script.user_agent = HOSTILE_USER_AGENT;
+    script.after_verack = vec![NetworkMessage::Inv(Vec::new())];
+    let (_got, pm, target, _dir) = survey_one(script, None).await;
+    let r = pm
+        .survey_store()
+        .unwrap()
+        .get(&PeerAddr::Socket(target))
+        .cloned()
+        .expect("a record");
+    assert_eq!(r.user_agent, HOSTILE_USER_AGENT_CLEAN);
+    assert_eq!(
+        pm.get_peer_survey_user_agents(10),
+        serde_json::json!({
+            "unknown": 1,
+            "user_agents": [{ "subver": HOSTILE_USER_AGENT_CLEAN, "count": 1 }],
+            "other": 0,
+        })
+    );
+    let verbose = pm.get_peer_survey(true).to_string();
+    assert!(verbose.contains(HOSTILE_USER_AGENT_CLEAN), "{verbose}");
+    for json in [verbose, pm.get_peer_survey_user_agents(10).to_string()] {
+        assert!(
+            !json.contains("\\n") && !json.contains("\\u001b") && !json.contains('\u{202e}'),
+            "{json}"
+        );
+    }
+}
+
 /// A peer whose shape no row matches, under a user agent naming a family,
 /// is recorded at `claimed`: under its family in `claimed`, never in
 /// `families` (as observed or unknown), with its raw shape kept in the

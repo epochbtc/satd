@@ -1289,6 +1289,48 @@ async fn getcrawlinfo_and_getcrawlnodes_after_a_session() {
     assert_eq!(obs["getaddr"]["entries"], 3);
 }
 
+/// A crawled peer's user agent is sanitized as the crawl's handshake takes
+/// it (`limits::accept_version`): the observation, `getcrawlnodes true` and
+/// `getcrawluseragents` carry Core's `cleanSubVer`, never the line break,
+/// escape sequence or bidi override it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hostile_user_agent_is_sanitized_before_the_crawl_keeps_it() {
+    use crate::net::limits::{HOSTILE_USER_AGENT, HOSTILE_USER_AGENT_CLEAN};
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let mut script = core_script();
+    script.user_agent = HOSTILE_USER_AGENT;
+    script.after_verack = vec![NetworkMessage::Inv(Vec::new())];
+    let (target, _log) = scripted("127.0.0.1", script).await;
+    assert!(
+        run.book
+            .lock()
+            .seed(target.clone(), 0, crate::time::now_secs())
+    );
+    pm.run_crawl_session(target.clone(), SessionKind::Discovery, None)
+        .await;
+
+    let rows = pm.get_crawl_nodes(true);
+    assert_eq!(
+        rows[0]["observation"]["subver"], HOSTILE_USER_AGENT_CLEAN,
+        "{rows}"
+    );
+    assert_eq!(
+        pm.get_crawl_user_agents(10),
+        serde_json::json!({
+            "unknown": 1,
+            "user_agents": [{ "subver": HOSTILE_USER_AGENT_CLEAN, "count": 1 }],
+            "other": 0,
+        })
+    );
+    for json in [rows.to_string(), pm.get_crawl_user_agents(10).to_string()] {
+        assert!(
+            !json.contains("\\n") && !json.contains("\\u001b") && !json.contains('\u{202e}'),
+            "{json}"
+        );
+    }
+}
+
 /// The metrics and the status page reuse an aggregate for
 /// [`crawl_conn::AGGREGATE_MAX_AGE`]; `getcrawlinfo` for
 /// [`crawl_conn::INFO_AGGREGATE_MAX_AGE`], and a new one refreshes theirs.
