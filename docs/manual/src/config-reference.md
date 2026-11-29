@@ -28,6 +28,12 @@ track Bitcoin Core v30.
   trimmed of spaces, tabs and line endings. An `rpcpassword` line that
   contains a `#` is refused at load (`using # in rpcpassword can be ambiguous
   and should be avoided`), as Core refuses it.
+- **Booleans.** A boolean key in the file reads as Core's `InterpretBool`
+  does: an empty value is true (`regtest=` selects regtest, `txindex=` turns
+  the index on), and otherwise the leading integer decides (`listen=2` is on,
+  `listen=0` and `listen=abc` are off). satd also reads `true` and `yes` as
+  on, as its command line does; Core reads them as off. `restoreopreturns`
+  and `rpcwhitelistdefault` refuse a value that is no boolean at all (`on`).
 - **Key disposition.** Each config-file key gets one of four treatments:
   1. **Honored.** satd implements it. This is the common case.
   2. **Skipped with a warning.** A recognized Core v30 option satd does not

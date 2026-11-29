@@ -83,6 +83,7 @@ It includes every fix shipped in 0.7.1:
 - P2P: a `cmpctblock` from a peer that never sent a version-2 `sendcmpct` is ignored, header included, as in Core v32 (#1275).
 - P2P: `.onion` fixed seeds for testnet4 and testnet3, and refreshed ones for mainnet and signet, from Core v31.2's lists, so a Tor-only node can bootstrap on every network (#1162).
 - P2P: a peer's block announcements or headers that do not connect draw one `getheaders` and then none until it answers or two minutes pass, as in Core's `MaybeSendGetHeaders`; they drew one every 2 seconds (#1262).
+- Config: `bitcoin.conf` booleans read as Core's `InterpretBool`: `regtest=` selects regtest instead of mainnet, and `k=` or `k=2` is true for every boolean key instead of the default (#1417).
 - Config: `reindex=1` and `reindexchainstate=1` in `bitcoin.conf` are honoured, as in Core, instead of accepted and ignored (#840).
 - Operator: `-dbcache=auto` sizes from the memory cgroup limit when it is below host memory (#1272).
 - Operator: the shadow verification queue is bounded by memory, `-shadowqueuemb` (default 128 MiB), as well as by entry count (#1145).
