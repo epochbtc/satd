@@ -8482,7 +8482,7 @@ fn resolve_opreturn_restore(
     let restore = match (cli.restoreopreturns, file_get("restoreopreturns")) {
         (Some(on), _) => on,
         (None, Some(v)) => conf_bool_strict(&v)
-            .ok_or_else(|| format!("-restoreopreturns must be 0 or 1, not \"{v}\""))?,
+            .ok_or_else(|| format!("-restoreopreturns: expected empty, an integer, or one of true/false/yes/no, not \"{v}\""))?,
         (None, None) => false,
     };
     if !restore {
