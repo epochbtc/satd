@@ -654,8 +654,9 @@ pub struct ChainState {
     /// unspent. [`Self::begin_view`] refuses a view while it is odd, and
     /// [`Self::view_change`] reports [`ViewChange::InFlight`].
     ///
-    /// Kept apart from `chain_gen` on purpose: the re-add validates against
-    /// the chain, and must not find it mid-mutation.
+    /// Kept apart from `chain_gen` on purpose: it spans a whole reorg, script
+    /// checks included, and [`Self::coherent_read`]'s callers pair a coin
+    /// with the tip, which each commit's own guard already covers.
     reorg_settles: AtomicU64,
     /// How many [`ReorgSettleGuard`]s are live; only the outermost toggles
     /// `reorg_settles`. Reorgs run under `accept_lock`, as every mutator does.
@@ -12591,6 +12592,93 @@ pub(crate) mod tests {
         assert_eq!(cs.tip_snapshot(), (b2.block_hash(), 2));
         assert_eq!(cs.view_change(&before), ViewChange::Retreated);
         assert!(cs.begin_view().is_some(), "settled: a view again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `accept_block` drops its disconnect's guard long before the re-add:
+    /// the triggering block's scripts are checked in between, with the old
+    /// branch's spends already in neither place. Held there, no view either.
+    #[test]
+    fn no_view_while_a_block_reorg_checks_the_triggering_blocks_scripts() {
+        struct Held {
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl ScriptVerifier for Held {
+            fn verify_transaction(
+                &self,
+                _tx: &bitcoin::Transaction,
+                _prev_outputs: &[bitcoin::TxOut],
+                _at: crate::validation::script::ScriptContext,
+            ) -> Result<(), crate::validation::script::ScriptError> {
+                let _ = self.entered.try_send(());
+                let _ = self.release.lock().recv();
+                Ok(())
+            }
+        }
+
+        let (mut cs, dir) = make_chain_state();
+        let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+        let (release, release_rx) = std::sync::mpsc::channel();
+        cs.script_verifier = std::sync::Arc::new(Held {
+            entered: entered_tx,
+            release: parking_lot::Mutex::new(release_rx),
+        });
+        cs.set_mempool(std::sync::Arc::new(crate::mempool::pool::Mempool::new(
+            1_000_000, 0,
+        )));
+        // Mature the first coinbase, then fork.
+        let mut time = 1_708_000_600;
+        let mut coin = None;
+        for height in 1..=100 {
+            let block = build_test_block(cs.tip_hash(), height, time);
+            coin.get_or_insert(bitcoin::OutPoint::new(block.txdata[0].compute_txid(), 0));
+            cs.accept_block(&block).unwrap();
+            time += 600;
+        }
+        let fork = cs.tip_hash();
+        let a1 = build_test_block(fork, 101, time);
+        cs.accept_block(&a1).unwrap();
+        let b1 = build_test_block(fork, 101, time + 1);
+        cs.accept_block(&b1).unwrap();
+        let b2 = build_test_block_spending(b1.block_hash(), 102, time + 601, coin.unwrap());
+        let before = cs.begin_view().unwrap();
+
+        std::thread::scope(|s| {
+            // Owned here, so a failed assertion drops it and frees the reorg.
+            let release = release;
+            let reorg = s.spawn(|| cs.accept_block(&b2));
+            entered
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the triggering block's scripts are checked");
+            assert_eq!(cs.tip_hash(), b1.block_hash(), "a1 is disconnected");
+            assert!(cs.begin_view().is_none(), "no view between the guards");
+            assert_eq!(cs.view_change(&before), ViewChange::InFlight);
+            drop(release);
+            reorg.join().unwrap().unwrap();
+        });
+
+        assert_eq!(cs.tip_snapshot(), (b2.block_hash(), 102));
+        assert_eq!(cs.view_change(&before), ViewChange::Retreated);
+        assert!(cs.begin_view().is_some(), "settled: a view again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reorg whose triggering block fails closes its window when it
+    /// aborts, and readers read again at the restored tip.
+    #[test]
+    fn an_aborted_reorg_closes_its_settling_window() {
+        let (cs, dir) = make_chain_state();
+        let genesis = cs.tip_hash();
+        let a1 = build_test_block(genesis, 1, 1_708_000_600);
+        cs.accept_block(&a1).unwrap();
+        let b1 = build_test_block(genesis, 1, 1_708_000_601);
+        cs.accept_block(&b1).unwrap();
+        let missing = bitcoin::OutPoint::new(a1.txdata[0].compute_txid(), 7);
+        let b2 = build_test_block_spending(b1.block_hash(), 2, 1_708_001_201, missing);
+        assert!(cs.accept_block(&b2).is_err());
+        assert_eq!(cs.tip_hash(), a1.block_hash());
+        assert!(cs.begin_view().is_some(), "aborted: a view again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
