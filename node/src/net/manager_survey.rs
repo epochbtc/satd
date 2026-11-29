@@ -660,11 +660,11 @@ impl PeerManager {
             return;
         };
         let info = &mut handle.info;
-        let user_agent = crate::net::limits::sanitize_string(&version.user_agent);
+        let user_agent = &version.user_agent;
         let verdict = survey::session_verdict(
             passive,
             &info.behavior.handshake,
-            &user_agent,
+            user_agent,
             version.version,
             PROTOCOL_VERSION,
         );
@@ -726,7 +726,7 @@ impl PeerManager {
         };
         let record = SurveyRecord {
             fingerprint,
-            user_agent,
+            user_agent: user_agent.clone(),
             protocol_version: version.version,
             services: version.services.to_u64(),
             v2,

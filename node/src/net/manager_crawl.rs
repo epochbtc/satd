@@ -1303,13 +1303,12 @@ impl PeerManager {
             .await
             .map_err(|e| format!("send version: {e}"))?;
         let their = loop {
-            match recv_by(conn, deadline).await? {
-                NetworkMessage::Version(v)
-                    if v.user_agent.len() <= crate::MAX_SUBVERSION_LENGTH =>
-                {
-                    break v;
-                }
-                _ => {}
+            // Over-long user agents dropped and the rest sanitized, once,
+            // as the node's own handshake does.
+            if let NetworkMessage::Version(v) = recv_by(conn, deadline).await?
+                && let Ok(v) = crate::net::limits::accept_version(v)
+            {
+                break v;
             }
         };
         if their.nonce == ours.nonce {
@@ -1461,11 +1460,11 @@ impl PeerManager {
         let mut closed = listened.closed();
         // Judged on the handshake and the passive wait alone: nothing after
         // it enters the transcript.
-        let user_agent = crate::net::limits::sanitize_string(&hs.version.user_agent);
+        let user_agent = &hs.version.user_agent;
         let verdict = survey::session_verdict(
             listened.passive_end(),
             &hs.behavior.handshake,
-            &user_agent,
+            user_agent,
             hs.version.version,
             crawl::CRAWL_PROTOCOL_VERSION,
         );
@@ -1584,7 +1583,7 @@ impl PeerManager {
         result.observation = Some(Observation {
             at: crate::time::now_secs(),
             fingerprint,
-            user_agent,
+            user_agent: user_agent.clone(),
             protocol_version: hs.version.version,
             services: hs.version.services.to_u64(),
             asn,

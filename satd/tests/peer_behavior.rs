@@ -8,7 +8,7 @@ use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_network::VersionMessage;
 use bitcoin::p2p::{Address, Magic, ServiceFlags};
-use common::{TestNode, find_available_port, poll_until_json, test_timeout};
+use common::{TestNode, find_available_port, poll_until, poll_until_json, test_timeout};
 use serde_json::json;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -151,6 +151,59 @@ fn getpeerbehavior_reports_a_borrowed_user_agent_and_repeated_getaddr() {
             "missing `{line}` in\n{body}"
         );
     }
+    drop(peer);
+    node.stop();
+}
+
+/// A user agent a hostile peer might send: a line break and a forged log
+/// line, a terminal escape (clear screen), and a right-to-left override.
+const HOSTILE: &str = "/Mystery:0.1/\n2026-01-01T00:00:00Z INFO fake\x1b[2J\u{202e}<b>";
+/// The same after Core's `SanitizeString`.
+const CLEAN: &str = "/Mystery:0.1/2026-01-01T00:00:00Z INFO fake2Jb";
+
+/// A peer's user agent is sanitized as the handshake takes it, so
+/// `getpeerinfo`, `getpeerbehavior` and the log all carry Core's
+/// `cleanSubVer`, never the line break, escape sequence or bidi override
+/// the peer sent.
+#[test]
+fn a_hostile_user_agent_is_sanitized_in_getpeerinfo_getpeerbehavior_and_the_log() {
+    // At `info`, for the `Peer connected` line: the harness default is `error`.
+    let mut node = TestNode::start_capturing_stderr(&["--loglevel=info"]);
+    let port = node.p2p_port.expect("p2p port");
+    let peer = Peer::btcd_shaped(port, HOSTILE);
+
+    let peers = poll_until_json(
+        || node.rpc_ok("getpeerinfo", vec![]),
+        |v| v.as_array().is_some_and(|a| a.len() == 1),
+        test_timeout(30).as_secs(),
+    );
+    assert_eq!(peers[0]["subver"], CLEAN, "{peers}");
+    let behavior = node.rpc_ok("getpeerbehavior", vec![]);
+    assert_eq!(behavior[0]["subver"], CLEAN, "{behavior}");
+    for json in [peers.to_string(), behavior.to_string()] {
+        assert!(
+            !json.contains("\\n") && !json.contains("\\u001b") && !json.contains('\u{202e}'),
+            "{json}"
+        );
+    }
+
+    poll_until(
+        || {
+            std::fs::read_to_string(&node.stderr_log)
+                .is_ok_and(|log| log.contains("Peer connected"))
+        },
+        test_timeout(30),
+        "the node logs the peer's connection",
+    );
+    let log = std::fs::read_to_string(&node.stderr_log).unwrap();
+    let line = log.lines().find(|l| l.contains("Peer connected")).unwrap();
+    assert!(line.contains(CLEAN), "{line}");
+    assert!(
+        !log.contains("\n2026-01-01T00:00:00Z INFO fake")
+            && !log.contains("fake\x1b")
+            && !log.contains('\u{202e}'),
+        "the raw user agent reached the log:\n{log}"
+    );
     drop(peer);
     node.stop();
 }

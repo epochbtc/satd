@@ -358,7 +358,9 @@ impl PeerBehavior {
             services: version.services.to_u64(),
             relay: version.relay,
             start_height: version.start_height,
-            user_agent: crate::net::limits::sanitize_string(&version.user_agent),
+            // Sanitized by the handshake that took the message
+            // (`limits::accept_version`).
+            user_agent: version.user_agent.clone(),
         });
         self.claim_above_tip = i64::from(version.start_height) > i64::from(our_tip);
     }

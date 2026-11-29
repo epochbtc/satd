@@ -407,64 +407,42 @@ fn a_compact_block_entry_that_cannot_be_queued_is_kept() {
 
 // ---- Peer text ----
 
-/// Core keeps a peer's user agent only after `SanitizeString` (`cleanSubVer`)
-/// and reports that in `getpeerinfo.subver`; satd logged and reported the raw
-/// string, line breaks and escape sequences included.
-#[test]
-fn peer_user_agent_is_sanitized() {
-    let mut info = PeerInfo::new(1, addr(1), Direction::Inbound);
+/// A `version` from a peer, with this user agent.
+fn peer_version(user_agent: String) -> NetworkMessage {
+    let services = ServiceFlags::NETWORK | ServiceFlags::WITNESS;
     let zero: SocketAddr = "0.0.0.0:0".parse().unwrap();
-    info.set_version(VersionMessage {
+    NetworkMessage::Version(VersionMessage {
         version: 70016,
-        services: ServiceFlags::NETWORK,
-        timestamp: 0,
+        services,
+        timestamp: crate::time::now_secs() as i64,
         receiver: Address::new(&zero, ServiceFlags::NONE),
-        sender: Address::new(&zero, ServiceFlags::NONE),
-        nonce: 1,
-        user_agent: "/Satoshi:27.0.0/\n2026-01-01T00:00:00Z INFO fake\x1b[0m".into(),
+        sender: Address::new(&zero, services),
+        nonce: 0x5eed,
+        user_agent,
         start_height: 0,
         relay: true,
-    });
-    assert_eq!(
-        info.user_agent,
-        "/Satoshi:27.0.0/2026-01-01T00:00:00Z INFO fake0m"
-    );
+    })
 }
 
-/// Core reads the user agent as `LIMITED_STRING(strSubVer,
-/// MAX_SUBVERSION_LENGTH)`. A longer one throws in deserialization, so the
-/// `version` is dropped and the peer is left without a handshake until the
-/// connect timeout; a later, well-formed `version` is accepted. satd took the
-/// oversized one.
-#[tokio::test]
-async fn version_with_an_oversized_user_agent_is_ignored() {
+/// An inbound peer 1 in the handshake's state, and the two ends of its
+/// connection: ours for `perform_handshake`, theirs to speak as the peer,
+/// with the receiving end of the peer's queue (kept open for the test).
+async fn inbound_pair(
+    pm: &Arc<PeerManager>,
+) -> (
+    crate::net::connection::Connection,
+    crate::net::connection::Connection,
+    mpsc::Receiver<NetworkMessage>,
+) {
     use crate::net::connection::Connection;
     use bitcoin::p2p::Magic;
-
-    fn version(user_agent: String) -> NetworkMessage {
-        let services = ServiceFlags::NETWORK | ServiceFlags::WITNESS;
-        let zero: SocketAddr = "0.0.0.0:0".parse().unwrap();
-        NetworkMessage::Version(VersionMessage {
-            version: 70016,
-            services,
-            timestamp: crate::time::now_secs() as i64,
-            receiver: Address::new(&zero, ServiceFlags::NONE),
-            sender: Address::new(&zero, services),
-            nonce: 0x5eed,
-            user_agent,
-            start_height: 0,
-            relay: true,
-        })
-    }
-
-    let (pm, _dir) = mk_pm();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
     let (dialed, accepted) = tokio::join!(dialer, listener.accept());
     let (dialed, (accepted, peer_addr)) = (dialed.unwrap(), accepted.unwrap());
     let mut info = PeerInfo::new(1, peer_addr, Direction::Inbound);
     info.state = PeerState::Connecting;
-    let (tx, _rx) = mpsc::channel::<NetworkMessage>(1);
+    let (tx, rx) = mpsc::channel::<NetworkMessage>(1);
     pm.peers.write().insert(
         1,
         PeerHandle {
@@ -480,13 +458,62 @@ async fn version_with_an_oversized_user_agent_is_ignored() {
             stats: PeerStats::new(NetTotals::new()),
         },
     );
-    let mut ours = Connection::with_magic(accepted, Magic::REGTEST);
-    let mut theirs = Connection::with_magic(dialed, Magic::REGTEST);
+    let ours = Connection::with_magic(accepted, Magic::REGTEST);
+    let theirs = Connection::with_magic(dialed, Magic::REGTEST);
+    (ours, theirs, rx)
+}
 
+/// Core keeps a peer's user agent only after `SanitizeString` (`cleanSubVer`)
+/// and reports that in `getpeerinfo.subver`. satd sanitizes it once, as the
+/// handshake takes the `version` (`limits::accept_version`): the message the
+/// handshake returns and the behaviour record it starts both carry the
+/// clean string, and a peer's record keeps what it is handed.
+#[tokio::test]
+async fn the_handshake_takes_a_user_agent_sanitized() {
+    use crate::net::limits::{HOSTILE_USER_AGENT, HOSTILE_USER_AGENT_CLEAN};
+    let (pm, _dir) = mk_pm();
+    let (mut ours, mut theirs, _queue) = inbound_pair(&pm).await;
     let handshake = pm.perform_handshake(1, &mut ours, Direction::Inbound, crate::time::now_secs());
     let remote = async {
         theirs
-            .send(version("a".repeat(crate::MAX_SUBVERSION_LENGTH + 1)))
+            .send(peer_version(HOSTILE_USER_AGENT.to_string()))
+            .await
+            .unwrap();
+        loop {
+            if matches!(theirs.recv().await.unwrap(), NetworkMessage::Verack) {
+                break;
+            }
+        }
+        theirs.send(NetworkMessage::Verack).await.unwrap();
+    };
+    let (handshake, ()) = tokio::join!(handshake, remote);
+    let version = handshake.expect("the handshake completes");
+    assert_eq!(version.user_agent, HOSTILE_USER_AGENT_CLEAN);
+    let recorded = pm.peers.read()[&1]
+        .info
+        .behavior
+        .version
+        .as_ref()
+        .map(|v| v.user_agent.clone());
+    assert_eq!(recorded.as_deref(), Some(HOSTILE_USER_AGENT_CLEAN));
+    let mut info = PeerInfo::new(2, addr(2), Direction::Inbound);
+    info.set_version(version);
+    assert_eq!(info.user_agent, HOSTILE_USER_AGENT_CLEAN);
+}
+
+/// Core reads the user agent as `LIMITED_STRING(strSubVer,
+/// MAX_SUBVERSION_LENGTH)`. A longer one throws in deserialization, so the
+/// `version` is dropped and the peer is left without a handshake until the
+/// connect timeout; a later, well-formed `version` is accepted. satd took the
+/// oversized one.
+#[tokio::test]
+async fn version_with_an_oversized_user_agent_is_ignored() {
+    let (pm, _dir) = mk_pm();
+    let (mut ours, mut theirs, _queue) = inbound_pair(&pm).await;
+    let handshake = pm.perform_handshake(1, &mut ours, Direction::Inbound, crate::time::now_secs());
+    let remote = async {
+        theirs
+            .send(peer_version("a".repeat(crate::MAX_SUBVERSION_LENGTH + 1)))
             .await
             .unwrap();
         // An inbound node answers a `version` with its own. Nothing comes
@@ -498,7 +525,7 @@ async fn version_with_an_oversized_user_agent_is_ignored() {
         );
         // A user agent of exactly the limit is fine, and completes the handshake.
         theirs
-            .send(version("b".repeat(crate::MAX_SUBVERSION_LENGTH)))
+            .send(peer_version("b".repeat(crate::MAX_SUBVERSION_LENGTH)))
             .await
             .unwrap();
         loop {

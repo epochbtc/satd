@@ -18625,14 +18625,16 @@ impl PeerManager {
                 // left without a handshake until a well-formed one arrives or
                 // the connect timeout ends it (`recv_handshake` applies it
                 // here too).
-                NetworkMessage::Version(v) if v.user_agent.len() > crate::MAX_SUBVERSION_LENGTH => {
-                    tracing::debug!(
-                        "ignoring version message with a {}-byte user agent (limit {}) from peer={id}",
-                        v.user_agent.len(),
+                //
+                // The user agent kept is sanitized here, once, before
+                // anything records or logs it (`limits::accept_version`).
+                NetworkMessage::Version(v) => match crate::net::limits::accept_version(v) {
+                    Ok(v) => break v,
+                    Err(len) => tracing::debug!(
+                        "ignoring version message with a {len}-byte user agent (limit {}) from peer={id}",
                         crate::MAX_SUBVERSION_LENGTH
-                    )
-                }
-                NetworkMessage::Version(v) => break v,
+                    ),
+                },
                 other => tracing::debug!(
                     "non-version message before version handshake. Message \"{}\" from peer={id}",
                     handshake_msg_type(&other)
