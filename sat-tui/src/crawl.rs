@@ -18,6 +18,12 @@
 //! `families.unknown`: for it the unknown bar is that count less the
 //! claimed ones, and the fake and closed-early lines are not drawn.
 //!
+//! The one exception is the unknown addresses' user agents
+//! (`getcrawluseragents`): peer text, drawn as the peers table draws a
+//! `subver` (printable ASCII only, anything else as `?`) and cut to the
+//! panel. satd serves it to the operator only; where it refuses or lacks
+//! the method, the list is not drawn and nothing is shown as failing.
+//!
 //! The row is drawn only while the crawl is on. It is hidden, and nothing
 //! is shown as failing, when the node:
 //! - answers "method not found" (an older satd, or another implementation);
@@ -34,6 +40,9 @@ use crate::survey::{CAPABILITY_DENIED_CODE, FamilyBar, READONLY_REJECT_CODE};
 /// The networks the crawl dials, in the order the panel lists them (satd
 /// `node/src/net/crawlreport.rs`, `DIALLED`).
 pub const NETWORKS: [&str; 3] = ["ipv4", "ipv6", "onion"];
+
+/// How many of the unknown addresses' user agents the panel lists.
+pub const TOP_UNKNOWN_AGENTS: usize = 5;
 
 /// The longest name drawn as the node sent it.
 const NAME_MAX: usize = 24;
@@ -112,6 +121,55 @@ pub struct Crawl {
     /// Entries in the book, and its cap.
     pub book: u64,
     pub book_max: u64,
+    /// The unknown addresses' user agents from `getcrawluseragents`;
+    /// `None` where the node does not serve or refuses it.
+    pub user_agents: Option<UserAgents>,
+}
+
+/// `getcrawluseragents`: the user agents of the reachable addresses
+/// counted `unknown`, the most common first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserAgents {
+    /// `(user agent, count)`, each made printable; `(none)` for an address
+    /// with no observation yet, `(empty)` for an empty user agent.
+    pub listed: Vec<(String, u64)>,
+    /// The unknown addresses under any other user agent.
+    pub other: u64,
+}
+
+/// Parse one `getcrawluseragents` result. `None` for any error: the list
+/// is a detail, so a refusal or an older node just leaves it out.
+pub fn user_agents(res: Result<Value, RpcError>) -> Option<UserAgents> {
+    let v = res.ok()?;
+    let listed = v
+        .get("user_agents")?
+        .as_array()?
+        .iter()
+        .map(|r| {
+            let ua = match r.get("subver") {
+                Some(Value::String(s)) if s.is_empty() => "(empty)".to_string(),
+                Some(Value::String(s)) => crate::nap::printable(s),
+                _ => "(none)".to_string(),
+            };
+            (ua, count(Some(r), "count"))
+        })
+        .collect();
+    Some(UserAgents {
+        listed,
+        other: count(Some(&v), "other"),
+    })
+}
+
+/// [`classify`] one `getcrawlinfo` result, with the crawl's unknown user
+/// agents from `getcrawluseragents` attached when the crawl is on.
+pub fn classify_with_agents(res: Result<Value, RpcError>, agents: Result<Value, RpcError>) -> Poll {
+    match classify(res) {
+        Poll::On(mut c) => {
+            c.user_agents = user_agents(agents);
+            Poll::On(c)
+        }
+        other => other,
+    }
 }
 
 impl Default for Crawl {
@@ -135,6 +193,7 @@ impl Default for Crawl {
             tor_concurrency: 0,
             book: 0,
             book_max: 0,
+            user_agents: None,
         }
     }
 }
@@ -257,6 +316,7 @@ pub fn parse(v: &Value) -> Option<Crawl> {
         tor_concurrency: count(limits, "tor_concurrency"),
         book: count(book, "entries"),
         book_max: count(book, "max_entries"),
+        user_agents: None,
     })
 }
 
@@ -620,5 +680,59 @@ pub(crate) mod tests {
         }
         // A bare onion's 56 base32 characters are too long to be a name.
         assert_eq!(word(&"a".repeat(56)), "?");
+    }
+
+    /// `getcrawluseragents` is attached to a crawl that is on, each user
+    /// agent made printable, an empty one and one with no observation
+    /// named as such. Any error leaves the list out without failing the
+    /// row, and a crawl that is off stays hidden.
+    #[test]
+    fn the_unknown_user_agents_attach_to_the_crawl() {
+        let agents = json!({
+            "unknown": 9,
+            "user_agents": [
+                { "subver": "/Foo:1.0/", "count": 3 },
+                { "subver": "/b\u{1b}[2Jad/", "count": 2 },
+                { "subver": "", "count": 1 },
+                { "subver": null, "count": 1 },
+            ],
+            "other": 2,
+        });
+        let Poll::On(c) = classify_with_agents(Ok(reply()), Ok(agents.clone())) else {
+            panic!("the crawl is on");
+        };
+        assert_eq!(
+            c.user_agents,
+            Some(UserAgents {
+                listed: vec![
+                    ("/Foo:1.0/".into(), 3),
+                    ("/b?[2Jad/".into(), 2),
+                    ("(empty)".into(), 1),
+                    ("(none)".into(), 1),
+                ],
+                other: 2,
+            })
+        );
+        for refused in [
+            JSONRPC_METHOD_NOT_FOUND,
+            READONLY_REJECT_CODE,
+            CAPABILITY_DENIED_CODE,
+            -1,
+        ] {
+            let err = RpcError::Rpc {
+                code: refused,
+                message: "no".into(),
+            };
+            let Poll::On(c) = classify_with_agents(Ok(reply()), Err(err)) else {
+                panic!("the crawl row stays");
+            };
+            assert_eq!(c.user_agents, None, "code {refused}");
+        }
+        let mut off = reply();
+        off["enabled"] = json!(false);
+        assert!(matches!(
+            classify_with_agents(Ok(off), Ok(agents)),
+            Poll::Hidden
+        ));
     }
 }

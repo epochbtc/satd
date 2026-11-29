@@ -405,6 +405,8 @@ behind the RPC's authentication:
   an address, never a user agent.
 - `getcrawlnodes` returns raw addresses. It is operator control: refused on
   the read-only listener, and a bearer token needs `rpc:write` for it.
+- `getcrawluseragents` returns the user agents of the unknown nodes,
+  peer text with no address. It is operator control in the same way.
 - `dumpcrawlsnapshot` exports the reachable set keyed by default: no
   clearnet address and no port number in it. Only `raw=true` gives
   addresses. Both forms are operator control.
@@ -578,6 +580,39 @@ time any answer gave it), `attempts`, `last_attempt`, `last_discovery`,
 peer's height), `chain_check`, `clock_offset` (seconds), `handshake_rtt_ms`,
 `getaddr` (`answered` with `entries` and `delay_ms`, or `no_answer`) and
 `probes` as in `getpeersurvey`.
+
+## `getcrawluseragents [count]`
+
+`getcrawluseragents` lists the user agents of the reachable addresses that
+`getcrawlinfo` counts as `unknown` (no handshake row matched and the user
+agent names no family): the `count` most common, default 10 and at most
+100, largest first, ties in user agent order. A larger `count` is refused,
+not cut short.
+
+```json
+{
+  "unknown": 9,
+  "user_agents": [
+    { "subver": "/Foo:1.0/", "count": 3 },
+    { "subver": "/Bar:2.0/", "count": 2 }
+  ],
+  "other": 4
+}
+```
+
+`unknown` is `getcrawlinfo`'s count, and `other` the unknown addresses
+under every user agent past the first `count`, so the listed counts and
+`other` add up to `unknown`. `subver` is sanitized peer text, as in
+`getpeerinfo`; it is null for an address with no observation yet (an entry
+read from an older book). Claimed, fake and closed-early addresses are not
+listed: each is counted apart in `getcrawlinfo`.
+
+The output carries no address, but a user agent is text the peer chose,
+and an uncommon one can single out a node. So, as `getcrawlnodes` is, it
+is operator control: refused on the read-only listener, and a bearer token
+needs `rpc:write` for it. With the crawl off it lists nothing.
+[sat-tui](tui.md#network-crawl--crawl-detail) draws the five most common
+in its Network crawl panel.
 
 ## Snapshots and export
 

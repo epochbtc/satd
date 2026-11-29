@@ -717,6 +717,21 @@ impl PeerManager {
         crawlreport::nodes_json(&book, crate::time::now_secs(), verbose)
     }
 
+    /// `getcrawluseragents`: the user agents of the reachable unknown
+    /// addresses, the `count` most common first
+    /// ([`crawlreport::user_agents_json`]). Nothing listed with the crawl
+    /// off.
+    pub fn get_crawl_user_agents(&self, count: usize) -> serde_json::Value {
+        let Some(run) = self.crawl.get() else {
+            return serde_json::json!({ "unknown": 0, "user_agents": [], "other": 0 });
+        };
+        // Tallied under the lock, not copied: one pass over the book that
+        // keeps only the unknown addresses' user agents, where a copy would
+        // clone every entry on each poll.
+        let book = run.book.lock();
+        crawlreport::user_agents_json(&book, crate::time::now_secs(), count)
+    }
+
     /// What an export states besides the book, as of `now`.
     fn crawl_export_context(&self, run: &CrawlRun, now: u64) -> crawlsnapshot::ExportContext<'_> {
         crawlsnapshot::ExportContext {

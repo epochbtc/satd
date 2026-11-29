@@ -486,11 +486,34 @@ fn check_reports(c: &TestNode, metrics_port: u16, ports: &[u16]) {
         .unwrap();
     assert_eq!(s1["observation"]["subver"], "/Satoshi:32.1.0/");
     assert_eq!(s1["observation"]["getaddr"]["entries"], 3);
+    // The unknown addresses' user agents add up to the aggregate's unknown
+    // count; `count` is refused past its maximum rather than clamped.
+    let uas = c
+        .rpc_call_with_named_params("getcrawluseragents", json!({ "count": 5 }))
+        .unwrap();
+    let uas = &uas["result"];
+    let listed: u64 = uas["user_agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{uas}"))
+        .iter()
+        .map(|r| r["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        listed + uas["other"].as_u64().unwrap(),
+        info["families"]["unknown"]["count"].as_u64().unwrap(),
+        "{uas} against {info}"
+    );
+    assert_eq!(uas["unknown"], info["families"]["unknown"]["count"]);
+    let refused = c
+        .rpc_call_with_params("getcrawluseragents", vec![json!(101)])
+        .unwrap();
+    assert_eq!(refused["error"]["code"], -8, "{refused}");
     let help = c.rpc_ok("help", vec![]);
     let help = help.as_str().unwrap();
     assert!(
         help.contains("getcrawlinfo")
             && help.contains("getcrawlnodes")
+            && help.contains("getcrawluseragents")
             && help.contains("dumpcrawlsnapshot")
     );
 

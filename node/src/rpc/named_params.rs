@@ -177,6 +177,8 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         "getcrawlinfo" => &[],
         // SATD_ONLY: getcrawlnodes
         "getcrawlnodes" => &[("verbose", false)],
+        // SATD_ONLY: getcrawluseragents
+        "getcrawluseragents" => &[("count", false)],
         "getdeploymentinfo" => &[("blockhash", false)],
         "getdescriptorinfo" => &[("descriptor", false)],
         "getdifficulty" => &[],
@@ -415,6 +417,7 @@ pub(crate) const ALL_METHODS: &[&str] = &[
     "getconnectioncount",
     "getcrawlinfo",
     "getcrawlnodes",
+    "getcrawluseragents",
     "getdeploymentinfo",
     "getdescriptorinfo",
     "getdifficulty",

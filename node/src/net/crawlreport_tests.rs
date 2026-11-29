@@ -701,3 +701,118 @@ fn a_claimed_family_is_never_counted_as_observed() {
     assert_eq!(row["observation"]["claimed"], "core");
     assert_eq!(row["observation"]["mismatch"], false);
 }
+
+/// `getcrawluseragents` lists the user agents of exactly the addresses the
+/// aggregate counts as `unknown`: the most common first, ties by user
+/// agent, the rest summed in `other`, so the listed counts and `other` add
+/// up to the aggregate's `unknown`. A claimed, fake, closed-early or
+/// observed address is not listed, nor one reached before the liveness
+/// window, and an address with no observation yet is listed as `null`.
+#[test]
+fn the_user_agents_are_those_of_the_unknown_addresses() {
+    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(
+        bitcoin::Network::Bitcoin,
+    ));
+    for i in 1..=14 {
+        assert!(book.seed(v4(i), 1, NOW - 4 * HOUR));
+    }
+    let d = SessionKind::Discovery;
+    let unknown = |ua: &str| judged(Fingerprint::Unknown, Verdict::Classified, ua);
+    for (i, ua) in [
+        (1, "/Foo:1.0/"),
+        (2, "/Foo:1.0/"),
+        (3, "/Foo:1.0/"),
+        (4, "/Bar:2.0/"),
+        (5, "/Bar:2.0/"),
+        (6, "/Aaa:0.1/"),
+        (7, "/Aaa:0.1/"),
+        (8, "/Zed/"),
+    ] {
+        book.record_result(&v4(i), None, d, unknown(ua), NOW);
+    }
+    // Reached, with no observation.
+    book.record_result(
+        &v4(9),
+        None,
+        d,
+        result(Attempt::Failed, Attempt::Ok, None),
+        NOW,
+    );
+    // Not unknown: claimed, fake, closed early and observed, each under a
+    // user agent that would otherwise lead the list.
+    let claimed = Fingerprint::Known(Family::Core, Confidence::Claimed);
+    let lead = "/Lead:9.9/";
+    book.record_result(
+        &v4(10),
+        None,
+        d,
+        judged(claimed, Verdict::Classified, lead),
+        NOW,
+    );
+    book.record_result(
+        &v4(11),
+        None,
+        d,
+        judged(claimed, Verdict::Fake(Family::Core), lead),
+        NOW,
+    );
+    book.record_result(
+        &v4(12),
+        None,
+        d,
+        judged(Fingerprint::Unknown, Verdict::ClosedEarly, lead),
+        NOW,
+    );
+    book.record_result(
+        &v4(13),
+        None,
+        d,
+        judged(core(), Verdict::Classified, lead),
+        NOW,
+    );
+    // Unknown, but reached before the liveness window.
+    book.record_result(&v4(14), None, d, unknown(lead), NOW - 3 * HOUR);
+
+    let agg = aggregate(&book, NOW);
+    assert_eq!(agg.unknown, 9);
+    let two = user_agents_json(&book, NOW, 2);
+    assert_eq!(
+        two,
+        serde_json::json!({
+            "unknown": 9,
+            "user_agents": [
+                { "subver": "/Foo:1.0/", "count": 3 },
+                { "subver": "/Aaa:0.1/", "count": 2 },
+            ],
+            "other": 4,
+        })
+    );
+    let all = user_agents_json(&book, NOW, MAX_USER_AGENTS);
+    assert_eq!(
+        all["user_agents"],
+        serde_json::json!([
+            { "subver": "/Foo:1.0/", "count": 3 },
+            { "subver": "/Aaa:0.1/", "count": 2 },
+            { "subver": "/Bar:2.0/", "count": 2 },
+            { "subver": null, "count": 1 },
+            { "subver": "/Zed/", "count": 1 },
+        ])
+    );
+    assert_eq!(all["other"], 0);
+    for count in [0, 1, 2, 3, 5, MAX_USER_AGENTS] {
+        let v = user_agents_json(&book, NOW, count);
+        let listed: u64 = v["user_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            listed + v["other"].as_u64().unwrap(),
+            agg.unknown as u64,
+            "count {count}"
+        );
+        assert_eq!(v["user_agents"].as_array().unwrap().len(), count.min(5));
+    }
+    assert!(!all.to_string().contains(lead), "{all}");
+}

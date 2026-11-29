@@ -623,7 +623,8 @@ preserved; the satd extension is opt-in per request or per flag.
   `crawlbook.dat`, outside every connection budget and never written to the
   address book. Supersedes `-peersurvey` while on. `getcrawlinfo` reports
   its state and counts (no address); `getcrawlnodes [verbose]` its book,
-  raw addresses included; `dumpcrawlsnapshot [raw]` a Bitnodes-shaped
+  raw addresses included; `getcrawluseragents [count]` the most common
+  user agents of the unknown nodes; `dumpcrawlsnapshot [raw]` a Bitnodes-shaped
   snapshot, keyed node IDs unless `raw`. Hourly snapshots go to `crawl/`.
   Core has no crawler.
 

@@ -1092,7 +1092,8 @@ async fn an_extreme_version_timestamp_does_not_overflow_the_clock_offset() {
 // ---- getcrawlinfo, getcrawlnodes, the metrics ----
 
 /// With the crawl off, `getcrawlinfo` says so with every count zero,
-/// `getcrawlnodes` is empty and the metrics have no crawl.
+/// `getcrawlnodes` is empty, `getcrawluseragents` lists nothing and the
+/// metrics have no crawl.
 #[test]
 fn getcrawlinfo_with_the_crawl_off() {
     let (pm, _dir) = mk_pm_with(None);
@@ -1104,6 +1105,10 @@ fn getcrawlinfo_with_the_crawl_off() {
     assert_eq!(info["reachable"]["total"], 0);
     assert_eq!(info["families"]["core"]["count"], 0);
     assert_eq!(pm.get_crawl_nodes(true), serde_json::json!([]));
+    assert_eq!(
+        pm.get_crawl_user_agents(10),
+        serde_json::json!({ "unknown": 0, "user_agents": [], "other": 0 })
+    );
     assert!(pm.crawl_metrics().is_none());
 }
 

@@ -571,7 +571,11 @@ TUI polls `getcrawlinfo`, which carries counts only, about every 5
 seconds, and never asks for `getcrawlnodes` or `dumpcrawlsnapshot`,
 whose output holds peer addresses. A family or hold reason the node
 names is drawn only when it is a plain word (letters, digits, `_`, `-`),
-so no address reaches the screen.
+so no address reaches the screen. With it, the TUI asks for
+`getcrawluseragents 5`, the unknown nodes' most common user agents: peer
+text, drawn as the Peers table draws a user agent (printable ASCII only,
+anything else as `?`). The node serves it to the operator only; over the
+read-only listener or with a read-only token the list is not drawn.
 
 Network crawl:
 
@@ -589,6 +593,12 @@ Network crawl:
   `getcrawlinfo`); the share is of both. The `unknown` bar holds only the
   addresses no family is named for, and fake and closed-early addresses
   are in no bar. The non-Core share counts observed families only.
+- **unknown user agents**: the five most common user agents of the
+  addresses in the `unknown` bar, each with its count, then `other` for
+  the rest; `(none)` for an address with no observation yet, `(empty)`
+  for an empty user agent. A long user agent is cut to the panel. Not
+  drawn when there is no unknown address or the node does not serve
+  `getcrawluseragents` to this connection.
 
 Crawl detail:
 

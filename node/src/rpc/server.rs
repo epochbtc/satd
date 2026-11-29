@@ -145,6 +145,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("getconnectioncount", "Network"),
     ("getcrawlinfo", "Network"),
     ("getcrawlnodes", "Network"),
+    ("getcrawluseragents", "Network"),
     ("dumpcrawlsnapshot", "Network"),
     ("getnettotals", "Network"),
     ("getnetworkinfo", "Network"),
@@ -3221,6 +3222,25 @@ pub async fn start(
         let verbose: Option<bool> = args.optional("verbose")?;
         args.check()?;
         Ok::<_, ErrorObjectOwned>(ctx.peer_manager.get_crawl_nodes(verbose.unwrap_or(false)))
+    })?;
+
+    // satd: the user agents of the crawl's reachable unknown addresses, the
+    // `count` most common (default 10). Peer text, so the operator's, as
+    // `getcrawlnodes` is.
+    module.register_method("getcrawluseragents", |params, ctx, _extensions| {
+        use crate::net::crawlreport::MAX_USER_AGENTS;
+        let mut args = Args::new(&params);
+        let count: u64 = args.optional_or("count", 10)?;
+        args.check()?;
+        if count > MAX_USER_AGENTS as u64 {
+            // Refused rather than clamped, as `getmempoolsummary`'s `top_n`.
+            return Err(ErrorObjectOwned::owned(
+                -8,
+                format!("count out of range (0-{MAX_USER_AGENTS})"),
+                None::<()>,
+            ));
+        }
+        Ok(ctx.peer_manager.get_crawl_user_agents(count as usize))
     })?;
 
     // satd: the crawl's reachable set now, shaped as a Bitnodes snapshot:
