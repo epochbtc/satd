@@ -2302,6 +2302,12 @@ enum ProxyMode {
     /// Accept, then close before the greeting reply: a proxy that is up
     /// on its port and cannot serve.
     Broken,
+    /// [`ProxyMode::Refuse`] with 0x05 on the first connection, then
+    /// [`ProxyMode::Broken`].
+    RefuseOnceThenBroken,
+    /// [`ProxyMode::Relay`] on the first connection, then
+    /// [`ProxyMode::Broken`].
+    RelayOnceThenBroken,
 }
 
 /// An in-test SOCKS5 proxy: no authentication, CONNECT to an IPv4 or IPv6
@@ -2323,11 +2329,21 @@ async fn test_proxy(mode: ProxyMode) -> TestProxy {
     let mode = Arc::new(parking_lot::Mutex::new(mode));
     let (seen, how) = (asked.clone(), mode.clone());
     tokio::spawn(async move {
+        let mut connections = 0usize;
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            let (seen, how) = (seen.clone(), *how.lock());
+            connections += 1;
+            let how = match (*how.lock(), connections) {
+                (ProxyMode::RefuseOnceThenBroken, 1) => ProxyMode::Refuse(0x05),
+                (ProxyMode::RelayOnceThenBroken, 1) => ProxyMode::Relay,
+                (ProxyMode::RefuseOnceThenBroken | ProxyMode::RelayOnceThenBroken, _) => {
+                    ProxyMode::Broken
+                }
+                (how, _) => how,
+            };
+            let seen = seen.clone();
             tokio::spawn(async move {
                 if how == ProxyMode::Broken {
                     return None;
@@ -3250,6 +3266,89 @@ async fn a_check_leaves_the_crawl_proxys_state_alone() {
     assert_eq!(run.proxy_failures.load(Ordering::Relaxed), 0);
     assert!(!run.proxy_down.load(Ordering::Relaxed));
     assert!(pm.crawl_may_dial(&target), "no pause");
+}
+
+/// A check's BIP 324 dial that `-crawlproxy` fails is the proxy's, as a v1
+/// one is: after a v1 dial the target refused, the check is refused as a
+/// proxy failure (nothing is known of the address, which gets its turn
+/// back), never answered unreachable; after a v1 session that reached the
+/// node, the answer stands at transport v1. The proxy's state is left
+/// alone either way.
+/// Perturbation: take a v2 proxy failure as the target's, and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_v2_dial_the_crawl_proxy_fails_is_the_proxys() {
+    let (pm, _dir) = mk_pm_with(None);
+    let proxy = test_proxy(ProxyMode::RefuseOnceThenBroken).await;
+    let run = enable(&pm, with_crawl_proxy(proxy.addr));
+    let target = loopback_target(11);
+    match pm.check_crawl_node(&target.to_string(), None).await {
+        Err(CheckError::Refused(m)) => assert!(m.contains("proxy"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        proxy.asked.lock().len(),
+        1,
+        "the v1 dial reached the proxy's CONNECT"
+    );
+    assert!(
+        run.checks.lock().try_start(&target, Instant::now()).is_ok(),
+        "the address has its turn back"
+    );
+    run.checks.lock().finish();
+
+    let proxy = test_proxy(ProxyMode::RelayOnceThenBroken).await;
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, with_crawl_proxy(proxy.addr));
+    let mut script = core_script();
+    script.services = ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::P2P_V2;
+    let (says_v2, _log) = scripted("127.0.0.1", script).await;
+    let got = pm
+        .check_crawl_node(&says_v2.to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(got["check"]["reachable"], true, "{got}");
+    assert_eq!(got["check"]["transport"], "v1", "{got}");
+    assert_eq!(got["check"]["v2_advertised"], true);
+    assert_eq!(run.proxy_failures.load(Ordering::Relaxed), 0);
+    assert!(!run.proxy_down.load(Ordering::Relaxed));
+}
+
+/// A check refused before it dials reads no file: the export key is
+/// neither read nor created for a check refused as too soon, and is
+/// created, as the keyed export creates it, by the first own-address check
+/// that dials.
+/// Perturbation: load the key before the limits, and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_check_reads_no_key_file() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let key_file = dir.path().join(crawlsnapshot::EXPORT_KEY_FILE);
+    let (target, _log) = scripted("127.0.0.1", core_script()).await;
+    run.checks
+        .lock()
+        .try_start(&target, Instant::now())
+        .unwrap();
+    run.checks.lock().finish();
+    let own = Some("127.0.0.1".parse().unwrap());
+    match pm.check_crawl_node(&target.to_string(), own).await {
+        Err(CheckError::TooSoon { .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(!key_file.exists(), "a refused check created the key");
+    run.checks.lock().forget(&target);
+    pm.check_crawl_node(&target.to_string(), own).await.unwrap();
+    assert!(
+        key_file.exists(),
+        "created on first use, as the export does"
+    );
+    let key = crawlsnapshot::read_key(&key_file).unwrap();
+    assert_eq!(pm.dump_crawl_snapshot(false).map(|_| ()), Ok(()));
+    assert_eq!(
+        crawlsnapshot::read_key(&key_file).unwrap(),
+        key,
+        "the export's key"
+    );
 }
 
 /// Log capture for one thread: every event at every level, as text.

@@ -353,6 +353,17 @@ pub(super) enum SessionFor {
     Check,
 }
 
+/// How a check's BIP 324 attempt went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V2Check {
+    /// The handshake completed.
+    Ok,
+    /// It did not: the target's.
+    Failed,
+    /// `-crawlproxy` failed the dial: nothing is known of the target.
+    ProxyFailed,
+}
+
 /// How one transport attempt went.
 enum Opened {
     /// The dial itself failed: nothing reached.
@@ -877,13 +888,6 @@ impl PeerManager {
         let own = crawlcheck::is_own(&target, requester);
         // The key as the keyed export loads it, before any dial: an
         // own-address answer without its ID would be no answer.
-        let key = match (&run.config.export_key, own) {
-            (Some(source), true) => Some(crawlsnapshot::load_key(source).map_err(|e| {
-                tracing::warn!("checkcrawlnode: the crawl's export key does not read: {e}");
-                CheckError::Refused("The crawl's export key does not read".into())
-            })?),
-            _ => None,
-        };
         let refused = run.checks.lock().try_start(&target, Instant::now());
         match refused {
             Ok(()) => {}
@@ -906,6 +910,31 @@ impl PeerManager {
         }
         let _slot = Slot(&run.checks);
 
+        // The key as the keyed export loads it (created on first use), once
+        // the check holds a slot, so a refused check reads no file; off the
+        // async worker, since it is file I/O. An own-address answer without
+        // its ID would be no answer, so it comes before any dial.
+        let key = match (&run.config.export_key, own) {
+            (Some(source), true) => {
+                let source = source.clone();
+                let loaded = tokio::task::spawn_blocking(move || crawlsnapshot::load_key(&source))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("the key task failed: {e}")));
+                match loaded {
+                    Ok(key) => Some(key),
+                    Err(e) => {
+                        tracing::warn!("checkcrawlnode: the crawl's export key does not read: {e}");
+                        // Nothing was learned of the address: its turn back.
+                        run.checks.lock().forget(&target);
+                        return Err(CheckError::Refused(
+                            "The crawl's export key does not read".into(),
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+
         // Bounded as a whole by a discovery session's cap: the v1 session,
         // then the v2 handshake within what is left.
         let cap = crawl_check_timings(run.config.timings, SessionFor::Check).session_cap(
@@ -924,12 +953,15 @@ impl PeerManager {
             answer: None,
             proxy_failed: false,
         });
-        if out.proxy_failed {
+        let proxy_failed = || {
             run.checks.lock().forget(&target);
-            return Err(CheckError::Refused(
+            Err(CheckError::Refused(
                 "The crawl proxy failed the dial: nothing is known of the address, try again later"
                     .into(),
-            ));
+            ))
+        };
+        if out.proxy_failed {
+            return proxy_failed();
         }
         // The `getaddr` answer is dropped: a check admits nothing.
         let obs = out.result.observation;
@@ -942,10 +974,20 @@ impl PeerManager {
         // attempt anyway: the visitor asked for it to be checked, and a
         // v2-only node is reachable over nothing else.
         let try_v2 = if v1 { v2_advertised } else { true };
-        let v2 = try_v2
-            && tokio::time::timeout_at(deadline, self.crawl_check_v2(&target))
+        let v2 = if try_v2 {
+            tokio::time::timeout_at(deadline, self.crawl_check_v2(&target))
                 .await
-                .unwrap_or(false);
+                .unwrap_or(V2Check::Failed)
+        } else {
+            V2Check::Failed
+        };
+        // A v2 dial the proxy failed says nothing of the address: with v1
+        // failed too nothing is known of it, as for a v1 proxy failure;
+        // with v1 reached it is reached over v1.
+        if v2 == V2Check::ProxyFailed && !v1 {
+            return proxy_failed();
+        }
+        let v2 = v2 == V2Check::Ok;
         let transport = if v2 {
             Some("v2")
         } else if v1 {
@@ -973,11 +1015,11 @@ impl PeerManager {
 
     /// Whether a BIP 324 handshake with `target` completes, for a check:
     /// the key exchange and the `version` handshake, then the close.
-    async fn crawl_check_v2(&self, target: &PeerAddr) -> bool {
-        let (Opened::Open(mut conn, Some(_)), deadline) =
-            self.crawl_open(target, true, SessionFor::Check).await
-        else {
-            return false;
+    async fn crawl_check_v2(&self, target: &PeerAddr) -> V2Check {
+        let (mut conn, deadline) = match self.crawl_open(target, true, SessionFor::Check).await {
+            (Opened::Open(conn, Some(_)), deadline) => (conn, deadline),
+            (Opened::ProxyFailed, _) => return V2Check::ProxyFailed,
+            _ => return V2Check::Failed,
         };
         let ok = self
             .crawl_handshake(&mut conn, target, deadline)
@@ -985,7 +1027,7 @@ impl PeerManager {
             .is_ok();
         let (_reader, mut writer) = conn.split();
         let _ = tokio::time::timeout_at(deadline, writer.shutdown()).await;
-        ok
+        if ok { V2Check::Ok } else { V2Check::Failed }
     }
 
     /// An own-address check's record: the book's entry for `target`, its
