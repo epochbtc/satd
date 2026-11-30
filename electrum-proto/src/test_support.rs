@@ -91,3 +91,67 @@ pub fn extend_tip_with(chain: &ChainState, salt: u32, txs: Vec<Transaction>) -> 
 pub fn extend_tip(chain: &ChainState, salt: u32) -> BlockHash {
     extend_tip_with(chain, salt, Vec::new()).block_hash()
 }
+
+/// The test binary's allocator: the system one, counting the bytes this
+/// thread holds, so a test can bound what one call allocates.
+#[global_allocator]
+static COUNTING: CountingAlloc = CountingAlloc;
+
+pub struct CountingAlloc;
+
+thread_local! {
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn held_grew(by: usize) {
+    let _ = HELD.try_with(|h| {
+        let now = h.get().saturating_add(by);
+        h.set(now);
+        let _ = PEAK.try_with(|p| p.set(p.get().max(now)));
+    });
+}
+
+fn held_shrank(by: usize) {
+    let _ = HELD.try_with(|h| h.set(h.get().saturating_sub(by)));
+}
+
+// SAFETY: every call goes straight to `System`; the counters are
+// const-initialised thread-locals, which never allocate.
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        held_grew(layout.size());
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        held_shrank(layout.size());
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        held_grew(layout.size());
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(
+        &self,
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+        new_size: usize,
+    ) -> *mut u8 {
+        held_shrank(layout.size());
+        held_grew(new_size);
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// The most bytes this thread held at once while `f` ran, above what it
+/// held when `f` started.
+pub fn peak_allocated_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let start = HELD.with(|h| h.get());
+    PEAK.with(|p| p.set(start));
+    let out = f();
+    let peak = PEAK.with(|p| p.get());
+    (out, peak - start)
+}
