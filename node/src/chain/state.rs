@@ -386,6 +386,25 @@ pub struct UtxoSetInfo {
 
 /// See `ChainState::set_pow_valid_block_hook`.
 pub type PowValidBlockHook = Box<dyn Fn(&Block, u32) + Send + Sync>;
+
+/// See `ChainState::set_connect_ended_hook`.
+pub type ConnectEndedHook = Box<dyn Fn(&BlockHash) + Send + Sync>;
+
+/// Calls the connect-ended hook when `accept_block` is done with a block the
+/// pow-valid hook was called for, by whichever of its exits it leaves.
+struct ConnectEnded<'a> {
+    hook: &'a RwLock<Option<ConnectEndedHook>>,
+    hash: BlockHash,
+}
+
+impl Drop for ConnectEnded<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.read().as_ref() {
+            hook(&self.hash);
+        }
+    }
+}
+
 /// Bitcoin Core's `nSequenceId` (`chain.h`): "(memory only) Sequential id
 /// assigned to distinguish order in which blocks are received." It is the
 /// second key of Core's `CBlockIndexWorkComparator` — equal-work tips are
@@ -765,6 +784,11 @@ pub struct ChainState {
     /// validate its scripts. Runs under `accept_lock`, so it must be quick
     /// and must not call back into chain mutation.
     pow_valid_block_hook: RwLock<Option<PowValidBlockHook>>,
+    /// Called once for every block `pow_valid_block_hook` was called for,
+    /// when `accept_block` is done with it: connected, refused or failed.
+    /// What the connect came to is in the index and the tip by then. Runs
+    /// under `accept_lock`, like the other.
+    connect_ended_hook: RwLock<Option<ConnectEndedHook>>,
     /// True while [`Self::load_utxo_snapshot`] is streaming coins in.
     ///
     /// The snapshot load runs for minutes on an RPC thread, so it cannot
@@ -1159,6 +1183,7 @@ impl ChainState {
                     genesis_hash,
                     accept_lock: std::sync::Arc::new(Mutex::new(())),
                     pow_valid_block_hook: RwLock::new(None),
+                    connect_ended_hook: RwLock::new(None),
                     snapshot_load_active: std::sync::atomic::AtomicBool::new(false),
                     startup_stop: std::sync::OnceLock::new(),
                     bulk_load: std::sync::atomic::AtomicBool::new(false),
@@ -1307,6 +1332,7 @@ impl ChainState {
             genesis_hash,
             accept_lock: std::sync::Arc::new(Mutex::new(())),
             pow_valid_block_hook: RwLock::new(None),
+            connect_ended_hook: RwLock::new(None),
             snapshot_load_active: std::sync::atomic::AtomicBool::new(false),
             startup_stop: std::sync::OnceLock::new(),
             bulk_load: std::sync::atomic::AtomicBool::new(false),
@@ -1319,6 +1345,13 @@ impl ChainState {
     /// Replaces any earlier hook.
     pub fn set_pow_valid_block_hook(&self, hook: PowValidBlockHook) {
         *self.pow_valid_block_hook.write() = Some(hook);
+    }
+
+    /// Install the hook `accept_block` calls when it is done with a block the
+    /// pow-valid hook was called for (see `connect_ended_hook`). Replaces any
+    /// earlier hook.
+    pub fn set_connect_ended_hook(&self, hook: ConnectEndedHook) {
+        *self.connect_ended_hook.write() = Some(hook);
     }
 
     /// Hand the startup replays the stop that SIGTERM and SIGINT request
@@ -8543,11 +8576,16 @@ impl ChainState {
         // after `ContextualCheckBlock`): a block with a wrong coinbase height
         // or a non-final transaction is never announced, so peers that check
         // before relaying have nothing to punish us for.
-        if prev_hash == self.tip_hash()
+        let _connect_ended = if prev_hash == self.tip_hash()
             && let Some(hook) = self.pow_valid_block_hook.read().as_ref()
         {
+            // Dropped before `_accept_guard`, declared above it.
+            let ended = ConnectEnded { hook: &self.connect_ended_hook, hash: block_hash };
             hook(block, new_height);
-        }
+            Some(ended)
+        } else {
+            None
+        };
 
         // ---- Connect-time validation passed. Write the block data. ----
         // Write raw block to flat file, durably enough that the index entry

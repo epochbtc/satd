@@ -23,6 +23,7 @@ use crate::mempool::orphanage::{AddOutcome, OrphanReject, TxOrphanage};
 use crate::mempool::pool::{Mempool, MempoolError};
 use crate::net::bg_catchup::BgDownloader;
 use crate::net::compact;
+use crate::net::connecting::Defer;
 use crate::net::connection::{Connection, ConnectionWriter};
 use crate::net::ibd::IbdScheduler;
 use crate::net::peer::{default_p2p_port, ConnType, Direction, PeerAddr, PeerId, PeerInfo, PeerState};
@@ -497,6 +498,9 @@ const PRUNED_BLOCKS_LIKELY_TO_HAVE: u32 = 288 - 6;
 enum BlockRefusal {
     Ignore,
     Disconnect,
+    /// It was announced and is being connected: to be looked at again when
+    /// that has ended ([`crate::net::connecting`]).
+    Connecting,
 }
 /// Core serves a NODE_NETWORK_LIMITED peer's blocks only this far below its
 /// tip: `NODE_NETWORK_LIMITED_MIN_BLOCKS` (288) less Core's two-block margin
@@ -988,6 +992,10 @@ mod getaddr_tests;
 mod serveblk_tests;
 
 #[cfg(test)]
+#[path = "manager_connecting_tests.rs"]
+mod connecting_tests;
+
+#[cfg(test)]
 #[path = "manager_netgroup_tests.rs"]
 mod netgroup_tests;
 
@@ -1373,6 +1381,9 @@ pub struct PeerManager {
     /// uses the same nonce, and `getblocktxn` for it needs no disk read.
     /// Core's `m_most_recent_block` / `m_most_recent_compact_block`.
     most_recent_block: RwLock<Option<RecentBlock>>,
+    /// The block announced before its connect, while the connect lasts, and
+    /// the peers whose `getdata` waits for it.
+    connecting: crate::net::connecting::Connecting,
     /// Core's `m_next_inv_to_inbounds_per_network_key`: the next flush of
     /// announcements to inbound peers, one timer for each network and
     /// listener they reached the node on, so the timing tells no two
@@ -1755,6 +1766,7 @@ impl PeerManager {
             compact_stats: CompactBlockStats::default(),
             hb_peers: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             most_recent_block: RwLock::new(None),
+            connecting: Default::default(),
             next_inv_to_inbounds: parking_lot::Mutex::new(HashMap::new()),
             immediate_tx_announce: AtomicBool::new(false),
             tx_inv_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1842,6 +1854,19 @@ impl PeerManager {
             mgr.chain_state.set_pow_valid_block_hook(Box::new(move |block, height| {
                 if let Some(pm) = pm.upgrade() {
                     pm.fast_announce(block, height);
+                }
+            }));
+        }
+
+        // The connect of a block announced above has ended: resume the peers
+        // whose `getdata` waited for it, on the P2P loop.
+        {
+            let pm = Arc::downgrade(&mgr);
+            mgr.chain_state.set_connect_ended_hook(Box::new(move |hash| {
+                if let Some(pm) = pm.upgrade()
+                    && pm.connecting.end(hash)
+                {
+                    pm.drain_now.notify_one();
                 }
             }));
         }
@@ -2051,6 +2076,7 @@ impl PeerManager {
             if was {
                 let n = peers.len();
                 Self::drop_all_peers(&mut peers);
+                self.connecting.forget_all();
                 // Core logs "SetNetworkActive: false\n" — test harness
                 // `assert_debug_log` checks this exact substring including
                 // the trailing newline, so no structured fields may follow
@@ -4362,6 +4388,7 @@ impl PeerManager {
                 // Requests still waiting on its filter queue go unanswered.
                 #[cfg(feature = "block-filter-index")]
                 self.filter_queues.forget(id);
+                self.connecting.forget(id);
                 tracing::info!(
                     id,
                     addr = %handle.info.addr_string(),
@@ -5697,6 +5724,7 @@ impl PeerManager {
         if let Some(handle) = peers.remove(&id) {
             handle.disconnect.notify_one();
         }
+        self.connecting.forget(id);
         if let Some(key) = ban {
             drop(peers); // release peers lock before taking the discourage lock
             // Core's `BanMan::Discourage`: in memory, bounded, never written
@@ -5796,8 +5824,10 @@ impl PeerManager {
                 tracing::info!("P2P manager shutting down");
                 // Drop all peers to close connections
                 Self::drop_all_peers(&mut self.peers.write());
+                self.connecting.forget_all();
                 return;
             }
+            self.resume_deferred_getdata();
             // Process up to 64 events per iteration, then yield for sync
             let mut processed = 0;
             loop {
@@ -6195,6 +6225,7 @@ impl PeerManager {
             }
         }
         drop(peers);
+        self.connecting.forget(id);
         #[cfg(feature = "block-filter-index")]
         self.filter_queues.forget(id);
         self.nap_limits.lock().forget(id);
@@ -11889,6 +11920,16 @@ impl PeerManager {
         self.serve_getdata(id, &sender);
     }
 
+    /// Serve the peers whose `getdata` waited for a block connect that has
+    /// ended ([`crate::net::connecting`]).
+    fn resume_deferred_getdata(&self) {
+        for id in self.connecting.take_ready() {
+            if let Some(sender) = self.peer_sender(id) {
+                self.serve_getdata(id, &sender);
+            }
+        }
+    }
+
     /// The sending end of a peer's queue, while the peer is connected.
     fn peer_sender(&self, id: PeerId) -> Option<crate::net::send_queue::PeerSender> {
         self.peers.read().get(&id).map(|h| h.msg_tx.clone())
@@ -11949,9 +11990,23 @@ impl PeerManager {
     /// entry. [`ChainState::active_chain_contains`] walks from the tip before
     /// it answers "no", and a `getdata` can name the same old side-branch
     /// block 50000 times, none of which queues a reply to stop the loop.
+    ///
+    /// A block announced and not yet connected is neither: the request waits
+    /// for the connect to end, and is then judged here like any other.
     fn block_request_refusal(&self, id: PeerId, hash: &bitcoin::BlockHash) -> Option<BlockRefusal> {
-        let entry = self.chain_state.get_block_index(hash)?;
+        // Read before the index and the tip. A connect that ends between the
+        // two is then taken as still running, and `Connecting::defer` finds
+        // out; read after them, the block would be refused for good.
+        let connecting = self.connecting.is(hash);
+        let Some(entry) = self.chain_state.get_block_index(hash) else {
+            // A block that came without its header first (`submitblock`) has
+            // no entry until it is stored.
+            return connecting.then_some(BlockRefusal::Connecting);
+        };
         let on_active_chain = self.chain_state.active_chain_hash_at_height_indexed(entry.height) == Some(*hash);
+        if !on_active_chain && connecting {
+            return Some(BlockRefusal::Connecting);
+        }
         if !on_active_chain && !self.stale_block_request_allowed(&entry) {
             tracing::debug!("ignoring request from peer={id} for old block that isn't in the main chain");
             return Some(BlockRefusal::Ignore);
@@ -11994,8 +12049,22 @@ impl PeerManager {
             Inventory::Block(hash)
             | Inventory::WitnessBlock(hash)
             | Inventory::CompactBlock(hash) => {
-                match self.block_request_refusal(id, &hash) {
-                    Some(BlockRefusal::Ignore) => return true,
+                let refusal = loop {
+                    let refusal = self.block_request_refusal(id, &hash);
+                    if refusal != Some(BlockRefusal::Connecting) {
+                        break refusal;
+                    }
+                    match self.connecting.defer(id, &hash) {
+                        // Left first in the backlog, as when the queue is
+                        // full: nothing behind it is answered, and nothing
+                        // more is read from the peer, until it is.
+                        Defer::Waiting => return false,
+                        Defer::Ended => {}
+                        Defer::Full => break Some(BlockRefusal::Ignore),
+                    }
+                };
+                match refusal {
+                    Some(BlockRefusal::Ignore | BlockRefusal::Connecting) => return true,
                     // The peer is gone; the entry is left where it is.
                     Some(BlockRefusal::Disconnect) => {
                         self.disconnect_by_id(id);
@@ -12206,6 +12275,16 @@ impl PeerManager {
         let msg = NetworkMessage::CmpctBlock(bitcoin::p2p::message_compact_blocks::CmpctBlock {
             compact_block: (*compact).clone(),
         });
+        // Before any peer can ask for it. Not for a block nobody is told
+        // about: a request for that one is answered as if it were unknown.
+        if self.peers.read().values().any(|h| {
+            h.info.state == PeerState::Connected
+                && h.info.hb_from
+                && h.info.compact_blocks
+                && h.info.known_block != Some(hash)
+        }) {
+            self.connecting.begin(hash);
+        }
         let mut announced = Vec::new();
         {
             let peers = self.peers.read();
