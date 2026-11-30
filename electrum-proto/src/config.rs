@@ -49,6 +49,22 @@ pub const DEFAULT_MAX_SUBS_PER_CONN: usize = 10_000;
 /// confirmed transactions. 345 is Fulcrum's `max_batch` default: it clears
 /// Sparrow's largest page and still bounds the work one line can schedule.
 pub const DEFAULT_MAX_BATCH_REQUESTS: usize = 345;
+/// Most bytes a batch reply may hold. The batch's answers are serialized
+/// one at a time, and once their total passes this the server stops
+/// dispatching and answers the batch with one `response too large` error,
+/// as ElectrumX answers a reply over its `MAX_SEND`. Without it one line
+/// of 345 `blockchain.transaction.get` calls for a multi-megabyte
+/// transaction made the server build gigabytes of hex.
+///
+/// 16 MiB clears the largest pages a wallet sends with room to spare: a
+/// `blockchain.transaction.get_merkle` answer is about 1 KB (a dozen
+/// 32-byte hashes in hex), so Sparrow's page of 250 is about 250 KB; a
+/// page of 100 history or transaction answers for an ordinary wallet is
+/// well under 1 MB, which is ElectrumX's default `MAX_SEND`. It also
+/// clears twice over a batch carrying the hex of one transaction of the
+/// largest possible size (4 MB, 8 MB in hex). A connection then holds at
+/// most this much plus the one answer that crossed it.
+pub const DEFAULT_MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// Max txs in a single `blockchain.transaction.broadcast_package`
 /// call. electrs accepts up to ~25 (matching Bitcoin Core's
 /// `MAX_PACKAGE_COUNT`).
@@ -129,6 +145,10 @@ pub struct ElectrumConfig {
     /// Max requests in a single JSON-RPC batch. Excess batches are
     /// rejected with `bad_request` (review-round-1 M5).
     pub max_batch_requests: usize,
+    /// Most bytes one batch reply may hold. A batch whose answers pass it
+    /// stops being dispatched and is answered with one
+    /// `response too large` error instead (#1413).
+    pub max_reply_bytes: usize,
     /// Max txs in a single `blockchain.transaction.broadcast_package`
     /// call. Excess packages are rejected (review-round-1 M5).
     pub max_broadcast_package_txs: usize,
@@ -157,6 +177,7 @@ impl Default for ElectrumConfig {
             max_subs_per_conn: DEFAULT_MAX_SUBS_PER_CONN,
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             max_batch_requests: DEFAULT_MAX_BATCH_REQUESTS,
+            max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             max_broadcast_package_txs: DEFAULT_MAX_BROADCAST_PACKAGE_TXS,
             fee_histogram_ttl: Duration::from_secs(DEFAULT_FEE_HISTOGRAM_TTL_SECS),
         }

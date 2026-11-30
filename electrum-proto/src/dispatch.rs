@@ -64,25 +64,21 @@ impl Request {
 impl Requests {
     /// Parse either a single request `{...}` or a batch `[{...}, ...]`
     /// from one wire line. JSON-RPC 2.0 §6 (Batch).
-    pub fn parse(s: &str) -> Result<Self, JsonRpcError> {
+    ///
+    /// A batch is read one element at a time and refused with
+    /// [`JsonRpcError::batch_too_large`] at the first element past
+    /// `max_batch`, before the rest of the line is parsed: parsing the
+    /// whole line into a value tree first let a 1 MiB line of `[1,1,...]`
+    /// build half a million values before the cap was checked (#1419).
+    pub fn parse(s: &str, max_batch: usize) -> Result<Self, JsonRpcError> {
+        if s.trim_start_matches([' ', '\t', '\n', '\r'])
+            .starts_with('[')
+        {
+            return parse_batch(s, max_batch);
+        }
         let v: Value = serde_json::from_str(s)
             .map_err(|e| JsonRpcError::parse_error(format!("bad json: {e}")))?;
         match v {
-            Value::Array(arr) => {
-                if arr.is_empty() {
-                    // Per JSON-RPC §6, an empty batch is itself an
-                    // invalid request; electrs rejects with -32600.
-                    return Err(JsonRpcError::invalid_request("empty batch"));
-                }
-                let mut reqs = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let req: Request = serde_json::from_value(item).map_err(|e| {
-                        JsonRpcError::invalid_request(format!("batch item shape: {e}"))
-                    })?;
-                    reqs.push(req);
-                }
-                Ok(Requests::Batch(reqs))
-            }
             Value::Object(_) => {
                 let req: Request = serde_json::from_value(v)
                     .map_err(|e| JsonRpcError::invalid_request(format!("request shape: {e}")))?;
@@ -91,6 +87,100 @@ impl Requests {
             _ => Err(JsonRpcError::invalid_request(
                 "request must be an object or batch array",
             )),
+        }
+    }
+}
+
+/// Parse a batch line, element by element. The answers are the ones a
+/// whole-line parse gave, with one difference: a batch over the cap is
+/// refused as soon as its element `max_batch + 1` is read, whatever
+/// follows it.
+///
+/// - Bad JSON anywhere (up to the cap): `parse error`.
+/// - An element that is not a request: `invalid request`. The elements
+///   after it are still read, so bad JSON later in the line is still a
+///   parse error, but they are skipped without being built.
+/// - No elements: `invalid request` (JSON-RPC §6: an empty batch is
+///   itself an invalid request; electrs rejects it with -32600).
+fn parse_batch(s: &str, max_batch: usize) -> Result<Requests, JsonRpcError> {
+    use serde::de::DeserializeSeed;
+
+    let over_cap = std::cell::Cell::new(false);
+    let mut de = serde_json::Deserializer::from_str(s);
+    let read = BatchReader {
+        max: max_batch,
+        over_cap: &over_cap,
+    }
+    .deserialize(&mut de)
+    .and_then(|batch| de.end().map(|()| batch));
+    match read {
+        Err(_) if over_cap.get() => Err(JsonRpcError::batch_too_large(max_batch)),
+        Err(e) => Err(JsonRpcError::parse_error(format!("bad json: {e}"))),
+        Ok((_, Some(shape))) => Err(JsonRpcError::invalid_request(format!(
+            "batch item shape: {shape}"
+        ))),
+        Ok((reqs, None)) if reqs.is_empty() => Err(JsonRpcError::invalid_request("empty batch")),
+        Ok((reqs, None)) => Ok(Requests::Batch(reqs)),
+    }
+}
+
+/// Reads a batch array, building one element at a time and stopping at
+/// the first element past `max`. Yields the requests and the first
+/// element's shape error, if any.
+struct BatchReader<'a> {
+    max: usize,
+    over_cap: &'a std::cell::Cell<bool>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BatchReader<'_> {
+    type Value = (Vec<Request>, Option<String>);
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BatchReader<'_> {
+    type Value = (Vec<Request>, Option<String>);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a batch of JSON-RPC requests")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        use serde::de::{Error, IgnoredAny};
+
+        let mut reqs = Vec::new();
+        let mut shape = None;
+        let mut read = 0usize;
+        loop {
+            if read == self.max {
+                // Only the end of the array may follow. Skipping the next
+                // element builds nothing.
+                return match seq.next_element::<IgnoredAny>()? {
+                    None => Ok((reqs, shape)),
+                    Some(_) => {
+                        self.over_cap.set(true);
+                        Err(A::Error::custom("batch over the request cap"))
+                    }
+                };
+            }
+            if shape.is_some() {
+                // The batch is refused already: check the rest is JSON
+                // without building it.
+                if seq.next_element::<IgnoredAny>()?.is_none() {
+                    return Ok((reqs, shape));
+                }
+            } else {
+                let Some(item) = seq.next_element::<Value>()? else {
+                    return Ok((reqs, shape));
+                };
+                match serde_json::from_value::<Request>(item) {
+                    Ok(req) => reqs.push(req),
+                    Err(e) => shape = Some(e.to_string()),
+                }
+            }
+            read += 1;
         }
     }
 }
@@ -742,7 +832,7 @@ mod tests {
         // must parse and dispatch.
         let s =
             r#"[{"id":1,"method":"server.ping"},{"jsonrpc":"2.0","id":2,"method":"server.ping"}]"#;
-        let parsed = Requests::parse(s).unwrap();
+        let parsed = Requests::parse(s, 10).unwrap();
         match parsed {
             Requests::Batch(reqs) => {
                 assert_eq!(reqs.len(), 2);
@@ -751,6 +841,71 @@ mod tests {
             }
             Requests::Single(_) => panic!("expected Batch"),
         }
+    }
+
+    /// A batch over the cap is refused while it is read, before it is
+    /// built (#1419): a line of 100,000 elements answers `batch too large`
+    /// and allocates next to nothing doing it. Perturbation: parse the
+    /// whole line into a value tree first and the peak is megabytes.
+    #[test]
+    fn an_over_long_batch_is_refused_before_it_is_built() {
+        let line = format!("[{}1]", "1,".repeat(99_999));
+        let (parsed, peak) =
+            crate::test_support::peak_allocated_during(|| Requests::parse(&line, 345));
+        let err = parsed.unwrap_err();
+        assert_eq!(err, JsonRpcError::batch_too_large(345));
+        assert!(peak < 64 * 1024, "parsing allocated {peak} bytes");
+    }
+
+    /// The batch stops being read at the first element past the cap, so
+    /// what follows it, bad JSON included, is never looked at.
+    #[test]
+    fn a_batch_is_read_no_further_than_one_element_past_the_cap() {
+        let req = r#"{"id":1,"method":"server.ping"}"#;
+        let line = format!("[{req},{req},{req},{{not json");
+        assert_eq!(
+            Requests::parse(&line, 2).unwrap_err(),
+            JsonRpcError::batch_too_large(2)
+        );
+        // At the cap itself the batch is read to its end.
+        assert_eq!(Requests::parse(&line, 3).unwrap_err().code, -32700);
+    }
+
+    /// A batch of exactly the cap parses, and the answers a whole-line
+    /// parse gave are kept: bad JSON is a parse error even after a
+    /// malformed element, a malformed element is an invalid request, an
+    /// empty batch is an invalid request, and the cap still counts
+    /// notifications.
+    #[test]
+    fn a_batch_at_the_cap_parses_and_the_other_answers_are_kept() {
+        let req = r#"{"id":1,"method":"server.ping"}"#;
+        let full = format!("[{}]", vec![req; 345].join(","));
+        match Requests::parse(&full, 345).unwrap() {
+            Requests::Batch(reqs) => assert_eq!(reqs.len(), 345),
+            Requests::Single(_) => panic!("expected Batch"),
+        }
+        assert_eq!(
+            Requests::parse(&full, 344).unwrap_err(),
+            JsonRpcError::batch_too_large(344)
+        );
+        assert_eq!(
+            Requests::parse(&format!("[1,{req},{{"), 10)
+                .unwrap_err()
+                .code,
+            -32700
+        );
+        assert_eq!(
+            Requests::parse(&format!("[1,{req}]"), 10).unwrap_err().code,
+            -32600
+        );
+        assert_eq!(Requests::parse(" [ ] ", 10).unwrap_err().code, -32600);
+        assert_eq!(Requests::parse("[1,2", 10).unwrap_err().code, -32700);
+        assert_eq!(Requests::parse("[1] x", 10).unwrap_err().code, -32700);
+        assert_eq!(Requests::parse("7", 10).unwrap_err().code, -32600);
+        assert!(matches!(
+            Requests::parse(&format!("\n {req}"), 10),
+            Ok(Requests::Single(_))
+        ));
     }
 
     #[test]

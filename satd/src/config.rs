@@ -967,6 +967,9 @@ pub struct Config {
     /// Max requests in a single JSON-RPC batch line. Excess batches
     /// are rejected with `bad_request`.
     pub electrum_max_batch_requests: usize,
+    /// Most bytes one JSON-RPC batch reply may hold. A batch whose
+    /// answers pass it is answered with one `response too large` error.
+    pub electrum_max_reply_bytes: usize,
     /// Max txs in a single `blockchain.transaction.broadcast_package`
     /// call. Excess packages are rejected with `bad_request`.
     pub electrum_max_broadcast_package_txs: usize,
@@ -4010,6 +4013,10 @@ impl Config {
             .electrummaxbatchrequests
             .or_else(|| file_get("electrummaxbatchrequests").and_then(|v| v.parse().ok()))
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_BATCH_REQUESTS);
+        let electrum_max_reply_bytes = cli
+            .electrummaxreplybytes
+            .or_else(|| file_get("electrummaxreplybytes").and_then(|v| v.parse().ok()))
+            .unwrap_or(electrum_proto::config::DEFAULT_MAX_REPLY_BYTES);
         let electrum_max_broadcast_package_txs = cli
             .electrummaxbroadcastpackagetxs
             .or_else(|| file_get("electrummaxbroadcastpackagetxs").and_then(|v| v.parse().ok()))
@@ -4613,6 +4620,7 @@ impl Config {
             electrum_max_subs_per_conn,
             electrum_request_timeout,
             electrum_max_batch_requests,
+            electrum_max_reply_bytes,
             electrum_max_broadcast_package_txs,
             electrum_fee_histogram_ttl,
             electrum_banner,
@@ -6438,9 +6446,16 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Max requests per JSON-RPC batch line (default: 16)"
+        help = "Max requests per JSON-RPC batch line (default: 345)"
     )]
     pub electrummaxbatchrequests: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "BYTES",
+        help = "Max bytes in one JSON-RPC batch reply; a batch over it is answered with one error (default: 16777216)"
+    )]
+    pub electrummaxreplybytes: Option<usize>,
 
     #[arg(
         long,
@@ -10470,6 +10485,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
         "electrummaxbatchrequests",
+        "electrummaxreplybytes",
         "electrummaxbroadcastpackagetxs",
         "electrumfeehistogramttl",
         "electrumbanner",
@@ -11331,6 +11347,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
     "electrummaxbatchrequests",
+    "electrummaxreplybytes",
     "electrummaxbroadcastpackagetxs",
     "electrumfeehistogramttl",
     "electrumbanner",
@@ -15554,6 +15571,7 @@ testactivationheight=bip34@2
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrummaxbatchrequests: None,
+            electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
             electrumfeehistogramttl: None,
             electrumbanner: None,
@@ -15882,6 +15900,7 @@ testactivationheight=bip34@2
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrummaxbatchrequests: None,
+            electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
             electrumfeehistogramttl: None,
             electrumbanner: None,
