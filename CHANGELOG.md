@@ -14,6 +14,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 Bound for **0.7.3**; written up in
 [`docs/release-notes/0.7.3-pre.md`](docs/release-notes/0.7.3-pre.md).
 
+- P2P: a misbehaving peer is discouraged, as in Core: kept in memory (at most 50,000 addresses, oldest forgotten first), not written to `banlist.json` and not in `listbanned`, which shows only `setban` bans and no longer has `ban_reason`; a discouraged address is not dialled, its `addr` entries are ignored, and it is admitted inbound only while slots are free (#1415).
 - Config: `bitcoin.conf` booleans read as Core's `InterpretBool`: `regtest=` selects regtest instead of mainnet, and `k=` or `k=2` is true for every boolean key instead of the default (#1417).
 - Electrum: a batch reply over `-electrummaxreplybytes` (default 16 MiB) is answered with one `response too large` error (#1413); a batch over `-electrummaxbatchrequests` is refused while it is read, before it is built (#1419).
 
