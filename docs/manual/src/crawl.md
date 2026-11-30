@@ -805,7 +805,10 @@ export is the act of publishing the crawl and creates the key on first use,
 at the path `-crawlexportkeyfile` names, so a read-only token gets neither
 form. `crawl:export` is for a site's gateway that publishes the crawl: it
 can take the export hourly with a token that holds nothing else, and so
-cannot stop the node, change its peers or read the crawl's addresses. With the crawl off, or a key file that
+cannot stop the node, change its peers or read the crawl's addresses. Each
+export builds the whole reachable set under the book's lock, which the
+crawl's sessions also take: give the token a `rate_limit` (`"1/s"` is far
+above an hourly gateway's need). With the crawl off, or a key file that
 is missing or not 32 bytes, it returns an error.
 
 ## Metrics and the status page
