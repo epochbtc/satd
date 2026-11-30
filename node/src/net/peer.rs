@@ -364,6 +364,9 @@ pub struct PeerInfo {
     /// is the one Tor dialled from, usually loopback, and says nothing about
     /// the peer.
     pub inbound_onion: bool,
+    /// An inbound peer whose address was discouraged when it connected:
+    /// evicted before the others (Core's `CNode::m_prefer_evict`).
+    pub prefer_evict: bool,
     /// The peer has sent a `getaddr` this connection. Core answers one per
     /// connection (`m_getaddr_recvd`).
     pub getaddr_recvd: bool,
@@ -456,6 +459,7 @@ impl PeerInfo {
             onion_host: None,
             addr_name: None,
             inbound_onion: false,
+            prefer_evict: false,
             getaddr_recvd: false,
             conn_type: match direction {
                 Direction::Inbound => ConnType::Inbound,

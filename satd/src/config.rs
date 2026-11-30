@@ -6791,7 +6791,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "SECS",
-        help = "Ban duration in seconds (default: 86400)"
+        help = "Default duration (in seconds) of manually configured bans (default: 86400)"
     )]
     pub bantime: Option<u64>,
 

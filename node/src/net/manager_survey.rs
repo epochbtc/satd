@@ -555,7 +555,7 @@ impl PeerManager {
     fn survey_may_target(&self, target: &PeerAddr, now: Instant) -> bool {
         !self.is_manual_target(target)
             && self.may_dial(target)
-            && !self.is_peer_addr_banned(target)
+            && !self.is_peer_addr_banned_or_discouraged(target)
             && !self.is_dial_in_flight(target)
             && self.redial_due(target, now)
             && !crate::net::is_bad_port(target.port())
