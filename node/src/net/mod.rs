@@ -13,6 +13,7 @@ pub mod connection;
 pub mod country;
 pub mod crawl;
 pub mod crawlbook;
+pub mod crawlcheck;
 pub mod crawlreport;
 pub mod crawlsnapshot;
 pub mod dns;

@@ -11,7 +11,7 @@
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -105,7 +105,7 @@ fn parse_ban_file(raw: &str) -> Result<(Vec<serde_json::Value>, bool), String> {
 /// ban is strictly better than losing every ban because of it. A row with no
 /// `version` at all is also kept, defaulted to the current version, which is
 /// what lets satd's own historical array load; Core would throw on that too.
-fn ban_entry_from_json(row: &serde_json::Value) -> Option<BanEntry> {
+fn ban_entry_from_json(row: &serde_json::Value) -> Option<(BanEntry, BanTarget)> {
     let address = row.get("address")?.as_str()?.to_string();
     // Core drops an entry whose version it does not know, logging
     // "Dropping entry with unknown version". A row written by satd before
@@ -122,13 +122,17 @@ fn ban_entry_from_json(row: &serde_json::Value) -> Option<BanEntry> {
     // what canonicalises the address: the result becomes the map key, and
     // `setban ... remove` looks up `BanTarget::normalised()`, so a row stored
     // under any other spelling is a ban that cannot be lifted.
-    let address = parse_ban_target(&address).ok()?.normalised();
-    Some(BanEntry {
-        version,
-        address,
-        ban_created: row.get("ban_created")?.as_u64()?,
-        banned_until: row.get("banned_until")?.as_u64()?,
-    })
+    let target = parse_ban_target(&address).ok()?;
+    let address = target.normalised();
+    Some((
+        BanEntry {
+            version,
+            address,
+            ban_created: row.get("ban_created")?.as_u64()?,
+            banned_until: row.get("banned_until")?.as_u64()?,
+        },
+        target,
+    ))
 }
 
 /// Clamp a Unix timestamp to what Bitcoin Core can parse back out of
@@ -216,13 +220,38 @@ pub fn parse_ban_target(s: &str) -> Result<BanTarget, String> {
     Err("Error: Invalid IP/Subnet".to_string())
 }
 
-/// The ban list: a map from normalised address string to ban entry.
+/// A ban entry with its subnet parsed once, when it is added or loaded.
+///
+/// `is_banned` runs for every address of every `addr` message, every inbound
+/// accept and every dial candidate; parsing each entry's address string on
+/// each of those calls is what made a long list expensive.
+#[derive(Clone, Debug)]
+struct Banned {
+    entry: BanEntry,
+    /// `None` for an onion entry, which matches only by its host.
+    net: Option<IpNet>,
+}
+
+impl Banned {
+    fn new(entry: BanEntry, target: &BanTarget) -> Self {
+        let net = match target {
+            BanTarget::Net(net) => Some(net.trunc()),
+            BanTarget::Onion(_) => None,
+        };
+        Self { entry, net }
+    }
+}
+
+/// The ban list: a map from normalised address string to ban entry. It holds
+/// only the operator's bans (`setban`); a misbehaving peer is discouraged
+/// instead (see [`DiscourageSet`]), as in Core, where `banlist.json` holds
+/// only `setban` entries.
 ///
 /// `BTreeMap` gives sorted iteration, which Core's `listbanned` relies on
 /// (the test asserts a specific order after restart).
 #[derive(Clone, Debug, Default)]
 pub struct BanList {
-    entries: BTreeMap<String, BanEntry>,
+    entries: BTreeMap<String, Banned>,
     /// Path to `banlist.json`, set once at load time.
     persist_path: Option<PathBuf>,
     /// Core's `BanMan::m_is_dirty`: whether the in-memory list has changed
@@ -296,10 +325,11 @@ impl BanList {
         // it does not discard the file. An unknown `version` is the forward-
         // compatibility case, an unparseable address the corruption one.
         for row in rows {
-            let Some(entry) = ban_entry_from_json(&row) else {
+            let Some((entry, target)) = ban_entry_from_json(&row) else {
                 continue;
             };
-            list.entries.insert(entry.address.clone(), entry);
+            list.entries
+                .insert(entry.address.clone(), Banned::new(entry, &target));
         }
         // `ban_entry_from_json` re-normalises the address, so the key it
         // inserts under is the same one `setban` computes. Keying on the
@@ -344,7 +374,7 @@ impl BanList {
             banned_nets: self
                 .entries
                 .values()
-                .map(|e| serde_json::to_value(e).expect("BanEntry is serialisable"))
+                .map(|b| serde_json::to_value(&b.entry).expect("BanEntry is serialisable"))
                 .collect(),
         };
         let json = serde_json::to_string_pretty(&file).expect("BanFile is serialisable");
@@ -383,28 +413,26 @@ impl BanList {
         if self
             .entries
             .get(&key)
-            .is_some_and(|e| e.banned_until >= banned_until)
+            .is_some_and(|b| b.entry.banned_until >= banned_until)
         {
             return Ok(());
         }
 
-        self.entries.insert(
-            key.clone(),
-            BanEntry {
-                version: BAN_ENTRY_VERSION,
-                address: key,
-                ban_created: clamp_for_core(ban_created),
-                // Core parses both timestamps with `getInt<int64_t>()`, which
-                // *throws* above `INT64_MAX` -- and `CBanDB::Read` answers a
-                // throw by discarding the entire ban list. satd's `setban`
-                // takes a `u64` bantime and saturates, so an operator could
-                // write a file that silently costs Core every one of its bans.
-                // Core's own RPC cannot produce such a value (`banTime` is
-                // `int64_t`), so clamping loses nothing real: the timestamp is
-                // already ~292 billion years out.
-                banned_until: clamp_for_core(banned_until),
-            },
-        );
+        let entry = BanEntry {
+            version: BAN_ENTRY_VERSION,
+            address: key.clone(),
+            ban_created: clamp_for_core(ban_created),
+            // Core parses both timestamps with `getInt<int64_t>()`, which
+            // *throws* above `INT64_MAX` -- and `CBanDB::Read` answers a
+            // throw by discarding the entire ban list. satd's `setban`
+            // takes a `u64` bantime and saturates, so an operator could
+            // write a file that silently costs Core every one of its bans.
+            // Core's own RPC cannot produce such a value (`banTime` is
+            // `int64_t`), so clamping loses nothing real: the timestamp is
+            // already ~292 billion years out.
+            banned_until: clamp_for_core(banned_until),
+        };
+        self.entries.insert(key, Banned::new(entry, target));
 
         self.dirty = true;
         Ok(())
@@ -421,7 +449,11 @@ impl BanList {
     /// lapsed never blocks a fresh one.
     pub fn already_banned(&self, target: &BanTarget, is_subnet: bool, now: u64) -> bool {
         let key = target.normalised();
-        if self.entries.get(&key).is_some_and(|e| !e.is_expired(now)) {
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|b| !b.entry.is_expired(now))
+        {
             return true;
         }
         if is_subnet {
@@ -456,7 +488,7 @@ impl BanList {
     /// Remove expired entries, using `now` as the current time (Unix secs).
     pub fn prune_expired(&mut self, now: u64) {
         let before = self.entries.len();
-        self.entries.retain(|_, e| !e.is_expired(now));
+        self.entries.retain(|_, b| !b.entry.is_expired(now));
         if self.entries.len() != before {
             self.dirty = true;
         }
@@ -466,6 +498,7 @@ impl BanList {
     pub fn list(&self, now: u64) -> Vec<&BanEntry> {
         self.entries
             .values()
+            .map(|b| &b.entry)
             .filter(|e| !e.is_expired(now))
             .collect()
     }
@@ -473,29 +506,130 @@ impl BanList {
     /// Whether `addr` is currently banned (falls within any non-expired
     /// subnet), given `now` in Unix seconds.
     pub fn is_banned(&self, addr: &IpAddr, now: u64) -> bool {
-        for entry in self.entries.values() {
-            if entry.is_expired(now) {
-                continue;
-            }
-            // .onion entries only match by exact key, never by IP.
-            if entry.address.ends_with(".onion") {
-                continue;
-            }
-            if let Ok(net) = entry.address.parse::<IpNet>()
-                && net.contains(addr)
-            {
-                return true;
-            }
-        }
-        false
+        // .onion entries (`net: None`) only match by exact key, never by IP.
+        // The subnets were parsed when the entries went in, so this is a
+        // walk over the operator's bans with no string handling, as Core's
+        // `BanMan::IsBanned(const CNetAddr&)` walks its `m_banned`.
+        self.entries
+            .values()
+            .any(|b| !b.entry.is_expired(now) && b.net.is_some_and(|net| net.contains(addr)))
     }
 
     /// Whether the given .onion hostname is currently banned.
     pub fn is_onion_banned(&self, host: &str, now: u64) -> bool {
         self.entries
             .get(host)
-            .map(|e| !e.is_expired(now))
+            .map(|b| !b.entry.is_expired(now))
             .unwrap_or(false)
+    }
+
+    /// Number of entries held, expired ones included until the next prune.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the list holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Core's `BanMan::m_discouraged` holds 50,000 addresses.
+pub const DISCOURAGED_MAX: usize = 50_000;
+
+/// What a discouraged peer is known by: its IP, or for an onion peer its
+/// onion host (Core's `CNetAddr::GetAddrBytes` of the onion address).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DiscourageKey {
+    Ip(IpAddr),
+    Onion(String),
+}
+
+impl DiscourageKey {
+    /// The key for an IP. An IPv4-mapped IPv6 address is the IPv4 address,
+    /// as Core's `CNetAddr` stores it.
+    pub fn ip(ip: IpAddr) -> Self {
+        Self::Ip(ip.to_canonical())
+    }
+}
+
+/// Core's discouragement (`BanMan::Discourage` / `IsDiscouraged`): the
+/// addresses of peers that misbehaved, held in memory only, matched by exact
+/// address, and bounded.
+///
+/// Core keeps them in a `CRollingBloomFilter` of 50,000 entries, which forgets
+/// the oldest generation as new addresses arrive and never persists. This is
+/// an exact set with the same bound and the same forgetting, oldest first: no
+/// false positives, so an address that never misbehaved is never treated as
+/// discouraged. Discouraging an address again makes it the newest.
+///
+/// It is never written to `banlist.json` and is not shown by `listbanned`:
+/// a node under attack from many addresses does no disk I/O per address and
+/// holds at most [`DISCOURAGED_MAX`] of them.
+#[derive(Clone, Debug)]
+pub struct DiscourageSet {
+    /// Each key's generation: the number of the insert that last placed it.
+    members: HashMap<DiscourageKey, u64>,
+    /// Inserts in order. An item whose generation no longer matches its
+    /// `members` entry is stale (the key was discouraged again since).
+    order: VecDeque<(DiscourageKey, u64)>,
+    next_gen: u64,
+    cap: usize,
+}
+
+impl Default for DiscourageSet {
+    fn default() -> Self {
+        Self::with_capacity(DISCOURAGED_MAX)
+    }
+}
+
+impl DiscourageSet {
+    /// A set that holds at most `cap` addresses.
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            members: HashMap::new(),
+            order: VecDeque::new(),
+            next_gen: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    /// Discourage `key`, forgetting the oldest address if the set is full.
+    pub fn insert(&mut self, key: DiscourageKey) {
+        let generation = self.next_gen;
+        self.next_gen += 1;
+        self.members.insert(key.clone(), generation);
+        self.order.push_back((key, generation));
+        while self.members.len() > self.cap {
+            let Some((old, old_gen)) = self.order.pop_front() else {
+                break;
+            };
+            if self.members.get(&old) == Some(&old_gen) {
+                self.members.remove(&old);
+            }
+        }
+        // Stale queue items from repeat inserts: drop them once they
+        // outnumber the live ones, so the queue stays within twice the cap.
+        if self.order.len() > 2 * self.cap {
+            let members = &self.members;
+            self.order
+                .retain(|(k, g)| members.get(k).is_some_and(|live| live == g));
+        }
+    }
+
+    /// Whether `key` is discouraged.
+    pub fn contains(&self, key: &DiscourageKey) -> bool {
+        self.members.contains_key(key)
+    }
+
+    /// Number of addresses discouraged.
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Whether nothing is discouraged.
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
     }
 }
 
@@ -893,5 +1027,84 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         assert!(list.is_banned(&ip, 1500));
         assert!(!list.is_banned(&ip, 2500));
+    }
+
+    fn v6(i: u32) -> IpAddr {
+        let mut b = [0u8; 16];
+        b[0] = 0x20;
+        b[1] = 0x01;
+        b[12..].copy_from_slice(&i.to_be_bytes());
+        IpAddr::from(b)
+    }
+
+    /// The set never holds more than its cap: the oldest address goes first,
+    /// the newest stay, and an address discouraged again is the newest.
+    #[test]
+    fn the_discourage_set_stays_at_its_cap_oldest_first() {
+        let mut set = DiscourageSet::default();
+        for i in 0..60_000u32 {
+            set.insert(DiscourageKey::ip(v6(i)));
+        }
+        assert_eq!(set.len(), DISCOURAGED_MAX);
+        assert!(
+            !set.contains(&DiscourageKey::ip(v6(0))),
+            "the oldest is forgotten"
+        );
+        assert!(!set.contains(&DiscourageKey::ip(v6(9_999))));
+        assert!(set.contains(&DiscourageKey::ip(v6(10_000))));
+        assert!(
+            set.contains(&DiscourageKey::ip(v6(59_999))),
+            "the newest is kept"
+        );
+        assert!(set.order.len() <= 2 * DISCOURAGED_MAX);
+
+        // Re-discouraging refreshes, and the queue does not grow without
+        // bound under repeats.
+        let mut set = DiscourageSet::with_capacity(3);
+        let k = |i| DiscourageKey::ip(v6(i));
+        set.insert(k(1));
+        set.insert(k(2));
+        set.insert(k(3));
+        for _ in 0..100 {
+            set.insert(k(1));
+        }
+        assert!(set.order.len() <= 6);
+        set.insert(k(4));
+        assert!(set.contains(&k(1)), "refreshed, so not the oldest");
+        assert!(!set.contains(&k(2)), "the oldest live entry goes");
+        assert!(set.contains(&k(3)) && set.contains(&k(4)));
+        assert_eq!(set.len(), 3);
+    }
+
+    /// Exact-address matching: a neighbour of a discouraged address is not
+    /// discouraged, an IPv4-mapped address is its IPv4 address, and onion
+    /// hosts match by host.
+    #[test]
+    fn discouragement_matches_the_exact_address() {
+        let mut set = DiscourageSet::default();
+        set.insert(DiscourageKey::ip("10.1.2.3".parse().unwrap()));
+        set.insert(DiscourageKey::Onion("abc.onion".into()));
+        assert!(set.contains(&DiscourageKey::ip("10.1.2.3".parse().unwrap())));
+        assert!(set.contains(&DiscourageKey::ip("::ffff:10.1.2.3".parse().unwrap())));
+        assert!(!set.contains(&DiscourageKey::ip("10.1.2.4".parse().unwrap())));
+        assert!(set.contains(&DiscourageKey::Onion("abc.onion".into())));
+        assert!(!set.contains(&DiscourageKey::Onion("abd.onion".into())));
+    }
+
+    /// The parsed subnet is kept beside the entry, including for rows loaded
+    /// from a file and for a subnet written with host bits set.
+    #[test]
+    fn a_loaded_subnet_ban_matches_without_reparsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("banlist.json");
+        let mut list = BanList::new(path.clone());
+        list.add(&parse_ban_target("10.0.0.5/8").unwrap(), 100, 10_000)
+            .unwrap();
+        let (_, json) = list.take_pending_dump().unwrap();
+        std::fs::write(&path, json).unwrap();
+        let (loaded, recreated, _) = BanList::load(&path);
+        assert!(!recreated);
+        assert!(loaded.is_banned(&"10.200.1.1".parse().unwrap(), 200));
+        assert!(!loaded.is_banned(&"11.0.0.1".parse().unwrap(), 200));
     }
 }

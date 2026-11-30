@@ -28,6 +28,12 @@ track Bitcoin Core v30.
   trimmed of spaces, tabs and line endings. An `rpcpassword` line that
   contains a `#` is refused at load (`using # in rpcpassword can be ambiguous
   and should be avoided`), as Core refuses it.
+- **Booleans.** A boolean key in the file reads as Core's `InterpretBool`
+  does: an empty value is true (`regtest=` selects regtest, `txindex=` turns
+  the index on), and otherwise the leading integer decides (`listen=2` is on,
+  `listen=0` and `listen=abc` are off). satd also reads `true` and `yes` as
+  on, as its command line does; Core reads them as off. `restoreopreturns`
+  and `rpcwhitelistdefault` refuse a value that is no boolean at all (`on`).
 - **Key disposition.** Each config-file key gets one of four treatments:
   1. **Honored.** satd implements it. This is the common case.
   2. **Skipped with a warning.** A recognized Core v30 option satd does not
@@ -237,7 +243,7 @@ startup error.
 | `dnsseed` | true | restart | core | Query DNS seeds for peer addresses (requires `dns`). With nothing reachable in the address book the seeds are queried at startup; otherwise the node tries the book first and queries them if it has fewer than two full-relay outbound peers after 11 seconds (5 minutes with 1,000 or more addresses), as Core does. Off by default when `onlynet` leaves out both IPv4 and IPv6; `dnsseed=1` with such an `onlynet` is refused at startup, as in Core. |
 | `forcednsseed` | false | restart | core | Query DNS seeds at startup even with a populated address book. |
 | `fixedseeds` | true | restart | core | Allow the compiled-in fixed-seed fallback: added a minute after startup if the address book still has nothing reachable, or at startup when DNS seeding is off and no `seednode` or `addnode` is set, as in Core. |
-| `bantime` | 86400 | hot | core | Ban duration in seconds. |
+| `bantime` | 86400 | hot | core | Default duration in seconds of a `setban` ban. A misbehaving peer is discouraged instead, which has no duration. |
 | `timeout` | 5000 ms | hot | core | P2P connection timeout in milliseconds (accepts `5s`/`5000ms`). Through a SOCKS5 proxy it bounds the connect to the proxy; the SOCKS5 exchange that follows gets 20 seconds or this value, whichever is larger, as Core gives each SOCKS5 reply 20 seconds. |
 | `onlynet` | all | restart | core | Make automatic outbound connections only to these networks (repeatable): `ipv4`, `ipv6`, `onion`, `cjdns`, `i2p`. Gossiped addresses on other networks are not kept. Inbound and manual connections (`connect`, `addnode`, `seednode`) are not affected. Refused at startup as in Core: an unknown name; `onion` with neither `proxy` nor `onion` (Core also takes `listenonion`; satd cannot reach Tor through it), or with `onion=0`; `cjdns` without `cjdnsreachable`; `i2p` (satd has no I2P transport). |
 | `signetseednode` | built-in seeds | restart | core | Additional signet seed node (repeatable; signet only). |
@@ -361,6 +367,7 @@ startup error.
 | `electrummaxsubsperconn` | 10000 | restart | satd | Per-connection scripthash subscription cap. |
 | `electrumrequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds). Past it the client gets a `request timed out` error and the connection is closed; the connection keeps its slot until the handler's work ends. |
 | `electrummaxbatchrequests` | 345 | restart | satd | Max requests per JSON-RPC batch line; a batch over it is refused whole. Sparrow sends up to 250 `get_merkle` calls in one batch. 345 is Fulcrum's default. |
+| `electrummaxreplybytes` | 16777216 | restart | satd | Max bytes in one JSON-RPC batch reply; a batch over it is answered with one `response too large` error. 16 MiB clears Sparrow's largest page and a batch with the largest possible transaction. |
 | `electrummaxbroadcastpackagetxs` | 25 | restart | satd | Max txs per `blockchain.transaction.broadcast_package`. |
 | `electrumfeehistogramttl` | 10 | restart | satd | TTL (seconds) for the `mempool.get_fee_histogram` cache. |
 | `electrumbanner` | `powered by satd <ver>` | restart | satd | Override for `server.banner`. |

@@ -449,6 +449,7 @@ where
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let request_timeout = config.request_timeout;
     let max_batch = config.max_batch_requests;
+    let max_reply = config.max_reply_bytes;
     // Out only while a request runs on the blocking pool.
     let mut dispatch = Some(dispatch);
 
@@ -498,7 +499,7 @@ where
                 // fire because the dispatch finished on its first poll.
                 let mut owned = dispatch.take().expect("the dispatch comes back after every request");
                 let mut job = tokio::task::spawn_blocking(move || {
-                    let resp = process_request(&mut owned, &line, max_batch);
+                    let resp = process_request(&mut owned, &line, max_batch, max_reply);
                     (owned, resp)
                 });
                 let response = match tokio::time::timeout(request_timeout, &mut job).await {
@@ -592,13 +593,22 @@ where
 ///
 /// `max_batch_requests` rejects oversized batches before dispatching
 /// any element, preventing a single 1 MiB line from forcing the
-/// server through thousands of method calls (review-round-1 M5).
+/// server through thousands of method calls (review-round-1 M5). The
+/// batch is counted as it is parsed, so an over-long one is refused
+/// before it is built (#1419).
+///
+/// `max_reply_bytes` bounds a batch's reply. Each answer is serialized as
+/// soon as it is produced and its value dropped, and once the reply passes
+/// the budget the rest of the batch is not dispatched and the batch is
+/// answered with one `response too large` error (#1413). A single request
+/// is not held to it: its one answer is the largest thing it can make.
 fn process_request(
     dispatch: &mut BoxedDispatch,
     line: &str,
     max_batch_requests: usize,
+    max_reply_bytes: usize,
 ) -> Processed {
-    match Requests::parse(line) {
+    match Requests::parse(line, max_batch_requests) {
         Ok(Requests::Single(req)) => {
             // A notification: not dispatched, not answered.
             if req.id.is_none() {
@@ -611,20 +621,13 @@ fn process_request(
             }
         }
         Ok(Requests::Batch(reqs)) => {
-            if reqs.len() > max_batch_requests {
-                let err = JsonRpcError::batch_too_large(reqs.len(), max_batch_requests);
-                let resp = Response::error(Value::Null, err);
-                return Processed {
-                    reply: serde_json::to_string(&resp).ok(),
-                    close: false,
-                };
-            }
             // Dispatch each request; a notification gets neither a
             // response nor a dispatch. If the batch contained only
             // notifications, return None (no response written). A
             // response that closes the connection ends the batch: the
             // requests after it are not run.
-            let mut responses: Vec<Response> = Vec::with_capacity(reqs.len());
+            let mut reply = String::from("[");
+            let mut answered = 0usize;
             let mut close = false;
             for req in reqs {
                 if req.id.is_none() {
@@ -632,17 +635,37 @@ fn process_request(
                 }
                 let resp = dispatch(req);
                 close = resp.close;
-                responses.push(resp);
+                let Ok(part) = serde_json::to_string(&resp) else {
+                    return Processed { reply: None, close };
+                };
+                drop(resp);
+                // The separator before it and the closing bracket.
+                if reply.len() + part.len() + 2 > max_reply_bytes {
+                    let resp = Response::error(
+                        Value::Null,
+                        JsonRpcError::response_too_large(max_reply_bytes),
+                    );
+                    // A closing answer still closes the connection,
+                    // even when its reply is replaced by the error.
+                    return Processed {
+                        reply: serde_json::to_string(&resp).ok(),
+                        close,
+                    };
+                }
+                if answered > 0 {
+                    reply.push(',');
+                }
+                reply.push_str(&part);
+                answered += 1;
                 if close {
                     break;
                 }
             }
             Processed {
-                reply: if responses.is_empty() {
-                    None
-                } else {
-                    serde_json::to_string(&responses).ok()
-                },
+                reply: (answered > 0).then(|| {
+                    reply.push(']');
+                    reply
+                }),
                 close,
             }
         }
@@ -712,7 +735,7 @@ mod tests {
         let req = json!({"jsonrpc":"2.0","id":7,"method":"server.ping","params":[]});
 
         assert_eq!(
-            process_request(&mut dispatch, &note.to_string(), 10).reply,
+            process_request(&mut dispatch, &note.to_string(), 10, usize::MAX).reply,
             None
         );
         assert_eq!(
@@ -722,7 +745,10 @@ mod tests {
         );
 
         let only_notes = json!([note, note]).to_string();
-        assert_eq!(process_request(&mut dispatch, &only_notes, 10).reply, None);
+        assert_eq!(
+            process_request(&mut dispatch, &only_notes, 10, usize::MAX).reply,
+            None
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -730,7 +756,7 @@ mod tests {
         );
 
         let mixed = json!([note, req, note]).to_string();
-        let reply = process_request(&mut dispatch, &mixed, 10)
+        let reply = process_request(&mut dispatch, &mixed, 10, usize::MAX)
             .reply
             .expect("the request is answered");
         let reply: Value = serde_json::from_str(&reply).unwrap();
@@ -825,13 +851,141 @@ mod tests {
             {"id": 2, "method": "close.me"},
             {"id": 3, "method": "b"},
         ]);
-        let out = process_request(&mut dispatch, &batch.to_string(), 10);
+        let out = process_request(&mut dispatch, &batch.to_string(), 10, usize::MAX);
         assert!(out.close);
         let reply: Value = serde_json::from_str(&out.reply.unwrap()).unwrap();
         assert_eq!(reply.as_array().map(Vec::len), Some(2), "{reply}");
         assert_eq!(reply[1]["error"]["message"], "bye");
-        let single = process_request(&mut dispatch, r#"{"id":1,"method":"a"}"#, 10);
+        let single = process_request(&mut dispatch, r#"{"id":1,"method":"a"}"#, 10, usize::MAX);
         assert!(!single.close);
+    }
+
+    /// A closing answer that crosses the reply budget still closes the
+    /// connection: the error replaces the reply, not the close.
+    /// Perturbation: return `close: false` from the over-budget branch.
+    #[test]
+    fn a_closing_answer_over_the_budget_still_closes() {
+        let mut dispatch = (closing_factory())(1).0;
+        let batch = json!([
+            {"id": 1, "method": "a"},
+            {"id": 2, "method": "close.me"},
+            {"id": 3, "method": "b"},
+        ]);
+        // Room for the first answer (as a one-element batch reply, plus
+        // the separator the check reserves), not the second.
+        let first = process_request(&mut dispatch, r#"[{"id":1,"method":"a"}]"#, 10, usize::MAX)
+            .reply
+            .unwrap()
+            .len();
+        let out = process_request(&mut dispatch, &batch.to_string(), 10, first + 1);
+        assert!(out.close, "the closing answer must still close");
+        let reply: Value = serde_json::from_str(&out.reply.unwrap()).unwrap();
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("response too large"),
+            "{reply}"
+        );
+    }
+
+    /// A dispatch that answers `tx.get` with `params[0]` bytes of hex, the
+    /// shape of a `blockchain.transaction.get` answer, and `merkle` with
+    /// the shape of a `blockchain.transaction.get_merkle` answer for a
+    /// block of a few thousand transactions; it counts its calls.
+    fn sized_dispatch(calls: Arc<std::sync::atomic::AtomicUsize>) -> BoxedDispatch {
+        Box::new(move |req: Request| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = req.id.clone().unwrap_or(Value::Null);
+            let size = req.params.as_ref().and_then(|p| p[0].as_u64()).unwrap_or(0);
+            match req.method.as_str() {
+                "tx.get" => Response::success(id, json!("ab".repeat(size as usize / 2))),
+                _ => Response::success(
+                    id,
+                    json!({
+                        "block_height": 900_000,
+                        "merkle": vec!["00".repeat(32); 12],
+                        "pos": 1234,
+                    }),
+                ),
+            }
+        })
+    }
+
+    /// A batch whose answers pass the reply budget is answered with one
+    /// `response too large` error, and the requests after the one that
+    /// crossed it are not run (#1413). Perturbation: drop the budget check
+    /// and the reply holds all 345 answers.
+    #[test]
+    fn a_batch_over_the_reply_budget_gets_one_error_and_stops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut dispatch = sized_dispatch(calls.clone());
+        // 345 requests for the hex of a 4 MB transaction, shrunk 1000-fold:
+        // 8,000 bytes of hex each against a budget of 50,000 bytes.
+        let batch: Vec<Value> = (0..345)
+            .map(|i| json!({"id": i, "method": "tx.get", "params": [8_000]}))
+            .collect();
+        let out = process_request(&mut dispatch, &json!(batch).to_string(), 345, 50_000);
+        let reply: Value = serde_json::from_str(&out.reply.unwrap()).unwrap();
+        assert_eq!(reply["id"], Value::Null, "{reply}");
+        assert_eq!(reply["error"]["code"], -32600);
+        assert_eq!(
+            reply["error"]["message"],
+            "response too large (over 50000 bytes)"
+        );
+        assert!(!out.close);
+        assert_eq!(calls.load(Ordering::SeqCst), 7, "dispatching stopped");
+    }
+
+    /// The budget counts the reply as written: a batch whose reply is
+    /// exactly the budget is answered, one byte under it is not.
+    #[test]
+    fn the_reply_budget_is_the_written_length() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut dispatch = sized_dispatch(calls);
+        let line = json!([
+            {"id": 1, "method": "tx.get", "params": [100]},
+            {"id": 2, "method": "tx.get", "params": [100]},
+        ])
+        .to_string();
+        let full = process_request(&mut dispatch, &line, 10, usize::MAX)
+            .reply
+            .unwrap();
+        let at = process_request(&mut dispatch, &line, 10, full.len());
+        assert_eq!(at.reply.as_deref(), Some(full.as_str()));
+        let under = process_request(&mut dispatch, &line, 10, full.len() - 1);
+        assert!(under.reply.unwrap().contains("response too large"));
+    }
+
+    /// The default budget clears the largest pages a wallet sends: 250
+    /// `get_merkle` answers, 100 answers carrying 50 KB transactions, and
+    /// one batch with the hex of a transaction of the largest possible
+    /// size. The reply is the JSON array of the answers, byte for byte.
+    #[test]
+    fn the_default_reply_budget_clears_wallet_sized_batches() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut dispatch = sized_dispatch(calls);
+        let budget = crate::config::DEFAULT_MAX_REPLY_BYTES;
+        let max_batch = crate::config::DEFAULT_MAX_BATCH_REQUESTS;
+        for (method, count, size) in [
+            ("merkle", 250, 0),
+            ("tx.get", 100, 100_000),
+            ("tx.get", 1, 8_000_000),
+        ] {
+            let batch: Vec<Value> = (0..count)
+                .map(|i| json!({"id": i, "method": method, "params": [size]}))
+                .collect();
+            let line = json!(batch).to_string();
+            let reply = process_request(&mut dispatch, &line, max_batch, budget)
+                .reply
+                .unwrap();
+            let expected: Vec<Response> = batch
+                .into_iter()
+                .map(|r| dispatch(serde_json::from_value(r).unwrap()))
+                .collect();
+            assert_eq!(reply, serde_json::to_string(&expected).unwrap(), "{method}");
+        }
     }
 
     /// The closing response is written, then the server closes the

@@ -82,6 +82,10 @@ fn required_capability(method: &str) -> Capability {
         // which seeds the dial list on the next start: test-only peer
         // control, like the two above.
         "addpeeraddress" => Capability::TestNet,
+        // A live dial under the crawl's rules, the crawl book's record only
+        // for the requester's own address: its own capability, so a site's
+        // gateway can hold it without node control. `rpc:write` implies it.
+        "checkcrawlnode" => Capability::CrawlCheck,
         _ => match classify(method) {
             Some(RpcAccess::Read) => Capability::RpcRead,
             // Handing a transaction to the mempool is its own capability so a
@@ -822,6 +826,59 @@ mod tests {
             .await;
         assert!(rp.is_success(), "{}", rp.as_json().get());
         assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+    }
+
+    /// `checkcrawlnode` takes `crawl:check`, which `rpc:write` implies: a
+    /// read-only or submit token is refused (naming the capability), a
+    /// check token reaches it and nothing that needs `rpc:read` or
+    /// `rpc:write`.
+    #[tokio::test]
+    async fn checkcrawlnode_takes_crawl_check() {
+        assert_eq!(
+            required_capability("checkcrawlnode"),
+            Capability::CrawlCheck
+        );
+        let token = |caps: CapabilitySet| {
+            Principal::token(
+                Arc::from("t"),
+                caps,
+                None,
+                None,
+                Principal::operator().accounting().clone(),
+            )
+        };
+        for denied in [read_only_token(), submit_token()] {
+            let (svc, dispatched) = filter();
+            let rp = svc.call(req_with("checkcrawlnode", Some(denied))).await;
+            assert!(rp.is_error());
+            assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+            let text = rp.as_json().get().to_string();
+            assert!(
+                text.contains("-32004") && text.contains("crawl:check"),
+                "{text}"
+            );
+        }
+        let check = CapabilitySet::EMPTY.with(Capability::CrawlCheck);
+        let write = CapabilitySet::EMPTY.with(Capability::RpcWrite);
+        for caps in [check, write] {
+            let (svc, dispatched) = filter();
+            let rp = svc
+                .call(req_with("checkcrawlnode", Some(token(caps))))
+                .await;
+            assert!(rp.is_success(), "{caps:?}: {}", rp.as_json().get());
+            assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+        }
+        for method in [
+            "getblockcount",
+            "getcrawlnodes",
+            "dumpcrawlsnapshot",
+            "stop",
+        ] {
+            let (svc, dispatched) = filter();
+            let rp = svc.call(req_with(method, Some(token(check)))).await;
+            assert!(rp.is_error(), "{method}");
+            assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

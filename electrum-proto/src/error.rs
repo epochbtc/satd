@@ -119,23 +119,33 @@ impl JsonRpcError {
         Self::new(1, message)
     }
 
-    /// A JSON-RPC batch exceeded the configured request cap (code `1`,
-    /// same wire shape as [`bad_request`]). Logged at warn because it is
-    /// operator-actionable: a wallet whose scan batches more subscribes
-    /// than `electrummaxbatchrequests` will fail to load, and the fix is
-    /// to raise the cap. Previously this rejection was invisible
-    /// server-side, making the failure undiagnosable.
-    pub fn batch_too_large(requests: usize, cap: usize) -> Self {
+    /// A JSON-RPC batch holds more requests than the configured cap
+    /// (code `1`, same wire shape as [`bad_request`]). The batch is
+    /// counted as it is read and refused at the first element past the
+    /// cap, so its full length is never known. Logged at warn because it
+    /// is operator-actionable: a wallet whose scan batches more
+    /// subscribes than `electrummaxbatchrequests` will fail to load, and
+    /// the fix is to raise the cap.
+    pub fn batch_too_large(cap: usize) -> Self {
         tracing::warn!(
             target = "electrum::rpc",
-            requests,
             cap,
             "batch too large — rejecting (raise electrummaxbatchrequests if a wallet client needs it)"
         );
-        Self::new(
-            1,
-            format!("batch too large: {requests} requests (cap = {cap})"),
-        )
+        Self::new(1, format!("batch too large: more than {cap} requests"))
+    }
+
+    /// A batch's answers passed the reply byte budget, so the batch is
+    /// answered with this one error instead. Code `-32600` and the message
+    /// ElectrumX sends for a reply over its `MAX_SEND`. Logged at warn
+    /// (operator-actionable: raise `electrummaxreplybytes`).
+    pub fn response_too_large(budget: usize) -> Self {
+        tracing::warn!(
+            target = "electrum::rpc",
+            budget,
+            "batch reply too large — rejecting (raise electrummaxreplybytes if a wallet client needs it)"
+        );
+        Self::new(-32600, format!("response too large (over {budget} bytes)"))
     }
 
     /// The scripthash's history is over the per-request cap
@@ -223,13 +233,20 @@ mod tests {
     }
 
     #[test]
-    fn batch_too_large_carries_counts_on_wire_as_bad_request() {
+    fn batch_too_large_carries_the_cap_on_wire_as_bad_request() {
         // Same wire shape as bad_request (code 1) so existing clients are
-        // unaffected; the message exposes the counts so a wallet/operator
-        // can see the cap that was hit. (Server-side it also logs at warn.)
-        let e = JsonRpcError::batch_too_large(25, 16);
+        // unaffected; the message exposes the cap so a wallet/operator
+        // can see which limit was hit. (Server-side it also logs at warn.)
+        let e = JsonRpcError::batch_too_large(16);
         assert_eq!(e.code, 1);
-        assert_eq!(e.message, "batch too large: 25 requests (cap = 16)");
+        assert_eq!(e.message, "batch too large: more than 16 requests");
+    }
+
+    #[test]
+    fn response_too_large_matches_the_electrumx_wire_shape() {
+        let e = JsonRpcError::response_too_large(1000);
+        assert_eq!(e.code, -32600);
+        assert_eq!(e.message, "response too large (over 1000 bytes)");
     }
 
     #[test]

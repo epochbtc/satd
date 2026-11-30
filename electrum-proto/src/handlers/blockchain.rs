@@ -1073,6 +1073,11 @@ pub fn transaction_broadcast(state: &ElectrumState, params: Value) -> Result<Val
         .map_err(|e| JsonRpcError::invalid_params(format!("bad hex: {e}")))?;
     let tx: Transaction =
         deserialize(&bytes).map_err(|e| JsonRpcError::invalid_params(format!("decode: {e}")))?;
+    // `sendrawtransaction`'s default `maxburnamount` and `maxfeerate`: the
+    // wire protocol carries neither, and a server that forwards to Core's
+    // `sendrawtransaction` gets its defaults. Refused as a mempool reject.
+    node::rpc::rawtx::broadcast_default_checks(&state.chain, &state.mempool, &tx)
+        .map_err(|(_code, msg)| JsonRpcError::bad_request(format!("mempool reject: {msg}")))?;
     // Accept + announce in one step so the tx actually propagates — a bare
     // mempool accept leaves it sitting on this node, unannounced.
     let txid = state
@@ -1140,6 +1145,12 @@ pub fn transaction_broadcast_package(
             .map_err(|e| JsonRpcError::invalid_params(format!("decode: {e}")))?;
         decoded.push(tx);
     }
+    // `submitpackage`'s default `maxburnamount`, 0, checked per member after
+    // decoding as Core checks it: an RPC error, not a member result.
+    for tx in &decoded {
+        node::rpc::rawtx::check_max_burn_amount(tx, 0)
+            .map_err(|(_code, msg)| package_rejected(&msg))?;
+    }
 
     // Core's `submitpackage` (`src/rpc/mempool.cpp`): one child and its
     // direct parents, no parent spending another.
@@ -1156,7 +1167,7 @@ pub fn transaction_broadcast_package(
         decoded,
         &state.chain,
         state.chain.script_verifier(),
-        Some(SUBMITPACKAGE_DEFAULT_MAXFEERATE_SAT_PER_KVB),
+        Some(node::rpc::rawtx::DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
         node::mempool::pool::TxSource::Electrum,
     );
     for txid in result.newly_accepted() {
@@ -1180,9 +1191,6 @@ pub fn transaction_broadcast_package(
     }
     Ok(answer)
 }
-
-/// `submitpackage`'s default `maxfeerate`, 0.10 BTC/kvB, in sat/kvB.
-const SUBMITPACKAGE_DEFAULT_MAXFEERATE_SAT_PER_KVB: u64 = 10_000_000;
 
 /// A package refused before any member is tried, worded as ElectrumX words
 /// a `submitpackage` error (`session.py`, `phandle_package_broadcast`).

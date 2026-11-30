@@ -61,6 +61,10 @@ mod esplora_sigops_outspends;
 // order, through a client that negotiates 1.6.
 #[path = "e2e/electrum_protocol.rs"]
 mod electrum_protocol;
+// Electrum and Esplora broadcasts apply `sendrawtransaction`'s default
+// `maxfeerate` and `maxburnamount`.
+#[path = "e2e/broadcast_caps.rs"]
+mod broadcast_caps;
 
 use common::{
     DeterministicWallet, TestNode, build_signed_p2wpkh_spend_from_block1_coinbase, e2e_test_timeout,

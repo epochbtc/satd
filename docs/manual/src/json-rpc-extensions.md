@@ -345,6 +345,12 @@ output holds raw peer addresses; it is operator control.
 `getcrawluseragents [count]` lists the user agents of the reachable nodes
 the crawl counts as unknown, the `count` most common (default 10, at most
 100) with the rest summed; peer text, so operator control too.
+`checkcrawlnode "address" ( "requester" )` dials one address under the
+crawl's rules and reports reachability, transport and family; only for the
+requester's own address does it add the crawl's record and keyed node ID.
+It writes nothing to the crawl book and needs the `crawl:check` capability
+(implied by `rpc:write`), which belongs only on a gateway's server-side
+token: the node trusts the requester it is given.
 `dumpcrawlsnapshot [raw]` returns the crawl's reachable set shaped as a
 Bitnodes snapshot: keyed by default (clearnet nodes by an HMAC node ID, no
 address or port), raw addresses only with `raw=true`; operator control. See

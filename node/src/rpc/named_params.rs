@@ -121,6 +121,8 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         "analyzepsbt" => &[("psbt", false)],
         "backfillindex" => &[("index_name", false)],
         "cancelindex" => &[("index_name", false)],
+        // SATD_ONLY: checkcrawlnode
+        "checkcrawlnode" => &[("address", false), ("requester", false)],
         "clearbanned" => &[],
         "combinepsbt" => &[("txs", false)],
         "combinerawtransaction" => &[("txs", false)],
@@ -370,6 +372,7 @@ pub(crate) const ALL_METHODS: &[&str] = &[
     "analyzepsbt",
     "backfillindex",
     "cancelindex",
+    "checkcrawlnode",
     "clearbanned",
     "combinepsbt",
     "combinerawtransaction",
