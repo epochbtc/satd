@@ -548,3 +548,152 @@ fn a_block_is_not_announced_to_a_peer_whose_chain_has_it() {
     );
     assert_eq!(announced(&mut behind), vec![c.block_hash()]);
 }
+
+/// Peer 1, which asked for high-bandwidth relay, and a block on our tip that
+/// has not been connected yet.
+fn hb_peer_and_next_block(
+    pm: &PeerManager,
+) -> (mpsc::Receiver<NetworkMessage>, bitcoin::Block, u32) {
+    let rx = add_peer(pm, 1, false);
+    {
+        let mut peers = pm.peers.write();
+        let info = &mut peers.get_mut(&1).unwrap().info;
+        info.hb_from = true;
+        info.compact_blocks = true;
+    }
+    let block = crate::mining::miner::build_block_to_script(
+        &pm.chain_state,
+        &Mempool::new(1_000_000, 0),
+        bitcoin::ScriptBuf::new_op_return([5]),
+        None,
+    )
+    .expect("build block");
+    let height = pm.chain_state.tip_height() + 1;
+    (rx, block, height)
+}
+
+fn compact_announced(rx: &mut mpsc::Receiver<NetworkMessage>) -> Vec<bitcoin::BlockHash> {
+    drain(rx)
+        .into_iter()
+        .filter_map(|m| match m {
+            NetworkMessage::CmpctBlock(c) => Some(c.compact_block.header.block_hash()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ask_headers(pm: &PeerManager, locator: bitcoin::BlockHash) {
+    use bitcoin::p2p::message_blockdata::GetHeadersMessage;
+    pm.handle_getheaders(
+        1,
+        GetHeadersMessage::new(vec![locator], bitcoin::BlockHash::all_zeros()),
+    );
+}
+
+/// Core's `GETHEADERS` handler sets `pindexBestHeaderSent` to the end of its
+/// reply, below a block announced before it was connected, so that block is
+/// announced again once it is (#1453). Whether the reply held headers or the
+/// peer already had our tip.
+#[test]
+fn a_block_announced_early_is_announced_again_after_a_reply_without_it() {
+    for peer_has_tip in [false, true] {
+        let (pm, _dir) = mk_pm();
+        let a = mine(&pm, 2, 1);
+        let (mut rx, block, height) = hb_peer_and_next_block(&pm);
+        let hash = block.block_hash();
+
+        pm.fast_announce(&block, height);
+        assert_eq!(compact_announced(&mut rx), vec![hash], "before connecting");
+        ask_headers(&pm, if peer_has_tip { a[1] } else { a[0] });
+        let reply: Vec<_> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                NetworkMessage::Headers(hs) => Some(hs.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, vec![if peer_has_tip { 0 } else { 1 }]);
+
+        pm.chain_state.accept_block(&block).expect("connect");
+        pm.announce_block(hash);
+        assert_eq!(compact_announced(&mut rx), vec![hash], "once connected");
+        pm.announce_block(hash);
+        assert!(drain(&mut rx).is_empty(), "and only once more");
+    }
+}
+
+/// Without a `getheaders` in between, or with one answered with the block,
+/// nothing is announced twice.
+#[test]
+fn a_block_announced_early_is_not_announced_again_otherwise() {
+    let (pm, _dir) = mk_pm();
+    let a = mine(&pm, 2, 1);
+    let (mut rx, block, height) = hb_peer_and_next_block(&pm);
+    let hash = block.block_hash();
+
+    pm.fast_announce(&block, height);
+    assert_eq!(compact_announced(&mut rx), vec![hash]);
+    pm.chain_state.accept_block(&block).expect("connect");
+    pm.announce_block(hash);
+    assert!(drain(&mut rx).is_empty(), "no getheaders came");
+
+    ask_headers(&pm, a[0]);
+    drain(&mut rx);
+    pm.announce_block(hash);
+    assert!(drain(&mut rx).is_empty(), "the reply held the block");
+}
+
+/// The tip moves while a reply is being built: the new tip's announcement was
+/// held back by the early one, and the reply, which ends at the old tip, then
+/// puts the peer back. The reply announces the new tip itself.
+#[test]
+fn a_reply_overtaken_by_a_new_tip_announces_it() {
+    let (pm, _dir) = mk_pm();
+    let a = mine(&pm, 2, 1);
+    let (mut rx, block, height) = hb_peer_and_next_block(&pm);
+    let hash = block.block_hash();
+    let old_tip = pm.chain_state.get_block_index(&a[1]).unwrap().header;
+
+    pm.fast_announce(&block, height);
+    pm.chain_state.accept_block(&block).expect("connect");
+    pm.announce_block(hash);
+    assert_eq!(compact_announced(&mut rx), vec![hash], "the early one only");
+    pm.send_headers_reply(1, vec![old_tip], Some(a[1]), true);
+    let sent = drain(&mut rx);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [NetworkMessage::Headers(_), NetworkMessage::CmpctBlock(_)]
+        ),
+        "{sent:?}"
+    );
+
+    // A reply cut short by its limit or its stop hash is not at the tip, and
+    // announces nothing: the peer asks on from there.
+    pm.send_headers_reply(1, vec![old_tip], Some(a[1]), false);
+    assert_eq!(drain(&mut rx).len(), 1, "the reply alone");
+}
+
+/// A reply that could not be queued, the queue being full or the peer gone,
+/// tells the peer nothing: what it is taken to have stays as it was, and no
+/// announcement goes out on its account.
+#[test]
+fn a_reply_that_is_not_sent_does_not_move_the_mark() {
+    for closed in [false, true] {
+        let (pm, _dir) = mk_pm();
+        let a = mine(&pm, 2, 1);
+        let (mut rx, block, height) = hb_peer_and_next_block(&pm);
+        let hash = block.block_hash();
+        pm.fast_announce(&block, height);
+        let known = |pm: &PeerManager| pm.peers.read()[&1].info.known_block;
+        assert_eq!(known(&pm), Some(hash));
+        if closed {
+            rx.close();
+        } else {
+            let tx = pm.peers.read()[&1].msg_tx.clone();
+            while tx.try_send(NetworkMessage::Ping(0)).is_ok() {}
+        }
+        ask_headers(&pm, a[0]);
+        assert_eq!(known(&pm), Some(hash), "closed={closed}");
+    }
+}

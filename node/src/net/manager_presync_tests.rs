@@ -332,3 +332,31 @@ fn a_clock_far_behind_the_chain_start_asks_for_shutdown() {
             .is_none()
     );
 }
+
+/// The retry of an announcement that did not connect (#1453) stays out of a
+/// low-work headers sync: an answer to it would end the sync.
+#[test]
+fn no_retry_goes_out_during_a_headers_sync() {
+    let (pm, _dir) = mk_pm(Some(work_at(100_000)));
+    let mut rx = add_peer(&pm, 1, false);
+    pm.handle_headers(1, genesis_chain(2000, 1));
+    assert!(pm.headers_syncs.lock().contains_key(&1), "fixture");
+    let far = *headers_on(bitcoin::BlockHash::from_byte_array([7; 32]), 1, 1, 2)
+        .last()
+        .unwrap();
+    assert!(pm.accept_compact_header(1, &far).is_none());
+    getheaders(&mut rx);
+
+    let later = Instant::now() + Duration::from_secs(10);
+    pm.peers.write().get_mut(&1).unwrap().last_getheaders_sent = None;
+    pm.retry_unconnected_announcements(later);
+    assert!(getheaders(&mut rx).is_empty());
+
+    pm.end_headers_sync(1);
+    pm.retry_unconnected_announcements(later);
+    assert_eq!(
+        getheaders(&mut rx).len(),
+        1,
+        "it goes out once that is over"
+    );
+}

@@ -941,3 +941,294 @@ fn blocks_are_announced_out_of_ibd_whatever_the_header_tip() {
         .any(|m| matches!(m, NetworkMessage::Inv(_) | NetworkMessage::Headers(_)));
     assert!(announced, "the tip was not announced");
 }
+
+/// Every way a peer can announce `header`'s block before we know its parent.
+type Announce = fn(&Arc<PeerManager>, &bitcoin::block::Header);
+const ANNOUNCEMENTS: [(&str, Announce); 4] = [
+    ("cmpctblock", |pm, h| {
+        assert!(pm.accept_compact_header(1, h).is_none());
+    }),
+    ("headers", |pm, h| pm.handle_headers(1, vec![*h])),
+    ("inv", |pm, h| {
+        pm.handle_inv(1, vec![Inventory::Block(h.block_hash())])
+    }),
+    ("block", |pm, h| {
+        PeerManager::hold_for_parent(
+            &mut crate::net::orphan_blocks::OrphanBlocks::new(),
+            1,
+            bitcoin::Block {
+                header: *h,
+                txdata: Vec::new(),
+            },
+            false,
+            Network::Regtest,
+            &Arc::downgrade(pm),
+        )
+    }),
+];
+
+fn unconnected(pm: &PeerManager) -> Option<UnconnectedAnnouncement> {
+    pm.peers.read()[&1].header_sync.unconnected
+}
+
+/// The `headers` reply ends at the announcer's tip, which the block it just
+/// announced is not yet part of (#1453). The node asks again by itself once
+/// the reply is in, and gets there with no further announcement.
+#[test]
+fn a_reply_below_the_announced_block_is_followed_by_another_request() {
+    for (kind, announce) in ANNOUNCEMENTS {
+        let (pm, _dir) = mk_pm();
+        let mut rx = synced_peer(&pm, 1);
+        let chain = header_chain(4, 1_700_000_000);
+
+        // Before the request, so it is never aged past its two minutes by a
+        // slow run.
+        let start = Instant::now();
+        announce(&pm, &chain[2]);
+        assert_eq!(getheaders_sent(&mut rx), 1, "{kind}");
+        announce(&pm, &chain[3]);
+        assert_eq!(getheaders_sent(&mut rx), 0, "{kind}: one is outstanding");
+
+        // The outstanding request is never doubled, however late it is.
+        pm.retry_unconnected_announcements(start + Duration::from_secs(30));
+        assert_eq!(getheaders_sent(&mut rx), 0, "{kind}: still outstanding");
+
+        pm.handle_headers(1, chain[..3].to_vec());
+        assert_eq!(pm.chain_state.headers_tip_height(), 3, "{kind}");
+        pm.retry_unconnected_announcements(start);
+        assert_eq!(
+            getheaders_sent(&mut rx),
+            0,
+            "{kind}: the peer has a moment to announce the block again"
+        );
+
+        pm.retry_unconnected_announcements(Instant::now() + Duration::from_secs(2));
+        let asked: Vec<_> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                NetworkMessage::GetHeaders(gh) => Some(gh),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 1, "{kind}: the reply did not cover the block");
+        pm.handle_headers(1, serve(&chain, &asked[0].locator_hashes));
+        assert_eq!(pm.chain_state.headers_tip_height(), 4, "{kind}");
+
+        pm.retry_unconnected_announcements(Instant::now() + Duration::from_secs(60));
+        assert_eq!(getheaders_sent(&mut rx), 0, "{kind}: nothing left to ask");
+        assert_eq!(unconnected(&pm), None, "{kind}: nothing is kept");
+    }
+}
+
+/// Tick for `secs` seconds from `from`, the peer answering each request with
+/// an empty `headers`; returns how many it was sent.
+fn tick_answering_empty(
+    pm: &PeerManager,
+    rx: &mut mpsc::Receiver<NetworkMessage>,
+    from: Instant,
+    secs: u64,
+) -> usize {
+    let mut asked = 0;
+    for t in 0..secs * 2 {
+        pm.retry_unconnected_announcements(from + Duration::from_millis(500 * t));
+        let sent = getheaders_sent(rx);
+        asked += sent;
+        for _ in 0..sent {
+            pm.handle_headers(1, Vec::new());
+        }
+    }
+    asked
+}
+
+/// A peer that takes long to connect what it announced is asked more than
+/// once, further and further apart, and not without end. A flood of
+/// announcements draws no more than one does, and no more state is kept.
+#[test]
+fn a_flood_of_unconnectable_announcements_draws_a_bounded_number_of_requests() {
+    let (pm, _dir) = mk_pm();
+    let mut rx = synced_peer(&pm, 1);
+    let chain = header_chain(2, 1_600_000_000);
+    let start = Instant::now();
+
+    let mut junk = 0u32;
+    let mut flood = |pm: &PeerManager| {
+        for _ in 0..500 {
+            junk += 1;
+            let mut h = unconnecting_header();
+            h.nonce = junk;
+            h.prev_blockhash = bitcoin::BlockHash::from_byte_array([0xab; 32]);
+            assert!(pm.accept_compact_header(1, &h).is_none());
+            pm.retry_unconnected_announcements(start + Duration::from_secs(60));
+        }
+    };
+
+    flood(&pm);
+    assert_eq!(getheaders_sent(&mut rx), 1, "one for the whole flood");
+    pm.handle_headers(1, Vec::new());
+    let asked = tick_answering_empty(&pm, &mut rx, start, 600);
+    assert_eq!(asked, UNCONNECTED_RETRIES as usize);
+
+    // The gate is open again, so the next flood draws one request, as in
+    // Core. It brings no new retries.
+    flood(&pm);
+    assert_eq!(getheaders_sent(&mut rx), 1);
+    pm.handle_headers(1, Vec::new());
+    let later = start + Duration::from_secs(3600);
+    assert_eq!(
+        tick_answering_empty(&pm, &mut rx, later, 600),
+        0,
+        "the retries are used up"
+    );
+
+    // New headers from the peer bring them back.
+    pm.handle_headers(1, chain.clone());
+    assert_eq!(pm.chain_state.headers_tip_height(), 2);
+    assert_eq!(
+        tick_answering_empty(&pm, &mut rx, Instant::now(), 600),
+        UNCONNECTED_RETRIES as usize
+    );
+}
+
+/// The retries back off: 1, 2, 4, 8 and 16 seconds apart.
+#[test]
+fn the_retries_back_off() {
+    let (pm, _dir) = mk_pm();
+    let mut rx = synced_peer(&pm, 1);
+    assert!(
+        pm.accept_compact_header(1, &unconnecting_header())
+            .is_none()
+    );
+    assert_eq!(getheaders_sent(&mut rx), 1);
+    pm.handle_headers(1, Vec::new());
+    let due = unconnected(&pm).unwrap().next_retry;
+    for secs in [0u64, 2, 6, 14, 30] {
+        let at = due + Duration::from_secs(secs);
+        pm.retry_unconnected_announcements(at - Duration::from_millis(1));
+        assert_eq!(getheaders_sent(&mut rx), 0, "not before {secs} s");
+        pm.retry_unconnected_announcements(at);
+        assert_eq!(getheaders_sent(&mut rx), 1, "at {secs} s");
+        pm.handle_headers(1, Vec::new());
+    }
+}
+
+/// Announcements that connect, and one whose reply covers it, send nothing
+/// more than before, and a block indexed by any route ends the wait.
+#[test]
+fn a_covered_announcement_draws_no_further_request() {
+    let (pm, _dir) = mk_pm();
+    let mut rx = synced_peer(&pm, 1);
+    let chain = header_chain(6, 1_700_000_000);
+    let later = |s| Instant::now() + Duration::from_secs(s);
+
+    assert!(pm.accept_compact_header(1, &chain[0]).is_some());
+    pm.handle_headers(1, vec![chain[1]]);
+    assert_eq!(unconnected(&pm), None);
+    pm.retry_unconnected_announcements(later(60));
+    assert_eq!(getheaders_sent(&mut rx), 0, "both connected");
+
+    assert!(pm.accept_compact_header(1, &chain[3]).is_none());
+    assert_eq!(getheaders_sent(&mut rx), 1);
+    pm.handle_headers(1, chain[2..4].to_vec());
+    pm.retry_unconnected_announcements(later(60));
+    assert_eq!(getheaders_sent(&mut rx), 0, "the reply covered it");
+    assert_eq!(unconnected(&pm), None);
+
+    // The header comes from elsewhere; the reply has nothing new.
+    assert!(pm.accept_compact_header(1, &chain[5]).is_none());
+    assert_eq!(getheaders_sent(&mut rx), 1);
+    assert_eq!(pm.chain_state.accept_headers(&chain[4..]).0, 2);
+    pm.handle_headers(1, Vec::new());
+    pm.retry_unconnected_announcements(later(60));
+    assert_eq!(getheaders_sent(&mut rx), 0, "the block is known");
+    assert_eq!(unconnected(&pm), None);
+}
+
+/// An announcement after the last one was indexed, with no tick between the
+/// two, starts with its own retries and its own delay.
+#[test]
+fn an_indexed_announcement_does_not_use_up_the_next_ones_retries() {
+    let (pm, _dir) = mk_pm();
+    let mut rx = synced_peer(&pm, 1);
+    let chain = header_chain(2, 1_600_000_000);
+    assert!(pm.accept_compact_header(1, &chain[1]).is_none());
+    getheaders_sent(&mut rx);
+    pm.handle_headers(1, Vec::new());
+    tick_answering_empty(&pm, &mut rx, Instant::now(), 600);
+    assert_eq!(unconnected(&pm).unwrap().retries, UNCONNECTED_RETRIES);
+
+    assert_eq!(pm.chain_state.accept_headers(&chain).0, 2);
+    let junk = header_chain(3, 1_700_000_000)[2];
+    assert!(pm.accept_compact_header(1, &junk).is_none());
+    let u = unconnected(&pm).unwrap();
+    assert_eq!((u.hash, u.retries), (junk.block_hash(), 0));
+}
+
+/// An `inv` is remembered only where it may bring a `getheaders`: not from a
+/// second peer announcing the same block before its header sync has started,
+/// or the retry would start the header download the `inv` was not let to.
+#[test]
+fn an_inv_that_may_not_ask_for_headers_is_not_retried() {
+    let (pm, _dir) = mk_pm();
+    let mut sync_rx = add_peer(&pm, 1);
+    pm.start_header_syncs();
+    assert_eq!(getheaders_sent(&mut sync_rx), 1);
+    let mut rx2 = add_peer(&pm, 2);
+    let mut rx3 = add_peer(&pm, 3);
+    let block = bitcoin::BlockHash::from_byte_array([0xa1; 32]);
+    pm.handle_inv(2, vec![Inventory::Block(block)]);
+    pm.handle_inv(3, vec![Inventory::Block(block)]);
+    assert_eq!(getheaders_sent(&mut rx2), 1);
+    assert_eq!(getheaders_sent(&mut rx3), 0);
+    assert!(pm.peers.read()[&2].header_sync.unconnected.is_some());
+    assert_eq!(pm.peers.read()[&3].header_sync.unconnected, None);
+    pm.retry_unconnected_announcements(Instant::now() + Duration::from_secs(10));
+    assert_eq!(getheaders_sent(&mut rx3), 0);
+}
+
+/// An announcement that arrives while the tick looks at the one before it is
+/// neither dropped with it nor asked for on its account.
+#[test]
+fn an_announcement_replaced_during_the_tick_is_left_for_the_next() {
+    let (pm, _dir) = mk_pm();
+    let mut rx = synced_peer(&pm, 1);
+    let chain = header_chain(1, 1_600_000_000);
+    assert_eq!(pm.chain_state.accept_headers(&chain).0, 1);
+    let later = unconnecting_header();
+    assert!(pm.accept_compact_header(1, &later).is_none());
+    assert_eq!(getheaders_sent(&mut rx), 1);
+    pm.handle_headers(1, Vec::new());
+    let due = Instant::now() + Duration::from_secs(10);
+
+    // The tick saw the known block; the peer has announced `later` since.
+    pm.retry_unconnected_announcement(1, chain[0].block_hash(), due);
+    assert_eq!(unconnected(&pm).map(|u| u.hash), Some(later.block_hash()));
+    // Or it saw an unknown one that `later` replaced.
+    pm.retry_unconnected_announcement(1, bitcoin::BlockHash::from_byte_array([9; 32]), due);
+    assert_eq!(getheaders_sent(&mut rx), 0);
+
+    pm.retry_unconnected_announcements(due);
+    assert_eq!(getheaders_sent(&mut rx), 1, "the next pass asks");
+}
+
+/// The manager's own loop runs the retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_manager_loop_retries_an_unconnected_announcement() {
+    let (pm, _dir) = mk_pm();
+    let mut rx = synced_peer(&pm, 1);
+    assert!(
+        pm.accept_compact_header(1, &unconnecting_header())
+            .is_none()
+    );
+    assert_eq!(getheaders_sent(&mut rx), 1);
+    pm.handle_headers(1, Vec::new());
+    let pm_run = pm.clone();
+    let run = tokio::spawn(async move { pm_run.run().await });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut asked = 0;
+    while asked == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        asked = getheaders_sent(&mut rx);
+    }
+    run.abort();
+    assert_eq!(asked, 1);
+}
