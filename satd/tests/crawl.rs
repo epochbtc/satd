@@ -1338,3 +1338,112 @@ fn checkcrawlnode_answers_an_id_only_for_the_own_address() {
     c.stop();
     x.stop();
 }
+
+/// `dumpcrawlsnapshot` under bearer tokens. A `crawl:export` token takes the
+/// keyed export, in every spelling of "not raw" (no parameters, `[false]`,
+/// `{}`, `{"raw": false}`), and gets the operator's answer; it is refused
+/// `raw=true`, positional or named, with -32004 naming `rpc:write`, and is
+/// refused the crawl's book. An `rpc:write` token takes both forms. An
+/// `rpc:read` token is refused the export with -32004 naming `crawl:export`.
+#[test]
+fn a_crawl_export_token_takes_the_keyed_export_only() {
+    let (l1, s1) = bind();
+    scripted(l1, core(vec![]));
+    let fixture = common::write_authfile(&[
+        common::TokenSpec {
+            id: "ro",
+            token: "satd-test-crawlexport-ro-token-v1",
+            capabilities: &["rpc:read"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+        common::TokenSpec {
+            id: "export",
+            token: "satd-test-crawlexport-export-token-v1",
+            capabilities: &["crawl:export"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+        common::TokenSpec {
+            id: "write",
+            token: "satd-test-crawlexport-write-token-v1",
+            capabilities: &["rpc:write"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+    ]);
+    let args = [
+        "--maxconnections=0".to_string(),
+        "--crawl=1".to_string(),
+        format!("--crawlseed=127.0.0.1:{s1}"),
+        // `sessions_done` reads the session's trace line.
+        "--loglevel=trace".to_string(),
+        format!("--authfile={}", fixture.authfile.display()),
+        "--rpcauthbearer=1".to_string(),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut c = TestNode::start(&args);
+    c.rpc_ok("generatetoaddress", vec![json!(1), json!(ADDR)]);
+    wait_for("the seed's crawl session", 180, || {
+        sessions_done(&c, s1) >= 1
+    });
+    let keyed = c.rpc_ok("dumpcrawlsnapshot", vec![]);
+    let seed = format!("127.0.0.1:{s1}");
+
+    let url = format!("http://127.0.0.1:{}/", c.rpcport);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap();
+    let call = |bearer: &str, method: &str, params: serde_json::Value| -> serde_json::Value {
+        let body = json!({ "jsonrpc": "2.0", "id": "t", "method": method, "params": params });
+        client
+            .post(&url)
+            .json(&body)
+            .bearer_auth(bearer)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let denied = |answer: &serde_json::Value, names: &str| {
+        assert_eq!(answer["error"]["code"], -32004, "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains(names), "{answer}");
+        assert!(answer.get("result").is_none(), "{answer}");
+        assert!(!answer.to_string().contains(&seed), "{answer}");
+    };
+
+    let export = "satd-test-crawlexport-export-token-v1";
+    for params in [
+        json!([]),
+        json!([false]),
+        json!({}),
+        json!({ "raw": false }),
+    ] {
+        let answer = call(export, "dumpcrawlsnapshot", params.clone());
+        let result = &answer["result"];
+        assert_eq!(result["nodes"], keyed["nodes"], "{params}: {answer}");
+        assert!(!answer.to_string().contains(&seed), "{params}: {answer}");
+    }
+    for params in [json!([true]), json!({ "raw": true })] {
+        denied(&call(export, "dumpcrawlsnapshot", params), "rpc:write");
+    }
+    denied(&call(export, "getcrawlnodes", json!([])), "rpc:write");
+
+    let write = "satd-test-crawlexport-write-token-v1";
+    let answer = call(write, "dumpcrawlsnapshot", json!([]));
+    assert_eq!(answer["result"]["nodes"], keyed["nodes"], "{answer}");
+    let raw = call(write, "dumpcrawlsnapshot", json!({ "raw": true }));
+    assert!(raw["result"]["nodes"].get(&seed).is_some(), "{raw}");
+
+    denied(
+        &call(
+            "satd-test-crawlexport-ro-token-v1",
+            "dumpcrawlsnapshot",
+            json!([]),
+        ),
+        "crawl:export",
+    );
+    c.stop();
+}
