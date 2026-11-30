@@ -7460,11 +7460,12 @@ fn test_sighup_config_reload_applies_and_survives_bad_config() {
 }
 
 /// A bad `-addrindexfullrecomputebudget` in the config file stops satd from
-/// starting. On a running node a reload with one is refused whole: the node
+/// starting, as does a bad `-addrindexmaxfullrecompute`. On a running node a reload with one is refused whole: the node
 /// keeps running and keeps the value in use, as the next reload's old value
 /// shows.
 #[test]
 fn a_bad_full_recompute_setting_refuses_startup_but_not_the_running_node() {
+    const KEYS: [&str; 2] = ["addrindexmaxfullrecompute", "addrindexfullrecomputebudget"];
     struct Killed(Child, PathBuf);
     impl Drop for Killed {
         fn drop(&mut self) {
@@ -7482,15 +7483,27 @@ fn a_bad_full_recompute_setting_refuses_startup_but_not_the_running_node() {
     let log = datadir.join("satd.log");
     let out = std::fs::File::create(&log).unwrap();
 
-    conf("addrindexfullrecomputebudget=2s");
-    let refused = Command::new(env!("CARGO_BIN_EXE_satd"))
-        .args(["--regtest", &datadir_arg])
-        .output()
-        .expect("spawn satd");
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success(), "satd started");
-    let want = "invalid addrindexfullrecomputebudget \"2s\"";
-    assert!(stderr.contains(want), "{stderr}");
+    for key in KEYS {
+        for bad in [
+            "abc",
+            "-1",
+            "1.5",
+            "2s",
+            "1 000",
+            "18446744073709551616",
+            "",
+        ] {
+            conf(&format!("{key}={bad}"));
+            let refused = Command::new(env!("CARGO_BIN_EXE_satd"))
+                .args(["--regtest", &datadir_arg])
+                .output()
+                .expect("spawn satd");
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success(), "{key}={bad}: satd started");
+            let want = format!("invalid {key} {bad:?}: expected a non-negative integer");
+            assert!(stderr.contains(&want), "{key}={bad}: {stderr}");
+        }
+    }
 
     conf("addrindexfullrecomputebudget=250");
     let child = Command::new(env!("CARGO_BIN_EXE_satd"))
@@ -7528,14 +7541,15 @@ fn a_bad_full_recompute_setting_refuses_startup_but_not_the_running_node() {
             .expect("spawn kill");
         assert!(status.success(), "kill -HUP returned {status:?}");
     };
-    conf("addrindexfullrecomputebudget=\nrpcextendederrors=1");
-    hup();
-    // Whole conditions, so that a line caught half written is read again.
-    let text = until("bad reload", &|t| {
-        t.contains("SIGHUP config reload failed")
-            && t.contains("invalid addrindexfullrecomputebudget")
-    });
-    assert!(!text.contains("applied live"), "refused whole: {text}");
+    for key in KEYS {
+        conf(&format!("{key}=\nrpcextendederrors=1"));
+        hup();
+        // Whole conditions, so that a line caught half written is read again.
+        let text = until("bad reload", &|t| {
+            t.contains("SIGHUP config reload failed") && t.contains(&format!("invalid {key}"))
+        });
+        assert!(!text.contains("applied live"), "refused whole: {text}");
+    }
 
     conf("addrindexfullrecomputebudget=500");
     hup();
