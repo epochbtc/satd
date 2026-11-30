@@ -17,7 +17,9 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::{Block, BlockHash, Network, OutPoint, ScriptBuf};
 use tokio::sync::{broadcast, watch};
 
-use super::{ChainPass, limit_crossed, notifier_task, plan_chain_pass};
+use super::{
+    ChainPass, RecomputeQueue, choose_chain_pass, limit_crossed, notifier_task_on, plan_chain_pass,
+};
 use crate::chain::events::ChainEvent;
 use crate::chain::state::tests::{build_test_block, build_test_block_spending};
 use crate::chain::state::{AssumeValid, ChainState};
@@ -311,6 +313,10 @@ impl Rig {
     /// `limit` is `-addrindexmaxfullrecompute`. With `lag`, two events are
     /// sent into a one-slot channel before the notifier first reads it.
     fn start(limit: usize, lag: bool) -> Self {
+        Self::start_with(limit, lag, None)
+    }
+
+    fn start_with(limit: usize, lag: bool, clock: Option<super::Clock>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cs = chain(dir.path());
         let index = index(&cs);
@@ -326,13 +332,15 @@ impl Rig {
             tx.send(connected(&b1, 1)).unwrap();
         }
         let (shutdown, sd_rx) = watch::channel(false);
-        let task = tokio::spawn(notifier_task(
+        let clock = clock.unwrap_or_else(|| Arc::new(|| Duration::ZERO));
+        let task = tokio::spawn(notifier_task_on(
             index,
             registry.clone(),
             cs.clone(),
             Arc::new(Mempool::new(8 * 1024 * 1024, 1)),
             rx,
             sd_rx,
+            clock,
         ));
         Self {
             cs,
@@ -464,6 +472,243 @@ async fn above_the_limit_an_unreadable_block_recomputes_everyone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn above_the_limit_a_lagged_channel_recomputes_everyone() {
     let mut rig = Rig::start(1, true);
+    assert_eq!(rig.pushes().await, (true, true));
+    rig.stop().await;
+}
+
+/// A round robin with a clock that only a recompute moves: by `cost` of the
+/// scripthash. Each pass answers the scripthashes it recomputed, in order.
+struct Budget {
+    queue: RecomputeQueue,
+    cost: fn(u8) -> u64,
+}
+
+impl Budget {
+    fn new(cost: fn(u8) -> u64) -> Self {
+        Self {
+            queue: RecomputeQueue::default(),
+            cost,
+        }
+    }
+
+    fn pass(&mut self, subscribed: &[u8], touched: &[u8], budget_ms: u64) -> Vec<u8> {
+        let sh = |ids: &[u8]| ids.iter().map(|id| [*id; 32]).collect::<Vec<Scripthash>>();
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let mut order = Vec::new();
+        self.queue.run(
+            &sh(subscribed),
+            &sh(touched),
+            Duration::from_millis(budget_ms),
+            &|| now.get(),
+            |sh| {
+                now.set(now.get() + Duration::from_millis((self.cost)(sh[0])));
+                order.push(sh[0]);
+            },
+        );
+        order
+    }
+}
+
+/// Time to spare: one pass recomputes everyone once, the touched ones first.
+#[test]
+fn a_budget_that_suffices_recomputes_everyone_once() {
+    let mut b = Budget::new(|_| 1);
+    assert_eq!(b.pass(&[1, 2, 3, 4], &[3], 1_000), [3, 1, 2, 4]);
+    assert_eq!(b.pass(&[1, 2, 3, 4], &[], 1_000).len(), 4);
+}
+
+/// Every touched scripthash completes however long it takes, and the time it
+/// took is not taken from the others.
+#[test]
+fn touched_ones_complete_and_do_not_use_the_budget() {
+    let mut b = Budget::new(|id| if id >= 4 { 60_000 } else { 100 });
+    assert_eq!(
+        b.pass(&[1, 2, 3, 4, 5, 6], &[4, 5, 6], 200),
+        [4, 5, 6, 1, 2]
+    );
+}
+
+/// The next block carries on where the last one stopped, and wraps round.
+#[test]
+fn the_next_block_continues_where_the_budget_ran_out() {
+    let mut b = Budget::new(|_| 100);
+    let all = [1, 2, 3, 4, 5];
+    assert_eq!(b.pass(&all, &[], 200), [1, 2]);
+    assert_eq!(b.pass(&all, &[], 200), [3, 4]);
+    assert_eq!(b.pass(&all, &[], 200), [5, 1]);
+    assert_eq!(b.pass(&all, &[], 200), [2, 3]);
+}
+
+/// A touched one waiting its turn has had it: it is not recomputed again
+/// before the others.
+#[test]
+fn a_touched_one_goes_to_the_back() {
+    let mut b = Budget::new(|_| 100);
+    let all = [1, 2, 3, 4];
+    assert_eq!(b.pass(&all, &[1], 100), [1, 2]);
+    assert_eq!(b.pass(&all, &[], 100), [3]);
+    assert_eq!(b.pass(&all, &[], 100), [4]);
+    assert_eq!(b.pass(&all, &[], 100), [1]);
+    assert_eq!(b.pass(&all, &[], 100), [2]);
+}
+
+/// The budget is checked between scripthashes: one slow history overruns it,
+/// nothing follows it, and the pass after starts past it.
+#[test]
+fn one_slow_history_overruns_the_budget_but_is_not_repeated() {
+    let mut b = Budget::new(|id| if id == 2 { 60_000 } else { 100 });
+    let all = [1, 2, 3, 4];
+    assert_eq!(b.pass(&all, &[], 1_000), [1, 2]);
+    assert_eq!(b.pass(&all, &[], 1_000), [3, 4, 1, 2]);
+    assert_eq!(b.pass(&all, &[], 1), [3], "at least one a pass");
+}
+
+/// Subscriptions that come and go on every block, anywhere in the order, do
+/// not hold back the ones that stay, and are not recomputed twice in a pass.
+#[test]
+fn churn_neither_starves_nor_repeats() {
+    let mut b = Budget::new(|_| 100);
+    let stay = [10, 100, 200];
+    let mut last = std::collections::HashMap::from(stay.map(|id| (id, 0usize)));
+    for block in 1..=60u8 {
+        // Two new ones each block, listed before all the others.
+        let new =
+            [block * 4 - 3, block * 4 - 2].map(|id| if stay.contains(&id) { 255 } else { id });
+        let subscribed = [&new[..], &stay[..]].concat();
+        let order = b.pass(&subscribed, &[], 200);
+        let distinct: std::collections::HashSet<_> = order.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            order.len(),
+            "none twice in a pass: {order:?}"
+        );
+        for id in stay {
+            if order.contains(&id) {
+                last.insert(id, block as usize);
+            }
+            assert!(block as usize - last[&id] <= 4, "{id} starved at {block}");
+        }
+    }
+    assert!(b.queue.0.len() <= 5, "the gone ones are dropped");
+}
+
+/// One that unsubscribes while waiting is dropped without a recompute and
+/// the one behind it keeps its turn; a new one waits behind the rest.
+#[test]
+fn a_removed_one_is_dropped_and_a_new_one_waits() {
+    let mut b = Budget::new(|_| 100);
+    assert_eq!(b.pass(&[1, 2, 3, 4], &[], 100), [1]);
+    assert_eq!(b.pass(&[1, 3, 4, 9], &[], 100), [3]);
+    assert_eq!(b.pass(&[1, 3, 4, 9], &[], 100), [4]);
+    assert_eq!(b.pass(&[1, 3, 4, 9], &[], 100), [1]);
+    assert_eq!(b.pass(&[1, 3, 4, 9], &[], 100), [9]);
+}
+
+/// Which passes the budget applies to: a connected block at or below the
+/// limit. Not above it, not with a budget of 0, and never to a reorg, a
+/// disconnect, a lagged channel or a block that cannot be read.
+#[test]
+fn the_budget_applies_only_to_a_connected_block_within_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cs = chain(dir.path());
+    let mempool = Mempool::new(8 * 1024 * 1024, 1);
+    let index = index(&cs);
+    let registry = index.subscription_registry();
+    let (a, b) = (scripthash_of(&script(1)), scripthash_of(&script(2)));
+    let _rx = [a, b].map(|sh| registry.subscribe(sh).unwrap());
+    let block = connect_paying(&cs, genesis(), 1, &script(1));
+    let above = std::sync::atomic::AtomicBool::new(false);
+    let choose = |event: ChainEvent, lagged: bool| {
+        choose_chain_pass(&registry, &cs, &mempool, &[event], lagged, &above)
+    };
+    let hash = block.block_hash();
+    let unbudgeted = [
+        (connected(&block, 1), true),
+        (ChainEvent::BlockDisconnected { hash, height: 1 }, false),
+        (
+            ChainEvent::Reorg {
+                from_height: 1,
+                old_tip: hash,
+                to_height: 1,
+                new_tip: hash,
+            },
+            false,
+        ),
+        (
+            ChainEvent::BlockConnected {
+                hash: BlockHash::all_zeros(),
+                height: 2,
+            },
+            false,
+        ),
+    ];
+
+    registry.set_max_full_recompute(2);
+    registry.set_full_recompute_budget_ms(5);
+    let ChainPass::Budgeted {
+        mut subscribed,
+        touched,
+        budget,
+    } = choose(connected(&block, 1), false)
+    else {
+        panic!("budgeted");
+    };
+    subscribed.sort_unstable();
+    let mut both = vec![a, b];
+    both.sort_unstable();
+    assert_eq!((subscribed, touched), (both, vec![a]));
+    assert_eq!(budget, Duration::from_millis(5));
+    for (event, lagged) in unbudgeted.clone() {
+        assert_eq!(choose(event, lagged), ChainPass::All);
+    }
+
+    registry.set_full_recompute_budget_ms(0);
+    let ChainPass::Within(list) = choose(connected(&block, 1), false) else {
+        panic!("no budget is the whole list");
+    };
+    assert_eq!(list.len(), 2);
+
+    registry.set_max_full_recompute(1);
+    registry.set_full_recompute_budget_ms(5);
+    assert_eq!(
+        choose(connected(&block, 1), false),
+        ChainPass::Only(vec![a])
+    );
+    for (event, lagged) in unbudgeted {
+        assert_eq!(choose(event, lagged), ChainPass::All);
+    }
+}
+
+/// Through the notifier, on a clock that jumps an hour each time it is read,
+/// so every pass has time for exactly one untouched scripthash: one block
+/// pushes one of two stale statuses, the next block the other. A touched one
+/// is pushed besides it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_notifier_keeps_its_place_from_block_to_block() {
+    let hours = std::sync::atomic::AtomicU64::new(0);
+    let clock: super::Clock = Arc::new(move || {
+        Duration::from_secs(3_600 * hours.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+    });
+    let mut rig = Rig::start_with(2, false, Some(clock));
+    rig.registry.set_full_recompute_budget_ms(2_000);
+    rig.block(3, &script(9));
+    let (a, b) = rig.pushes().await;
+    assert!(a != b, "one of the two: {a} {b}");
+    rig.block(4, &script(9));
+    assert_eq!(rig.pushes().await, (b, a), "then the other");
+
+    rig.make_both_dirty();
+    rig.block(5, &script(1));
+    assert_eq!(rig.pushes().await, (true, true), "A touched, B in turn");
+
+    // The clock does not limit a disconnect.
+    rig.make_both_dirty();
+    rig.tx
+        .send(ChainEvent::BlockDisconnected {
+            hash: rig.tip,
+            height: 5,
+        })
+        .unwrap();
     assert_eq!(rig.pushes().await, (true, true));
     rig.stop().await;
 }

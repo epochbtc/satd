@@ -2882,6 +2882,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 enabled: config.addressindex,
                 max_subscriptions: config.addrindexsubscriptions,
                 max_full_recompute: config.addrindexmaxfullrecompute,
+                full_recompute_budget_ms: config.addrindexfullrecomputebudget,
                 max_history_entries: config.address_history_cap(),
                 ..Default::default()
             },

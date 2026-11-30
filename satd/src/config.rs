@@ -860,6 +860,10 @@ pub struct Config {
     /// always the touched ones. Default
     /// [`node_index::config::DEFAULT_MAX_FULL_RECOMPUTE`].
     pub addrindexmaxfullrecompute: usize,
+    /// Milliseconds a full recompute spends on the scripthashes the block
+    /// did not touch; the rest continue on the next block. `0` is no limit.
+    /// Default [`node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS`].
+    pub addrindexfullrecomputebudget: u64,
     /// Native Esplora REST server (see `docs/manual/src/native-protocol-surfaces.md`). On by
     /// default; `--esplora=0` disables. Requires `--addressindex=1`.
     pub esplora: bool,
@@ -3516,8 +3520,12 @@ impl Config {
         // raise this.
         // Resolved in a helper, to keep `from_cli`'s debug-build stack frame
         // from growing.
-        let (addrindexsubscriptions, addrindexmaxhistory, addrindexmaxfullrecompute) =
-            resolve_addrindex_limits(cli.addrindex_args, &file_get);
+        let AddrIndexLimits {
+            subscriptions: addrindexsubscriptions,
+            max_history: addrindexmaxhistory,
+            max_full_recompute: addrindexmaxfullrecompute,
+            full_recompute_budget: addrindexfullrecomputebudget,
+        } = resolve_addrindex_limits(cli.addrindex_args, &file_get);
 
         // BIP 158 compact-block-filter index + peerblockfilters: see
         // the resolution block below near line 833 (it includes the
@@ -4596,6 +4604,7 @@ impl Config {
             addrindexsubscriptions,
             addrindexmaxhistory,
             addrindexmaxfullrecompute,
+            addrindexfullrecomputebudget,
             esplora,
             esplora_bind,
             esplora_tls_bind,
@@ -6498,8 +6507,8 @@ pub struct CliArgs {
     #[command(flatten)]
     pub policy_size_args: PolicySizeArgs,
 
-    /// `-addrindexsubscriptions`, `-addrindexmaxhistory` and
-    /// `-addrindexmaxfullrecompute`, hand-built for the same stack-frame reason as [`StratumArgs`].
+    /// `-addrindexsubscriptions`, `-addrindexmaxhistory`,
+    /// `-addrindexmaxfullrecompute` and `-addrindexfullrecomputebudget`, hand-built for the same stack-frame reason as [`StratumArgs`].
     #[command(flatten)]
     pub addrindex_args: AddrIndexArgs,
 
@@ -9441,6 +9450,7 @@ pub struct AddrIndexArgs {
     pub addrindexsubscriptions: Option<usize>,
     pub addrindexmaxhistory: Option<usize>,
     pub addrindexmaxfullrecompute: Option<usize>,
+    pub addrindexfullrecomputebudget: Option<u64>,
 }
 
 const ADDRINDEX_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
@@ -9460,7 +9470,13 @@ const ADDRINDEX_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         "addrindexmaxfullrecompute",
         "N",
         StratumArgKind::Usize,
-        "Recompute every subscribed script on each block while at most N are subscribed; above that, only the scripts the block touched; 0 = always only those (default: 10000)",
+        "Recompute every subscribed script on each block while at most N are subscribed; above that, only the scripts the block touched; 0 = always only those (default: 1000)",
+    ),
+    (
+        "addrindexfullrecomputebudget",
+        "MS",
+        StratumArgKind::U64,
+        "Milliseconds per block for recomputing the subscribed scripts the block did not touch; the rest continue on the next block; 0 = no limit (default: 2000)",
     ),
 ];
 
@@ -9487,6 +9503,7 @@ impl clap::FromArgMatches for AddrIndexArgs {
             addrindexsubscriptions: m.remove_one("addrindexsubscriptions"),
             addrindexmaxhistory: m.remove_one("addrindexmaxhistory"),
             addrindexmaxfullrecompute: m.remove_one("addrindexmaxfullrecompute"),
+            addrindexfullrecomputebudget: m.remove_one("addrindexfullrecomputebudget"),
         })
     }
 
@@ -9849,13 +9866,22 @@ fn resolve_rpc_whitelist(
     Ok(node::rpc::whitelist::RpcWhitelist::new(&entries, default))
 }
 
-/// Resolve `-addrindexsubscriptions`, `-addrindexmaxhistory` and
-/// `-addrindexmaxfullrecompute` from CLI then config file.
+/// The address-index limits, resolved.
+struct AddrIndexLimits {
+    subscriptions: usize,
+    max_history: usize,
+    max_full_recompute: usize,
+    full_recompute_budget: u64,
+}
+
+/// Resolve `-addrindexsubscriptions`, `-addrindexmaxhistory`,
+/// `-addrindexmaxfullrecompute` and `-addrindexfullrecomputebudget` from CLI
+/// then config file.
 #[inline(never)]
 fn resolve_addrindex_limits(
     cli: AddrIndexArgs,
     file_get: &dyn Fn(&str) -> Option<String>,
-) -> (usize, usize, usize) {
+) -> AddrIndexLimits {
     let subscriptions = cli
         .addrindexsubscriptions
         .or_else(|| file_get("addrindexsubscriptions").and_then(|v| v.parse().ok()))
@@ -9868,7 +9894,16 @@ fn resolve_addrindex_limits(
         .addrindexmaxfullrecompute
         .or_else(|| file_get("addrindexmaxfullrecompute").and_then(|v| v.parse().ok()))
         .unwrap_or(node_index::config::DEFAULT_MAX_FULL_RECOMPUTE);
-    (subscriptions, max_history, max_full_recompute)
+    let full_recompute_budget = cli
+        .addrindexfullrecomputebudget
+        .or_else(|| file_get("addrindexfullrecomputebudget").and_then(|v| v.parse().ok()))
+        .unwrap_or(node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS);
+    AddrIndexLimits {
+        subscriptions,
+        max_history,
+        max_full_recompute,
+        full_recompute_budget,
+    }
 }
 
 /// Resolve `-cmpctblockprefill` and `-cmpctblockprefillbytes` from CLI then
@@ -10455,6 +10490,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "addrindexsubscriptions",
         "addrindexmaxhistory",
         "addrindexmaxfullrecompute",
+        "addrindexfullrecomputebudget",
         "esplora",
         "esplorabind",
         "esploratlsbind",
@@ -11259,6 +11295,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "addrindexsubscriptions",
     "addrindexmaxhistory",
     "addrindexmaxfullrecompute",
+    "addrindexfullrecomputebudget",
     "blockfilterindex",
     "coinstatsindex",
     "txospenderindex",

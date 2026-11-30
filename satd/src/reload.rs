@@ -957,6 +957,13 @@ fn field_specs() -> Vec<FieldSpec> {
                 .addr_sub_registry
                 .set_max_full_recompute(c.addrindexmaxfullrecompute)
         ),
+        live!(
+            "addrindexfullrecomputebudget",
+            addrindexfullrecomputebudget,
+            |c, h| h
+                .addr_sub_registry
+                .set_full_recompute_budget_ms(c.addrindexfullrecomputebudget)
+        ),
         restart!("blockfilterindex", blockfilterindex),
         restart!("coinstatsindex", coinstatsindex),
         restart!("txospenderindex", txospenderindex),
@@ -1639,6 +1646,7 @@ mod tests {
             "peerblockfilters",
             "addrindexsubscriptions",
             "addrindexmaxfullrecompute",
+            "addrindexfullrecomputebudget",
             "persistmempool",
             "maxshutdownsecs",
             "reorgwebhook",

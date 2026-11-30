@@ -18,8 +18,10 @@
 //!
 //! A connected block recomputes every subscribed scripthash while at most
 //! `--addrindexmaxfullrecompute` distinct ones are subscribed, so a status
-//! that went stale for any reason is put right by the next block. Above that
-//! it recomputes only the ones it touched: the scripts its outputs pay, the
+//! that went stale for any reason is put right. The ones the block touched
+//! go first and always complete; `--addrindexfullrecomputebudget` then bounds
+//! the time spent on the others, in turn, and the next block carries on where
+//! it ran out ([`RecomputeQueue`]). Above that count a block recomputes only the ones it touched: the scripts its outputs pay, the
 //! scripts its inputs spend (from the block's undo data), and every script a
 //! mempool transaction spending one of its outputs touches, since that
 //! transaction's history row goes from `-1` to `0` once its parent confirms.
@@ -36,10 +38,12 @@
 //! events that queue up while one runs share the next one: it reads the
 //! index as it then stands.
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
 use crate::chain::events::ChainEvent;
@@ -61,6 +65,9 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// metadata read.
 const OWED_RECOMPUTE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The time since some fixed instant, for the full recompute's budget.
+type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
 /// Spawn the chain-driven status-update notifier. Listens on
 /// `ChainEvent::BlockConnected` / `BlockDisconnected` and recomputes
 /// status hashes only for scripthashes with active subscribers.
@@ -73,8 +80,32 @@ pub async fn notifier_task(
     registry: Arc<SubscriptionRegistry>,
     chain_state: Arc<ChainState>,
     mempool: Arc<Mempool>,
+    chain_rx: broadcast::Receiver<ChainEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let started = Instant::now();
+    let clock: Clock = Arc::new(move || started.elapsed());
+    notifier_task_on(
+        index,
+        registry,
+        chain_state,
+        mempool,
+        chain_rx,
+        shutdown,
+        clock,
+    )
+    .await
+}
+
+/// [`notifier_task`], on the clock given.
+async fn notifier_task_on(
+    index: Arc<RocksAddressIndex>,
+    registry: Arc<SubscriptionRegistry>,
+    chain_state: Arc<ChainState>,
+    mempool: Arc<Mempool>,
     mut chain_rx: broadcast::Receiver<ChainEvent>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    clock: Clock,
 ) {
     let mut prune_ticker = tokio::time::interval(PRUNE_INTERVAL);
     // Skip the initial fire so first-event latency stays clean.
@@ -84,6 +115,7 @@ pub async fn notifier_task(
     // Whether the last pass found more subscribed than the full-recompute
     // limit, so that only a crossing is logged.
     let above_limit = Arc::new(AtomicBool::new(false));
+    let queue = Arc::new(Mutex::new(RecomputeQueue::default()));
 
     loop {
         tokio::select! {
@@ -140,6 +172,8 @@ pub async fn notifier_task(
                     events,
                     lagged,
                     above_limit.clone(),
+                    queue.clone(),
+                    clock.clone(),
                 ));
                 loop {
                     tokio::select! {
@@ -190,6 +224,13 @@ pub(crate) enum ChainPass {
     All,
     /// Every subscribed scripthash, as listed when the limit was checked.
     Within(Vec<Scripthash>),
+    /// Every subscribed scripthash, as listed when the limit was checked:
+    /// `touched` all of them, the rest within `budget`.
+    Budgeted {
+        subscribed: Vec<Scripthash>,
+        touched: Vec<Scripthash>,
+        budget: Duration,
+    },
     /// The subscribed scripthashes the blocks touched (sorted, deduplicated).
     Only(Vec<Scripthash>),
 }
@@ -216,7 +257,7 @@ pub(crate) fn choose_chain_pass(
             subscribed = count,
             limit,
             "subscribed scripthashes are within -addrindexmaxfullrecompute: \
-             a connected block recomputes all of them"
+             a connected block recomputes all of them, -addrindexfullrecomputebudget allowing"
         ),
         None => {}
     }
@@ -225,11 +266,74 @@ pub(crate) fn choose_chain_pass(
     if count == 0 {
         return ChainPass::Only(Vec::new());
     }
-    match within {
-        Some(list) => ChainPass::Within(list),
-        None => plan_chain_pass(chain, mempool, events, lagged, |shs| {
-            registry.subscribed(shs)
-        }),
+    // Without a budget there is no order to keep, so the touched ones need
+    // not be known.
+    let budget = registry.full_recompute_budget();
+    if let (Some(list), None) = (&within, budget) {
+        return ChainPass::Within(list.clone());
+    }
+    let pass = plan_chain_pass(chain, mempool, events, lagged, |shs| {
+        registry.subscribed(shs)
+    });
+    match (within, budget, pass) {
+        (Some(subscribed), Some(budget), ChainPass::Only(touched)) => ChainPass::Budgeted {
+            subscribed,
+            touched,
+            budget,
+        },
+        (_, _, pass) => pass,
+    }
+}
+
+/// The round robin of the budgeted pass: the subscribed scripthashes, least
+/// recently recomputed first, kept from one block to the next.
+#[derive(Debug, Default)]
+pub struct RecomputeQueue(VecDeque<Scripthash>);
+
+impl RecomputeQueue {
+    /// Recompute every one of `touched`, then the rest of `subscribed` in
+    /// turn until `budget` has passed on `clock`, which starts once the
+    /// touched ones are done. Each goes to the back of the queue as it is
+    /// recomputed, so the next pass starts where this one stopped.
+    ///
+    /// The budget is checked between scripthashes, so one history read can
+    /// overrun it, and at least one untouched scripthash is recomputed per
+    /// pass. A new subscription joins at the back and one that is gone is
+    /// dropped, so whatever comes and goes, everything queued only moves
+    /// forward: none is passed over, and none is recomputed twice in a pass.
+    fn run(
+        &mut self,
+        subscribed: &[Scripthash],
+        touched: &[Scripthash],
+        budget: Duration,
+        clock: &dyn Fn() -> Duration,
+        mut recompute: impl FnMut(&Scripthash),
+    ) {
+        for sh in touched {
+            recompute(sh);
+        }
+        let touched: HashSet<&Scripthash> = touched.iter().collect();
+        let live: HashSet<&Scripthash> = subscribed.iter().collect();
+        self.0.retain(|sh| live.contains(sh));
+        let known: HashSet<Scripthash> = self.0.iter().copied().collect();
+        self.0
+            .extend(subscribed.iter().filter(|sh| !known.contains(*sh)));
+        let (done, waiting): (Vec<_>, Vec<_>) =
+            self.0.drain(..).partition(|sh| touched.contains(sh));
+        let turns = waiting.len();
+        self.0.extend(waiting);
+        self.0.extend(done);
+        let started = clock();
+        for _ in 0..turns {
+            let Some(sh) = self.0.pop_front() else {
+                break;
+            };
+            recompute(&sh);
+            self.0.push_back(sh);
+            if clock().saturating_sub(started) >= budget {
+                break;
+            }
+        }
     }
 }
 
@@ -240,7 +344,7 @@ fn limit_crossed(above_limit: &AtomicBool, count: usize, limit: usize) -> Option
     (above_limit.swap(above, Ordering::Relaxed) != above).then_some(above)
 }
 
-/// Plan the recompute for `events` (in arrival order) above the limit. Only
+/// The scripthashes `events` (in arrival order) touched. Only
 /// a run of connected blocks, each of them readable with its undo data,
 /// narrows; anything else, or `lagged`, is [`ChainPass::All`]. `subscribed`
 /// filters each block's scripthashes as it is read, so what is held stays
@@ -330,7 +434,8 @@ fn block_touched(
 
 /// Plan and run the recompute for a run of chain events on the blocking
 /// pool, returning once it is done.
-pub async fn recompute_after_chain_events(
+#[allow(clippy::too_many_arguments)]
+async fn recompute_after_chain_events(
     index: Arc<RocksAddressIndex>,
     registry: Arc<SubscriptionRegistry>,
     chain: Arc<ChainState>,
@@ -338,10 +443,23 @@ pub async fn recompute_after_chain_events(
     events: Vec<ChainEvent>,
     lagged: bool,
     above_limit: Arc<AtomicBool>,
+    queue: Arc<Mutex<RecomputeQueue>>,
+    clock: Clock,
 ) {
     let pass = tokio::task::spawn_blocking(move || {
         match choose_chain_pass(&registry, &chain, &mempool, &events, lagged, &above_limit) {
             ChainPass::All => recompute_all_active(&index, &registry, &mempool),
+            ChainPass::Budgeted {
+                subscribed,
+                touched,
+                budget,
+            } => {
+                queue
+                    .lock()
+                    .run(&subscribed, &touched, budget, &*clock, |sh| {
+                        recompute_for(&index, &registry, &mempool, std::slice::from_ref(sh))
+                    });
+            }
             ChainPass::Within(list) | ChainPass::Only(list) => {
                 recompute_for(&index, &registry, &mempool, &list)
             }

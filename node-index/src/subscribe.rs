@@ -25,7 +25,7 @@
 //! sends as `null`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bitcoin::Txid;
 use parking_lot::Mutex;
@@ -53,6 +53,10 @@ pub struct SubscriptionRegistry {
     /// read by the notifier on each connected block, and settable live by a
     /// SIGHUP reload. `subscribe` never consults it.
     max_full_recompute: AtomicUsize,
+    /// `--addrindexfullrecomputebudget=MS`
+    /// ([`DEFAULT_FULL_RECOMPUTE_BUDGET_MS`](crate::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS)),
+    /// read and reloaded as `max_full_recompute` is.
+    full_recompute_budget_ms: AtomicU64,
     /// Capacity of each scripthash's broadcast channel. Slow
     /// subscribers see `RecvError::Lagged` past this depth.
     per_channel_capacity: usize,
@@ -74,6 +78,9 @@ impl SubscriptionRegistry {
             channels: Mutex::new(HashMap::new()),
             max_subs: AtomicUsize::new(max_subs),
             max_full_recompute: AtomicUsize::new(crate::config::DEFAULT_MAX_FULL_RECOMPUTE),
+            full_recompute_budget_ms: AtomicU64::new(
+                crate::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS,
+            ),
             per_channel_capacity,
             last_status: Mutex::new(HashMap::new()),
         }
@@ -100,6 +107,20 @@ impl SubscriptionRegistry {
     /// Current full-recompute limit.
     pub fn max_full_recompute(&self) -> usize {
         self.max_full_recompute.load(Ordering::Relaxed)
+    }
+
+    /// Update the full-recompute time budget live (SIGHUP
+    /// `--addrindexfullrecomputebudget`); `0` is no limit.
+    pub fn set_full_recompute_budget_ms(&self, ms: u64) {
+        self.full_recompute_budget_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Current full-recompute time budget; `None` is no limit.
+    pub fn full_recompute_budget(&self) -> Option<std::time::Duration> {
+        match self.full_recompute_budget_ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(std::time::Duration::from_millis(ms)),
+        }
     }
 
     /// The number of distinct scripthashes with a live subscriber and, when

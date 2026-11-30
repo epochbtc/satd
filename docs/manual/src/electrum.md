@@ -290,15 +290,18 @@ connection whatever the cap:
 
 Status notifications are computed by reading each history from the index.
 After a connected block, every subscribed scripthash is recomputed while at
-most `--addrindexmaxfullrecompute` distinct ones are subscribed, so each
-block also corrects a status that went stale. Above that, only the ones the
+most `--addrindexmaxfullrecompute` distinct ones are subscribed, which also
+corrects a status that went stale. Those the block touched go first and
+always complete; the others then get `--addrindexfullrecomputebudget`
+milliseconds, in turn, and the next block carries on where the time ran out.
+Blocks that share a pass share its budget. Above that count, only the ones the
 block touched are: the scripts its outputs pay, the scripts its inputs spend,
 and those of mempool transactions spending its outputs. A disconnected block,
 a reorg, missed chain events, or a block whose data cannot be read recomputes
-every subscribed scripthash at any count. A mempool change recomputes the
-ones it touches. That work runs on the blocking pool, never on a runtime
-worker, and block events that arrive while one pass is running share the next
-pass.
+every subscribed scripthash at any count, with no budget. A mempool change
+recomputes the ones it touches. That work runs on the blocking pool, never on
+a runtime worker, and block events that arrive while one pass is running share
+the next pass.
 
 ### Subscription limits
 
@@ -327,12 +330,18 @@ block (tens of microseconds for a short history on a warm index, more for a
 long one), so size it to the wallets you serve. `--addrindexsubscriptions` can be
 changed with `SIGHUP`; lowering it does not drop existing subscriptions.
 
-`--addrindexmaxfullrecompute` (default `10000`, changeable with `SIGHUP`) is
+`--addrindexmaxfullrecompute` (default `1000`, changeable with `SIGHUP`) is
 not a cap on subscriptions: reaching it refuses and drops nothing. It is the
 most distinct scripthashes, server-wide, for which every block recomputes all
 of them. Above it a block recomputes only the ones it touched; `0` always
 does. It counts scripthashes, not their transactions. satd logs when a pass
 finds the count on the other side of it.
+
+`--addrindexfullrecomputebudget` (milliseconds, default `2000`, changeable
+with `SIGHUP`) bounds that pass for the scripthashes the block did not touch;
+`0` is no limit. It is checked between scripthashes, never inside one history
+read, so one busy history can overrun it, and every pass recomputes at least
+one untouched scripthash. The scripthashes a block did touch are outside it.
 
 `blockchain.tweaks.subscribe` also pushes notifications, but it is a bounded
 chunk rather than a standing subscription — it ends itself with

@@ -22,8 +22,13 @@ pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 50_000;
 
 /// Default for `--addrindexmaxfullrecompute=N`: the most distinct subscribed
 /// scripthashes for which every connected block recomputes all of them, not
-/// only those it touched. A placeholder until it is set from a measurement.
-pub const DEFAULT_MAX_FULL_RECOMPUTE: usize = 10_000;
+/// only those it touched.
+pub const DEFAULT_MAX_FULL_RECOMPUTE: usize = 1_000;
+
+/// Default for `--addrindexfullrecomputebudget=MS`: how long one such pass
+/// spends on the scripthashes the block did not touch. What is left
+/// continues on the next block.
+pub const DEFAULT_FULL_RECOMPUTE_BUDGET_MS: u64 = 2_000;
 
 /// Per-channel `tokio::broadcast` capacity for status updates. Slow
 /// consumers see `RecvError::Lagged` and resync from a fresh
@@ -50,6 +55,9 @@ pub struct AddressIndexConfig {
     /// connected block; above it only those the block touched are. `0`
     /// always takes the touched ones. Never limits subscribing.
     pub max_full_recompute: usize,
+    /// Milliseconds one full recompute spends on the scripthashes the block
+    /// did not touch; the rest continue on the next block. `0` is no limit.
+    pub full_recompute_budget_ms: u64,
     /// Buffer depth of each per-scripthash broadcast channel.
     pub per_channel_capacity: usize,
     /// History cap for the subscription status recompute: a subscribed
@@ -66,6 +74,7 @@ impl Default for AddressIndexConfig {
             enabled: true,
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
             max_full_recompute: DEFAULT_MAX_FULL_RECOMPUTE,
+            full_recompute_budget_ms: DEFAULT_FULL_RECOMPUTE_BUDGET_MS,
             per_channel_capacity: DEFAULT_PER_CHANNEL_CAPACITY,
             max_history_entries: DEFAULT_MAX_HISTORY_ENTRIES,
         }
