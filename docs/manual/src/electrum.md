@@ -166,8 +166,8 @@ exactly as in the Electrum protocol.
 | `blockchain.transaction.get` | Raw transaction by txid (verbose decode optional). Needs `--txindex`. |
 | `blockchain.transaction.get_merkle` | Merkle inclusion proof for a confirmed tx. Needs `--txindex`. |
 | `blockchain.transaction.id_from_pos` | Txid at a `(height, position)`, optionally with a merkle proof. Needs `--txindex`. |
-| `blockchain.transaction.broadcast` | Submit a raw transaction to the network. |
-| `blockchain.transaction.broadcast_package` | Submit a package, as `submitpackage` does: one child and its direct parents, sorted, the child last, accepted together so the child can pay for a parent below the minimum feerate. Answers `{"success": bool}` plus `errors: [{"txid", "error"}]` for refused members; with `verbose=true`, `submitpackage`'s own answer. A package of another shape is a JSON-RPC error. At most 25 transactions, and at most `--electrummaxbroadcastpackagetxs`. Served at every version. |
+| `blockchain.transaction.broadcast` | Submit a raw transaction to the network, with `sendrawtransaction`'s default limits: a fee above 0.10 BTC/kvB or any value sent to an unspendable output is refused as `mempool reject: <reason>`. |
+| `blockchain.transaction.broadcast_package` | Submit a package, as `submitpackage` does: one child and its direct parents, sorted, the child last, accepted together so the child can pay for a parent below the minimum feerate. Answers `{"success": bool}` plus `errors: [{"txid", "error"}]` for refused members; with `verbose=true`, `submitpackage`'s own answer. A package of another shape, or with a member sending value to an unspendable output (`submitpackage`'s default `maxburnamount`), is a JSON-RPC error; `submitpackage`'s default `maxfeerate` applies. At most 25 transactions, and at most `--electrummaxbroadcastpackagetxs`. Served at every version. |
 
 ### Fees
 

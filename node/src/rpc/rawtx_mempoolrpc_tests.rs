@@ -403,6 +403,40 @@ fn preflight_caps_the_fee_rate() {
 }
 
 #[test]
+fn broadcast_default_checks_are_sendrawtransactions_defaults() {
+    // The checks Electrum and Esplora broadcasts run: `maxburnamount` 0 and
+    // `maxfeerate` 0.10 BTC/kvB (10,000,000 sat/kvB).
+    let (cs, mp, dir) = env(&[
+        (prev(1), coin(10 * COIN_VALUE)),
+        (prev(2), coin(COIN_VALUE)),
+    ]);
+    // 900,000 sat on 82 vB: about 11,000,000 sat/kvB.
+    let tx = spend(prev(1), &[(COIN_VALUE, 2)]);
+    assert_eq!(
+        broadcast_default_checks(&cs, &mp, &tx),
+        Err((
+            -25,
+            "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)".to_string()
+        ))
+    );
+    // One satoshi into an OP_RETURN.
+    let mut burn = spend(prev(2), &[(1, 3), (COIN_VALUE - 1_000, 4)]);
+    burn.output[0].script_pubkey = bitcoin::ScriptBuf::new_op_return([0x01u8; 4]);
+    assert_eq!(
+        broadcast_default_checks(&cs, &mp, &burn),
+        Err((
+            -25,
+            "Unspendable output exceeds maximum configured by user (maxburnamount)".to_string()
+        ))
+    );
+    // A zero-value OP_RETURN is no burn, and 1,000 sat is under the cap.
+    burn.output[0].value = Amount::ZERO;
+    burn.output[1].value = Amount::from_sat(COIN_VALUE - 1_000);
+    assert_eq!(broadcast_default_checks(&cs, &mp, &burn), Ok(()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn preflight_caps_the_fee_of_a_transaction_only_a_policy_admits() {
     // Two dust outputs make the transaction non-standard; the `allow` rule
     // forgives that on submission, and since #999 in the dry run too. The

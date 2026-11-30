@@ -131,6 +131,7 @@ It includes every fix shipped in 0.7.1:
 - IBD: header sync runs with one peer until the best header is less than a day old, as in Core, instead of with every peer.
 - IBD: header sync no longer downloads the header chain many times over (5.6 GB of `headers` for a 78 MB chain) (#1229).
 - IBD: testnet4 and testnet3 get Core's default `-assumevalid`, and the stall watchdog counts verified script inputs, so a fresh testnet4 sync gets past block 51,540 (#1216).
+- Electrum and Esplora: `blockchain.transaction.broadcast` and `POST /tx` refuse a fee above 0.10 BTC/kvB and any value sent to an unspendable output, `sendrawtransaction`'s defaults; `broadcast_package` refuses the burn too (#1416).
 - Esplora: `/`, `/mempool`, `/mempool/txids`, `/mempool/recent` and `/tx/:txid/outspends` no longer copy the whole mempool on every request; any client that could reach Esplora could make the node do so at will. Also in 0.7.2.
 - Esplora: `GET /block/:hash/txs/summary` lists a block as one `[txid, fee, weight, value]` row per transaction, coinbase first, in the shape rbitcoin's Esplora serves, so the rbitcoin-space explorer lists a block without `getblock` verbosity 2.
 - Esplora: `GET /address/:address/txs/summary[/:last_seen_txid]` and the `/scripthash/:hash` form list a script's confirmed history as `{txid, value, height, time, tx_position}` rows, 25 a page, newest first, `value` the script's net sats in the transaction, in the shape rbitcoin's Esplora serves; `?asof=` and the history cap apply.
