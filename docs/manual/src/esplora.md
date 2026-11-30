@@ -48,6 +48,12 @@ Last verified against routes: 2026-05-05.
 400 KB raw transaction hex-encodes to about 800 KB, so 1 MiB leaves margin and
 stays well under any consensus block limit. There is no flag to change this.
 
+`POST /tx` applies `sendrawtransaction`'s default limits, which a request
+cannot change: a transaction paying more than 0.10 BTC/kvB, or sending any
+value to an unspendable output (`OP_RETURN`), is refused with 400 and
+`mempool reject: ` followed by Bitcoin Core's reason. Use
+`sendrawtransaction` with `maxfeerate` or `maxburnamount` to send one.
+
 Esplora requires `--addressindex=1` (auto-enabled if not set; see the
 address-index docs) and `--txindex=1` (auto-enabled by the reconciliation in
 `satd/src/config.rs`). Both flags are on by default.

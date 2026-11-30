@@ -45,6 +45,10 @@ mod esplora_paging;
 mod esplora_asof;
 #[path = "e2e/electrum_asof.rs"]
 mod electrum_asof;
+// Electrum and Esplora broadcasts apply `sendrawtransaction`'s default
+// `maxfeerate` and `maxburnamount`.
+#[path = "e2e/broadcast_caps.rs"]
+mod broadcast_caps;
 
 use common::{
     DeterministicWallet, TestNode, build_signed_p2wpkh_spend_from_block1_coinbase,

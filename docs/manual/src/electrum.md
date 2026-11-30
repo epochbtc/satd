@@ -43,6 +43,7 @@ the address index for scripthash history (on by default) and
 | `--electrummaxsubsperconn=<n>` | `10000` | Per-connection scripthash subscription cap. See [Subscription limits](#subscription-limits) for how it relates to the server-wide `--addrindexsubscriptions`. |
 | `--electrumrequesttimeout=<secs>` | `30` | Per-request handler timeout. A request still running after this long is answered with a `request timed out` error and its connection is closed. The handler's work cannot be interrupted, so the connection keeps its `--electrummaxconns` slot until that work ends. |
 | `--electrummaxbatchrequests=<n>` | `345` | Max requests per JSON-RPC batch line. A batch over the cap is refused whole. Sparrow sends up to 250 `blockchain.transaction.get_merkle` calls in one batch when it verifies a wallet's transactions, so a cap below 250 fails verification for a wallet with more than that many. 345 is Fulcrum's default. |
+| `--electrummaxreplybytes=<n>` | `16777216` | Max bytes in one JSON-RPC batch reply. Once a batch's answers pass it, the rest of the batch is not run and the batch is answered with one `response too large` error (code -32600), as ElectrumX does past its `MAX_SEND`. A single request is not held to it. The default (16 MiB) clears Sparrow's page of 250 `get_merkle` answers (about 250 KB), a page of 100 transactions of an ordinary wallet, and a batch carrying the largest possible transaction in hex (8 MB). |
 | `--electrummaxbroadcastpackagetxs=<n>` | `25` | Max txs per `blockchain.transaction.broadcast_package`. |
 | `--electrumfeehistogramttl=<secs>` | `10` | TTL for the `mempool.get_fee_histogram` cache. |
 | `--electrumbanner=<text>` | `powered by satd <version>` | Override for `server.banner`. |
@@ -116,8 +117,8 @@ exactly as in the Electrum protocol.
 | `blockchain.transaction.get` | Raw transaction by txid (verbose decode optional). Needs `--txindex`. |
 | `blockchain.transaction.get_merkle` | Merkle inclusion proof for a confirmed tx. Needs `--txindex`. |
 | `blockchain.transaction.id_from_pos` | Txid at a `(height, position)`, optionally with a merkle proof. Needs `--txindex`. |
-| `blockchain.transaction.broadcast` | Submit a raw transaction to the network. |
-| `blockchain.transaction.broadcast_package` | Submit a package of transactions (bounded by `--electrummaxbroadcastpackagetxs`). |
+| `blockchain.transaction.broadcast` | Submit a raw transaction to the network, with `sendrawtransaction`'s default limits: a fee above 0.10 BTC/kvB or any value sent to an unspendable output is refused as `mempool reject: <reason>`. |
+| `blockchain.transaction.broadcast_package` | Submit a package of transactions (bounded by `--electrummaxbroadcastpackagetxs`). A member sending value to an unspendable output refuses the whole call; each member is held to the 0.10 BTC/kvB default fee-rate limit. |
 
 ### Fees
 
