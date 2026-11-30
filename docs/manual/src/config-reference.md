@@ -291,6 +291,8 @@ startup error.
 |---|---|---|---|---|
 | `txindex` | off | restart | core | Maintain a full transaction index. |
 | `addressindex` | on | restart | satd | Maintain an address-history index (backs native Electrum/Esplora). |
+| `addrindexfullrecomputebudget` | 2000 | hot | satd | Milliseconds per block for recomputing the subscribed scripthashes the block did not touch; what is left continues on the next block. Checked between scripthashes: one busy history can overrun it. `0` = no limit. A value that is no whole number, an empty one included, refuses to start. |
+| `addrindexmaxfullrecompute` | 1000 | hot | satd | Most distinct subscribed scripthashes for which every connected block recomputes all of them; above it, only the ones the block touched. `0` = always only the touched ones. Never limits subscribing. A value that is no whole number, an empty one included, refuses to start. See the Electrum chapter's Subscription limits. |
 | `addrindexmaxhistory` | 200000 | restart | satd | Largest scripthash history (transactions) the Electrum and Esplora address queries serve; a busier script is refused. `0` = no cap, which restores whole-history reads. See the Electrum chapter's History cap. |
 | `addrindexsubscriptions` | 50000 | hot | satd | Max concurrent per-scripthash status subscriptions, server-wide: shared by Electrum connections and Esplora SSE streams. See the Electrum chapter for sizing it against `electrummaxconns` × `electrummaxsubsperconn`. |
 | `blockfilterindex` | off | restart | core | BIP 158 compact-block-filter index (`basic`/`0`/`1`, or no value for `basic`). |
