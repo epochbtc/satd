@@ -28,6 +28,12 @@ track Bitcoin Core v30.
   trimmed of spaces, tabs and line endings. An `rpcpassword` line that
   contains a `#` is refused at load (`using # in rpcpassword can be ambiguous
   and should be avoided`), as Core refuses it.
+- **Booleans.** A boolean key in the file reads as Core's `InterpretBool`
+  does: an empty value is true (`regtest=` selects regtest, `txindex=` turns
+  the index on), and otherwise the leading integer decides (`listen=2` is on,
+  `listen=0` and `listen=abc` are off). satd also reads `true` and `yes` as
+  on, as its command line does; Core reads them as off. `restoreopreturns`
+  and `rpcwhitelistdefault` refuse a value that is no boolean at all (`on`).
 - **Key disposition.** Each config-file key gets one of four treatments:
   1. **Honored.** satd implements it. This is the common case.
   2. **Skipped with a warning.** A recognized Core v30 option satd does not
@@ -333,6 +339,7 @@ startup error.
 | `electrummaxsubsperconn` | 10000 | restart | satd | Per-connection scripthash subscription cap. |
 | `electrumrequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds). Past it the client gets a `request timed out` error and the connection is closed; the connection keeps its slot until the handler's work ends. |
 | `electrummaxbatchrequests` | 345 | restart | satd | Max requests per JSON-RPC batch line; a batch over it is refused whole. Sparrow sends up to 250 `get_merkle` calls in one batch. 345 is Fulcrum's default. |
+| `electrummaxreplybytes` | 16777216 | restart | satd | Max bytes in one JSON-RPC batch reply; a batch over it is answered with one `response too large` error. 16 MiB clears Sparrow's largest page and a batch with the largest possible transaction. |
 | `electrummaxbroadcastpackagetxs` | 25 | restart | satd | Max txs per `blockchain.transaction.broadcast_package`. |
 | `electrumfeehistogramttl` | 10 | restart | satd | TTL (seconds) for the `mempool.get_fee_histogram` cache. |
 | `electrumbanner` | `powered by satd <ver>` | restart | satd | Override for `server.banner`. |
