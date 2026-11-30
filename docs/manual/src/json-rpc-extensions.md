@@ -351,6 +351,11 @@ requester's own address does it add the crawl's record and keyed node ID.
 It writes nothing to the crawl book and needs the `crawl:check` capability
 (implied by `rpc:write`), which belongs only on a gateway's server-side
 token: the node trusts the requester it is given.
+`fingerprintnode "address"` makes one crawl session to the node named and
+returns satd's verdict (with the nearest fingerprint row and what of it
+the session did not show) and a capture in the
+`contrib/peer-fingerprint/fixtures/crawl` format, naming no address; it
+dials as the crawl does, with the crawl on or off, and is operator control.
 `dumpcrawlsnapshot [raw]` returns the crawl's reachable set shaped as a
 Bitnodes snapshot: keyed by default (clearnet nodes by an HMAC node ID, no
 address or port), raw addresses only with `raw=true`. The keyed form needs

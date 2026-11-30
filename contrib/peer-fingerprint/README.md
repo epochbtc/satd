@@ -129,6 +129,22 @@ length and contents, decoys afterwards, short vs 12-byte message IDs, and
 bytes came back, never the bytes) and redials over v1, as a crawler falls
 back.
 
+A running satd makes the same capture of a live node with
+`sat-cli fingerprintnode <address>` (the `capture` member of its answer),
+for an implementation that cannot be run here. Such a capture is marked
+`"live": true`, with `peer_state` null: the remote node's sync state and
+address book are unknown. It has this format's field shapes, `t_ms` from
+the first message of the connection that completed the handshake, and
+names no address. What the crawl does not see keeps its key with a null
+value: `v2_failure`'s `kind` and `after_ms` (a v1 redial follows only an
+attempt that got nothing back, so `bytes_returned` is 0), the lengths in
+`decoys_before_version` (one entry per decoy), `version_packet_hex`,
+`decoys_after_handshake`, `message_ids`, `trailing_bytes`, `v2_id`, and the
+address messages other than the answer in `addr_after_getaddr`; and
+`closed_by_peer.t_ms` is when the session noticed the close. Fill in
+`label`, `implementation` and `implementation_version` before committing
+it. A live capture counts toward the releases a row is checked against.
+
 `run-captures.py --crawl` runs this against each implementation that
 accepts connections. It first seeds the node's address book with 1,000
 random routable IPv4 addresses on the regtest port through

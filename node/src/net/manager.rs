@@ -1443,6 +1443,16 @@ pub struct PeerManager {
     survey: std::sync::OnceLock<survey_conn::SurveyRun>,
     /// The crawl (`-crawl`), when it is on.
     crawl: std::sync::OnceLock<crawl_conn::CrawlRun>,
+    /// The run `fingerprintnode` dials with while the crawl is off
+    /// (`enable_fingerprint`); unset, it is refused with the crawl off.
+    fingerprint: std::sync::OnceLock<crawl_conn::CrawlRun>,
+    /// The targets of `fingerprintnode` sessions under way: one at a
+    /// time per address.
+    fingerprinting: parking_lot::Mutex<HashSet<PeerAddr>>,
+    /// The targets of `checkcrawlnode` sessions under way. Taken only
+    /// while holding [`Self::fingerprinting`]'s lock, so a check and a
+    /// fingerprint to one address are never both admitted.
+    checking: parking_lot::Mutex<HashSet<PeerAddr>>,
     /// `-maxoutboundfullrelay`.
     max_outbound_full_relay: AtomicUsize,
     /// `-peerflagpolicy=evict`: flagged inbound peers are evicted first
@@ -2063,6 +2073,9 @@ impl PeerManager {
             inbound_netgroups: Default::default(),
             survey: Default::default(),
             crawl: Default::default(),
+            fingerprint: Default::default(),
+            fingerprinting: Default::default(),
+            checking: Default::default(),
             max_outbound_full_relay: AtomicUsize::new(MAX_OUTBOUND),
             flag_policy_evict: AtomicBool::new(false),
             alt_slots: Default::default(),
@@ -19195,6 +19208,10 @@ mod survey_conn;
 
 #[path = "manager_crawl.rs"]
 mod crawl_conn;
+
+#[path = "manager_fingerprint.rs"]
+mod fingerprint_conn;
+pub use fingerprint_conn::{FingerprintRefused, MAX_FINGERPRINT_SESSIONS};
 
 #[path = "manager_altslots.rs"]
 mod altslot_conn;

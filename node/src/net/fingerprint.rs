@@ -969,6 +969,67 @@ fn matching_crawl_row_in<'t>(
     })
 }
 
+/// What of `row` a session does not show: each trait that does not hold,
+/// by its `Debug` form (`Negotiates("wtxidrelay")`), then each feature
+/// that disagrees (`transport`, `v2_decoys`, `v2_version_contents`,
+/// `probe:<name>`, `getaddr`). Empty when the row matches. `None` for a
+/// transcript with no `verack`, which no row can match.
+pub fn crawl_row_misses(
+    row: &CrawlRow,
+    capture: &HandshakeCapture,
+    version: &VersionFields,
+    features: &CrawlFeatures,
+) -> Option<Vec<String>> {
+    let phases = Phases::of(capture)?;
+    let mut misses: Vec<String> = row
+        .traits
+        .iter()
+        .filter(|t| !t.holds(&phases, version))
+        .map(|t| format!("{t:?}"))
+        .collect();
+    if !row.transports.admits(features.v2.is_some()) {
+        misses.push("transport".into());
+    }
+    if let Some(g) = features.v2 {
+        if (g.decoys > 0) != row.v2_decoys {
+            misses.push("v2_decoys".into());
+        }
+        if (g.version_len > 0) != row.v2_version_contents {
+            misses.push("v2_version_contents".into());
+        }
+    }
+    for (probe, answer) in Probe::ALL.iter().zip(row.probes) {
+        if features
+            .probes
+            .get(*probe)
+            .is_some_and(|o| !answer.admits(o))
+        {
+            misses.push(format!("probe:{}", probe.name()));
+        }
+    }
+    if features
+        .getaddr
+        .is_some_and(|k| row.getaddr.is_some_and(|g| g != k))
+    {
+        misses.push("getaddr".into());
+    }
+    Some(misses)
+}
+
+/// The crawl row a session comes closest to, with what of it the session
+/// does not show ([`crawl_row_misses`]): the row with the fewest misses,
+/// the first in [`CRAWL_TABLE`] on a tie. A matching row has none.
+pub fn nearest_crawl_row(
+    capture: &HandshakeCapture,
+    version: &VersionFields,
+    features: &CrawlFeatures,
+) -> Option<(&'static CrawlRow, Vec<String>)> {
+    CRAWL_TABLE
+        .iter()
+        .filter_map(|row| crawl_row_misses(row, capture, version, features).map(|m| (row, m)))
+        .min_by_key(|(_, m)| m.len())
+}
+
 /// Judge a crawl session, once it has ended, against [`CRAWL_TABLE`]. A
 /// row's match is read as [`classify`]'s is, except that `high` also covers
 /// a session another family's row shares the traits of when its BIP 324
@@ -1540,6 +1601,60 @@ mod tests {
     // ---- Crawl rows ----
 
     use crate::net::behavior::{crawl_fixture_names, replay_crawl_fixture};
+
+    /// `fingerprintnode`'s diagnosis: every crawl capture a row names is
+    /// nearest its own row, which it misses nothing of.
+    #[test]
+    fn every_crawl_capture_is_nearest_its_own_row_and_misses_nothing() {
+        for name in crawl_fixture_names() {
+            let (r, f) = replay_crawl_fixture(&name);
+            let (Some(v), Some(own)) = (
+                r.version.as_ref(),
+                CRAWL_TABLE
+                    .iter()
+                    .find(|row| row.captures.contains(&name.as_str())),
+            ) else {
+                continue;
+            };
+            let (row, misses) = nearest_crawl_row(&r.capture, v, &f).expect("a settled capture");
+            assert_eq!(row.family, own.family, "{name}");
+            assert!(misses.is_empty(), "{name}: {misses:?}");
+        }
+    }
+
+    /// A session off its row by one feature names that feature, and by a
+    /// trait names the trait: Core answering the unknown message (its row
+    /// pins silence) and answering `getaddr` in `addr` (its row pins
+    /// `addrv2`).
+    #[test]
+    fn a_session_off_its_row_names_what_it_misses() {
+        let core = CRAWL_TABLE
+            .iter()
+            .find(|row| row.family == Family::Core)
+            .unwrap();
+        let (r, mut f) = replay_crawl_fixture("core-32.1-outbound-crawl");
+        let v = r.version.clone().unwrap();
+        assert_eq!(crawl_row_misses(core, &r.capture, &v, &f), Some(Vec::new()));
+        f.probes.set(Probe::Unknown, ProbeOutcome::Answered(1));
+        f.getaddr = Some(AddrKind::Addr);
+        assert_eq!(
+            crawl_row_misses(core, &r.capture, &v, &f).unwrap(),
+            ["probe:unknown", "getaddr"]
+        );
+        // satd's own crawl capture against Core's row: `feefilter` before
+        // its first other message.
+        let (s, sf) = replay_crawl_fixture("satd-0.8.0-pre-outbound-crawl");
+        let misses = crawl_row_misses(core, &s.capture, s.version.as_ref().unwrap(), &sf).unwrap();
+        assert!(
+            misses.iter().any(|m| m == "NeverAnnounces(\"feefilter\")"),
+            "{misses:?}"
+        );
+        // No `verack`: no row can match, so no diagnosis.
+        let mut cut = crate::net::behavior::HandshakeCapture::default();
+        cut.observe("version", false);
+        assert_eq!(crawl_row_misses(core, &cut, &v, &f), None);
+        assert!(nearest_crawl_row(&cut, &v, &f).is_none());
+    }
 
     fn crawl(name: &str) -> Fingerprint {
         let (r, f) = replay_crawl_fixture(name);

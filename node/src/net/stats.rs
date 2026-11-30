@@ -120,6 +120,34 @@ pub struct PeerStats {
     /// Unix seconds when we last received a transaction from this peer (0 = never).
     last_transaction: AtomicU64,
     totals: Arc<NetTotals>,
+    /// Every message sent and received, in order: kept only by a
+    /// connection made with [`PeerStats::recording`] (`fingerprintnode`),
+    /// at most [`MAX_RECORDED_MESSAGES`].
+    timeline: Option<Mutex<Timeline>>,
+}
+
+/// The most messages a recorded connection keeps: a fingerprint session
+/// exchanges a few dozen, so this only bounds a peer that floods.
+pub const MAX_RECORDED_MESSAGES: usize = 1000;
+
+/// One message on a recorded connection: when, in which phase of the
+/// session, which way, its type and its on-wire size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireEvent {
+    /// Milliseconds since the timeline started ([`PeerStats::restart_timeline`]).
+    pub t_ms: u64,
+    /// The phase the session was in ([`PeerStats::set_phase`]).
+    pub phase: &'static str,
+    pub sent: bool,
+    pub command: &'static str,
+    pub len: usize,
+}
+
+#[derive(Debug)]
+struct Timeline {
+    start: std::time::Instant,
+    phase: &'static str,
+    events: Vec<WireEvent>,
 }
 
 impl PeerStats {
@@ -139,7 +167,77 @@ impl PeerStats {
             last_block: AtomicU64::new(0),
             last_transaction: AtomicU64::new(0),
             totals,
+            timeline: None,
         })
+    }
+
+    /// As [`PeerStats::new`], also keeping every message sent and received
+    /// in order ([`PeerStats::timeline`]).
+    pub fn recording(totals: Arc<NetTotals>) -> Arc<Self> {
+        let mut stats = Arc::into_inner(Self::new(totals)).expect("just made");
+        stats.timeline = Some(Mutex::new(Timeline {
+            start: std::time::Instant::now(),
+            phase: "handshake",
+            events: Vec::new(),
+        }));
+        Arc::new(stats)
+    }
+
+    /// The messages a recording connection sent and received, in order;
+    /// empty for any other.
+    pub fn timeline(&self) -> Vec<WireEvent> {
+        self.timeline
+            .as_ref()
+            .and_then(|t| t.lock().ok().map(|t| t.events.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Start the timeline again from now, with nothing in it: `t_ms` 0 is
+    /// then this moment (a capture's is its connection's first message).
+    pub fn restart_timeline(&self) {
+        if let Some(t) = &self.timeline
+            && let Ok(mut t) = t.lock()
+        {
+            t.start = std::time::Instant::now();
+            t.events.clear();
+        }
+    }
+
+    /// The phase later messages are recorded under (`handshake` until
+    /// set).
+    pub fn set_phase(&self, phase: &'static str) {
+        if let Some(t) = &self.timeline
+            && let Ok(mut t) = t.lock()
+        {
+            t.phase = phase;
+        }
+    }
+
+    /// The milliseconds since the timeline started and the phase now:
+    /// `None` for counters that keep no timeline.
+    pub fn timeline_now(&self) -> Option<(u64, &'static str)> {
+        let t = self.timeline.as_ref()?.lock().ok()?;
+        Some((Self::ms_since(t.start), t.phase))
+    }
+
+    fn ms_since(start: std::time::Instant) -> u64 {
+        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn note(&self, sent: bool, command: &'static str, len: usize) {
+        if let Some(t) = &self.timeline
+            && let Ok(mut t) = t.lock()
+            && t.events.len() < MAX_RECORDED_MESSAGES
+        {
+            let (t_ms, phase) = (Self::ms_since(t.start), t.phase);
+            t.events.push(WireEvent {
+                t_ms,
+                phase,
+                sent,
+                command,
+                len,
+            });
+        }
     }
 
     /// Record that this peer is being dropped for an unanswered ping.
@@ -231,6 +329,7 @@ impl PeerStats {
         if let Ok(mut m) = self.per_msg_sent.lock() {
             *m.entry(msg_key(cmd)).or_insert(0) += n as u64;
         }
+        self.note(true, cmd, n);
     }
 
     /// Attribute `n` already-counted received bytes to a message type.
@@ -238,6 +337,7 @@ impl PeerStats {
         if let Ok(mut m) = self.per_msg_recv.lock() {
             *m.entry(msg_key(cmd)).or_insert(0) += n as u64;
         }
+        self.note(false, cmd, n);
     }
 
     /// Snapshot of `bytessent_per_msg`.
@@ -611,5 +711,49 @@ mod tests {
         a.record_recv(1);
         assert!(a.last_send() > 0);
         assert!(a.last_recv() > 0);
+    }
+
+    /// Counters made with `recording` keep every attributed message in
+    /// order, up to the cap; plain counters keep none.
+    #[test]
+    fn recording_counters_keep_each_message_in_order() {
+        let plain = PeerStats::new(NetTotals::new());
+        plain.attribute_sent("version", 126);
+        assert!(plain.timeline().is_empty());
+
+        let rec = PeerStats::recording(NetTotals::new());
+        rec.attribute_sent("version", 126);
+        rec.attribute_recv("version", 102);
+        rec.attribute_recv("verack", 24);
+        let got: Vec<(bool, &str, usize)> = rec
+            .timeline()
+            .iter()
+            .map(|e| (e.sent, e.command, e.len))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (true, "version", 126),
+                (false, "version", 102),
+                (false, "verack", 24)
+            ]
+        );
+        let t: Vec<u64> = rec.timeline().iter().map(|e| e.t_ms).collect();
+        assert!(t.windows(2).all(|w| w[0] <= w[1]), "{t:?}");
+        assert!(rec.timeline().iter().all(|e| e.phase == "handshake"));
+        // A restart empties it; later messages carry the phase set.
+        rec.restart_timeline();
+        assert!(rec.timeline().is_empty());
+        rec.set_phase("passive");
+        rec.attribute_recv("ping", 32);
+        assert_eq!(rec.timeline()[0].phase, "passive");
+        assert_eq!(rec.timeline_now().map(|(_, p)| p), Some("passive"));
+        assert_eq!(plain.timeline_now(), None);
+        // The tallies are kept as before.
+        assert_eq!(rec.bytes_recv_per_msg().get("verack"), Some(&24));
+        for _ in 0..MAX_RECORDED_MESSAGES {
+            rec.attribute_recv("inv", 61);
+        }
+        assert_eq!(rec.timeline().len(), MAX_RECORDED_MESSAGES);
     }
 }

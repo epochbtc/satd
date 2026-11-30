@@ -628,7 +628,9 @@ preserved; the satd extension is opt-in per request or per flag.
   raw addresses included; `getcrawluseragents [count]` the most common
   user agents of the unknown nodes; `checkcrawlnode "address" ( "requester" )`
   a live dial of one address, with its keyed ID only for the requester's
-  own address (`crawl:check`); `dumpcrawlsnapshot [raw]` a Bitnodes-shaped
+  own address (`crawl:check`); `fingerprintnode "address"` one session
+  to a named node, returned as a fixture-format capture with the verdict;
+  `dumpcrawlsnapshot [raw]` a Bitnodes-shaped
   snapshot, keyed node IDs unless `raw` (keyed: `crawl:export`). Hourly snapshots go to `crawl/`.
   Core has no crawler.
 

@@ -552,10 +552,21 @@ fn read_fixture(path: &std::path::Path) -> serde_json::Value {
 pub(crate) fn replay_crawl_fixture(
     name: &str,
 ) -> (Replayed, crate::net::fingerprint::CrawlFeatures) {
+    replay_crawl_value(&read_fixture(
+        &fixture_dir().join("crawl").join(format!("{name}.json")),
+    ))
+}
+
+/// [`replay_crawl_fixture`] of a capture already read: a fixture's, or
+/// one `fingerprintnode` returned.
+#[cfg(test)]
+pub(crate) fn replay_crawl_value(
+    fixture: &serde_json::Value,
+) -> (Replayed, crate::net::fingerprint::CrawlFeatures) {
     use crate::net::fingerprint::{AddrKind, CrawlFeatures};
     use crate::net::survey::{Probe, ProbeOutcome};
-    let fixture = read_fixture(&fixture_dir().join("crawl").join(format!("{name}.json")));
-    let replayed = replay_value(&fixture);
+    let name = fixture["label"].as_str().unwrap_or("a live capture");
+    let replayed = replay_value(fixture);
     let mut features = CrawlFeatures::default();
     let t = &fixture["v2_transport"];
     if fixture["transport"] == "v2" {
