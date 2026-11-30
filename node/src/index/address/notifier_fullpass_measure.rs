@@ -1,4 +1,6 @@
-//! Times one full status recompute over a real RocksDB-backed address index.
+//! Times one full status recompute over a real RocksDB-backed address index,
+//! and beside it the touched-only pass for a block of `BLOCK_TXS` transactions
+//! paying 0, 100 and 2000 of the subscribed scripts.
 //!
 //! Not a test: `#[ignore]`d, and run by hand, in release, for one point:
 //!
@@ -16,18 +18,28 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bitcoin::hashes::{Hash as _, sha256, sha256d};
-use bitcoin::{BlockHash, Network, Txid};
+use bitcoin::hashes::{Hash as _, sha256d};
+use bitcoin::{
+    Amount, Block, BlockHash, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid,
+};
 
-use super::{capped_history_rows, mempool_facts, recompute_all_active};
+use super::{
+    ChainPass, capped_history_rows, choose_chain_pass, mempool_facts, recompute_all_active,
+    recompute_for,
+};
+use crate::chain::events::ChainEvent;
+use crate::chain::state::tests::build_test_block;
+use crate::chain::state::{AssumeValid, ChainState};
 use crate::index::address::config::AddressIndexConfig;
-use crate::index::address::keys::{AddrFundingRowV3, Scripthash};
+use crate::index::address::keys::{AddrFundingRowV3, Scripthash, scripthash_of};
 use crate::index::address::lookups::RocksAddressIndex;
 use crate::mempool::pool::Mempool;
 use crate::storage::blockindex::{BlockIndexEntry, BlockStatus};
 use crate::storage::coin_cache::CoinCache;
+use crate::storage::flatfile::FlatFileManager;
 use crate::storage::rocksdb_store::RocksDbStore;
 use crate::storage::{Store, StoreBatch};
+use crate::validation::script::NoopVerifier;
 
 /// The most rows one run writes, and the most bytes on disk while it does.
 const MAX_ROWS: u64 = 12_000_000;
@@ -44,8 +56,109 @@ fn env(name: &str, default: Option<u64>) -> u64 {
     }
 }
 
+/// A witness-program-shaped script, distinct per address.
+fn script(address: u64) -> ScriptBuf {
+    let mut bytes = vec![0x51, 0x20];
+    bytes.extend_from_slice(&sha256d::Hash::hash(&address.to_le_bytes()).to_byte_array());
+    ScriptBuf::from_bytes(bytes)
+}
+
+const BLOCK_TXS: usize = 2_000;
+const TOUCHED: [usize; 3] = [0, 100, 2_000];
+
+fn remine(b: &mut Block) {
+    b.header.merkle_root = b.compute_merkle_root().unwrap();
+    let target = b.header.target();
+    while b.header.validate_pow(target).is_err() {
+        b.header.nonce += 1;
+    }
+}
+
+fn tx(spend: OutPoint, output: Vec<TxOut>) -> Transaction {
+    Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: spend,
+            ..Default::default()
+        }],
+        output,
+    }
+}
+
+/// A chain of its own holding, for each entry of `TOUCHED`, one block of
+/// `BLOCK_TXS` one-input two-output transactions, that many of them paying a
+/// subscribed script.
+fn blocks(dir: &Path) -> (ChainState, Vec<ChainEvent>) {
+    let store = RocksDbStore::open(dir, false, 16, false, -1).unwrap();
+    let cs = ChainState::new(
+        Box::new(store),
+        FlatFileManager::new(&dir.join("blocks")).unwrap(),
+        Network::Regtest,
+        Box::new(NoopVerifier),
+        AssumeValid::Disabled,
+        64,
+        2,
+        AddressIndexConfig::default(),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut tip = bitcoin::constants::genesis_block(Network::Regtest).block_hash();
+    let mut height = 0;
+    let mut connect = |txs: Vec<Transaction>| {
+        height += 1;
+        let mut b = build_test_block(tip, height, 1_707_200_000 + 600 * height);
+        b.txdata.extend(txs);
+        remine(&mut b);
+        cs.accept_block(&b).expect("fixture block connects");
+        tip = b.block_hash();
+        (b, height)
+    };
+    let out = |sats, script_pubkey| TxOut {
+        value: Amount::from_sat(sats),
+        script_pubkey,
+    };
+    let unsubscribed = |n: u64| script(u64::MAX - n);
+    let first = connect(vec![]).0.txdata[0].compute_txid();
+    for _ in 0..100 {
+        connect(vec![]);
+    }
+    let n = BLOCK_TXS * TOUCHED.len();
+    let fan = tx(
+        OutPoint::new(first, 0),
+        (0..n as u64)
+            .map(|i| out(10_000, unsubscribed(i)))
+            .collect(),
+    );
+    let fan_id = fan.compute_txid();
+    connect(vec![fan]);
+    let mut events = Vec::new();
+    for (k, touched) in TOUCHED.into_iter().enumerate() {
+        let txs = (0..BLOCK_TXS)
+            .map(|i| {
+                let pays = if i < touched {
+                    script(i as u64)
+                } else {
+                    unsubscribed((n + i) as u64)
+                };
+                tx(
+                    OutPoint::new(fan_id, (k * BLOCK_TXS + i) as u32),
+                    vec![out(4_000, pays), out(4_000, unsubscribed(i as u64))],
+                )
+            })
+            .collect();
+        let (b, height) = connect(txs);
+        events.push(ChainEvent::BlockConnected {
+            hash: b.block_hash(),
+            height,
+        });
+    }
+    (cs, events)
+}
+
 fn scripthash(address: u64) -> Scripthash {
-    sha256::Hash::hash(&address.to_le_bytes()).to_byte_array()
+    scripthash_of(&script(address))
 }
 
 fn dir_bytes(dir: &Path) -> u64 {
@@ -124,11 +237,13 @@ fn measure_one_full_recompute_pass() {
         "set TMPDIR to a directory on disk"
     );
 
+    let seeding = Instant::now();
     {
         let store = RocksDbStore::open(&path, false, cache_mb, false, -1).unwrap();
         seed(&store, &path, addresses, rows);
     }
     let bytes = dir_bytes(&path);
+    println!("seed_s={:.1}", seeding.elapsed().as_secs_f64());
 
     // Reopened, behind the coin cache, as the node reads it.
     let store = RocksDbStore::open(&path, false, cache_mb, false, -1).unwrap();
@@ -155,6 +270,38 @@ fn measure_one_full_recompute_pass() {
             "pass={pass} wall_ms={:.1}",
             started.elapsed().as_secs_f64() * 1e3
         );
+    }
+
+    // The touched-only pass, over the same warm index: choosing (the block
+    // and undo read, hashing, the mempool lookups) and the recompute.
+    let chain_dir = tempfile::tempdir().unwrap();
+    let (chain, events) = blocks(chain_dir.path());
+    registry.set_max_full_recompute(0);
+    let above = std::sync::atomic::AtomicBool::new(false);
+    for (touched, event) in TOUCHED.into_iter().zip(events) {
+        for pass in ["first", "second", "third"] {
+            let started = Instant::now();
+            let chosen = choose_chain_pass(
+                &registry,
+                &chain,
+                &mempool,
+                std::slice::from_ref(&event),
+                false,
+                &above,
+            );
+            let planned = started.elapsed();
+            let ChainPass::Only(list) = chosen else {
+                panic!("touched-only expected, got {chosen:?}");
+            };
+            recompute_for(&index, &registry, &mempool, &list);
+            println!(
+                "touched_only block_txs={BLOCK_TXS} touched={} pass={pass} wall_ms={:.2} choose_ms={:.2}",
+                list.len(),
+                started.elapsed().as_secs_f64() * 1e3,
+                planned.as_secs_f64() * 1e3
+            );
+            assert_eq!(list.len() as u64, (touched as u64).min(addresses));
+        }
     }
 
     // Every address was recomputed, from all of its rows. Counted outside
