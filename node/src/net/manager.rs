@@ -101,6 +101,41 @@ const PING_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// it, so the next request can follow the reply at once.
 const HEADERS_RESPONSE_TIME: Duration = Duration::from_secs(2 * 60);
 
+/// How long an announcement that did not connect may stay uncovered before
+/// the peer is asked for headers again; each later request doubles it. Long
+/// enough for an announcer that follows Core to finish connecting the block
+/// and announce it again, which then needs no request.
+const UNCONNECTED_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// How many times a peer is asked again for a header it announced
+/// ([`UnconnectedAnnouncement`]).
+const UNCONNECTED_RETRIES: u32 = 5;
+
+/// The latest block a peer announced whose header did not connect. The
+/// request that follows may be answered without it: a block is announced
+/// before it is connected, and a `headers` reply ends at the active tip
+/// (#1453). One per peer. A later announcement replaces the block but not
+/// the retries, which come back only when the announced block is indexed or
+/// the peer sends new headers, so a flood of announcements draws no more
+/// than one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnconnectedAnnouncement {
+    hash: bitcoin::BlockHash,
+    /// Retries sent since the last progress, up to [`UNCONNECTED_RETRIES`].
+    retries: u32,
+    next_retry: Instant,
+}
+
+impl UnconnectedAnnouncement {
+    fn new(hash: bitcoin::BlockHash, now: Instant) -> Self {
+        Self {
+            hash,
+            retries: 0,
+            next_retry: now + UNCONNECTED_RETRY_DELAY,
+        }
+    }
+}
+
 /// Cap on the peer-reported addresses `-discover` remembers as our own.
 /// Each outbound peer reports one; an honest set holds one per IP family.
 const MAX_DISCOVERED_IPS: usize = 8;
@@ -503,6 +538,8 @@ struct HeaderSync {
     /// this peer has already brought a `getheaders` before its header sync
     /// started.
     inv_getheaders_before_sync: bool,
+    /// What this peer announced and we could not connect.
+    unconnected: Option<UnconnectedAnnouncement>,
 }
 
 /// Core's `m_headers_sync_timeout`, in microseconds of the node's clock
@@ -1092,7 +1129,7 @@ struct PeerHandle {
     /// cleared by a `headers` reply that is empty or connects to the block
     /// index, which Core takes as the answer. `None` when nothing is
     /// outstanding. Gates announcement-triggered requests
-    /// ([`PeerManager::maybe_send_getheaders`]).
+    /// ([`PeerManager::maybe_send_getheaders_at`]).
     last_getheaders_sent: Option<Instant>,
     /// Whether header sync has started with this peer, and how it went.
     header_sync: HeaderSync,
@@ -8420,7 +8457,10 @@ impl PeerManager {
             // replaced when its download timeout expires, and after IBD new
             // headers come from announcements, the chain-sync check and the
             // extra peer a stale tip brings.
+            // The exception is a block a peer announced that its reply did
+            // not cover, a few times per announcement.
             self.check_headers_sync_timeouts(crate::time::now_micros());
+            self.retry_unconnected_announcements(Instant::now());
             self.consider_evictions(crate::time::now_secs());
             self.note_tip_update(crate::time::now_secs());
 
@@ -9792,7 +9832,7 @@ impl PeerManager {
             if let Some(best) = blocks_to_get.last()
                 && self.inv_may_send_getheaders(id, *best)
             {
-                self.maybe_send_getheaders(id);
+                self.getheaders_for_unconnected(id, *best);
             }
         }
         if !txs_announced.is_empty() {
@@ -10223,7 +10263,9 @@ impl PeerManager {
                     // At most one such `getheaders` is outstanding per peer
                     // (`HEADERS_RESPONSE_TIME`): these headers did not clear
                     // the last one, as they cannot be its answer.
-                    self.maybe_send_getheaders(id);
+                    if let Some(last) = headers.last() {
+                        self.getheaders_for_unconnected(id, last.block_hash());
+                    }
                 }
                 // A header more than two hours ahead of our clock may be
                 // fine by the peer's. Core's `MaybePunishNodeForBlock` charges
@@ -10255,6 +10297,14 @@ impl PeerManager {
         self.consider_evictions_of(Some(id), crate::time::now_secs());
 
         if accepted > 0 {
+            // The peer is bringing us forward: what it announced may be in
+            // the next reply, and has all its retries again.
+            if let Some(h) = self.peers.write().get_mut(&id)
+                && let Some(u) = h.header_sync.unconnected.as_mut()
+            {
+                *u = UnconnectedAnnouncement::new(u.hash, Instant::now());
+            }
+
             // Update headers tip tracking from actual chain state
             let htip = self.chain_state.headers_tip_height() as u64;
             self.headers_tip.store(htip, Ordering::Relaxed);
@@ -13110,7 +13160,7 @@ impl PeerManager {
             tracing::debug!(%hash, peer = sender, requested, "Dropped a block whose parent is unknown");
         }
         if let Some(pm) = peer_manager.upgrade() {
-            pm.maybe_send_getheaders(sender);
+            pm.getheaders_for_unconnected(sender, hash);
         }
     }
 
@@ -14606,10 +14656,10 @@ impl PeerManager {
             None
         };
 
-        let mut announced = Vec::new();
         {
-            let peers = self.peers.read();
-            for (id, handle) in peers.iter() {
+            // The mark is set with the send; see `send_headers_reply`.
+            let mut peers = self.peers.write();
+            for (id, handle) in peers.iter_mut() {
                 if handle.info.state != PeerState::Connected || has_header.contains(id) {
                     continue;
                 }
@@ -14631,15 +14681,7 @@ impl PeerManager {
                             .sent_announce
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    announced.push(*id);
-                }
-            }
-        }
-        if !announced.is_empty() {
-            let mut peers = self.peers.write();
-            for id in announced {
-                if let Some(h) = peers.get_mut(&id) {
-                    h.info.known_block = Some(hash);
+                    handle.info.known_block = Some(hash);
                 }
             }
         }
@@ -15524,12 +15566,59 @@ impl PeerManager {
                 }
             }
         }
+        // Where the reply leaves the peer: the last header sent, or our tip
+        // when it already has that.
+        let tip_hash = self.chain_state.get_block_hash_by_height(tip);
+        let reply_end = headers.last().map(|h| h.block_hash()).or(tip_hash);
 
         // Always send a Headers reply, even when empty. Bitcoin Core and
         // btcd both unconditionally respond to getheaders; some Core
         // versions track silent-drops as soft misbehavior. Empty reply
         // signals "I have nothing newer than your locator."
-        self.send_to_peer(id, NetworkMessage::Headers(headers));
+        self.send_headers_reply(id, headers, reply_end, reply_end == tip_hash);
+    }
+
+    /// Send a `getheaders` reply that leaves the peer at `end`, which was our
+    /// tip when the reply was built if `at_tip`, and set what we take the
+    /// peer to have to `end` (Core's `pindexBestHeaderSent`).
+    ///
+    /// Set, not raised: the peer may be asking because it could not connect
+    /// a block [`Self::fast_announce`] sent it, which is not connected here
+    /// yet and so not in the reply. Set back, the peer is announced the block
+    /// again once it is connected, by `headers` or `cmpctblock` (Core's
+    /// comment in its `GETHEADERS` handler). satd left the mark on the block,
+    /// and the peer never heard of it again (#1453).
+    fn send_headers_reply(
+        &self,
+        id: PeerId,
+        headers: Vec<bitcoin::block::Header>,
+        end: Option<bitcoin::BlockHash>,
+        at_tip: bool,
+    ) {
+        {
+            // One lock for both, as for an announcement and its mark: the
+            // mark then says which of the two the peer was sent last.
+            let mut peers = self.peers.write();
+            let Some(h) = peers.get_mut(&id) else {
+                return;
+            };
+            // A reply that does not go out leaves the peer where it was.
+            if h.msg_tx.try_send(NetworkMessage::Headers(headers)).is_err() {
+                return;
+            }
+            if end.is_some() {
+                h.info.known_block = end;
+            }
+        }
+        // Core holds `cs_main` throughout. Here the tip may have moved since
+        // it was read, and its announcement been held back by the mark this
+        // just undid.
+        if at_tip && end.is_some() {
+            let tip = self.chain_state.tip_hash();
+            if end != Some(tip) {
+                self.announce_block(tip);
+            }
+        }
     }
 
     fn handle_getblocks(&self, id: PeerId, msg: bitcoin::p2p::message_blockdata::GetBlocksMessage) {
@@ -15906,7 +15995,7 @@ impl PeerManager {
             .get_block_index(&header.prev_blockhash)
             .is_none()
         {
-            self.maybe_send_getheaders(id);
+            self.getheaders_for_unconnected(id, hash);
             return None;
         }
         // Core's `cmpctblock` handler: a header whose chain claims less than
@@ -15930,7 +16019,7 @@ impl PeerManager {
             }
             Err(crate::chain::state::ChainError::Duplicate) => false,
             Err(crate::chain::state::ChainError::PrevBlockNotFound) => {
-                self.maybe_send_getheaders(id);
+                self.getheaders_for_unconnected(id, hash);
                 return None;
             }
             Err(e) => {
@@ -16025,39 +16114,44 @@ impl PeerManager {
         });
         let has_header =
             self.peers_with_header(hash, self.chain_state.get_block_index(&hash).as_ref());
-        let mut announced = Vec::new();
+        let wanted = self.peers.read().iter().any(|(id, h)| {
+            h.info.state == PeerState::Connected
+                && h.info.hb_from
+                && h.info.compact_blocks
+                && !has_header.contains(id)
+        });
+        if !wanted {
+            return;
+        }
+        let mut announced = 0usize;
         {
-            let peers = self.peers.read();
-            for (id, handle) in peers.iter() {
+            // The mark is set with the send; see `send_headers_reply`.
+            let mut peers = self.peers.write();
+            for (id, handle) in peers.iter_mut() {
                 if handle.info.state == PeerState::Connected
                     && handle.info.hb_from
                     && handle.info.compact_blocks
                     && !has_header.contains(id)
                     && handle.msg_tx.try_send(msg.clone()).is_ok()
                 {
-                    announced.push(*id);
+                    handle.info.known_block = Some(hash);
+                    announced += 1;
                 }
             }
         }
-        if announced.is_empty() {
+        if announced == 0 {
             return;
         }
         tracing::debug!(
             %hash,
             height,
-            peers = announced.len(),
+            peers = announced,
             prefilled = compact.prefilled_txs.len(),
             "announcing block before connecting it"
         );
         self.compact_stats
             .sent_announce
-            .fetch_add(announced.len() as u64, Ordering::Relaxed);
-        let mut peers = self.peers.write();
-        for id in announced {
-            if let Some(h) = peers.get_mut(&id) {
-                h.info.known_block = Some(hash);
-            }
-        }
+            .fetch_add(announced as u64, Ordering::Relaxed);
     }
 
     /// The `cmpctblock` form of `block`, from the tip cache or built now. A
@@ -16694,6 +16788,83 @@ impl PeerManager {
         }
     }
 
+    /// `id` announced `hash`, whose header does not connect to our index:
+    /// ask it for headers, as Core does, and remember the block in case the
+    /// reply ends below it ([`Self::retry_unconnected_announcements`]).
+    fn getheaders_for_unconnected(&self, id: PeerId, hash: bitcoin::BlockHash) {
+        let now = Instant::now();
+        let earlier = self
+            .peers
+            .read()
+            .get(&id)
+            .and_then(|h| h.header_sync.unconnected);
+        // An earlier one that has been indexed since is done with.
+        let earlier = earlier.filter(|u| self.chain_state.get_block_index(&u.hash).is_none());
+        if let Some(h) = self.peers.write().get_mut(&id) {
+            h.header_sync.unconnected = Some(match earlier {
+                Some(u) => UnconnectedAnnouncement { hash, ..u },
+                None => UnconnectedAnnouncement::new(hash, now),
+            });
+        }
+        self.maybe_send_getheaders_at(id, now);
+    }
+
+    /// Ask again each peer whose announcement did not connect and is still
+    /// unknown after its answer to our `getheaders`. Core has no such retry:
+    /// it relies on the announcer, which announces the block again after a
+    /// `getheaders` it answered without it ([`Self::send_headers_reply`]).
+    /// Not every peer does that. The requests go through
+    /// [`Self::maybe_send_getheaders_at`], so none is sent while one is
+    /// outstanding, and there are at most [`UNCONNECTED_RETRIES`] of them.
+    fn retry_unconnected_announcements(&self, now: Instant) {
+        let waiting: Vec<(PeerId, bitcoin::BlockHash)> = self
+            .peers
+            .read()
+            .iter()
+            .filter_map(|(id, h)| h.header_sync.unconnected.map(|u| (*id, u.hash)))
+            .collect();
+        for (id, hash) in waiting {
+            self.retry_unconnected_announcement(id, hash, now);
+        }
+    }
+
+    /// One peer's part of [`Self::retry_unconnected_announcements`]: `hash`
+    /// is the announcement the pass saw.
+    fn retry_unconnected_announcement(&self, id: PeerId, hash: bitcoin::BlockHash, now: Instant) {
+        let known = self.chain_state.get_block_index(&hash).is_some();
+        // A low-work headers sync asks for its own batches, and an answer
+        // to anything else would end it.
+        let syncing = self.headers_syncs.lock().contains_key(&id);
+        let due = {
+            let mut peers = self.peers.write();
+            let Some(h) = peers.get_mut(&id) else {
+                return;
+            };
+            match h.header_sync.unconnected {
+                Some(u) if u.hash == hash => {
+                    if known {
+                        h.header_sync.unconnected = None;
+                    }
+                    !known && !syncing && u.retries < UNCONNECTED_RETRIES && now >= u.next_retry
+                }
+                // Replaced meanwhile: the next tick looks at that one.
+                _ => false,
+            }
+        };
+        if !due || !self.maybe_send_getheaders_at(id, now) {
+            return;
+        }
+        tracing::debug!(
+            "announced block {hash} not in the headers reply, sending getheaders again to peer={id}"
+        );
+        if let Some(h) = self.peers.write().get_mut(&id)
+            && let Some(u) = h.header_sync.unconnected.as_mut()
+        {
+            u.retries += 1;
+            u.next_retry = now + UNCONNECTED_RETRY_DELAY * 2u32.pow(u.retries);
+        }
+    }
+
     /// Core's `MaybeSendGetHeaders` (v32.1 `net_processing.cpp`): send
     /// `getheaders` to a peer for headers-first chain discovery, unless one
     /// is already outstanding to it and under [`HEADERS_RESPONSE_TIME`] old.
@@ -16702,15 +16873,11 @@ impl PeerManager {
     /// unknown parent), so a flood of them cannot make us emit a
     /// `getheaders` — and the locator-building work behind it — per message.
     /// The peer's reply clears the request ([`Self::handle_headers`]).
-    fn maybe_send_getheaders(&self, id: PeerId) -> bool {
-        self.maybe_send_getheaders_at(id, Instant::now())
-    }
-
     fn maybe_send_getheaders_at(&self, id: PeerId, now: Instant) -> bool {
         self.maybe_send_getheaders_msg_at(id, now, || sync::make_getheaders(&self.chain_state))
     }
 
-    /// [`Self::maybe_send_getheaders`] with a locator of the caller's: the
+    /// [`Self::maybe_send_getheaders_at`] with a locator of the caller's: the
     /// chain-sync check's, from our tip's parent.
     fn maybe_send_getheaders_msg(&self, id: PeerId, msg: NetworkMessage) -> bool {
         self.maybe_send_getheaders_msg_at(id, Instant::now(), || msg)
