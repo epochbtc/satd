@@ -409,7 +409,8 @@ behind the RPC's authentication:
   peer text with no address. It is operator control in the same way.
 - `dumpcrawlsnapshot` exports the reachable set keyed by default: no
   clearnet address and no port number in it. Only `raw=true` gives
-  addresses. Both forms are operator control.
+  addresses. The keyed form takes its own capability, `crawl:export`; the
+  raw form is operator control.
 - `checkcrawlnode` dials an address it is given and, only for the
   requester's own address, returns that address's node ID. It takes its own
   capability, `crawl:check`; see [the RPC](#checkcrawlnode)
@@ -796,10 +797,15 @@ can be reversed**: keep it off any host that publishes the export.
 **`raw=true`** lists every node by its address and gives every ASN as it
 is. It holds raw IP addresses.
 
-`dumpcrawlsnapshot` is operator control, keyed or raw: refused on the
-read-only listener, and a bearer token needs `rpc:write`. A keyed export is
-the act of publishing the crawl and creates the key on first use, so a
-read-only token gets neither form. With the crawl off, or a key file that
+`dumpcrawlsnapshot` is refused on the read-only listener, keyed or raw. A
+bearer token needs `crawl:export` (implied by `rpc:write`, never by
+`rpc:read`) for the keyed form and `rpc:write` for `raw=true`; a
+`crawl:export` token asking for `raw=true` is refused with -32004. A keyed
+export is the act of publishing the crawl and creates the key on first use,
+at the path `-crawlexportkeyfile` names, so a read-only token gets neither
+form. `crawl:export` is for a site's gateway that publishes the crawl: it
+can take the export hourly with a token that holds nothing else, and so
+cannot stop the node, change its peers or read the crawl's addresses. With the crawl off, or a key file that
 is missing or not 32 bytes, it returns an error.
 
 ## Metrics and the status page

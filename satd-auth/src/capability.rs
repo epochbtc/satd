@@ -74,11 +74,21 @@ pub enum Capability {
     /// control. Implied by [`Capability::RpcWrite`]. A read-only token
     /// never reaches it.
     CrawlCheck,
+    /// `dumpcrawlsnapshot` in its keyed form only: the crawl's reachable set
+    /// with each clearnet node as an ID under the export key. `raw=true`,
+    /// which lists addresses, still needs [`Capability::RpcWrite`].
+    ///
+    /// Meant for a site's gateway that publishes the crawl: it can hold
+    /// `crawl:export` and never node control. The first keyed export creates
+    /// the key file at the path the operator configured, as it does for the
+    /// operator. Implied by [`Capability::RpcWrite`]. A read-only token never
+    /// reaches it.
+    CrawlExport,
 }
 
 /// Every capability, in bit order. The single source of truth used to derive
 /// [`CapabilitySet::ALL`] and to render a set for logging.
-pub(crate) const ALL_CAPS: [Capability; 11] = [
+pub(crate) const ALL_CAPS: [Capability; 12] = [
     Capability::RpcRead,
     Capability::RpcWrite,
     Capability::RpcSubmit,
@@ -90,6 +100,7 @@ pub(crate) const ALL_CAPS: [Capability; 11] = [
     Capability::TestNet,
     Capability::McpRead,
     Capability::CrawlCheck,
+    Capability::CrawlExport,
 ];
 
 impl Capability {
@@ -107,6 +118,7 @@ impl Capability {
             Capability::TestClock => "test:clock",
             Capability::TestNet => "test:net",
             Capability::CrawlCheck => "crawl:check",
+            Capability::CrawlExport => "crawl:export",
         }
     }
 
@@ -157,7 +169,8 @@ impl CapabilitySet {
                 | Capability::TestClock.bit()
                 | Capability::TestNet.bit()
                 | Capability::McpRead.bit()
-                | Capability::CrawlCheck.bit(),
+                | Capability::CrawlCheck.bit()
+                | Capability::CrawlExport.bit(),
         )
     };
 
@@ -175,17 +188,18 @@ impl CapabilitySet {
     ///
     /// This is the single check every surface reaches through
     /// `Principal::has`, so the implications in the vocabulary live here:
-    /// [`Capability::RpcWrite`] grants [`Capability::RpcSubmit`] and
-    /// [`Capability::CrawlCheck`], and [`Capability::McpAll`] grants
-    /// [`Capability::McpRead`]. None holds the other way: a set with only
-    /// `rpc:submit` or `crawl:check` does **not** satisfy `rpc:write`, and
+    /// [`Capability::RpcWrite`] grants [`Capability::RpcSubmit`],
+    /// [`Capability::CrawlCheck`] and [`Capability::CrawlExport`], and
+    /// [`Capability::McpAll`] grants [`Capability::McpRead`]. None holds the
+    /// other way: a set with only `rpc:submit`, `crawl:check` or
+    /// `crawl:export` does **not** satisfy `rpc:write`, and
     /// one with only `mcp:read` does not satisfy `mcp:*`.
     pub const fn contains(self, c: Capability) -> bool {
         if self.0 & c.bit() != 0 {
             return true;
         }
         match c {
-            Capability::RpcSubmit | Capability::CrawlCheck => {
+            Capability::RpcSubmit | Capability::CrawlCheck | Capability::CrawlExport => {
                 self.0 & Capability::RpcWrite.bit() != 0
             }
             Capability::McpRead => self.0 & Capability::McpAll.bit() != 0,
@@ -323,6 +337,40 @@ mod tests {
         for s in ["rpc:read", "rpc:submit", "mcp:*", "esplora:read"] {
             let set = CapabilitySet::from_strs([s]).unwrap();
             assert!(!set.contains(Capability::CrawlCheck), "{s}");
+        }
+    }
+
+    #[test]
+    fn write_implies_crawl_export_but_not_the_converse() {
+        assert_eq!(
+            Capability::parse("crawl:export"),
+            Some(Capability::CrawlExport)
+        );
+        assert_eq!(Capability::CrawlExport.as_str(), "crawl:export");
+        let write_only = CapabilitySet::from_strs(["rpc:write"]).unwrap();
+        assert!(write_only.contains(Capability::CrawlExport));
+        // An export token reads nothing, controls nothing, checks nothing.
+        let export_only = CapabilitySet::from_strs(["crawl:export"]).unwrap();
+        assert_eq!(format!("{export_only:?}"), r#"["crawl:export"]"#);
+        for c in [
+            Capability::RpcRead,
+            Capability::RpcWrite,
+            Capability::RpcSubmit,
+            Capability::McpRead,
+            Capability::CrawlCheck,
+        ] {
+            assert!(!export_only.contains(c), "{}", c.as_str());
+        }
+        // Nor does reading, submitting, checking or MCP grant an export.
+        for s in [
+            "rpc:read",
+            "rpc:submit",
+            "mcp:*",
+            "esplora:read",
+            "crawl:check",
+        ] {
+            let set = CapabilitySet::from_strs([s]).unwrap();
+            assert!(!set.contains(Capability::CrawlExport), "{s}");
         }
     }
 

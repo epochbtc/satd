@@ -86,6 +86,12 @@ fn required_capability(method: &str) -> Capability {
         // for the requester's own address: its own capability, so a site's
         // gateway can hold it without node control. `rpc:write` implies it.
         "checkcrawlnode" => Capability::CrawlCheck,
+        // The crawl's export: its own capability, so a site's gateway can
+        // publish the crawl without node control. This gate sees only the
+        // method name, so it admits both forms; the handler refuses
+        // `raw=true` (addresses) to a principal without `rpc:write`
+        // ([`raw_export_allowed`]). `rpc:write` implies it.
+        "dumpcrawlsnapshot" => Capability::CrawlExport,
         _ => match classify(method) {
             Some(RpcAccess::Read) => Capability::RpcRead,
             // Handing a transaction to the mempool is its own capability so a
@@ -426,6 +432,32 @@ fn forbidden_error(method: &str, cap: Capability) -> ErrorObjectOwned {
     )
 }
 
+/// May the caller of `dumpcrawlsnapshot` take its `raw=true` form, which
+/// lists every reachable node's address? Only with `rpc:write`: the method
+/// gate above admits `crawl:export`, which is the keyed form alone.
+///
+/// Fail-closed: a request with no principal in its extensions is refused.
+/// Every surface that dispatches to the handlers puts one there (the
+/// operator's on the cookie and `rpcauth` paths), so this refuses nothing
+/// the operator could do before.
+pub(crate) fn raw_export_allowed(
+    extensions: &jsonrpsee::types::Extensions,
+) -> Result<(), ErrorObjectOwned> {
+    let allowed = extensions
+        .get::<Principal>()
+        .is_some_and(|p| p.has(Capability::RpcWrite));
+    if allowed {
+        Ok(())
+    } else {
+        Err(ErrorObjectOwned::owned(
+            CAPABILITY_DENIED_CODE,
+            "dumpcrawlsnapshot raw=true requires the 'rpc:write' capability: \
+             'crawl:export' takes the keyed export only",
+            None::<()>,
+        ))
+    }
+}
+
 /// Layer that gates each call on the principal's capabilities. Apply via
 /// `RpcServiceBuilder::new().option_layer(filter)` so a surface that passes
 /// `None` stays a zero-cost identity.
@@ -742,7 +774,7 @@ mod tests {
             .await;
         assert!(rp.is_error());
         assert!(
-            rp.as_json().get().contains("rpc:write"),
+            rp.as_json().get().contains("crawl:export"),
             "{}",
             rp.as_json().get()
         );
@@ -879,6 +911,98 @@ mod tests {
             assert!(rp.is_error(), "{method}");
             assert_eq!(dispatched.load(Ordering::SeqCst), 0);
         }
+    }
+
+    /// `dumpcrawlsnapshot` takes `crawl:export`, which `rpc:write` implies:
+    /// a read-only, submit or check token is refused (naming the
+    /// capability); an export token and a write token reach it. An export
+    /// token reaches nothing else: no read, no other control method, not
+    /// the crawl's address book, not the node check.
+    #[tokio::test]
+    async fn dumpcrawlsnapshot_takes_crawl_export() {
+        assert_eq!(
+            required_capability("dumpcrawlsnapshot"),
+            Capability::CrawlExport
+        );
+        let token = |caps: CapabilitySet| {
+            Principal::token(
+                Arc::from("t"),
+                caps,
+                None,
+                None,
+                Principal::operator().accounting().clone(),
+            )
+        };
+        let export = CapabilitySet::EMPTY.with(Capability::CrawlExport);
+        let check = CapabilitySet::EMPTY.with(Capability::CrawlCheck);
+        let write = CapabilitySet::EMPTY.with(Capability::RpcWrite);
+        for denied in [read_only_token(), submit_token(), token(check)] {
+            let (svc, dispatched) = filter();
+            let rp = svc.call(req_with("dumpcrawlsnapshot", Some(denied))).await;
+            assert!(rp.is_error());
+            assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+            let text = rp.as_json().get().to_string();
+            assert!(
+                text.contains("-32004") && text.contains("crawl:export"),
+                "{text}"
+            );
+        }
+        for caps in [export, write] {
+            let (svc, dispatched) = filter();
+            let rp = svc
+                .call(req_with("dumpcrawlsnapshot", Some(token(caps))))
+                .await;
+            assert!(rp.is_success(), "{caps:?}: {}", rp.as_json().get());
+            assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+        }
+        for method in [
+            "getblockcount",
+            "getcrawlinfo",
+            "getcrawlnodes",
+            "getcrawluseragents",
+            "checkcrawlnode",
+            "sendrawtransaction",
+            "setban",
+            "addnode",
+            "stop",
+        ] {
+            let (svc, dispatched) = filter();
+            let rp = svc.call(req_with(method, Some(token(export)))).await;
+            assert!(rp.is_error(), "{method}");
+            assert_eq!(dispatched.load(Ordering::SeqCst), 0, "{method}");
+        }
+    }
+
+    /// The raw export needs `rpc:write`: an export token is refused it, a
+    /// write token and the operator take it, and no principal at all is
+    /// refused.
+    #[test]
+    fn the_raw_export_needs_rpc_write() {
+        let token = |caps: CapabilitySet| {
+            Principal::token(
+                Arc::from("t"),
+                caps,
+                None,
+                None,
+                Principal::operator().accounting().clone(),
+            )
+        };
+        let with = |p: Option<Principal>| {
+            let mut ext = jsonrpsee::types::Extensions::new();
+            if let Some(p) = p {
+                ext.insert(p);
+            }
+            raw_export_allowed(&ext)
+        };
+        let export = CapabilitySet::EMPTY.with(Capability::CrawlExport);
+        let write = CapabilitySet::EMPTY.with(Capability::RpcWrite);
+        for denied in [Some(token(export)), Some(read_only_token()), None] {
+            let err = with(denied).unwrap_err();
+            assert_eq!(err.code(), CAPABILITY_DENIED_CODE);
+            assert!(err.message().contains("rpc:write"), "{}", err.message());
+        }
+        with(Some(token(write))).unwrap();
+        with(Some(Principal::operator())).unwrap();
     }
 
     #[tokio::test]

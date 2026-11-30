@@ -353,7 +353,9 @@ It writes nothing to the crawl book and needs the `crawl:check` capability
 token: the node trusts the requester it is given.
 `dumpcrawlsnapshot [raw]` returns the crawl's reachable set shaped as a
 Bitnodes snapshot: keyed by default (clearnet nodes by an HMAC node ID, no
-address or port), raw addresses only with `raw=true`; operator control. See
+address or port), raw addresses only with `raw=true`. The keyed form needs
+the `crawl:export` capability (implied by `rpc:write`), so a site's gateway
+can publish the crawl without node control; `raw=true` needs `rpc:write`. See
 [Network Crawl](crawl.md).
 
 ## BIP 322 message verification

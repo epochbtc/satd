@@ -629,7 +629,7 @@ preserved; the satd extension is opt-in per request or per flag.
   user agents of the unknown nodes; `checkcrawlnode "address" ( "requester" )`
   a live dial of one address, with its keyed ID only for the requester's
   own address (`crawl:check`); `dumpcrawlsnapshot [raw]` a Bitnodes-shaped
-  snapshot, keyed node IDs unless `raw`. Hourly snapshots go to `crawl/`.
+  snapshot, keyed node IDs unless `raw` (keyed: `crawl:export`). Hourly snapshots go to `crawl/`.
   Core has no crawler.
 
 - **`-maxoutboundfullrelay` and alt-slots (`-altslots`, `-altprefer`)** —

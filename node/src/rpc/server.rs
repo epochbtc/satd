@@ -3308,13 +3308,19 @@ pub async fn start(
     })?;
 
     // satd: the crawl's reachable set now, shaped as a Bitnodes snapshot:
-    // keyed node IDs unless `raw`.
-    module.register_method("dumpcrawlsnapshot", |params, ctx, _extensions| {
+    // keyed node IDs unless `raw`. The method takes `crawl:export`; `raw`,
+    // which lists addresses, takes `rpc:write` (checked here, where the
+    // parameter is read, after the arguments parse).
+    module.register_method("dumpcrawlsnapshot", |params, ctx, extensions| {
         let mut args = Args::new(&params);
         let raw: Option<bool> = args.optional("raw")?;
         args.check()?;
+        let raw = raw.unwrap_or(false);
+        if raw {
+            crate::rpc::capability::raw_export_allowed(extensions)?;
+        }
         ctx.peer_manager
-            .dump_crawl_snapshot(raw.unwrap_or(false))
+            .dump_crawl_snapshot(raw)
             .map_err(|e| ErrorObjectOwned::owned(-1, e, None::<()>))
     })?;
 
