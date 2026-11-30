@@ -628,6 +628,24 @@ pub struct ChainState {
     /// on top of that tip, whose history at and below it is unchanged, from
     /// one that moved under it. See [`Self::view_change`].
     tip_retreats: AtomicU64,
+    /// Odd while a reorg is settling: from before its disconnect commits
+    /// until its disconnected transactions have been offered back to the
+    /// mempool and `remove_for_reorg` has run. Inside that window a spend
+    /// the reorg took out of the chain is in neither the chain's spend
+    /// index nor the mempool yet, so a pinned reader would see its coin
+    /// unspent. [`Self::begin_view`] refuses a view while it is odd, and
+    /// [`Self::view_change`] reports [`ViewChange::InFlight`].
+    ///
+    /// Kept apart from `chain_gen` on purpose: it spans a whole reorg, script
+    /// checks included, and [`Self::coherent_read`]'s callers pair a coin
+    /// with the tip, which each commit's own guard already covers.
+    reorg_settles: AtomicU64,
+    /// How many [`ReorgSettleGuard`]s are live; only the outermost toggles
+    /// `reorg_settles`. Reorgs run under `accept_lock`, as every mutator does.
+    reorg_settle_depth: AtomicU32,
+    /// Test hook run as a reorg starts offering its disconnected
+    /// transactions back to the mempool. See [`Self::set_reorg_readd_hook`].
+    reorg_readd_hook: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 
     connect_heartbeat: AtomicU64,
     /// Lock-free monotonic counter bumped on every iteration of the
@@ -904,6 +922,22 @@ impl Drop for ChainMutationGuard<'_> {
     }
 }
 
+/// Holds open a reorg's settling window, from before its disconnect commits
+/// until the mempool has taken back its disconnected transactions. See
+/// [`ChainState::reorg_settles`].
+pub(crate) struct ReorgSettleGuard<'a> {
+    settles: &'a AtomicU64,
+    depth: &'a AtomicU32,
+}
+
+impl Drop for ReorgSettleGuard<'_> {
+    fn drop(&mut self) {
+        if self.depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.settles.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// The tip a reader started from, and the chainstate generation it was
 /// published under. See [`ChainState::begin_view`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -912,6 +946,7 @@ pub struct ChainView {
     pub tip_height: u32,
     generation: u64,
     retreats: u64,
+    settles: u64,
 }
 
 /// How the chainstate changed since a [`ChainView`] was taken. See
@@ -1106,6 +1141,9 @@ impl ChainState {
                     chain_gen: AtomicU64::new(0),
                     mutation_depth: AtomicU32::new(0),
                     tip_retreats: AtomicU64::new(0),
+                    reorg_settles: AtomicU64::new(0),
+                    reorg_settle_depth: AtomicU32::new(0),
+                    reorg_readd_hook: parking_lot::Mutex::new(None),
                     connect_heartbeat: AtomicU64::new(0),
                     manager_heartbeat: AtomicU64::new(0),
                     connect_phases: std::sync::Arc::new(
@@ -1251,6 +1289,9 @@ impl ChainState {
             chain_gen: AtomicU64::new(0),
             mutation_depth: AtomicU32::new(0),
             tip_retreats: AtomicU64::new(0),
+            reorg_settles: AtomicU64::new(0),
+            reorg_settle_depth: AtomicU32::new(0),
+            reorg_readd_hook: parking_lot::Mutex::new(None),
             connect_heartbeat: AtomicU64::new(0),
             manager_heartbeat: AtomicU64::new(0),
             connect_phases: std::sync::Arc::new(
@@ -1407,6 +1448,15 @@ impl ChainState {
         mempool: std::sync::Arc<crate::mempool::pool::Mempool>,
     ) {
         let _ = self.mempool.set(mempool);
+    }
+
+    /// Run `hook` each time a reorg starts offering its disconnected
+    /// transactions back to the mempool, on the reorg's own thread and with
+    /// its locks held; `None` removes it. For tests that need to hold a
+    /// reorg inside its settling window.
+    #[doc(hidden)]
+    pub fn set_reorg_readd_hook(&self, hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        *self.reorg_readd_hook.lock() = hook;
     }
 
     /// Wire a chain-event broadcaster. Called once at startup so the
@@ -2128,8 +2178,17 @@ impl ChainState {
     /// share clusters with the mempool transactions already spending them,
     /// and one past the cluster limits is cut back. The caller runs
     /// `remove_for_reorg` after, as Core runs `removeForReorg`.
-    fn return_to_mempool(&self, mempool: &crate::mempool::pool::Mempool, disconnected: &[bitcoin::Transaction]) {
-        let returned = mempool.accept_reorged_transactions(disconnected, self, &*self.script_verifier);
+    fn return_to_mempool(
+        &self,
+        mempool: &crate::mempool::pool::Mempool,
+        disconnected: &[bitcoin::Transaction],
+    ) {
+        let hook = self.reorg_readd_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let returned =
+            mempool.accept_reorged_transactions(disconnected, self, &*self.script_verifier);
         mempool.trim_reorged_clusters(&returned);
     }
 
@@ -2221,6 +2280,21 @@ impl ChainState {
         }
     }
 
+    /// Open a reorg's settling window. Take it before the reorg's disconnect
+    /// commits and hold it past its `return_to_mempool` and
+    /// `remove_for_reorg`; the guard closes the window when it drops, on an
+    /// error path too. See [`Self::reorg_settles`].
+    #[must_use = "the guard must outlive the reorg's mempool reconcile"]
+    pub(crate) fn begin_reorg_settling(&self) -> ReorgSettleGuard<'_> {
+        if self.reorg_settle_depth.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.reorg_settles.fetch_add(1, Ordering::Release);
+        }
+        ReorgSettleGuard {
+            settles: &self.reorg_settles,
+            depth: &self.reorg_settle_depth,
+        }
+    }
+
     /// Run `read` against a chainstate that did not change underneath it.
     ///
     /// `read` may run more than once and must be side-effect free. Returns
@@ -2262,6 +2336,12 @@ impl ChainState {
     /// read is done, [`view_is_current`](Self::view_is_current) says whether
     /// the chainstate it read is still that one; if not, discard the answer.
     pub fn begin_view(&self) -> Option<ChainView> {
+        // A reorg settling: its disconnected spends are not back in the
+        // mempool yet, and a read now would see their coins unspent.
+        let settles = self.reorg_settles.load(Ordering::Acquire);
+        if !settles.is_multiple_of(2) {
+            return None;
+        }
         let generation = self.chain_gen.load(Ordering::Acquire);
         if !generation.is_multiple_of(2) {
             return None;
@@ -2276,11 +2356,18 @@ impl ChainState {
         if self.chain_gen.load(Ordering::Acquire) != generation {
             return None;
         }
+        // A reorg opens its settling window before its disconnect commits,
+        // so one whose disconnect is visible above has a settle count
+        // visible here.
+        if self.reorg_settles.load(Ordering::Acquire) != settles {
+            return None;
+        }
         Some(ChainView {
             tip_hash,
             tip_height,
             generation,
             retreats,
+            settles,
         })
     }
 
@@ -2292,9 +2379,18 @@ impl ChainState {
     /// blocks on top of that tip connected, so a read bounded to heights at
     /// or below it saw what it would have seen at the view. Anything else
     /// may have changed what the view's heights hold.
+    ///
+    /// A reorg still settling, its disconnected transactions not yet back in
+    /// the mempool, is [`ViewChange::InFlight`] too, and one that settled
+    /// since the view was taken is [`ViewChange::Retreated`].
     pub fn view_change(&self, view: &ChainView) -> ViewChange {
+        let settles = self.reorg_settles.load(Ordering::Acquire);
+        if !settles.is_multiple_of(2) {
+            return ViewChange::InFlight;
+        }
+        let reorged = settles != view.settles;
         let generation = self.chain_gen.load(Ordering::Acquire);
-        if generation == view.generation {
+        if generation == view.generation && !reorged {
             return ViewChange::Unchanged;
         }
         if !generation.is_multiple_of(2) {
@@ -2302,7 +2398,7 @@ impl ChainState {
         }
         // Every tip write of a finished mutation happened before the
         // generation went even, so its retreat is visible here.
-        if self.tip_retreats.load(Ordering::Acquire) == view.retreats {
+        if !reorged && self.tip_retreats.load(Ordering::Acquire) == view.retreats {
             ViewChange::Extended
         } else {
             ViewChange::Retreated
@@ -8304,6 +8400,9 @@ impl ChainState {
         // getreorghistory honest: it always describes reorgs that
         // actually became the active chain tip.
         let mut pending_reorg: Option<PendingReorgRecord> = None;
+        // A reorg's settling window: open from before its disconnect until
+        // the mempool reconcile below has run. See `reorg_settles`.
+        let mut reorg_settling = None;
 
         // Flush-exclusion held only while a reorg is mutating the cache
         // across multiple steps (issue #262 follow-up). Acquired just
@@ -8652,6 +8751,7 @@ impl ChainState {
             // Disconnect blocks from current tip down to fork point.
             // The returned info carries the data we need to build an
             // accurate reorg record once reconnection is complete.
+            reorg_settling = Some(self.begin_reorg_settling());
             let disconnect_info = match self.perform_reorg(&fork_entry, current_tip) {
                 Ok(info) => info,
                 Err(e) => {
@@ -9075,6 +9175,9 @@ impl ChainState {
             // relative lock on it may be unmet.
             mempool.remove_for_reorg(self);
         }
+        // The reorg's disconnected spends are back in the mempool, or were
+        // refused it: pinned readers may read again.
+        drop(reorg_settling);
 
         // Reorg chain-event emission is deferred until here — past
         // the rollback decision points and past the mempool reconcile
@@ -10685,7 +10788,10 @@ impl ChainState {
         excl.flush()?;
         let mut reorg_excl = Some(excl);
 
-        // Disconnect from current tip down to the fork point.
+        // Disconnect from current tip down to the fork point, inside the
+        // reorg's settling window (see `reorg_settles`), which stays open
+        // until the mempool reconcile below has run.
+        let reorg_settling = self.begin_reorg_settling();
         let disconnect_info = match self.perform_reorg(&fork_entry, current_tip) {
             Ok(info) => info,
             Err(e) => {
@@ -10832,6 +10938,7 @@ impl ChainState {
             // immature coinbase spend, unsatisfied BIP 68 lock).
             mempool.remove_for_reorg(self);
         }
+        drop(reorg_settling);
 
         // Chain events, in the canonical order (Reorg marker → disconnect
         // newest-first → reconnect oldest-first). A run that disconnected
@@ -11877,6 +11984,215 @@ pub(crate) mod tests {
         assert_eq!(cs.view_change(&at_three), ViewChange::Retreated);
         assert_eq!(cs.view_change(&view), ViewChange::Retreated);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hold every reorg inside its mempool re-add: the returned receiver
+    /// gets a message once a reorg is held there, and the reorg goes on when
+    /// the returned sender sends one, or is dropped (a failed assertion
+    /// must not leave the reorg thread held).
+    fn hold_reorg_readd(
+        cs: &ChainState,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = parking_lot::Mutex::new(release_rx);
+        cs.set_reorg_readd_hook(Some(std::sync::Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv();
+        })));
+        (entered_rx, release_tx)
+    }
+
+    /// What a pinned reader sees while a reorg is held in its re-add: no
+    /// view, a view from before the reorg in flight, and `run_pinned` giving
+    /// up rather than answering. Then, once the re-add has run, a view again
+    /// and the earlier one retreated.
+    fn assert_no_view_until_settled(
+        cs: &ChainState,
+        before: &ChainView,
+        entered: &std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    ) {
+        entered.recv().unwrap();
+        assert!(
+            cs.begin_view().is_none(),
+            "no view while the reorg's spends are out of the mempool"
+        );
+        assert_eq!(cs.view_change(before), ViewChange::InFlight);
+        assert_eq!(
+            crate::chain::pin::run_pinned(cs, None, |_| ()),
+            crate::chain::pin::Pinned::Moved,
+            "a pinned read is refused, not answered"
+        );
+        release.send(()).unwrap();
+    }
+
+    /// A reorg's disconnected spends are in neither the spend index nor the
+    /// mempool until the reorg offers them back, so a pinned reader would
+    /// read their coins as unspent: no view is given while that runs
+    /// (#1418). The `reorg_to` path, which `invalidateblock` takes; its
+    /// chain-mutation guards have all dropped by the re-add.
+    #[test]
+    fn no_view_while_an_invalidation_returns_its_spends_to_the_mempool() {
+        let (cs, dir) = make_chain_state();
+        cs.set_mempool(std::sync::Arc::new(crate::mempool::pool::Mempool::new(
+            1_000_000, 0,
+        )));
+        let a1 = build_test_block(cs.tip_hash(), 1, 1_708_000_600);
+        cs.accept_block(&a1).unwrap();
+        let a2 = build_test_block(a1.block_hash(), 2, 1_708_001_200);
+        cs.accept_block(&a2).unwrap();
+        let before = cs.begin_view().unwrap();
+        let (entered, release) = hold_reorg_readd(&cs);
+
+        std::thread::scope(|s| {
+            let reorg = s.spawn(|| cs.invalidate_block(a2.block_hash()));
+            assert_no_view_until_settled(&cs, &before, &entered, release);
+            reorg.join().unwrap().unwrap();
+        });
+        cs.set_reorg_readd_hook(None);
+
+        assert_eq!(cs.tip_snapshot(), (a1.block_hash(), 1));
+        assert_eq!(cs.view_change(&before), ViewChange::Retreated);
+        let after = cs.begin_view().expect("settled: a view again");
+        assert_eq!(cs.view_change(&after), ViewChange::Unchanged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same for a reorg `accept_block` runs onto a longer branch.
+    #[test]
+    fn no_view_while_a_block_reorg_returns_its_spends_to_the_mempool() {
+        let (cs, dir) = make_chain_state();
+        cs.set_mempool(std::sync::Arc::new(crate::mempool::pool::Mempool::new(
+            1_000_000, 0,
+        )));
+        let genesis = cs.tip_hash();
+        let a1 = build_test_block(genesis, 1, 1_708_000_600);
+        cs.accept_block(&a1).unwrap();
+        let b1 = build_test_block(genesis, 1, 1_708_000_601);
+        cs.accept_block(&b1).unwrap();
+        assert_eq!(cs.tip_hash(), a1.block_hash(), "first seen stays the tip");
+        let before = cs.begin_view().unwrap();
+        let (entered, release) = hold_reorg_readd(&cs);
+        let b2 = build_test_block(b1.block_hash(), 2, 1_708_001_201);
+
+        std::thread::scope(|s| {
+            let reorg = s.spawn(|| cs.accept_block(&b2));
+            assert_no_view_until_settled(&cs, &before, &entered, release);
+            reorg.join().unwrap().unwrap();
+        });
+        cs.set_reorg_readd_hook(None);
+
+        assert_eq!(cs.tip_snapshot(), (b2.block_hash(), 2));
+        assert_eq!(cs.view_change(&before), ViewChange::Retreated);
+        assert!(cs.begin_view().is_some(), "settled: a view again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `accept_block` drops its disconnect's guard long before the re-add:
+    /// the triggering block's scripts are checked in between, with the old
+    /// branch's spends already in neither place. Held there, no view either.
+    #[test]
+    fn no_view_while_a_block_reorg_checks_the_triggering_blocks_scripts() {
+        struct Held {
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl ScriptVerifier for Held {
+            fn verify_transaction(
+                &self,
+                _tx: &bitcoin::Transaction,
+                _prev_outputs: &[bitcoin::TxOut],
+                _height: u32,
+            ) -> Result<(), crate::validation::script::ScriptError> {
+                let _ = self.entered.try_send(());
+                let _ = self.release.lock().recv();
+                Ok(())
+            }
+        }
+
+        let (mut cs, dir) = make_chain_state();
+        let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+        let (release, release_rx) = std::sync::mpsc::channel();
+        cs.script_verifier = std::sync::Arc::new(Held {
+            entered: entered_tx,
+            release: parking_lot::Mutex::new(release_rx),
+        });
+        cs.set_mempool(std::sync::Arc::new(crate::mempool::pool::Mempool::new(
+            1_000_000, 0,
+        )));
+        // Mature the first coinbase, then fork.
+        let mut time = 1_708_000_600;
+        let mut coin = None;
+        for height in 1..=100 {
+            let block = build_test_block(cs.tip_hash(), height, time);
+            coin.get_or_insert(bitcoin::OutPoint::new(block.txdata[0].compute_txid(), 0));
+            cs.accept_block(&block).unwrap();
+            time += 600;
+        }
+        let fork = cs.tip_hash();
+        let a1 = build_test_block(fork, 101, time);
+        cs.accept_block(&a1).unwrap();
+        let b1 = build_test_block(fork, 101, time + 1);
+        cs.accept_block(&b1).unwrap();
+        let b2 = build_test_block_spending(b1.block_hash(), 102, time + 601, coin.unwrap());
+        let before = cs.begin_view().unwrap();
+
+        std::thread::scope(|s| {
+            // Owned here, so a failed assertion drops it and frees the reorg.
+            let release = release;
+            let reorg = s.spawn(|| cs.accept_block(&b2));
+            entered
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the triggering block's scripts are checked");
+            assert_eq!(cs.tip_hash(), b1.block_hash(), "a1 is disconnected");
+            assert!(cs.begin_view().is_none(), "no view between the guards");
+            assert_eq!(cs.view_change(&before), ViewChange::InFlight);
+            drop(release);
+            reorg.join().unwrap().unwrap();
+        });
+
+        assert_eq!(cs.tip_snapshot(), (b2.block_hash(), 102));
+        assert_eq!(cs.view_change(&before), ViewChange::Retreated);
+        assert!(cs.begin_view().is_some(), "settled: a view again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reorg whose triggering block fails closes its window when it
+    /// aborts, and readers read again at the restored tip.
+    #[test]
+    fn an_aborted_reorg_closes_its_settling_window() {
+        let (cs, dir) = make_chain_state();
+        let genesis = cs.tip_hash();
+        let a1 = build_test_block(genesis, 1, 1_708_000_600);
+        cs.accept_block(&a1).unwrap();
+        let b1 = build_test_block(genesis, 1, 1_708_000_601);
+        cs.accept_block(&b1).unwrap();
+        let missing = bitcoin::OutPoint::new(a1.txdata[0].compute_txid(), 7);
+        let b2 = build_test_block_spending(b1.block_hash(), 2, 1_708_001_201, missing);
+        assert!(cs.accept_block(&b2).is_err());
+        assert_eq!(cs.tip_hash(), a1.block_hash());
+        assert!(cs.begin_view().is_some(), "aborted: a view again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A settling window that opens and closes between a view and its check
+    /// is a retreat, even with no tip moved, and nested windows close only
+    /// with the outermost.
+    #[test]
+    fn a_settling_window_refuses_views_until_the_outermost_closes() {
+        let (cs, dir) = make_chain_state();
+        let view = cs.begin_view().unwrap();
+        let outer = cs.begin_reorg_settling();
+        let inner = cs.begin_reorg_settling();
+        drop(inner);
+        assert!(cs.begin_view().is_none(), "the outer window is still open");
+        assert_eq!(cs.view_change(&view), ViewChange::InFlight);
+        drop(outer);
+        assert_eq!(cs.view_change(&view), ViewChange::Retreated);
+        let after = cs.begin_view().unwrap();
+        assert_eq!(cs.view_change(&after), ViewChange::Unchanged);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
