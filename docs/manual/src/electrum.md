@@ -288,15 +288,17 @@ connection whatever the cap:
   therefore check an announced status by hashing the `get_history` answer
   as received.
 
-Status notifications are computed by reading each history from the index:
-after a connected block for the subscribed scripthashes it touched (the
-scripts its outputs pay, the scripts its inputs spend, and those of mempool
-transactions spending its outputs), and after every mempool change for the
-subscribed scripthashes it touches. A disconnected block, a reorg, a run of
-more than 16 queued blocks, or a block whose data cannot be read recomputes
-every subscribed scripthash. That work runs on the blocking pool, never on a
-runtime worker, and block events that arrive while one pass is running share
-the next pass.
+Status notifications are computed by reading each history from the index.
+After a connected block, every subscribed scripthash is recomputed while at
+most `--addrindexmaxfullrecompute` distinct ones are subscribed, so each
+block also corrects a status that went stale. Above that, only the ones the
+block touched are: the scripts its outputs pay, the scripts its inputs spend,
+and those of mempool transactions spending its outputs. A disconnected block,
+a reorg, missed chain events, or a block whose data cannot be read recomputes
+every subscribed scripthash at any count. A mempool change recomputes the
+ones it touches. That work runs on the blocking pool, never on a runtime
+worker, and block events that arrive while one pass is running share the next
+pass.
 
 ### Subscription limits
 
@@ -320,10 +322,17 @@ first, set `--addrindexsubscriptions` to at least
 `--electrummaxconns` × `--electrummaxsubsperconn` (640,000 with the
 defaults), plus room for the Esplora SSE streams you serve. Each subscribed
 scripthash costs about 4.6 KB of memory (about 230 MB for a full default
-registry) and a history read after every block (tens of microseconds for a
-short history on a warm index, more for a long one), so size it to the
-wallets you serve. `--addrindexsubscriptions` can be
+registry) and, up to `--addrindexmaxfullrecompute`, a history read after every
+block (tens of microseconds for a short history on a warm index, more for a
+long one), so size it to the wallets you serve. `--addrindexsubscriptions` can be
 changed with `SIGHUP`; lowering it does not drop existing subscriptions.
+
+`--addrindexmaxfullrecompute` (default `10000`, changeable with `SIGHUP`) is
+not a cap on subscriptions: reaching it refuses and drops nothing. It is the
+most distinct scripthashes, server-wide, for which every block recomputes all
+of them. Above it a block recomputes only the ones it touched; `0` always
+does. It counts scripthashes, not their transactions. satd logs when a pass
+finds the count on the other side of it.
 
 `blockchain.tweaks.subscribe` also pushes notifications, but it is a bounded
 chunk rather than a standing subscription — it ends itself with

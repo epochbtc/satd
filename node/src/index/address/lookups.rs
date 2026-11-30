@@ -48,6 +48,7 @@ impl RocksAddressIndex {
             cfg.max_subscriptions,
             cfg.per_channel_capacity,
         ));
+        subs.set_max_full_recompute(cfg.max_full_recompute);
         Self {
             store,
             cfg,
@@ -69,6 +70,7 @@ impl RocksAddressIndex {
             cfg.max_subscriptions,
             cfg.per_channel_capacity,
         ));
+        subs.set_max_full_recompute(cfg.max_full_recompute);
         Self {
             store,
             cfg,

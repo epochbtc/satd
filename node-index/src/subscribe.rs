@@ -48,6 +48,11 @@ pub struct SubscriptionRegistry {
     /// the check in `subscribe` reads it fresh. Lowering below the live
     /// count keeps existing subscriptions and only rejects new ones.
     max_subs: AtomicUsize,
+    /// `--addrindexmaxfullrecompute=N`
+    /// ([`DEFAULT_MAX_FULL_RECOMPUTE`](crate::config::DEFAULT_MAX_FULL_RECOMPUTE)):
+    /// read by the notifier on each connected block, and settable live by a
+    /// SIGHUP reload. `subscribe` never consults it.
+    max_full_recompute: AtomicUsize,
     /// Capacity of each scripthash's broadcast channel. Slow
     /// subscribers see `RecvError::Lagged` past this depth.
     per_channel_capacity: usize,
@@ -68,6 +73,7 @@ impl SubscriptionRegistry {
         Self {
             channels: Mutex::new(HashMap::new()),
             max_subs: AtomicUsize::new(max_subs),
+            max_full_recompute: AtomicUsize::new(crate::config::DEFAULT_MAX_FULL_RECOMPUTE),
             per_channel_capacity,
             last_status: Mutex::new(HashMap::new()),
         }
@@ -83,6 +89,28 @@ impl SubscriptionRegistry {
     /// Current subscription cap.
     pub fn max_subs(&self) -> usize {
         self.max_subs.load(Ordering::Relaxed)
+    }
+
+    /// Update the full-recompute limit live (SIGHUP
+    /// `--addrindexmaxfullrecompute`); the next connected block uses it.
+    pub fn set_max_full_recompute(&self, n: usize) {
+        self.max_full_recompute.store(n, Ordering::Relaxed);
+    }
+
+    /// Current full-recompute limit.
+    pub fn max_full_recompute(&self) -> usize {
+        self.max_full_recompute.load(Ordering::Relaxed)
+    }
+
+    /// The number of distinct scripthashes with a live subscriber and, when
+    /// it is at most `limit`, those scripthashes. Both come from one lock, so
+    /// a caller that recomputes the list never recomputes more than `limit`.
+    pub fn active_within(&self, limit: usize) -> (usize, Option<Vec<Scripthash>>) {
+        let channels = self.channels.lock();
+        let live = || channels.iter().filter(|(_, tx)| tx.receiver_count() > 0);
+        let count = live().count();
+        let list = (count <= limit).then(|| live().map(|(sh, _)| *sh).collect());
+        (count, list)
     }
 
     /// Subscribe to status updates for `sh`. Multiple subscribers per
@@ -360,6 +388,30 @@ mod tests {
         let _rx_b = reg.subscribe([0xbb; 32]).unwrap();
         let third = reg.subscribe([0xcc; 32]);
         assert!(matches!(third, Err(SubscribeError::CapReached(2))));
+    }
+
+    /// The full-recompute limit counts distinct live scripthashes and never
+    /// refuses or drops a subscription.
+    #[test]
+    fn the_full_recompute_limit_counts_distinct_live_scripthashes() {
+        let reg = SubscriptionRegistry::new(10, 32);
+        reg.set_max_full_recompute(1);
+        assert_eq!(reg.max_full_recompute(), 1);
+        let _a = reg.subscribe([0xaa; 32]).unwrap();
+        let _a2 = reg.subscribe([0xaa; 32]).unwrap();
+        assert_eq!(reg.active_within(1), (1, Some(vec![[0xaa; 32]])));
+        assert_eq!(reg.active_within(0), (1, None));
+        let b = reg
+            .subscribe([0xbb; 32])
+            .expect("past the limit, not refused");
+        assert_eq!(reg.active_within(1), (2, None));
+        assert_eq!(reg.active_within(2).1.map(|l| l.len()), Some(2));
+        drop(b);
+        assert_eq!(
+            reg.active_within(1).0,
+            1,
+            "an abandoned channel is not counted"
+        );
     }
 
     #[test]

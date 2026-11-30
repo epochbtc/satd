@@ -14,10 +14,16 @@
 /// against a per-connection 1,000, ten wallets filled it, and raising only
 /// the per-connection cap would let one wallet take it all (#1121).
 /// Measured cost per subscribed scripthash: about 4.6 KB, so about 230 MB
-/// when full, and a history read after every block, on the blocking pool:
+/// when full, and, when every block recomputes all of them (see
+/// [`DEFAULT_MAX_FULL_RECOMPUTE`]), a history read each on the blocking pool:
 /// about 30-55 µs for a short history on a warm index (one to three
 /// seconds per block when full), about 0.2-0.35 ms at 20 transactions.
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 50_000;
+
+/// Default for `--addrindexmaxfullrecompute=N`: the most distinct subscribed
+/// scripthashes for which every connected block recomputes all of them, not
+/// only those it touched. A placeholder until it is set from a measurement.
+pub const DEFAULT_MAX_FULL_RECOMPUTE: usize = 10_000;
 
 /// Per-channel `tokio::broadcast` capacity for status updates. Slow
 /// consumers see `RecvError::Lagged` and resync from a fresh
@@ -40,6 +46,10 @@ pub struct AddressIndexConfig {
     pub enabled: bool,
     /// Maximum number of concurrent scripthash subscriptions.
     pub max_subscriptions: usize,
+    /// Most distinct subscribed scripthashes recomputed in full on a
+    /// connected block; above it only those the block touched are. `0`
+    /// always takes the touched ones. Never limits subscribing.
+    pub max_full_recompute: usize,
     /// Buffer depth of each per-scripthash broadcast channel.
     pub per_channel_capacity: usize,
     /// History cap for the subscription status recompute: a subscribed
@@ -55,6 +65,7 @@ impl Default for AddressIndexConfig {
         Self {
             enabled: true,
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
+            max_full_recompute: DEFAULT_MAX_FULL_RECOMPUTE,
             per_channel_capacity: DEFAULT_PER_CHANNEL_CAPACITY,
             max_history_entries: DEFAULT_MAX_HISTORY_ENTRIES,
         }
