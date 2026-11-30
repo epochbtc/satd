@@ -173,6 +173,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("getcrawlnodes", "Network"),
     ("getcrawluseragents", "Network"),
     ("checkcrawlnode", "Network"),
+    ("fingerprintnode", "Network"),
     ("dumpcrawlsnapshot", "Network"),
     ("getnettotals", "Network"),
     ("getnetworkinfo", "Network"),
@@ -3303,6 +3304,48 @@ pub async fn start(
                     -1,
                     format!("This address was checked recently: try again in {retry_after_secs} s"),
                     Some(serde_json::json!({ "retry_after_secs": retry_after_secs })),
+                ),
+            })
+    })?;
+
+    // satd: one crawl session to the node at `address`, returned as a
+    // capture in the `contrib/peer-fingerprint/fixtures/crawl` format with
+    // the verdict beside it. Dials an address the caller chooses, so the
+    // operator's, as `addnode` is.
+    module.register_async_method("fingerprintnode", |params, ctx, _extensions| async move {
+        use crate::net::manager::FingerprintRefused;
+        let mut args = Args::new(&params);
+        let address: String = args.required("address")?;
+        args.check()?;
+        ctx.peer_manager
+            .fingerprint_node(&address)
+            .await
+            .map_err(|e| match e {
+                FingerprintRefused::BadAddress(e) => {
+                    ErrorObjectOwned::owned(-30, format!("Invalid address: {e}"), None::<()>)
+                }
+                FingerprintRefused::Off => ErrorObjectOwned::owned(
+                    -1,
+                    "fingerprintnode is off: the node cannot dial as the crawl does",
+                    None::<()>,
+                ),
+                FingerprintRefused::NotDialled(why) => ErrorObjectOwned::owned(
+                    -1,
+                    format!("The crawl would not dial this address: {why}"),
+                    None::<()>,
+                ),
+                FingerprintRefused::InFlight => ErrorObjectOwned::owned(
+                    -1,
+                    "A session to this address is under way",
+                    None::<()>,
+                ),
+                FingerprintRefused::Busy => ErrorObjectOwned::owned(
+                    -1,
+                    format!(
+                        "{} fingerprintnode sessions are under way; try again when one ends",
+                        crate::net::manager::MAX_FINGERPRINT_SESSIONS
+                    ),
+                    None::<()>,
                 ),
             })
     })?;

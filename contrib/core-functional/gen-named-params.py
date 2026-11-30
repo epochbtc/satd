@@ -316,6 +316,7 @@ SATD_ONLY = {
     "getcrawluseragents": [["count", False]],
     "checkcrawlnode": [["address", False], ["requester", False]],
     "dumpcrawlsnapshot": [["raw", False]],
+    "fingerprintnode": [["address", False]],
     "getsilentpaymentblockdata": [
         ["blockhash", False], ["verbosity", False], ["dust_limit", False],
     ],

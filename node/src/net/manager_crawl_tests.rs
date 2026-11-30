@@ -3451,3 +3451,406 @@ async fn a_check_logs_neither_address() {
     pm.crawl_session(&bad, SessionKind::Liveness).await;
     assert!(cap.text().contains(&bad.to_string()), "{}", cap.text());
 }
+
+// ---- fingerprintnode ----
+
+/// A node that behaves like Core but whose user agent names no family:
+/// the verdict is Core's row, and `claimed` stays null, as in
+/// `getcrawlnodes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_claims_only_what_the_user_agent_names() {
+    let (pm, _dir) = mk_pm_with(None);
+    pm.enable_fingerprint(CrawlConfig {
+        probes: false,
+        ..config()
+    })
+    .unwrap();
+    let mut script = core_script();
+    script.user_agent = "/anon:1.0/";
+    script.answer = Some(answer(3));
+    let (target, _log) = scripted("127.0.0.1", script).await;
+    let got = pm.fingerprint_node(&target.to_string()).await.unwrap();
+    let verdict = &got["verdict"];
+    assert_eq!(verdict["family"], "core", "{got}");
+    assert_eq!(verdict["claimed"], serde_json::Value::Null, "{got}");
+}
+
+/// With the crawl off, `fingerprintnode` makes one recorded discovery
+/// session: BIP 324 first (the scripted peer is v1-only, so the v1 redial
+/// completes), the handshake, `getaddr`, the probes whatever
+/// `-crawlprobes` says. Its capture replays
+/// through the crawl classifier to the verdict it came with, its nearest
+/// row is the one that matched with nothing missing, and it names no
+/// address of the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_returns_a_capture_that_replays_to_its_verdict() {
+    let (pm, _dir) = mk_pm_with(None);
+    pm.enable_fingerprint(CrawlConfig {
+        probes: false,
+        ..config()
+    })
+    .unwrap();
+    let mut script = core_script();
+    script.answer = Some(answer(3));
+    let (target, log) = scripted("127.0.0.1", script).await;
+    let got = pm.fingerprint_node(&target.to_string()).await.unwrap();
+    assert_eq!(got["reached"], true, "{got}");
+    let verdict = &got["verdict"];
+    assert_eq!(verdict["family"], "core", "{got}");
+    assert_eq!(
+        verdict["nearest"],
+        serde_json::json!({ "family": "core", "misses": [] })
+    );
+    let capture = &got["capture"];
+    assert_eq!(capture["live"], true);
+    assert_eq!(capture["peer_state"], serde_json::Value::Null);
+    assert_eq!(capture["transport"], "v1");
+    assert_eq!(capture["v2_failure"]["bytes_returned"], 0, "{capture}");
+    assert_eq!(capture["getaddr"]["kind"], "addrv2");
+    assert_eq!(capture["getaddr"]["count"], 3);
+    assert_eq!(
+        capture["getaddr"]["networks"],
+        serde_json::json!({ "ipv4": 3 })
+    );
+    assert_eq!(
+        capture["getaddr"]["services_hex"],
+        serde_json::json!({ "9": 3 })
+    );
+    assert_eq!(capture["getaddr"]["lists_itself"], false);
+    assert_eq!(capture["addr_after_getaddr"][0]["count"], 3);
+    assert_eq!(capture["closed_by_peer"], serde_json::Value::Null);
+    // The clock starts at the v1 connection's `version`, in its phase;
+    // the peer's `version` carries its fields, as `capture.py` gives them.
+    assert_eq!(capture["sent"][0]["phase"], "handshake");
+    assert!(
+        capture["sent"][0]["t_ms"].as_u64().unwrap() < 1000,
+        "{capture}"
+    );
+    // Every command of the handshake and the passive wait, as capture.py
+    // lists them: `feefilter` after `ping` too.
+    assert_eq!(
+        capture["commands"],
+        serde_json::json!([
+            "version",
+            "wtxidrelay",
+            "sendaddrv2",
+            "verack",
+            "sendcmpct",
+            "ping",
+            "feefilter"
+        ]),
+        "{capture}"
+    );
+    let theirs = &capture["received"][0];
+    assert_eq!(theirs["command"], "version");
+    assert_eq!(theirs["fields"]["user_agent"], "/Satoshi:32.1.0/");
+    let phase_of = |cmd: &str| {
+        capture["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["command"] == cmd)
+            .map(|m| m["phase"].clone())
+    };
+    assert_eq!(phase_of("getaddr"), Some(serde_json::json!("getaddr")));
+    assert_eq!(phase_of("ping"), Some(serde_json::json!("probe")));
+    // Every probe though `-crawlprobes` is off, but `getheaders`: a chain
+    // at genesis has no locator to send.
+    let probes: Vec<&str> = capture["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["probe"].as_str().unwrap())
+        .collect();
+    assert_eq!(probes, ["ping", "getdata_unknown_tx", "unknown_message"]);
+    let sent: Vec<&str> = capture["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(&sent[..1], ["version"], "{sent:?}");
+    assert!(sent.contains(&"getaddr"), "{sent:?}");
+    let (r, f) = crate::net::behavior::replay_crawl_value(capture);
+    let replayed = crate::net::fingerprint::classify_crawl(&r.capture, r.version.as_ref(), &f);
+    assert_eq!(
+        serde_json::json!(replayed.to_string()),
+        verdict["fingerprint"]
+    );
+    let text = got.to_string();
+    assert!(
+        !text.contains("127.0.0.1") && !text.contains(&format!(":{}", target.port())),
+        "{text}"
+    );
+    assert_eq!(log.lock().len(), 2, "the v2 attempt and the v1 redial");
+}
+
+/// With the crawl on, `fingerprintnode` dials with the crawl's run and
+/// records nothing: no book entry, no session counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_writes_nothing_to_the_crawl_book() {
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let (target, _log) = scripted("127.0.0.1", core_script()).await;
+    let got = pm.fingerprint_node(&target.to_string()).await.unwrap();
+    assert_eq!(got["reached"], true, "{got}");
+    assert_eq!(run.book.lock().len(), 0);
+    assert_eq!(
+        run.reached.load(Ordering::Relaxed) + run.unreached.load(Ordering::Relaxed),
+        0
+    );
+}
+
+/// What the crawl would not dial is refused before any dial, with why;
+/// so is an address already being fingerprinted, a target that is not an
+/// address, and the node with no run readied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_refuses_what_the_crawl_would_not_dial() {
+    use crate::net::crawlbook::Network;
+    let (pm, _dir) = mk_pm_with(None);
+    assert_eq!(
+        pm.fingerprint_node("127.0.0.1:18444").await.unwrap_err(),
+        FingerprintRefused::Off
+    );
+    pm.enable_fingerprint(CrawlConfig {
+        networks: Some(vec![Network::Onion]),
+        ..config()
+    })
+    .unwrap();
+    assert!(matches!(
+        pm.fingerprint_node("not an address").await,
+        Err(FingerprintRefused::BadAddress(_))
+    ));
+    assert_eq!(
+        pm.fingerprint_node("127.0.0.1:18444").await.unwrap_err(),
+        FingerprintRefused::NotDialled("-crawlnet leaves out ipv4".into())
+    );
+
+    let (pm, _dir) = mk_pm_with(None);
+    pm.enable_fingerprint(config()).unwrap();
+    assert_eq!(
+        pm.fingerprint_node("127.0.0.1:25").await.unwrap_err(),
+        FingerprintRefused::NotDialled("port 25 is one Core never dials".into())
+    );
+    let (target, log) = scripted("127.0.0.1", core_script()).await;
+    pm.fingerprinting.lock().insert(target.clone());
+    assert_eq!(
+        pm.fingerprint_node(&target.to_string()).await.unwrap_err(),
+        FingerprintRefused::InFlight
+    );
+    // At most MAX_FINGERPRINT_SESSIONS at once.
+    for i in 1..MAX_FINGERPRINT_SESSIONS {
+        pm.fingerprinting.lock().insert(PeerAddr::Socket(
+            format!("127.0.0.{}:18444", i + 1).parse().unwrap(),
+        ));
+    }
+    let (other, other_log) = scripted("127.0.0.1", core_script()).await;
+    assert_eq!(
+        pm.fingerprint_node(&other.to_string()).await.unwrap_err(),
+        FingerprintRefused::Busy
+    );
+    assert!(
+        log.lock().is_empty() && other_log.lock().is_empty(),
+        "nothing was dialled"
+    );
+}
+
+/// A `fingerprintnode` session and a crawl session never overlap on one
+/// address: the crawl does not pick an address being fingerprinted, and
+/// fingerprinting an address the crawl has in flight is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_and_the_crawl_never_share_an_address() {
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let (target, log) = scripted("127.0.0.1", core_script()).await;
+    let now = crate::time::now_secs();
+    assert!(run.book.lock().seed(target.clone(), 0, now));
+    assert!(pm.crawl_may_dial(&target));
+    pm.fingerprinting.lock().insert(target.clone());
+    assert!(!pm.crawl_may_dial(&target), "reserved by fingerprintnode");
+    pm.fingerprinting.lock().remove(&target);
+    assert!(run.book.lock().mark_dialling(&target, now).is_some());
+    assert_eq!(
+        pm.fingerprint_node(&target.to_string()).await.unwrap_err(),
+        FingerprintRefused::InFlight
+    );
+    assert!(pm.fingerprinting.lock().is_empty(), "nothing left reserved");
+    assert!(log.lock().is_empty(), "nothing was dialled");
+}
+
+/// A session that reaches no handshake says so with how each transport
+/// went: here nothing listens, so no connection was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_of_an_unreachable_node_reports_each_transport() {
+    let (pm, _dir) = mk_pm_with(None);
+    pm.enable_fingerprint(config()).unwrap();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let got = pm
+        .fingerprint_node(&format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    assert_eq!(got["reached"], false, "{got}");
+    assert_eq!(got["v2"], "no_connection", "{got}");
+    assert_eq!(got["v1"], "not_tried", "{got}");
+    assert_eq!(got["error"], "could not connect");
+}
+
+/// A fingerprint session is judged on the probes it sent itself: one the
+/// peer closes before its probes reports none, though the crawl's book
+/// holds an earlier session's answers for the address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_reports_only_the_probes_it_sent() {
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let mut script = core_script();
+    script.answer = Some(answer(3));
+    // The crawl's session is connection 0; the fingerprint's v2 attempt is
+    // 1 and its v1 redial, closed on our `verack`, 2.
+    script.evict_on = vec![2];
+    let (target, _log) = scripted("127.0.0.1", script).await;
+    assert!(
+        run.book
+            .lock()
+            .seed(target.clone(), 0, crate::time::now_secs())
+    );
+    pm.run_crawl_session(target.clone(), SessionKind::Discovery, None)
+        .await;
+    let earlier = run
+        .book
+        .lock()
+        .get(&CrawlAddr::Peer(target.clone()))
+        .and_then(|e| e.observation.as_ref().map(|o| o.probes))
+        .unwrap();
+    assert!(earlier.any(), "fixture: the book holds probe answers");
+    let got = pm.fingerprint_node(&target.to_string()).await.unwrap();
+    assert_eq!(got["reached"], true, "{got}");
+    assert_eq!(got["capture"]["probes"], serde_json::json!([]), "{got}");
+    assert!(
+        !got["capture"]["closed_by_peer"].is_null(),
+        "the peer closed: {got}"
+    );
+}
+
+/// A v2 attempt that ran is reported though the v1 redial after it then
+/// failed at `-crawlproxy`; the session records nothing, as for any proxy
+/// failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_keeps_the_v2_attempt_when_the_redial_fails_at_the_proxy() {
+    let (pm, _dir) = mk_pm_with(None);
+    let proxy = test_proxy(ProxyMode::RelayOnceThenBroken).await;
+    pm.enable_fingerprint(with_crawl_proxy(proxy.addr)).unwrap();
+    let (target, _log) = scripted("127.0.0.1", core_script()).await;
+    let got = pm.fingerprint_node(&target.to_string()).await.unwrap();
+    assert_eq!(got["reached"], false, "{got}");
+    assert_eq!(got["v2"], "failed", "{got}");
+    assert_eq!(got["v1"], "not_tried", "{got}");
+    assert_eq!(got["error"], "the crawl proxy (-crawlproxy) failed");
+}
+
+/// A session's reader is aborted when its guard drops, as it does when a
+/// session's future is dropped at its bound.
+#[tokio::test]
+async fn a_sessions_reader_dies_with_its_guard() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let guard = crawl_conn::AbortOnDrop(tokio::spawn(async move {
+        let _held = tx;
+        std::future::pending::<()>().await;
+    }));
+    drop(guard);
+    let closed = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("the task was aborted within 5 s, not left running");
+    assert!(closed.is_err(), "the task was aborted, dropping its sender");
+}
+
+/// With the crawl on, a fingerprint's dial that `-crawlproxy` fails leaves
+/// the proxy's state and failure count alone, as a check's does: no number
+/// of fingerprints pauses the crawl's proxied dials. A fingerprint session
+/// that reaches its node adds nothing to the crawl's traffic either.
+/// Perturbation: let a fingerprint's dial move the proxy's state, or count
+/// its traffic as the crawl's, and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_leaves_the_crawls_proxy_and_traffic_alone() {
+    let (pm, _dir) = mk_pm_with(None);
+    let proxy = down_proxy().await;
+    let run = enable(&pm, with_crawl_proxy(proxy));
+    let target = loopback_target(7);
+    for _ in 0..2 {
+        let got = pm.fingerprint_node(&target.to_string()).await.unwrap();
+        assert_eq!(got["reached"], false, "{got}");
+        assert_eq!(got["error"], "the crawl proxy (-crawlproxy) failed");
+    }
+    assert_eq!(run.proxy_failures.load(Ordering::Relaxed), 0);
+    assert!(!run.proxy_down.load(Ordering::Relaxed));
+    assert!(pm.crawl_may_dial(&target), "no pause");
+
+    let (pm, _dir) = mk_pm_with(None);
+    enable(
+        &pm,
+        CrawlConfig {
+            probes: false,
+            ..config()
+        },
+    );
+    let mut script = core_script();
+    script.answer = Some(answer(3));
+    let (target, _log) = scripted("127.0.0.1", script).await;
+    let got = pm.fingerprint_node(&target.to_string()).await.unwrap();
+    assert_eq!(got["reached"], true, "{got}");
+    let info = pm.get_crawl_info();
+    assert_eq!(info["totals"]["totalbytessent"], 0, "{info}");
+    assert_eq!(info["totals"]["totalbytesrecv"], 0, "{info}");
+}
+
+/// A fingerprint is refused while a `checkcrawlnode` session is on its
+/// address, and admitted again once the check ends: never two sessions to
+/// one node. Perturbation: let the reservation skip the checks under way,
+/// or a check skip recording itself, and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fingerprintnode_waits_out_a_check_of_its_address() {
+    let (pm, _dir) = mk_pm_with(None);
+    enable(&pm, config());
+    let (target, _log) = scripted("127.0.0.1", silent()).await;
+    let check = {
+        let (pm, target) = (pm.clone(), target.to_string());
+        tokio::spawn(async move { pm.check_crawl_node(&target, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !pm.checking.lock().contains(&target) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the check is under way");
+    assert_eq!(
+        pm.fingerprint_node(&target.to_string()).await.unwrap_err(),
+        FingerprintRefused::InFlight
+    );
+    let _ = check.await.unwrap();
+    assert!(
+        pm.checking.lock().is_empty(),
+        "the check's mark went with it"
+    );
+    assert!(pm.fingerprint_node(&target.to_string()).await.is_ok());
+}
+
+/// With the crawl off, a fingerprint session sends the user agent its
+/// capture reports: the fingerprint run's, `-crawluacomment` and all.
+/// Perturbation: build the `version` from the crawl's run alone, and this
+/// fails.
+#[test]
+fn a_fingerprint_sends_the_user_agent_its_capture_reports() {
+    let (pm, _dir) = mk_pm_with(None);
+    pm.enable_fingerprint(CrawlConfig {
+        ua_comment: Some("census".into()),
+        ..config()
+    })
+    .unwrap();
+    let to: SocketAddr = "203.0.113.5:8333".parse().unwrap();
+    let v = pm.build_version_message(to, ConnType::Crawl);
+    assert_eq!(v.user_agent, pm.session_run().unwrap().user_agent);
+    assert!(v.user_agent.contains("census"), "{}", v.user_agent);
+}

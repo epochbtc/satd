@@ -3162,6 +3162,13 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             }
         }
     }
+    // `fingerprintnode` with the crawl off: a run that dials as the crawl
+    // would (its proxy, its networks), with nothing recorded.
+    if !peer_manager.crawl_enabled()
+        && let Err(e) = peer_manager.enable_fingerprint(config.crawl_config(None))
+    {
+        tracing::warn!("fingerprintnode is off: {e}");
+    }
 
     // The network survey (#1353), off unless asked for: its store, then its
     // loop, whose first connection waits one interval.

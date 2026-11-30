@@ -744,6 +744,17 @@ mod tests {
             .await;
         assert!(rp.is_success());
         assert_eq!(dispatched.load(Ordering::SeqCst), 3);
+        // `fingerprintnode` dials an address the caller chooses: the
+        // operator's, never a read-only token's.
+        let rp = svc
+            .call(req_with("fingerprintnode", Some(read_only_token())))
+            .await;
+        assert!(rp.is_error());
+        assert_eq!(
+            dispatched.load(Ordering::SeqCst),
+            3,
+            "fingerprintnode never reached the handler"
+        );
         // The survey's are the operator's too.
         let rp = svc
             .call(req_with("getpeersurveyuseragents", Some(read_only_token())))

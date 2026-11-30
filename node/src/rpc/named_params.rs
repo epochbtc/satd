@@ -151,6 +151,8 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         // SATD_ONLY: exportnapsnapshot
         "exportnapsnapshot" => &[("path", false)],
         "finalizepsbt" => &[("psbt", false), ("extract", false)],
+        // SATD_ONLY: fingerprintnode
+        "fingerprintnode" => &[("address", false)],
         "generate" => &[],
         "generateblock" => &[("output", false), ("transactions", false), ("submit", false)],
         "generatetoaddress" => &[("nblocks", false), ("address", false), ("maxtries", false)],
@@ -395,6 +397,7 @@ pub(crate) const ALL_METHODS: &[&str] = &[
     "estimatesmartfee",
     "exportnapsnapshot",
     "finalizepsbt",
+    "fingerprintnode",
     "generate",
     "generateblock",
     "generatetoaddress",

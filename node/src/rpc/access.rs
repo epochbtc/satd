@@ -254,6 +254,9 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         // connections, and its node ID is only as safe as the export key.
         // Off the read-only listener; `crawl:check` for a bearer token.
         | "checkcrawlnode"
+        // One crawl session to an address the caller chooses: the
+        // operator's, as `addnode` is.
+        | "fingerprintnode"
         // The crawl's export, keyed or raw. Raw, it is every reachable
         // node's address. Keyed, it is the deliberate act of publishing the
         // crawl, it creates the export key on first use, and every ID it
@@ -354,6 +357,7 @@ mod tests {
             "getcrawlnodes",
             "getcrawluseragents",
             "checkcrawlnode",
+            "fingerprintnode",
             "dumpcrawlsnapshot",
             "prioritisetransaction",
             "getprioritisedtransactions",

@@ -1447,3 +1447,46 @@ fn a_crawl_export_token_takes_the_keyed_export_only() {
     );
     c.stop();
 }
+
+/// `fingerprintnode` against another satd node, with the crawl off: one
+/// session, satd's verdict (satd, with its nearest row missing nothing),
+/// and a capture that names no address. A target that is not an address
+/// is refused as an invalid address, and `help` lists the method.
+#[test]
+fn fingerprintnode_fingerprints_another_satd_node() {
+    let target = TestNode::start(&[]);
+    // Addresses to answer `getaddr` with, so the session does not wait out
+    // its bound for an answer: a node answers with about a quarter of its
+    // book, and the crawl takes an answer of more than one entry.
+    for i in 1..=100u8 {
+        target.rpc_ok(
+            "addpeeraddress",
+            vec![json!(format!("23.{i}.1.7")), json!(8333)],
+        );
+    }
+    let node = TestNode::start(&[]);
+    let port = target.p2p_port.expect("p2p port");
+    let got = node.rpc_ok("fingerprintnode", vec![json!(format!("127.0.0.1:{port}"))]);
+    assert_eq!(got["reached"], true, "{got}");
+    assert_eq!(got["verdict"]["family"], "satd", "{got}");
+    assert_eq!(got["verdict"]["nearest"]["family"], "satd", "{got}");
+    assert_eq!(got["verdict"]["nearest"]["misses"], json!([]), "{got}");
+    let capture = &got["capture"];
+    assert_eq!(capture["capture_format"], 1);
+    assert_eq!(capture["live"], true);
+    assert_eq!(capture["network"], "regtest");
+    assert!(
+        capture["version"]["user_agent"]
+            .as_str()
+            .is_some_and(|ua| ua.starts_with("/satd:")),
+        "{capture}"
+    );
+    assert!(!got.to_string().contains("127.0.0.1"), "{got}");
+
+    let bad = node
+        .rpc_call_with_params("fingerprintnode", vec![json!("not an address")])
+        .unwrap();
+    assert_eq!(bad["error"]["code"], -30, "{bad}");
+    let help = node.rpc_ok("help", vec![]);
+    assert!(help.as_str().unwrap().contains("fingerprintnode"));
+}

@@ -407,6 +407,8 @@ behind the RPC's authentication:
   the read-only listener, and a bearer token needs `rpc:write` for it.
 - `getcrawluseragents` returns the user agents of the unknown nodes,
   peer text with no address. It is operator control in the same way.
+- `fingerprintnode` dials an address the caller names. It is operator
+  control, as `addnode` is.
 - `dumpcrawlsnapshot` exports the reachable set keyed by default: no
   clearnet address and no port number in it. Only `raw=true` gives
   addresses. The keyed form takes its own capability, `crawl:export`; the
@@ -681,6 +683,75 @@ server-side token, never to a browser or a third party, and treat that
 token like the export key. The gateway must take the visitor's address
 from its own socket, or from a header set by a proxy it trusts, never from
 a header the client can set.
+
+## `fingerprintnode "address"`
+
+`fingerprintnode` makes one crawl session to the node at `address` (an IP
+address or an onion address, with or without a port) and returns what it
+saw: satd's verdict, and a capture in the format of the captures under
+[`contrib/peer-fingerprint/fixtures/crawl`](https://github.com/epochbtc/satd/tree/master/contrib/peer-fingerprint),
+which the fingerprint rows are written from. It is how a row gets written
+for an implementation nobody here can run: find a node of it in
+`getcrawlnodes`, fingerprint it, and commit the capture.
+
+The session is a discovery session: BIP 324 first and v1 after, the
+handshake, the passive wait, one `getaddr`, and every probe, whatever
+`-crawlprobes` says. It dials as the crawl dials, whether or not `-crawl`
+is on: IPv4 and IPv6 through `-crawlproxy` when it is set, onion through
+`-onion` or `-proxy`, and only networks `-onlynet` and `-crawlnet` leave
+it. What the crawl would not dial is refused, with why: a network left
+out, clearnet that would leave through `-proxy` with no `-crawlproxy`, the
+crawl proxy paused after a failure, a port Core never dials, a banned or
+discouraged address, this node's own. So is an address a session is
+already under way to, or one the crawl or a `checkcrawlnode` check has in
+flight; while a session runs the crawl does not pick that address, and a
+check of it is refused. At most four sessions run at once,
+outside the crawl's own rate and concurrency limits; a fifth is refused
+until one ends. It takes as long as a crawl session, about half a minute
+against a node that answers `getaddr`, and up to the session's bound
+(about two minutes) against one that does not. Nothing is written to the
+crawl book, and as for `checkcrawlnode` its dials leave `-crawlproxy`'s
+state alone (a failure neither pauses the crawl nor counts in
+`getcrawlinfo`'s `proxy.failures`) and its traffic is not in the crawl's
+totals.
+
+```json
+{
+  "reached": true,
+  "verdict": {
+    "fingerprint": "unknown",
+    "family": null,
+    "confidence": null,
+    "claimed": null,
+    "mismatch": false,
+    "nearest": { "family": "btcd", "misses": ["Relay(false)", "probe:getdata"] }
+  },
+  "capture": { "capture_format": 1, "shape": "crawl", "live": true, "...": "..." }
+}
+```
+
+`fingerprint`, `family`, `confidence` and `claimed` are as in
+`getcrawlnodes`. `nearest` is the crawl row the session came closest to
+and what of it the session did not show: each trait that did not hold,
+then `transport`, `v2_decoys`, `v2_version_contents`, `probe:<name>` and
+`getaddr` for the features that disagreed. A session that matched a row
+has that row with no misses. With no handshake, `reached` is false, with
+`v2` and `v1` (`ok`, `failed` or `not_tried`, and `v2` `no_connection`
+when no connection could be made; null when the session passed its bound)
+and an `error`.
+
+The capture carries no address or port of the remote node, so it can be
+committed as a fixture as it is. It has `capture.py`'s field shapes, its
+clock starting at the first message of the connection that reached the
+handshake; what the crawl does not see keeps its key with a null value
+(how the BIP 324 attempt failed, the decoys' lengths, trailing bytes after
+the `version` fields, the BIP 324 message IDs, and any address message but
+the `getaddr` answer). It is marked `"live": true` with
+`peer_state` null (the remote node's sync state and address book are not
+ours to see), and its `label`, `implementation` and
+`implementation_version` are left for whoever commits it. A live capture
+counts toward the releases a row is checked against. Refused on the
+read-only listener, and a bearer token needs `rpc:write` for it.
 
 ## Snapshots and export
 

@@ -118,7 +118,7 @@ use crate::net::crawlcheck;
 use crate::net::crawlreport;
 use crate::net::crawlsnapshot::{self, SnapshotStore};
 use crate::net::fingerprint::{AddrKind, CrawlFeatures};
-use crate::net::survey::{self, ProbeContext, ProbeResults, Verdict};
+use crate::net::survey::{self, Probe, ProbeContext, ProbeOutcome, ProbeResults, Verdict};
 use crate::net::v2transport::V2Greeting;
 use bitcoin::p2p::address::{AddrV2, AddrV2Message};
 use rand::seq::SliceRandom as _;
@@ -127,7 +127,7 @@ use rand::seq::SliceRandom as _;
 pub(super) struct CrawlRun {
     pub(super) config: CrawlConfig,
     /// The user agent every session states.
-    user_agent: String,
+    pub(super) user_agent: String,
     pub(super) book: parking_lot::Mutex<CrawlBook>,
     pub(super) scheduler: parking_lot::Mutex<Scheduler>,
     /// The scheduler's clock starts here.
@@ -136,7 +136,7 @@ pub(super) struct CrawlRun {
     /// inbound peer that sends one back is the crawl itself.
     nonces: parking_lot::Mutex<HashSet<u64>>,
     /// The crawl's traffic, apart from the node's (`getnettotals`).
-    totals: Arc<NetTotals>,
+    pub(super) totals: Arc<NetTotals>,
     /// Past the IBD hold: sessions may start.
     pub(super) started: AtomicBool,
     /// Stopped after a panic in one of its tasks.
@@ -186,7 +186,7 @@ impl CrawlRun {
 
     /// Whether a proxied dial may start now: `-crawlproxy` has not failed
     /// within [`PROXY_PAUSE`].
-    fn proxy_ready(&self) -> bool {
+    pub(super) fn proxy_ready(&self) -> bool {
         self.now_ms() >= self.proxy_paused_until_ms.load(Ordering::Relaxed)
     }
 
@@ -313,7 +313,7 @@ pub struct CrawlMetrics {
 /// since someone waits on its answer and the answer itself is dropped.
 fn crawl_check_timings(t: crawl::Timings, whom: SessionFor) -> crawl::Timings {
     match whom {
-        SessionFor::Crawl => t,
+        SessionFor::Crawl | SessionFor::Fingerprint => t,
         SessionFor::Check => crawl::Timings {
             discovery: t.discovery.min(crawlcheck::DISCOVERY_WAIT),
             ..t
@@ -351,6 +351,20 @@ pub(super) enum SessionFor {
     /// nowhere, `-crawlproxy`'s state is neither moved nor counted, and no
     /// log line names the target.
     Check,
+    /// `fingerprintnode`: as a check, the traffic is counted nowhere and
+    /// `-crawlproxy`'s state is neither moved nor counted, so no number of
+    /// fingerprints pauses the crawl or shows in its counters; but the
+    /// crawl's timings, BIP 324 first, and the target logged as the
+    /// operator's own dial.
+    Fingerprint,
+}
+
+impl SessionFor {
+    /// Whether the session's dials move `-crawlproxy`'s state and count in
+    /// its failures: the crawl's alone.
+    fn moves_crawl_proxy(self) -> bool {
+        self == SessionFor::Crawl
+    }
 }
 
 /// How a check's BIP 324 attempt went.
@@ -399,6 +413,50 @@ pub(super) struct SessionOutput {
     /// A dial failed at `-crawlproxy`: the session is not the target's
     /// and records nothing.
     pub(super) proxy_failed: bool,
+    /// What a recorded session saw, for its capture
+    /// ([`SessionOpts::recorder`]); `None` for any other, and for one that
+    /// reached no handshake.
+    pub(super) detail: Option<Box<SessionDetail>>,
+}
+
+/// A task aborted when this is dropped.
+pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How a session departs from the crawl's own.
+#[derive(Default)]
+pub(super) struct SessionOpts {
+    /// Try BIP 324 first, whatever the book knows of the target.
+    pub(super) v2_first: bool,
+    /// Send every probe, whatever `-crawlprobes` says.
+    pub(super) probes: bool,
+    /// The counters the connection that reaches the handshake records its
+    /// messages into ([`PeerStats::recording`]); with them, the session
+    /// returns its [`SessionDetail`].
+    pub(super) recorder: Option<Arc<PeerStats>>,
+}
+
+/// What a recorded session saw beyond its observation: what a capture in
+/// the `fixtures/crawl` format and the nearest-row diagnosis are made of.
+pub(super) struct SessionDetail {
+    /// The peer's `version`, its user agent sanitized.
+    pub(super) version: VersionMessage,
+    /// The transcript the classifier read.
+    pub(super) capture: crate::net::behavior::HandshakeCapture,
+    /// The features the classifier read, beside the transcript.
+    pub(super) features: CrawlFeatures,
+    /// The BIP 324 attempt failed and the session went on over v1.
+    pub(super) v2_failed: bool,
+    /// When (on the timeline) and in which phase the peer closed the
+    /// connection, if it did before we did.
+    pub(super) closed_at: Option<(u64, &'static str)>,
+    /// Every message sent and received on the connection.
+    pub(super) timeline: Vec<crate::net::stats::WireEvent>,
 }
 
 /// A `getaddr` answer: its entries, the message it came in, and its delay
@@ -472,12 +530,42 @@ impl PeerManager {
             },
             None => CrawlBook::new(params),
         };
+        let run = Self::new_crawl_run(config, user_agent, book);
+        if self.crawl.set(run).is_err() {
+            tracing::warn!("the crawl was enabled twice; the second call is ignored");
+        }
+        Ok(())
+    }
+
+    /// Ready `fingerprintnode` with the crawl off: a run that dials as
+    /// the crawl's would under `config` (its proxy, its networks), with a
+    /// book in memory that nothing records into, and no snapshots. With
+    /// the crawl on, `fingerprintnode` dials with the crawl's own run and
+    /// this one is never used. Refuses a `-crawluacomment` that cannot go
+    /// in a user agent.
+    pub fn enable_fingerprint(&self, mut config: CrawlConfig) -> Result<(), String> {
+        let user_agent = crawl::user_agent(config.ua_comment.as_deref())?;
+        config.path = None;
+        config.snapshot_dir = None;
+        let params = BookParams {
+            liveness_secs: config.liveness_secs,
+            max_age_secs: config.max_age_secs,
+            ..BookParams::for_network(self.chain_state.network)
+        };
+        let run = Self::new_crawl_run(config, user_agent, CrawlBook::new(params));
+        if self.fingerprint.set(run).is_err() {
+            tracing::warn!("fingerprintnode was readied twice; the second call is ignored");
+        }
+        Ok(())
+    }
+
+    fn new_crawl_run(config: CrawlConfig, user_agent: String, book: CrawlBook) -> CrawlRun {
         let epoch = Instant::now();
         let snapshots = config
             .snapshot_dir
             .clone()
             .map(|dir| parking_lot::Mutex::new(SnapshotStore::open(dir)));
-        let run = CrawlRun {
+        CrawlRun {
             scheduler: parking_lot::Mutex::new(Scheduler::new(config.limits, 0)),
             config,
             user_agent,
@@ -504,11 +592,7 @@ impl PeerManager {
             out_of_ibd: AtomicBool::new(false),
             #[cfg(test)]
             panic_in_session: AtomicBool::new(false),
-        };
-        if self.crawl.set(run).is_err() {
-            tracing::warn!("the crawl was enabled twice; the second call is ignored");
         }
-        Ok(())
     }
 
     /// Whether the crawl is on.
@@ -518,9 +602,16 @@ impl PeerManager {
 
     /// Whether `nonce` is a crawl session's, still in its handshake.
     pub(super) fn is_crawl_nonce(&self, nonce: u64) -> bool {
-        self.crawl
-            .get()
-            .is_some_and(|run| run.nonces.lock().contains(&nonce))
+        [self.crawl.get(), self.fingerprint.get()]
+            .into_iter()
+            .flatten()
+            .any(|run| run.nonces.lock().contains(&nonce))
+    }
+
+    /// The run a session dials with: the crawl's while it is on, else the
+    /// one `fingerprintnode` keeps ([`Self::enable_fingerprint`]).
+    pub(super) fn session_run(&self) -> Option<&CrawlRun> {
+        self.crawl.get().or_else(|| self.fingerprint.get())
     }
 
     /// Write the crawl's book to its file. A no-op with the crawl off.
@@ -910,6 +1001,30 @@ impl PeerManager {
         }
         let _slot = Slot(&run.checks);
 
+        // Never beside a `fingerprintnode` session to the address: decided
+        // under the fingerprint set's lock, which a fingerprint's
+        // reservation holds while it reads `checking`, so of a check and a
+        // fingerprint to one address only one is admitted.
+        {
+            let fingerprinting = self.fingerprinting.lock();
+            if fingerprinting.contains(&target) {
+                // Nothing was learned of the address: its turn back.
+                run.checks.lock().forget(&target);
+                return Err(CheckError::Refused(
+                    "A fingerprintnode session to this address is under way: try again later"
+                        .into(),
+                ));
+            }
+            self.checking.lock().insert(target.clone());
+        }
+        struct Checking<'a>(&'a PeerManager, PeerAddr);
+        impl Drop for Checking<'_> {
+            fn drop(&mut self) {
+                self.0.checking.lock().remove(&self.1);
+            }
+        }
+        let _checking = Checking(self, target.clone());
+
         // The key as the keyed export loads it (created on first use), once
         // the check holds a slot, so a refused check reads no file; off the
         // async worker, since it is file I/O. An own-address answer without
@@ -951,6 +1066,7 @@ impl PeerManager {
         .unwrap_or(SessionOutput {
             result: SessionResult::default(),
             answer: None,
+            detail: None,
             proxy_failed: false,
         });
         let proxy_failed = || {
@@ -1195,6 +1311,10 @@ impl PeerManager {
             && !crate::net::is_bad_port(addr.port())
             && !self.is_peer_addr_banned_or_discouraged(addr)
             && !self.is_own_address(addr)
+            // A `fingerprintnode` session to it is under way: it reserved
+            // the address under the scheduler's lock, which every tick
+            // holds while it picks addresses and marks them dialling.
+            && !self.fingerprinting.lock().contains(addr)
     }
 
     /// One turn of the scheduler: start the sessions the limits allow now,
@@ -1263,6 +1383,7 @@ impl PeerManager {
                 SessionOutput {
                     result: SessionResult::default(),
                     answer: None,
+                    detail: None,
                     proxy_failed: false,
                 }
             }
@@ -1364,9 +1485,10 @@ impl PeerManager {
     /// target's address on a direct dial; through a proxy the dummy.
     pub(super) fn crawl_version_message(&self, receiver: SocketAddr) -> VersionMessage {
         let timestamp = crate::time::now_secs() as i64;
+        // The session's run: with the crawl off, `fingerprintnode`'s, whose
+        // user agent its capture reports.
         let user_agent = self
-            .crawl
-            .get()
+            .session_run()
             .map(|run| run.user_agent.clone())
             .unwrap_or_else(|| {
                 crawl::user_agent(None).expect("the bare crawler user agent is valid")
@@ -1409,7 +1531,7 @@ impl PeerManager {
         connect: Duration,
         whom: SessionFor,
     ) -> Result<TcpStream, DialFailure> {
-        let Some(run) = self.crawl.get() else {
+        let Some(run) = self.session_run() else {
             return Err(DialFailure::Target("the crawl is off".into()));
         };
         #[cfg(test)]
@@ -1431,7 +1553,7 @@ impl PeerManager {
                         connect,
                     )
                     .await;
-                    if whom == SessionFor::Check {
+                    if !whom.moves_crawl_proxy() {
                         return match dialled {
                             Ok(stream) => Ok(stream),
                             Err(proxy::Socks5Failure::Proxy(e)) => Err(DialFailure::Proxy(e)),
@@ -1499,7 +1621,7 @@ impl PeerManager {
                     })?;
                 // A circuit of its own, whatever -proxyrandomize says.
                 let token = format!("{:016x}", rand::random::<u64>());
-                if whom == SessionFor::Check {
+                if !whom.moves_crawl_proxy() {
                     // A check tells the onion proxy's failure from the
                     // onion's, as it does `-crawlproxy`'s: nothing is
                     // known of the onion when the proxy failed.
@@ -1548,7 +1670,7 @@ impl PeerManager {
         v2: bool,
         whom: SessionFor,
     ) -> (Opened, tokio::time::Instant) {
-        let run = self.crawl.get().expect("the crawl is on");
+        let run = self.session_run().expect("a session run");
         let t = run.config.timings;
         let (connect, handshake) = if target.is_onion() {
             (t.tor_connect, t.tor_handshake)
@@ -1607,7 +1729,7 @@ impl PeerManager {
         target: &PeerAddr,
         deadline: tokio::time::Instant,
     ) -> Result<Handshaken, String> {
-        let run = self.crawl.get().expect("the crawl is on");
+        let run = self.session_run().expect("a session run");
         // Through a proxy the dummy, as Core sends for a proxied peer.
         let receiver = match target {
             PeerAddr::Socket(sa) if run.config.proxy.is_none() => *sa,
@@ -1678,16 +1800,16 @@ impl PeerManager {
         target: &PeerAddr,
         kind: SessionKind,
     ) -> SessionOutput {
-        self.crawl_session_for(target, kind, SessionFor::Crawl)
+        self.crawl_session_with(target, kind, SessionFor::Crawl, &SessionOpts::default())
             .await
     }
 
     /// The traffic counters a session of `whom` adds to: the crawl's, or for
-    /// a check fresh ones nothing reads.
+    /// a check or a fingerprint fresh ones nothing reads.
     fn crawl_totals(&self, run: &CrawlRun, whom: SessionFor) -> Arc<NetTotals> {
         match whom {
             SessionFor::Crawl => run.totals.clone(),
-            SessionFor::Check => NetTotals::new(),
+            SessionFor::Check | SessionFor::Fingerprint => NetTotals::new(),
         }
     }
 
@@ -1700,30 +1822,49 @@ impl PeerManager {
         kind: SessionKind,
         whom: SessionFor,
     ) -> SessionOutput {
-        let run = self.crawl.get().expect("the crawl is on");
+        self.crawl_session_with(target, kind, whom, &SessionOpts::default())
+            .await
+    }
+
+    /// [`Self::crawl_session_for`], departing from the crawl's own as `opts`
+    /// says. Dials with [`Self::session_run`]: the crawl's run, or with
+    /// the crawl off the one `fingerprintnode` keeps.
+    pub(super) async fn crawl_session_with(
+        &self,
+        target: &PeerAddr,
+        kind: SessionKind,
+        whom: SessionFor,
+        opts: &SessionOpts,
+    ) -> SessionOutput {
+        let run = self.session_run().expect("a session run");
         let mut result = SessionResult::default();
-        let v2_first = kind != SessionKind::V1Recheck
-            && whom == SessionFor::Crawl
-            && run
-                .book
-                .lock()
-                .get(&CrawlAddr::Peer(target.clone()))
-                .is_some_and(|e| e.dials_v2_first());
-        let proxy_failed = || SessionOutput {
-            result: SessionResult::default(),
+        let v2_first = opts.v2_first
+            || kind != SessionKind::V1Recheck
+                && whom == SessionFor::Crawl
+                && run
+                    .book
+                    .lock()
+                    .get(&CrawlAddr::Peer(target.clone()))
+                    .is_some_and(|e| e.dials_v2_first());
+        // What ran before the proxy failed is kept (a v2 attempt before a
+        // v1 redial the proxy failed); `run_crawl_session` records none of
+        // it, and `fingerprintnode` reports it.
+        let proxy_failed = |result: SessionResult| SessionOutput {
+            result,
             answer: None,
+            detail: None,
             proxy_failed: true,
         };
         let opened = if !v2_first {
             match self.crawl_open(target, false, whom).await {
                 (Opened::Open(c, g), d) => Some((*c, g, d)),
-                (Opened::ProxyFailed, _) => return proxy_failed(),
+                (Opened::ProxyFailed, _) => return proxy_failed(result),
                 _ => None,
             }
         } else {
             match self.crawl_open(target, true, whom).await {
                 (Opened::Open(c, g), d) => Some((*c, g, d)),
-                (Opened::ProxyFailed, _) => return proxy_failed(),
+                (Opened::ProxyFailed, _) => return proxy_failed(result),
                 (Opened::NoDial, _) => None,
                 (Opened::Failed, _) => {
                     result.v2 = Attempt::Failed;
@@ -1734,7 +1875,7 @@ impl PeerManager {
                     match self.crawl_open(target, false, whom).await {
                         (Opened::Open(c, g), d) => Some((*c, g, d)),
                         // The v1 redial says nothing of the target either.
-                        (Opened::ProxyFailed, _) => return proxy_failed(),
+                        (Opened::ProxyFailed, _) => return proxy_failed(result),
                         _ => None,
                     }
                 }
@@ -1744,10 +1885,28 @@ impl PeerManager {
             return SessionOutput {
                 result,
                 answer: None,
+                detail: None,
                 proxy_failed: false,
             };
         };
         let v2 = greeting.is_some();
+        if let Some(recorder) = &opts.recorder {
+            // The capture's clock starts at this connection's first message.
+            recorder.restart_timeline();
+            conn.set_counters(recorder.clone());
+        }
+        let phase = |p: &'static str| {
+            if let Some(r) = &opts.recorder {
+                r.set_phase(p);
+            }
+        };
+        // When and in which phase the peer closed, for the capture.
+        let mut closed_at = None;
+        let note_closed = |closed: bool, at: &mut Option<(u64, &'static str)>| {
+            if closed && at.is_none() {
+                *at = opts.recorder.as_ref().and_then(|r| r.timeline_now());
+            }
+        };
         let shook = self.crawl_handshake(&mut conn, target, deadline).await;
         let slot = if v2 { &mut result.v2 } else { &mut result.v1 };
         let mut hs = match shook {
@@ -1757,34 +1916,42 @@ impl PeerManager {
             }
             Err(e) => {
                 // A check's target is never logged.
-                if whom == SessionFor::Crawl {
+                if whom != SessionFor::Check {
                     tracing::debug!(%target, v2, "crawl handshake failed: {e}");
                 }
                 *slot = Attempt::Failed;
                 return SessionOutput {
                     result,
                     answer: None,
+                    detail: None,
                     proxy_failed: false,
                 };
             }
         };
 
         let (mut reader, mut writer) = conn.split();
-        let stats = PeerStats::new(self.crawl_totals(run, whom));
+        let stats = opts
+            .recorder
+            .clone()
+            .unwrap_or_else(|| PeerStats::new(self.crawl_totals(run, whom)));
         reader.set_counters(stats.clone());
         writer.set_counters(stats);
         let (read_tx, mut read_rx) = mpsc::channel::<NetworkMessage>(64);
-        let read_task = tokio::spawn(async move {
+        // Aborted when the session ends, also when its future is dropped
+        // at its bound: the reader never outlives the session, holding
+        // the connection open.
+        let read_task = AbortOnDrop(tokio::spawn(async move {
             while let Ok(msg) = reader.recv().await {
                 if read_tx.send(msg).await.is_err() {
                     break;
                 }
             }
-        });
+        }));
         // The session ends with the crawl's loop, which drops it; nothing
         // else aborts it.
         let abort = tokio::sync::Notify::new();
         let t = run.config.timings;
+        phase("passive");
         let passive_deadline = tokio::time::Instant::now() + t.passive;
         let capture = &mut hs.behavior.handshake;
         let listened = listen_passive(
@@ -1802,6 +1969,7 @@ impl PeerManager {
         )
         .await;
         let mut closed = listened.closed();
+        note_closed(closed, &mut closed_at);
         // Judged on the handshake and the passive wait alone: nothing after
         // it enters the transcript.
         let user_agent = &hs.version.user_agent;
@@ -1820,10 +1988,12 @@ impl PeerManager {
         let mut chain_check = None;
         if kind == SessionKind::Discovery && !closed {
             let deadline = tokio::time::Instant::now() + crawl_check_timings(t, whom).discovery;
+            phase("getaddr");
             let (got, was_closed) = self
                 .crawl_getaddr(&mut writer, &mut read_rx, &abort, deadline)
                 .await;
             closed = was_closed;
+            note_closed(closed, &mut closed_at);
             getaddr = Some(match &got {
                 Some((entries, _, delay_ms)) => GetaddrResult::Answered {
                     entries: entries.len() as u32,
@@ -1833,7 +2003,7 @@ impl PeerManager {
             });
             answer_kind = got.as_ref().map(|(_, kind, _)| *kind);
             answer = got.map(|(entries, _, _)| entries);
-            if run.config.probes && !closed {
+            if (run.config.probes || opts.probes) && !closed {
                 // Every vetted probe, in a random order: a declared crawler
                 // has no shape to vary, and the record wants them all.
                 let mut chosen = survey::Probe::ALL.to_vec();
@@ -1846,6 +2016,7 @@ impl PeerManager {
                 let ctx = ProbeContext::new(&mut rand::thread_rng(), top, stop, hs.wtxid_relay);
                 let waits = (t.probe_reply, t.unknown_probe);
                 let mut headers = None;
+                phase("probe");
                 send_probes(
                     0,
                     &mut writer,
@@ -1860,6 +2031,12 @@ impl PeerManager {
                     |p, o| probes.set(p, o),
                 )
                 .await;
+                note_closed(
+                    Probe::ALL
+                        .iter()
+                        .any(|p| probes.get(*p) == Some(ProbeOutcome::Disconnected)),
+                    &mut closed_at,
+                );
                 // The chain check reads the `getheaders` probe's answer.
                 if let Some(headers) = headers {
                     chain_check =
@@ -1875,12 +2052,15 @@ impl PeerManager {
             let _ = tokio::time::timeout_at(close_deadline, writer.shutdown()).await;
             while let Next::Msg(_) = next_message(&mut read_rx, close_deadline, &abort).await {}
         }
-        read_task.abort();
+        drop(read_task);
         drop(writer);
 
         // A session that sent no probe keeps the last one's answers in the
         // book, and is judged with them.
-        let judged_probes = if probes.any() || whom == SessionFor::Check {
+        // A recorded session is judged on what it measured itself: its
+        // capture must agree with its own timeline.
+        let judged_probes = if probes.any() || whom == SessionFor::Check || opts.recorder.is_some()
+        {
             probes
         } else {
             run.book
@@ -1942,9 +2122,20 @@ impl PeerManager {
             shape,
             verdict,
         });
+        let detail = opts.recorder.as_ref().map(|recorder| {
+            Box::new(SessionDetail {
+                version: hs.version.clone(),
+                capture: hs.behavior.handshake.clone(),
+                features,
+                v2_failed: result.v2 == Attempt::Failed,
+                closed_at,
+                timeline: recorder.timeline(),
+            })
+        });
         SessionOutput {
             result,
             answer,
+            detail,
             proxy_failed: false,
         }
     }
