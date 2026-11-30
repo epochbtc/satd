@@ -339,6 +339,7 @@ startup error.
 | `electrummaxsubsperconn` | 10000 | restart | satd | Per-connection scripthash subscription cap. |
 | `electrumrequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds). Past it the client gets a `request timed out` error and the connection is closed; the connection keeps its slot until the handler's work ends. |
 | `electrummaxbatchrequests` | 345 | restart | satd | Max requests per JSON-RPC batch line; a batch over it is refused whole. Sparrow sends up to 250 `get_merkle` calls in one batch. 345 is Fulcrum's default. |
+| `electrummaxreplybytes` | 16777216 | restart | satd | Max bytes in one JSON-RPC batch reply; a batch over it is answered with one `response too large` error. 16 MiB clears Sparrow's largest page and a batch with the largest possible transaction. |
 | `electrummaxbroadcastpackagetxs` | 25 | restart | satd | Max txs per `blockchain.transaction.broadcast_package`. |
 | `electrumfeehistogramttl` | 10 | restart | satd | TTL (seconds) for the `mempool.get_fee_histogram` cache. |
 | `electrumbanner` | `powered by satd <ver>` | restart | satd | Override for `server.banner`. |
