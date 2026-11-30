@@ -7459,6 +7459,96 @@ fn test_sighup_config_reload_applies_and_survives_bad_config() {
     node.stop();
 }
 
+/// A bad `-addrindexfullrecomputebudget` in the config file stops satd from
+/// starting. On a running node a reload with one is refused whole: the node
+/// keeps running and keeps the value in use, as the next reload's old value
+/// shows.
+#[test]
+fn a_bad_full_recompute_setting_refuses_startup_but_not_the_running_node() {
+    struct Killed(Child, PathBuf);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    let datadir = fresh_test_datadir("satd-fullrecompute-conf");
+    let conf = |text: &str| {
+        std::fs::write(datadir.join("bitcoin.conf"), format!("[regtest]\n{text}\n")).unwrap()
+    };
+    let datadir_arg = format!("--datadir={}", datadir.display());
+    let log = datadir.join("satd.log");
+    let out = std::fs::File::create(&log).unwrap();
+
+    conf("addrindexfullrecomputebudget=2s");
+    let refused = Command::new(env!("CARGO_BIN_EXE_satd"))
+        .args(["--regtest", &datadir_arg])
+        .output()
+        .expect("spawn satd");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "satd started");
+    let want = "invalid addrindexfullrecomputebudget \"2s\"";
+    assert!(stderr.contains(want), "{stderr}");
+
+    conf("addrindexfullrecomputebudget=250");
+    let child = Command::new(env!("CARGO_BIN_EXE_satd"))
+        .arg("--regtest")
+        .arg(&datadir_arg)
+        .arg(format!("--rpcport={}", find_available_port()))
+        .arg(format!("--port={}", find_available_port()))
+        .args(["--esplora=0", "--loglevel=info", "--log-format=json"])
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .expect("spawn satd");
+    let pid = child.id();
+    let mut node = Killed(child, datadir.clone());
+    let cookie = datadir.join("regtest").join(".cookie");
+    // Wait until `done`, failing if the node exits.
+    let mut until = |what: &str, done: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + test_timeout(120);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if done(&text) {
+                return text;
+            }
+            let exited = node.0.try_wait().unwrap();
+            assert!(exited.is_none(), "{what}: satd exited\n{text}");
+            assert!(Instant::now() < deadline, "{what}: timed out\n{text}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("startup", &|_| cookie.exists());
+    let hup = || {
+        let status = Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .expect("spawn kill");
+        assert!(status.success(), "kill -HUP returned {status:?}");
+    };
+    conf("addrindexfullrecomputebudget=\nrpcextendederrors=1");
+    hup();
+    // Whole conditions, so that a line caught half written is read again.
+    let text = until("bad reload", &|t| {
+        t.contains("SIGHUP config reload failed")
+            && t.contains("invalid addrindexfullrecomputebudget")
+    });
+    assert!(!text.contains("applied live"), "refused whole: {text}");
+
+    conf("addrindexfullrecomputebudget=500");
+    hup();
+    until("good reload, from the value in use", &|t| {
+        t.lines().any(|l| {
+            l.contains("applied live")
+                && l.contains("addrindexfullrecomputebudget")
+                && l.contains("\"old\":\"250\"")
+                && l.contains("\"new\":\"500\"")
+        })
+    });
+}
+
 /// A reload sent while the node is still starting is held until startup
 /// finishes and then applied; it does not kill the node. SIGHUP and SIGUSR1
 /// terminate a process by default, and satd used to register its handlers

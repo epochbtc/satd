@@ -3268,7 +3268,7 @@ impl Config {
             max_history: addrindexmaxhistory,
             max_full_recompute: addrindexmaxfullrecompute,
             full_recompute_budget: addrindexfullrecomputebudget,
-        } = resolve_addrindex_limits(cli.addrindex_args, &file_get);
+        } = resolve_addrindex_limits(cli.addrindex_args, &file_get)?;
 
         // BIP 158 compact-block-filter index + peerblockfilters: see
         // the resolution block below near line 833 (it includes the
@@ -8401,6 +8401,24 @@ fn resolve_rpc_whitelist(
     Ok(node::rpc::whitelist::RpcWhitelist::new(&entries, default))
 }
 
+/// A whole number from the command line, else the config file, else
+/// `default`. A file value that is not one is an error, an empty value
+/// included: 0 can mean something an operator did not ask for.
+fn file_whole_number<T: std::str::FromStr>(
+    cli: Option<T>,
+    key: &str,
+    default: T,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<T, String> {
+    match (cli, file_get(key)) {
+        (Some(n), _) => Ok(n),
+        (None, Some(v)) => v
+            .parse()
+            .map_err(|_| format!("invalid {key} {v:?}: expected a non-negative integer")),
+        (None, None) => Ok(default),
+    }
+}
+
 /// The address-index limits, resolved.
 struct AddrIndexLimits {
     subscriptions: usize,
@@ -8416,7 +8434,7 @@ struct AddrIndexLimits {
 fn resolve_addrindex_limits(
     cli: AddrIndexArgs,
     file_get: &dyn Fn(&str) -> Option<String>,
-) -> AddrIndexLimits {
+) -> Result<AddrIndexLimits, String> {
     let subscriptions = cli
         .addrindexsubscriptions
         .or_else(|| file_get("addrindexsubscriptions").and_then(|v| v.parse().ok()))
@@ -8425,20 +8443,24 @@ fn resolve_addrindex_limits(
         .addrindexmaxhistory
         .or_else(|| file_get("addrindexmaxhistory").and_then(|v| v.parse().ok()))
         .unwrap_or(node_index::DEFAULT_MAX_HISTORY_ENTRIES);
-    let max_full_recompute = cli
-        .addrindexmaxfullrecompute
-        .or_else(|| file_get("addrindexmaxfullrecompute").and_then(|v| v.parse().ok()))
-        .unwrap_or(node_index::config::DEFAULT_MAX_FULL_RECOMPUTE);
-    let full_recompute_budget = cli
-        .addrindexfullrecomputebudget
-        .or_else(|| file_get("addrindexfullrecomputebudget").and_then(|v| v.parse().ok()))
-        .unwrap_or(node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS);
-    AddrIndexLimits {
+    let max_full_recompute = file_whole_number(
+        cli.addrindexmaxfullrecompute,
+        "addrindexmaxfullrecompute",
+        node_index::config::DEFAULT_MAX_FULL_RECOMPUTE,
+        file_get,
+    )?;
+    let full_recompute_budget = file_whole_number(
+        cli.addrindexfullrecomputebudget,
+        "addrindexfullrecomputebudget",
+        node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS,
+        file_get,
+    )?;
+    Ok(AddrIndexLimits {
         subscriptions,
         max_history,
         max_full_recompute,
         full_recompute_budget,
-    }
+    })
 }
 
 /// Resolve `-cmpctblockprefill` and `-cmpctblockprefillbytes` from CLI then
