@@ -216,6 +216,10 @@ do not describe one chain.
 - A disconnect while a request runs (a reorg, or `invalidateblock`) runs it
   again at the new tip. One that a disconnect interrupts eight times in a
   row is answered with the error `chain view moved`.
+- A reorg is not over until its disconnected transactions have been offered
+  back to the mempool, which would otherwise show a coin they spend as
+  unspent. A request arriving before then waits up to half a second for it,
+  and otherwise is answered with the error `chain view moved`.
 - The mempool part of an answer is read as it is when the request reads it.
 - Errors, and every other method, carry no stamp.
 

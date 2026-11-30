@@ -384,6 +384,89 @@ mod tests {
         assert_eq!(&body[..], CHAIN_VIEW_MOVED.as_bytes());
     }
 
+    /// A reorg takes a spend out of the chain, and so out of the spend
+    /// index, before it offers the spend back to the mempool. While it does,
+    /// the spent coin must not be served as unspent: pinned routes are 503
+    /// until the spend is in the mempool, and then say so (#1418).
+    #[tokio::test]
+    async fn a_reorged_out_spend_is_not_served_unspent_while_it_returns_to_the_mempool() {
+        use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut};
+
+        use crate::test_support::{anyone_can_spend, anyone_can_spend_witness, spendable_block};
+
+        let (state, _dir) = regtest_state();
+        let chain = state.chain.clone();
+        chain.set_mempool(state.mempool.clone());
+        let first = spendable_block(chain.tip_hash(), 1, 0, Vec::new());
+        chain.accept_block(&first).unwrap();
+        for salt in 0..100 {
+            extend_tip(&chain, salt);
+        }
+        let coin = OutPoint {
+            txid: first.txdata[0].compute_txid(),
+            vout: 0,
+        };
+        let spend = Transaction {
+            version: bitcoin::transaction::Version(2),
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: coin,
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: anyone_can_spend_witness(),
+            }],
+            output: vec![TxOut {
+                value: first.txdata[0].output[0].value - Amount::from_sat(10_000),
+                script_pubkey: anyone_can_spend(),
+            }],
+        };
+        let (tip, height) = chain.tip_snapshot();
+        let spending = spendable_block(tip, height + 1, 0, vec![spend.clone()]);
+        chain.accept_block(&spending).unwrap();
+        assert_eq!(chain.tip_hash(), spending.block_hash());
+
+        let router = crate::build_router(state.clone()).unwrap();
+        let address =
+            bitcoin::Address::from_script(&anyone_can_spend(), bitcoin::Network::Regtest).unwrap();
+        let outspend = format!("/tx/{}/outspend/0", coin.txid);
+        let utxo = format!("/address/{address}/utxo");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        chain.set_reorg_readd_hook(Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        })));
+        let reorging = chain.clone();
+        let invalidated = spending.block_hash();
+        let reorg = std::thread::spawn(move || reorging.invalidate_block(invalidated));
+        entered_rx.recv().unwrap();
+
+        // Held in the re-add: the spend is out of the chain and not yet in
+        // the mempool.
+        assert!(state.mempool.get(&spend.compute_txid()).is_none());
+        for path in [&outspend, &utxo] {
+            let resp = get_path(&router, path).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], CHAIN_VIEW_MOVED.as_bytes(), "{path}");
+        }
+
+        release_tx.send(()).unwrap();
+        reorg.join().unwrap().unwrap();
+        chain.set_reorg_readd_hook(None);
+
+        assert!(state.mempool.get(&spend.compute_txid()).is_some());
+        let resp = get_path(&router, &outspend).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(got["spent"], true, "{got}");
+        assert_eq!(got["txid"], spend.compute_txid().to_string(), "{got}");
+        assert_eq!(got["status"]["confirmed"], false, "{got}");
+    }
+
     async fn get_path(router: &Router, path: &str) -> Response {
         router
             .clone()
