@@ -327,7 +327,7 @@ fn a_regtest_cluster_is_crawled_to_completion() {
     let snaps = c.datadir.join("regtest").join("crawl");
     let files = node::net::crawlsnapshot::list_snapshots(&snaps).unwrap();
     // One per UTC hour: a run across the hour writes a second.
-    let hours = (hour() - first_hour + 1) as usize;
+    let hours = (hour().saturating_sub(first_hour) + 1) as usize;
     assert!(
         (1..=hours).contains(&files.len()),
         "one per hour, over {hours}: {files:?}"
