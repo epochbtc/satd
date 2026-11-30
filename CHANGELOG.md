@@ -145,7 +145,7 @@ It includes every fix shipped in 0.7.1:
 - Electrum: protocol 1.6 (Electrum 4.7+, BDK); `estimatefee` takes a mode and `broadcast_package` is `submitpackage` at every version.
 - Electrum: a batch reply over `-electrummaxreplybytes` (default 16 MiB) is answered with one `response too large` error (#1413); a batch over `-electrummaxbatchrequests` is refused while it is read, before it is built (#1419).
 - Electrum: JSON-RPC notifications (requests with no `id`) are no longer run only to drop their reply. Also in 0.7.2.
-- Electrum: above `-addrindexmaxfullrecompute` (new, default 1000) subscribed scripthashes, a connected block recomputes only the ones it touched; at or below it, `-addrindexfullrecomputebudget` (new, default 2000 ms) bounds the rest (#1414).
+- Electrum: above `-addrindexmaxfullrecompute` (new, default 1000) subscribed scripthashes, a connected block recomputes only the ones it touched; at or below it, `-addrindexfullrecomputebudget` (new, default 2000 ms) bounds the rest (#1414). An invalid value of either in `bitcoin.conf` refuses to start.
 - RPC: `addnode` refuses an empty node with Core's `-8` error; `addnode "" add` kept it and retried it forever. Also in 0.7.2.
 - RPC: every `asm` field is Core's `ScriptToAsmStr` format instead of rust-bitcoin's (#1265).
 - RPC: every scriptPubKey object carries Core's inferred `desc`, and `decodescript` adds `desc`, `address` and `segwit`, as in Core (#1266).

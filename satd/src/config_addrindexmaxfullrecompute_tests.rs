@@ -96,24 +96,128 @@ fn the_help_names_the_defaults() {
     }
 }
 
-/// As for the neighbouring limits: a bad value is refused on the command
-/// line and falls back to the default in the config file.
+const KEYS: [&str; 2] = ["addrindexmaxfullrecompute", "addrindexfullrecomputebudget"];
+/// Not a number, negative, trailing garbage, out of range, empty.
+const BAD: [&str; 8] = [
+    "abc",
+    "-1",
+    "1.5",
+    "5x",
+    "1 000",
+    "18446744073709551616",
+    "99999999999999999999999",
+    "",
+];
+
+fn refusal(body: &str, extra: &[&str]) -> Option<String> {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cli = parse_cli(args(dir.path(), body, extra)).unwrap();
+    Config::from_cli(cli).err()
+}
+
+fn both(c: &Config) -> (usize, u64) {
+    (c.addrindexmaxfullrecompute, c.addrindexfullrecomputebudget)
+}
+
+/// A bad value in the config file refuses to start, in the global part and
+/// in the network's section, and the error names the key and the value.
 #[test]
-fn bad_values() {
-    for key in ["addrindexmaxfullrecompute", "addrindexfullrecomputebudget"] {
-        for bad in ["-1", "abc", "1.5", "", "99999999999999999999999"] {
-            let dir = tempfile::TempDir::new().unwrap();
-            let flag = format!("--{key}={bad}");
-            assert!(
-                parse_cli(args(dir.path(), "", &[&flag])).is_err(),
-                "{key}={bad:?} is refused on the command line"
-            );
-            let c = config(&format!("{key}={bad}\n"), &[]);
-            assert_eq!(
-                (c.addrindexmaxfullrecompute, c.addrindexfullrecomputebudget),
-                (1_000, 2_000),
-                "{key}={bad:?} in the config file"
-            );
+fn a_bad_file_value_is_refused() {
+    for key in KEYS {
+        for bad in BAD {
+            let want = format!("invalid {key} {bad:?}: expected a non-negative integer");
+            for body in [
+                format!("{key}={bad}\n"),
+                format!("[regtest]\n{key}={bad}\n"),
+            ] {
+                assert_eq!(refusal(&body, &[]), Some(want.clone()), "{body:?}");
+            }
         }
     }
+}
+
+/// `key=` is refused: it is neither unset nor 0.
+#[test]
+fn an_empty_file_value_is_refused() {
+    for key in KEYS {
+        for body in [format!("{key}=\n"), format!("{key}=  # unset\n")] {
+            let err = refusal(&body, &[]).expect("refused");
+            assert!(err.contains(key), "{err}");
+        }
+        // Commented out is the way to unset it.
+        assert_eq!(both(&config(&format!("#{key}=\n"), &[])), (1_000, 2_000));
+    }
+}
+
+/// The section's value is the one used, so it is the one checked; another
+/// network's section is not read.
+#[test]
+fn only_the_value_in_use_is_checked() {
+    for key in KEYS {
+        for ok in [
+            format!("{key}=abc\n[regtest]\n{key}=7\n"),
+            format!("{key}=7\n[signet]\n{key}=abc\n"),
+            format!("[regtest]\n{key}=7\n[main]\n{key}=\n"),
+        ] {
+            let (limit, budget) = both(&config(&ok, &[]));
+            assert!([limit as u64, budget].contains(&7), "{ok:?}");
+        }
+        assert!(refusal(&format!("{key}=7\n[regtest]\n{key}=abc\n"), &[]).is_some());
+        // The command line decides, as for the other settings.
+        let flag = format!("--{key}=9");
+        let (limit, budget) = both(&config(&format!("{key}=abc\n"), &[&flag]));
+        assert!([limit as u64, budget].contains(&9));
+    }
+}
+
+/// Spellings that are no setting of satd's do not become one, 0 least of all.
+#[test]
+fn a_prefixed_or_negated_key_is_refused() {
+    for key in KEYS {
+        for body in [
+            format!("regtest.{key}=5\n"),
+            format!("no{key}=1\n"),
+            format!("no{key}\n"),
+        ] {
+            let err = refusal(&body, &[]).expect("refused");
+            assert!(err.contains("unrecognized key"), "{body:?}: {err}");
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let flag = format!("-no{key}");
+        assert!(parse_cli(args(dir.path(), "", &[&flag])).is_err());
+    }
+}
+
+#[test]
+fn a_bad_command_line_value_is_refused() {
+    for key in KEYS {
+        for bad in BAD {
+            let dir = tempfile::TempDir::new().unwrap();
+            let flag = format!("--{key}={bad}");
+            assert!(parse_cli(args(dir.path(), "", &[&flag])).is_err(), "{flag}");
+        }
+    }
+}
+
+/// Surrounding blanks and the largest value are fine.
+#[test]
+fn good_file_values_at_the_edges() {
+    let c = config(
+        "addrindexmaxfullrecompute =  12 \naddrindexfullrecomputebudget=18446744073709551615\n",
+        &[],
+    );
+    assert_eq!(both(&c), (12, u64::MAX));
+}
+
+/// The neighbouring limits keep their fallback.
+#[test]
+fn the_neighbouring_limits_still_fall_back() {
+    let c = config("addrindexsubscriptions=abc\naddrindexmaxhistory=\n", &[]);
+    assert_eq!(
+        (c.addrindexsubscriptions, c.addrindexmaxhistory),
+        (
+            node_index::config::DEFAULT_MAX_SUBSCRIPTIONS,
+            node_index::DEFAULT_MAX_HISTORY_ENTRIES
+        )
+    );
 }

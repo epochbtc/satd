@@ -343,6 +343,10 @@ with `SIGHUP`) bounds that pass for the scripthashes the block did not touch;
 read, so one busy history can overrun it, and every pass recomputes at least
 one untouched scripthash. The scripthashes a block did touch are outside it.
 
+For both, a value that is no whole number refuses to start, on the command
+line and in `bitcoin.conf`, where an empty value (`key=`) counts as one: to
+unset a setting, remove or comment out its line.
+
 `blockchain.tweaks.subscribe` also pushes notifications, but it is a bounded
 chunk rather than a standing subscription — it ends itself with
 `{"message":"done"}` — so it does not count against the per-connection cap.
