@@ -406,8 +406,13 @@ fn a_stored_copy_that_fails_check_block_is_refused_and_reported() {
     let blocks = chain(&cs);
     let hash = blocks[101].block_hash();
     let spans = tx_spans(&on_disk(&cs, &hash)).unwrap();
-    // A byte of tx 1's prevout: it still deserializes, with the same header.
-    write_on_disk(&cs, &hash, spans[1].offset + 6, &[0xee]);
+    // A byte of tx 1's prevout, flipped: it still deserializes, with the
+    // same header. The prevout txid follows the clock (the fixture's block
+    // times start from now), so a fixed byte would be no change in one run
+    // of 256.
+    let at = spans[1].offset + 6;
+    let flipped = on_disk(&cs, &hash)[at] ^ 0xff;
+    write_on_disk(&cs, &hash, at, &[flipped]);
     let before = on_disk(&cs, &hash);
 
     match cs.strip_block(&hash, THRESHOLD) {

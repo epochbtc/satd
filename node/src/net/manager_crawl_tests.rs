@@ -3094,6 +3094,9 @@ async fn v2_only_peer(ip: &str) -> (PeerAddr, Arc<AtomicUsize>, Arc<AtomicUsize>
                 else {
                     return;
                 };
+                // Counted here, before the `version` exchange: the check
+                // returns on our `verack`, maybe before its own one arrives.
+                v2c.fetch_add(1, Ordering::SeqCst);
                 let mut conn = Connection::v2(crate::net::v2transport::V2Connection::new(
                     stream, cipher, leftover,
                 ));
@@ -3120,9 +3123,6 @@ async fn v2_only_peer(ip: &str) -> (PeerAddr, Arc<AtomicUsize>, Arc<AtomicUsize>
                             let _ = conn.send(NetworkMessage::WtxidRelay).await;
                             let _ = conn.send(NetworkMessage::SendAddrV2).await;
                             let _ = conn.send(NetworkMessage::Verack).await;
-                        }
-                        NetworkMessage::Verack => {
-                            v2c.fetch_add(1, Ordering::SeqCst);
                         }
                         NetworkMessage::Ping(n) => {
                             let _ = conn.send(NetworkMessage::Pong(n)).await;

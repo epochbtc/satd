@@ -280,6 +280,14 @@ fn a_regtest_cluster_is_crawled_to_completion() {
         "--statuspage=1".to_string(),
     ];
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let hour = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 3_600
+    };
+    let first_hour = hour();
     let mut c = TestNode::start(&args);
     c.rpc_ok("generatetoaddress", vec![json!(1), json!(ADDR)]);
 
@@ -318,7 +326,12 @@ fn a_regtest_cluster_is_crawled_to_completion() {
     // file permissions.
     let snaps = c.datadir.join("regtest").join("crawl");
     let files = node::net::crawlsnapshot::list_snapshots(&snaps).unwrap();
-    assert_eq!(files.len(), 1, "one this hour: {files:?}");
+    // One per UTC hour: a run across the hour writes a second.
+    let hours = (hour() - first_hour + 1) as usize;
+    assert!(
+        (1..=hours).contains(&files.len()),
+        "one per hour, over {hours}: {files:?}"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
