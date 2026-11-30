@@ -21,10 +21,11 @@
 //! that went stale for any reason is put right. The ones the block touched
 //! go first and always complete; `--addrindexfullrecomputebudget` then bounds
 //! the time spent on the others, in turn, and the next block carries on where
-//! it ran out ([`RecomputeQueue`]). Above that count a block recomputes only the ones it touched: the scripts its outputs pay, the
-//! scripts its inputs spend (from the block's undo data), and every script a
-//! mempool transaction spending one of its outputs touches, since that
-//! transaction's history row goes from `-1` to `0` once its parent confirms.
+//! it ran out ([`RecomputeQueue`]). Above that count a block recomputes only
+//! the ones it touched: the scripts its outputs pay, the scripts its inputs
+//! spend (from the block's undo data), and every script a mempool transaction
+//! spending one of its outputs touches, since that transaction's history row
+//! goes from `-1` to `0` once its parent confirms.
 //! A disconnect, a reorg, a lagged channel, or a block whose data or undo
 //! cannot be read recomputes every subscribed scripthash at any count.
 //! Mempool transactions the block confirms or conflicts out leave the
@@ -50,7 +51,6 @@ use crate::chain::events::ChainEvent;
 use crate::chain::state::ChainState;
 use crate::index::address::keys::{Scripthash, scripthash_of};
 use crate::index::address::lookups::RocksAddressIndex;
-use crate::index::address::mempool::resolve_scripthashes;
 use crate::index::address::subscribe::SubscriptionRegistry;
 use crate::mempool::pool::Mempool;
 use node_index::{MempoolTxFacts, capped_history_rows, history_status_hash};
@@ -383,7 +383,7 @@ pub(crate) fn plan_chain_pass(
 /// Add to `out` every scripthash whose status the connected block `hash`
 /// can have changed: each output's script, each spent output's script (from
 /// the block's undo data) and every script touched by a mempool transaction
-/// spending one of the block's outputs. Returns `false` when the block or
+/// spending one of the block's outputs (from its mempool entry). Returns `false` when the block or
 /// its undo data cannot be read, or the block is stored stripped (its
 /// stripped outputs' scripts are gone), so the caller falls back to the
 /// full pass.
@@ -423,11 +423,25 @@ fn block_touched(
         children.extend(spenders.into_values().map(|(txid, _)| txid));
     }
     for child in children {
+        // One that has left the pool is recomputed by `mempool_index_task`.
         let Some(entry) = mempool.get(&child) else {
             continue;
         };
-        let (funding, spending) = resolve_scripthashes(&entry.tx, chain, mempool);
-        out.extend(funding.into_iter().chain(spending).map(|(sh, _)| sh));
+        // Its inputs' scripts as admission resolved them, not looked up now:
+        // a reorg under way can have taken the coin out and, if it fails,
+        // puts it back without an event that would repair the miss. Every
+        // admitted entry has one per input; without them the set is unknown.
+        if entry.prev_scripthashes.len() != entry.tx.input.len() {
+            return false;
+        }
+        out.extend(entry.prev_scripthashes);
+        out.extend(
+            entry
+                .tx
+                .output
+                .iter()
+                .map(|o| scripthash_of(&o.script_pubkey)),
+        );
     }
     true
 }

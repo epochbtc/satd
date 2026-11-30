@@ -234,12 +234,68 @@ fn a_mempool_child_of_the_block_is_touched() {
             script_pubkey: c.clone(),
         }],
     };
-    mempool.insert_entry_for_test(child.compute_txid(), child, 1_000);
+    let txid = child.compute_txid();
+    mempool.insert_entry_for_test(txid, child, 1_000);
+    mempool.set_prev_scripthashes_for_test(&txid, vec![scripthash_of(&a), scripthash_of(&b)]);
 
     let mut want: Vec<_> = [&a, &b, &c].map(|s| scripthash_of(s)).into();
     want.sort_unstable();
     assert_eq!(
         plan_chain_pass(&cs, &mempool, &[connected(&b2, 2)], false, all),
+        ChainPass::Only(want)
+    );
+}
+
+/// The child's other input can be momentarily unresolvable, as while a reorg
+/// that will fail has its coin disconnected. The script it spends is touched
+/// all the same, and the pass is not widened to everyone.
+///
+/// Fails without the fix: the input was looked up, missed and left out.
+#[test]
+fn a_mempool_child_with_an_unresolvable_input_is_touched() {
+    let dir = tempfile::tempdir().unwrap();
+    let cs = chain(dir.path());
+    let mempool = Mempool::new(8 * 1024 * 1024, 1);
+    let (a, b, c) = (script(1), script(2), script(3));
+    let b1 = connect_paying(&cs, genesis(), 1, &a);
+    let unresolvable = OutPoint {
+        txid: bitcoin::Txid::from_byte_array([0x77; 32]),
+        vout: 0,
+    };
+    let paid = OutPoint {
+        txid: b1.txdata[0].compute_txid(),
+        vout: 0,
+    };
+    assert!(cs.get_coin(&unresolvable).is_none());
+    let child = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: [paid, unresolvable]
+            .map(|previous_output| bitcoin::TxIn {
+                previous_output,
+                ..Default::default()
+            })
+            .into(),
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: c.clone(),
+        }],
+    };
+    let txid = child.compute_txid();
+    mempool.insert_entry_for_test(txid, child, 1_000);
+
+    // An entry without one scripthash per input, which admission never
+    // makes, leaves the set unknown.
+    assert_eq!(
+        plan_chain_pass(&cs, &mempool, &[connected(&b1, 1)], false, all),
+        ChainPass::All
+    );
+
+    mempool.set_prev_scripthashes_for_test(&txid, vec![scripthash_of(&a), scripthash_of(&b)]);
+    let mut want: Vec<_> = [&a, &b, &c].map(|s| scripthash_of(s)).into();
+    want.sort_unstable();
+    assert_eq!(
+        plan_chain_pass(&cs, &mempool, &[connected(&b1, 1)], false, all),
         ChainPass::Only(want)
     );
 }
