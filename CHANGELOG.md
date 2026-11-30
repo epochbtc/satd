@@ -101,6 +101,7 @@ It includes every fix shipped in 0.7.1:
 - P2P: header sync follows Core: one sync peer with Core's header-download timeout and no `getheaders` on a timer; outbound peers that stay behind our tip are disconnected (`CHAIN_SYNC_TIMEOUT`); a stale tip opens one extra outbound peer (#1122).
 - P2P: a `getheaders` with an empty locator gets only the header it names, and only if Core's `BlockRequestAllowed` admits it (#1298).
 - P2P: a new block is not announced to a peer whose chain already has it, as in Core (#1299).
+- P2P: a `getdata` for a block announced but not yet connected is answered once the connect ends; it was dropped without an answer (#1462).
 - P2P: with inbound full, a new inbound peer evicts one by Core's eviction rules instead of being refused; inbound slots are `-maxconnections` less 11, not 8 (#1293).
 - P2P: automatic outbound dials draw from the whole address book with Core's odds, and skip a candidate on a bad port or without the needed services before dialling it (#1148).
 - P2P: onion addresses learned from gossip go in the address book with the rest, so `peers.dat` keeps them across a restart and they are tried and evicted like any address; `peers.dat` moves to format version 3 (#1157).
