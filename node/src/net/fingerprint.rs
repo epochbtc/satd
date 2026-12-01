@@ -907,7 +907,9 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
         // alone (see the rows at the end). Before rbitcoin's row, which
         // admits a nimrod session whose `getaddr` answer and probes went
         // unmeasured: this row's `Then("addrv2")` is in every transcript,
-        // and no rbitcoin session holds it.
+        // and no rbitcoin session holds it. Only a nimrod session whose
+        // `addrv2` also missed the passive wait (it came 0.5 to 0.6 s in,
+        // in each capture, of a 10 s wait) still falls to rbitcoin's row.
         captures: &["nimrod-0.1.0-live1-outbound-crawl-v2", "nimrod-0.1.0-live2-outbound-crawl-v2"],
         family: Family::Nimrod,
         // rbitcoin's negotiation and `sendheaders`, but its own `addrv2`
