@@ -5830,8 +5830,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     // The block-relay-only peers held now, for the next start to dial first
     // (#1150). Core writes them with the address book, in `StopNodes`, and
-    // only there: a node that crashes, or is killed, leaves no anchors.
-    peer_manager.dump_anchors(&net_datadir.join(node::net::anchors::ANCHORS_FILE));
+    // only there: a node that crashes, or is killed, leaves no anchors. Nor
+    // does one whose flush failed, as with the mempool dump above.
+    if flushed_ok {
+        peer_manager.dump_anchors(&net_datadir.join(node::net::anchors::ANCHORS_FILE));
+    }
 
     // The network survey's records (#1353), when it ran.
     peer_manager.dump_survey();

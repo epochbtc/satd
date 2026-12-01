@@ -1563,6 +1563,9 @@ pub struct PeerManager {
     /// The anchors read from `anchors.dat` at startup and not yet tried,
     /// the next one last: Core's `m_anchors`. See [`Self::open_anchor_peers`].
     anchors: parking_lot::Mutex<Vec<crate::net::anchors::Anchor>>,
+    /// The anchors the run loop held when it dropped its peers for the
+    /// shutdown, for [`Self::dump_anchors`]. `None` while it runs.
+    anchors_at_stop: parking_lot::Mutex<Option<Vec<crate::net::anchors::Anchor>>>,
     /// The networks automatic outbound connections may use, and gossiped
     /// addresses are kept from (Core's `g_reachable_nets`, from `-onlynet`).
     /// See [`crate::net::reachable`].
@@ -2147,6 +2150,7 @@ impl PeerManager {
             unreadable_refetch_at: parking_lot::Mutex::new(HashMap::new()),
             automatic_outbound: std::sync::atomic::AtomicBool::new(true),
             anchors: parking_lot::Mutex::new(Vec::new()),
+            anchors_at_stop: parking_lot::Mutex::new(None),
             reachable: RwLock::new(Default::default()),
             onion_disabled: std::sync::atomic::AtomicBool::new(false),
             addr_response_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -3509,23 +3513,17 @@ impl PeerManager {
         *self.anchors.lock() = read;
     }
 
-    /// Write the block-relay-only peers held now to `path` (`anchors.dat`),
-    /// at most [`MAX_BLOCK_RELAY_ONLY_ANCHORS`], oldest connection first:
-    /// Core's `StopNodes` (v31.1 `src/net.cpp:3675`), on a clean shutdown
-    /// only. Nothing is written under `-connect`.
+    /// The block-relay-only peers among `peers`, at most
+    /// [`MAX_BLOCK_RELAY_ONLY_ANCHORS`], oldest connection first: what Core's
+    /// `StopNodes` takes of `GetCurrentBlockRelayOnlyConns`.
     ///
-    /// An onion anchor is written with its port; one whose `version` has
-    /// not arrived, with no services, as in Core.
+    /// An onion anchor has its port; one whose `version` has not arrived has
+    /// no services, as in Core.
     ///
     /// [`MAX_BLOCK_RELAY_ONLY_ANCHORS`]: crate::net::anchors::MAX_BLOCK_RELAY_ONLY_ANCHORS
-    pub fn dump_anchors(&self, path: &std::path::Path) {
+    fn held_anchors(peers: &HashMap<PeerId, PeerHandle>) -> Vec<crate::net::anchors::Anchor> {
         use crate::net::anchors::{self, Anchor};
-        if !self.automatic_outbound.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut held: Vec<(PeerId, Anchor)> = self
-            .peers
-            .read()
+        let mut held: Vec<(PeerId, Anchor)> = peers
             .values()
             .filter(|h| {
                 h.info.conn_type == ConnType::BlockRelay && h.info.state != PeerState::Disconnected
@@ -3549,7 +3547,38 @@ impl PeerManager {
             .collect();
         held.sort_by_key(|(id, _)| *id);
         held.truncate(anchors::MAX_BLOCK_RELAY_ONLY_ANCHORS);
-        let held: Vec<Anchor> = held.into_iter().map(|(_, a)| a).collect();
+        held.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// The run loop stops: take the anchors, then drop every peer, under one
+    /// lock. Core's `StopNodes` (v32.1 `src/net.cpp:3748`) writes
+    /// `anchors.dat` before it closes the connections. satd writes it near
+    /// the end of the shutdown, when these peers are long gone.
+    fn stop_peers(&self) {
+        let mut peers = self.peers.write();
+        *self.anchors_at_stop.lock() = Some(Self::held_anchors(&peers));
+        self.drop_all_peers(&mut peers, "shutdown");
+    }
+
+    /// Write the block-relay-only peers the run loop held when it stopped,
+    /// or holds now if it has not, to `path` (`anchors.dat`),
+    /// at most [`MAX_BLOCK_RELAY_ONLY_ANCHORS`], oldest connection first:
+    /// Core's `StopNodes` (v31.1 `src/net.cpp:3675`), on a clean shutdown
+    /// only. Nothing is written under `-connect`.
+    ///
+    /// [`MAX_BLOCK_RELAY_ONLY_ANCHORS`]: crate::net::anchors::MAX_BLOCK_RELAY_ONLY_ANCHORS
+    pub fn dump_anchors(&self, path: &std::path::Path) {
+        use crate::net::anchors;
+        if !self.automatic_outbound.load(Ordering::Relaxed) {
+            return;
+        }
+        let held = {
+            // Under the peers lock, as `stop_peers` sets it: either the peers
+            // are still there or the anchors have been taken from them.
+            let peers = self.peers.read();
+            let taken = self.anchors_at_stop.lock().take();
+            taken.unwrap_or_else(|| Self::held_anchors(&peers))
+        };
         tracing::info!(
             "Flush {} outbound block-relay-only peer addresses to anchors.dat",
             held.len()
@@ -8483,7 +8512,7 @@ impl PeerManager {
             if *shutdown.borrow() {
                 tracing::info!("P2P manager shutting down");
                 // Drop all peers to close connections
-                self.drop_all_peers(&mut self.peers.write(), "shutdown");
+                self.stop_peers();
                 return;
             }
             // Process up to 64 events per iteration, then yield for sync
