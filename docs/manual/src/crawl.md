@@ -101,7 +101,9 @@ Each session with a completed handshake is judged against the crawl's own
 rows, one or two per implementation family, measured by greeting each
 client as the crawl does. A row names the traits that set its family
 apart, not the whole transcript of one release, and each was checked
-against captures of two or more releases:
+against captures of two or more releases, run here. A family seen only on
+the live network, of which one release exists, rests instead on two or
+more live captures of that release (`fingerprintnode`):
 
 | Family | Traits | Releases captured |
 |---|---|---|
@@ -111,12 +113,19 @@ against captures of two or more releases:
 | btcd | `sendaddrv2` with no `wtxidrelay`; v1 only | 0.24.2, 0.25.0, 0.27.0 |
 | bcoin | protocol 70015, its own `addr` straight after `verack`; v1 only | 2.0.0, 2.1.2, 2.2.0 |
 | libbitcoin | protocol 70013, `relay` off, nothing negotiated, its own `ping` straight after `verack`; v1 only | 3.6.0, 3.8.0 |
+| nimrod | rbitcoin's negotiation and `sendheaders`, then `sendcmpct` and its own `addrv2`; an `addr` answer to `getaddr`; closes on the unknown message; BIP 324 only | 0.1.0, live (2 sessions, 1 node) |
+| bridge | protocol 70016, `relay` off, a service bit set, nothing negotiated; BIP 324 only | 0.1.3, live (3 nodes) |
+| classic (Bitcoin Classic) | protocol 70012, `relay` on, nothing negotiated, its own `ping` straight after `verack`; an `addr` answer; v1 only | 1.2.0, live (3 sessions, 1 node) |
 
 A row also holds what none of its captures contradicted: no BIP 324 decoy
 packet or version-packet contents, the probe answers (`notfound` for the
 unknown transaction from all but Core, which answers it only when its
-operator grants the crawler relay; silence for the unknown message; never a
-disconnect) and an `addrv2` answer to `getaddr`.
+operator grants the crawler relay; silence for the unknown message, but for
+nimrod, which closes the connection; no other disconnect) and an `addrv2`
+answer to `getaddr`, but for nimrod's and Classic's `addr`. A family
+captured over one transport only is pinned to it. libbitcoin and Classic
+share every trait but the `version` fields, so a match of either is
+`low`.
 
 The result is `high` when the session matches one family's row, `low` when
 only the `version` fields told two families' rows apart, and a

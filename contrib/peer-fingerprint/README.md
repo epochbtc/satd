@@ -175,6 +175,20 @@ columns as above, the `getaddr` answer and the v2 refusal left out):
 | bcoin | 2.0.0, 2.1.2 | yes | no (bans) | `addr sendcmpct getaddr` |
 | libbitcoin-server | 3.6.0 | yes | no (closes) | `ping`; closes 60 s in |
 
+Live captures (`fingerprintnode`, `"live": true`), named
+`<name>-<version>-live<n>-outbound-crawl[-v2].json`, one file per session,
+of implementations with one release on the network and none run here.
+Each node was fingerprinted at least three times; each file is one session that completed:
+
+| Implementation | Version | Sessions | Transport | Opening messages after `verack` | `getaddr` answer | Probes |
+|---|---|---|---|---|---|---|
+| nimrod (hashhog/nimrod) | 0.1.0 | 2 of 3 on 1 node (the third failed inside BIP 324) | v2 | `sendheaders sendcmpct addrv2 feefilter` | `addr`, 1000, though `sendaddrv2` was negotiated | answers `ping`, `getheaders`; closes on the unknown message |
+| bridge (not identified) | 0.1.3 | 3 nodes, one file each (10 of 10 alike) | v2 | none (now and then an `inv`); protocol 70016, `relay` 0, nothing negotiated | none in 90 s, so no probe ran | — |
+| Bitcoin Classic | 1.2.0 | 3 of 3 on 1 node | v1 (our v2 attempt failed) | `ping addr`; protocol 70012 | `addr`, 1000 | answers `ping`, `getheaders`, `getdata` (`notfound`); silent on the unknown message |
+
+`/therealbitcoin.org:0.9.99.99/` (2 nodes) completed no handshake in 6
+sessions, over v2 or v1, so it has no capture.
+
 "227 of 990" is the entry count of the answer out of the addresses the
 node accepted. What the table shows:
 

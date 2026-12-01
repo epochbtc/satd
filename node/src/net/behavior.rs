@@ -557,6 +557,13 @@ pub(crate) fn replay_crawl_fixture(
     ))
 }
 
+/// Whether a crawl-shape capture is of a node on the live network
+/// (`fingerprintnode`), rather than of one run here.
+#[cfg(test)]
+pub(crate) fn crawl_fixture_is_live(name: &str) -> bool {
+    read_fixture(&fixture_dir().join("crawl").join(format!("{name}.json")))["live"] == true
+}
+
 /// [`replay_crawl_fixture`] of a capture already read: a fixture's, or
 /// one `fingerprintnode` returned.
 #[cfg(test)]
