@@ -124,12 +124,26 @@ fn getpeerbehavior_reports_a_borrowed_user_agent_and_repeated_getaddr() {
     assert_eq!(p["counters"]["getaddr_in"], 2);
     assert!(!p.to_string().contains("127.0.0.1"), "no address: {p}");
 
-    // By id, and by name.
-    assert_eq!(node.rpc_ok("getpeerbehavior", vec![json!(id)]), json!([p]));
+    // By id, and by name: the same record, but for `session_secs`, which
+    // may have ticked over between the calls.
+    let settled = |mut v: serde_json::Value| {
+        for peer in v.as_array_mut().expect("an array") {
+            peer.as_object_mut()
+                .expect("a peer")
+                .remove("session_secs")
+                .expect("session_secs");
+        }
+        v
+    };
+    let want = settled(json!([p]));
+    assert_eq!(
+        settled(node.rpc_ok("getpeerbehavior", vec![json!(id)])),
+        want
+    );
     let named = node
         .rpc_call_with_named_params("getpeerbehavior", json!({"peer_id": id}))
         .unwrap();
-    assert_eq!(named["result"], json!([p]), "{named}");
+    assert_eq!(settled(named["result"].clone()), want, "{named}");
 
     // Help lists it with the Network RPCs.
     let help = node.rpc_ok("help", vec![]);
