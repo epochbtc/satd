@@ -831,9 +831,12 @@ impl CrawlRow {
     }
 }
 
-/// The families' shapes against the crawl's `version`, one row each, in
-/// no particular order: every capture matches its own family's row and no
-/// other (the fixture replay test). Captures with no row: those in which
+/// The families' shapes against the crawl's `version`, one row each:
+/// every capture matches its own family's row and no other (the fixture
+/// replay test). The first row a session matches wins, so where a row's
+/// only difference from an earlier one is a feature a session may not
+/// measure (a probe, the `getaddr` answer), the row that holds a trait of
+/// the transcript comes first (nimrod before rbitcoin). Captures with no row: those in which
 /// the implementation sent no `version` (rbitcoin closing our v1
 /// connection, bcoin refusing the v1 redial after banning us for the v2
 /// attempt). Knots shares Core's row, as it shares Core's networking code.
@@ -898,6 +901,29 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
         v2_decoys: false, v2_version_contents: false,
         probes: [Answer::Either, Answer::Either, Answer::Answered, Answer::Silent],
         getaddr: Some(AddrKind::AddrV2),
+    },
+    CrawlRow {
+        // `/nimrod:0.1.0/` (hashhog/nimrod), one node, from live captures
+        // alone (see the rows at the end). Before rbitcoin's row, which
+        // admits a nimrod session whose `getaddr` answer and probes went
+        // unmeasured: this row's `Then("addrv2")` is in every transcript,
+        // and no rbitcoin session holds it.
+        captures: &["nimrod-0.1.0-live1-outbound-crawl-v2", "nimrod-0.1.0-live2-outbound-crawl-v2"],
+        family: Family::Nimrod,
+        // rbitcoin's negotiation and `sendheaders`, but its own `addrv2`
+        // straight after `sendcmpct`, where rbitcoin sends `ping`.
+        traits: &[
+            Trait::Negotiates("wtxidrelay"), Trait::Negotiates("sendaddrv2"),
+            Trait::Announces("sendheaders"), Trait::Announces("sendcmpct"), Trait::Then("addrv2"),
+        ],
+        transports: Transports::V2Only,
+        v2_decoys: false, v2_version_contents: false,
+        // It closes the connection on the unknown message, which no other
+        // capture does; the probes after it in the session's order never
+        // ran, so `getdata` is not pinned.
+        probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Disconnects],
+        // `addr`, though it negotiated `sendaddrv2`.
+        getaddr: Some(AddrKind::Addr),
     },
     CrawlRow {
         // Every v1 capture shows rbitcoin closing the connection before
@@ -966,32 +992,14 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
         v2_decoys: false, v2_version_contents: false,
         probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Either],
         getaddr: None,
-    },    // The rows below rest on live captures alone (`fingerprintnode`, D24)
-    // of the one release seen on the network, from two or more sessions
+    },    // The rows below, and nimrod's above, rest on live captures alone
+    // (`fingerprintnode`, D24) of the one release seen on the network, from
+    // two or more sessions
     // (D19 as amended 2026-12-01). Each is pinned to the one transport its
     // sessions completed on: nimrod and bridge never had a v1 session to
     // complete, and left open, bridge's row (which sets it apart by its
     // `version` alone) would admit every v1 family's session with nothing
     // negotiated, making bcoin and libbitcoin `low`.
-    CrawlRow {
-        // `/nimrod:0.1.0/` (hashhog/nimrod), one node.
-        captures: &["nimrod-0.1.0-live1-outbound-crawl-v2", "nimrod-0.1.0-live2-outbound-crawl-v2"],
-        family: Family::Nimrod,
-        // rbitcoin's negotiation and `sendheaders`, but its own `addrv2`
-        // straight after `sendcmpct`, where rbitcoin sends `ping`.
-        traits: &[
-            Trait::Negotiates("wtxidrelay"), Trait::Negotiates("sendaddrv2"),
-            Trait::Announces("sendheaders"), Trait::Announces("sendcmpct"), Trait::Then("addrv2"),
-        ],
-        transports: Transports::V2Only,
-        v2_decoys: false, v2_version_contents: false,
-        // It closes the connection on the unknown message, which no other
-        // capture does; the probes after it in the session's order never
-        // ran, so `getdata` is not pinned.
-        probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Disconnects],
-        // `addr`, though it negotiated `sendaddrv2`.
-        getaddr: Some(AddrKind::Addr),
-    },
     CrawlRow {
         // `/bridge:0.1.3/`, not identified, three nodes. It never answers
         // `getaddr`, so the session ends before any probe.
@@ -1001,7 +1009,12 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
         ],
         family: Family::Bridge,
         // 70016 with relay off, yet nothing negotiated, and nothing
-        // announced after `verack`.
+        // announced after `verack`. Only those `version` fields and the
+        // transport set it apart, so any other BIP 324 client of that shape
+        // is counted as bridge (a mismatch if it names another family). No
+        // captured client has it: every other family that speaks 70016
+        // negotiates both, so a claim of one with this shape is itself
+        // contradicted.
         traits: &[
             Trait::NeverNegotiates("wtxidrelay"), Trait::NeverNegotiates("sendaddrv2"),
             Trait::Protocol(70016), Trait::Relay(false), Trait::ServicesZero(false),
@@ -2245,6 +2258,39 @@ mod tests {
             classify_crawl(&r.capture, Some(&v), &f),
             Fingerprint::Known(Family::Core, Confidence::High)
         );
+    }
+
+    /// nimrod shares rbitcoin's traits but for its `Then("addrv2")`; the
+    /// rest that sets them apart (its `addr` answer, its disconnect on the
+    /// unknown message) is a feature a session may not measure. A nimrod
+    /// session with no `getaddr` answer and no probe is still nimrod, never
+    /// rbitcoin (which would make it a mismatch, and flag it): its row,
+    /// whose own trait rbitcoin's sessions can never hold, comes first.
+    #[test]
+    fn a_nimrod_session_with_nothing_but_its_transcript_is_still_nimrod() {
+        let (r, f) = replay_crawl_fixture("nimrod-0.1.0-live2-outbound-crawl-v2");
+        let bare = CrawlFeatures {
+            probes: ProbeResults::default(),
+            getaddr: None,
+            ..f
+        };
+        // `low`: with nothing measured but the transcript, rbitcoin's row
+        // admits the session too.
+        assert_eq!(
+            classify_crawl(&r.capture, r.version.as_ref(), &bare),
+            Fingerprint::Known(Family::Nimrod, Confidence::Low)
+        );
+        for name in [
+            "rbitcoin-0.8.0-outbound-crawl-v2",
+            "rbitcoin-0.9.2-outbound-crawl-v2",
+        ] {
+            let (r, f) = replay_crawl_fixture(name);
+            assert_eq!(
+                classify_crawl(&r.capture, r.version.as_ref(), &f),
+                Fingerprint::Known(Family::Rbitcoin, Confidence::High),
+                "{name}"
+            );
+        }
     }
 
     /// The v1-only rows admit no BIP 324 session: btcd, bcoin and
