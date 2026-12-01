@@ -20,6 +20,7 @@ Bound for **0.7.3**; written up in
 - Electrum and Esplora: `blockchain.transaction.broadcast` and `POST /tx` refuse a fee above 0.10 BTC/kvB and any value sent to an unspendable output, `sendrawtransaction`'s defaults; `broadcast_package` refuses the burn, and holds each member to the fee-rate limit (#1416).
 - Esplora, Electrum: during a reorg, a coin spent by a disconnected transaction no longer reads as unspent while the transaction is being returned to the mempool; pinned requests wait, or answer `chain view moved` (#1418).
 - P2P: BIP 157 requests (`getcfilters`, `getcfheaders`, `getcfcheckpt`) are answered off the P2P loop, one peer's in order, and nothing more is read from the peer meanwhile, as in Core (#1420).
+- Electrum: above `-addrindexmaxfullrecompute` (new, default 1000) subscribed scripthashes, a connected block recomputes only the ones it touched; at or below it, `-addrindexfullrecomputebudget` (new, default 2000 ms) bounds the rest (#1414). An invalid value of either in `bitcoin.conf` refuses to start.
 
 ## Releases
 
