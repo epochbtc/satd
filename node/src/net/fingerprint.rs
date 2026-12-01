@@ -551,7 +551,12 @@ fn classify_in(
     let phases = Phases::of(capture).expect("a row matched");
     match claimed {
         Some(claimed) if claimed != observed => {
-            let mut own = table.iter().filter(|r| r.family == claimed).peekable();
+            // Only rows that apply to this direction: a row's direction is
+            // the scope of its captures, not something the peer did.
+            let mut own = table
+                .iter()
+                .filter(|r| r.family == claimed && r.direction.admits(inbound))
+                .peekable();
             let contradicted =
                 own.peek().is_some() && !own.any(|r| r.admits_session(inbound, &phases, version));
             if contradicted {
@@ -631,14 +636,31 @@ pub enum Transports {
     V2Only,
     /// v1 only: it failed our BIP 324 attempt, and the v1 redial completed.
     V1Only,
+    /// BIP 324 is the only transport seen, and v1 was never tried (the
+    /// crawl redials over v1 only when a BIP 324 attempt gets nothing
+    /// back): a row of live captures alone. It admits BIP 324 sessions as
+    /// [`Transports::V2Only`] does, but unlike every other variant it is
+    /// scope, not behaviour, so a v1 session's claim of its family is not
+    /// ruled out by it ([`Transports::can_rule_out`]).
+    V2Seen,
 }
 
 impl Transports {
     fn admits(self, v2: bool) -> bool {
         match self {
             Transports::Both => true,
-            Transports::V2Only => v2,
+            Transports::V2Only | Transports::V2Seen => v2,
             Transports::V1Only => !v2,
+        }
+    }
+
+    /// Whether a row with these transports can speak to a session over
+    /// this transport when judging a claim: a transport the row's family
+    /// refused is evidence against the claim; one never tried is not.
+    fn can_rule_out(self, v2: bool) -> bool {
+        match self {
+            Transports::V2Seen => v2,
+            _ => true,
         }
     }
 }
@@ -933,7 +955,7 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
             Trait::Negotiates("wtxidrelay"), Trait::Negotiates("sendaddrv2"),
             Trait::Announces("sendheaders"), Trait::Announces("sendcmpct"), Trait::Then("addrv2"),
         ],
-        transports: Transports::V2Only,
+        transports: Transports::V2Seen,
         v2_decoys: false, v2_version_contents: false,
         // It closes the connection on the unknown message, which no other
         // capture does; the probes after it in the session's order never
@@ -1040,7 +1062,7 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
             Trait::NeverNegotiates("wtxidrelay"), Trait::NeverNegotiates("sendaddrv2"),
             Trait::Protocol(70016), Trait::Relay(false), Trait::ServicesZero(false),
         ],
-        transports: Transports::V2Only,
+        transports: Transports::V2Seen,
         v2_decoys: false, v2_version_contents: false,
         probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Either],
         getaddr: None,
@@ -1194,7 +1216,14 @@ fn classify_crawl_in(
     let phases = Phases::of(capture).expect("a row matched");
     match claimed {
         Some(claimed) if claimed != observed => {
-            let mut own = table.iter().filter(|r| r.family == claimed).peekable();
+            // Only rows that can speak to this transport: a row pinned to
+            // BIP 324 because v1 was never tried says nothing of a v1
+            // session.
+            let v2 = features.v2.is_some();
+            let mut own = table
+                .iter()
+                .filter(|r| r.family == claimed && r.transports.can_rule_out(v2))
+                .peekable();
             let contradicted =
                 own.peek().is_some() && !own.any(|r| r.admits_session(&phases, version, features));
             if contradicted {
@@ -2355,6 +2384,50 @@ mod tests {
                 observed: Family::Btcd
             }
         );
+    }
+
+    /// Only the claimed family's rows that apply to the session can rule it
+    /// out: a row's direction (node connections) or transport (crawl) is
+    /// the scope of its captures, not something the peer did. bitnodes'
+    /// only row is inbound, so an outbound session (every survey
+    /// connection) cannot contradict a bitnodes claim; nimrod's crawl row
+    /// is BIP 324 only, as no v1 session of it was seen, so a v1 session
+    /// cannot contradict a nimrod claim. Over BIP 324 it can.
+    #[test]
+    fn only_the_claimed_familys_rows_that_apply_can_rule_the_session_out() {
+        let r = replay_fixture("btcd-0.27.0-outbound");
+        let mut v = r.version.clone().unwrap();
+        v.user_agent = "/bitnodes.io:0.3/".into();
+        assert_eq!(
+            classify(false, &r.capture, Some(&v), true),
+            Fingerprint::Known(Family::Bitnodes, Confidence::Claimed)
+        );
+        v.user_agent = "/Satoshi:31.2.0/".into();
+        assert_eq!(
+            classify(false, &r.capture, Some(&v), true),
+            Fingerprint::Mismatch {
+                claimed: Family::Core,
+                observed: Family::Btcd
+            }
+        );
+        for (name, want) in [
+            (
+                "core-32.1-outbound-crawl",
+                Fingerprint::Known(Family::Nimrod, Confidence::Claimed),
+            ),
+            (
+                "core-32.1-outbound-crawl-v2",
+                Fingerprint::Mismatch {
+                    claimed: Family::Nimrod,
+                    observed: Family::Core,
+                },
+            ),
+        ] {
+            let (r, f) = replay_crawl_fixture(name);
+            let mut v = r.version.clone().unwrap();
+            v.user_agent = "/nimrod:0.1.0/".into();
+            assert_eq!(classify_crawl(&r.capture, Some(&v), &f), want, "{name}");
+        }
     }
 
     /// nimrod shares rbitcoin's traits but for its `Then("addrv2")`; the
