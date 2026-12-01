@@ -252,7 +252,13 @@ node accepted. What the table shows:
   magic value`, `Ban threshold exceeded`), so its v1 redial is refused.
 - **Crawl captures: btcd, bcoin and libbitcoin address books.** None of
   them can be given addresses over RPC, so their `getaddr` answers are
-  empty or absent.
+  empty or absent, except libbitcoin 3.8.0's: `run-captures.py --crawl`
+  writes the seed addresses to its hosts file before it starts (bs reads
+  that file once, at startup), so it answers in `addr` (200 and 142
+  entries) and the session reaches the probes. It closes on the unknown
+  message, as libbitcoin-network's `proxy` stops any channel whose command
+  it cannot load; the 3.6.0 captures, from an empty book, never reached
+  the probes.
 - **Crawl captures: regtest address books.** Each answer comes from about
   1,000 addresses added over RPC seconds before, all IPv4 on one port, so
   the answer's networks, service bits and `nTime` spread say little about a

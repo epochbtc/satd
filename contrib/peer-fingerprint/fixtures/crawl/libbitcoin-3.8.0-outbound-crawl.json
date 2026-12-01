@@ -11,10 +11,10 @@
     "height": -1,
     "note": "cannot mine on regtest; never left IBD",
     "address_book": {
-      "method": null,
-      "offered": 0,
-      "accepted": 0,
-      "note": "no RPC adds to its address book"
+      "method": "hosts_file",
+      "offered": 1000,
+      "accepted": null,
+      "note": "written before start; bs reports no count"
     }
   },
   "recorder": {
@@ -45,10 +45,36 @@
   "commands": [
     "version",
     "verack",
-    "ping"
+    "ping",
+    "getaddr"
   ],
-  "getaddr": null,
-  "addr_after_getaddr": [],
+  "getaddr": {
+    "kind": "addr",
+    "count": 200,
+    "delay_ms": 0,
+    "networks": {
+      "ipv4": 200
+    },
+    "services_hex": {
+      "0": 200
+    },
+    "lists_itself": false,
+    "ntime_age_s": {
+      "min": 1796160247,
+      "median": 1796160247,
+      "max": 1796160247,
+      "spread": 0,
+      "future": 0
+    }
+  },
+  "addr_after_getaddr": [
+    {
+      "kind": "addr",
+      "count": 200,
+      "delay_ms": 0,
+      "phase": "getaddr"
+    }
+  ],
   "received": [
     {
       "t_ms": 1,
@@ -67,18 +93,55 @@
       }
     },
     {
-      "t_ms": 1,
+      "t_ms": 2,
       "phase": "handshake",
       "command": "verack",
       "len": 0
     },
     {
-      "t_ms": 1,
+      "t_ms": 2,
       "phase": "passive",
       "command": "ping",
       "len": 8,
       "fields": {
         "has_nonce": true
+      }
+    },
+    {
+      "t_ms": 2,
+      "phase": "passive",
+      "command": "getaddr",
+      "len": 0
+    },
+    {
+      "t_ms": 10012,
+      "phase": "getaddr",
+      "command": "addr",
+      "len": 6001,
+      "fields": {
+        "count": 200
+      },
+      "getaddr_answer": true
+    },
+    {
+      "t_ms": 10013,
+      "phase": "probe",
+      "command": "pong",
+      "len": 8,
+      "fields": {
+        "has_nonce": true
+      }
+    },
+    {
+      "t_ms": 15018,
+      "phase": "probe",
+      "command": "notfound",
+      "len": 37,
+      "fields": {
+        "count": 1,
+        "types": {
+          "witness_tx": 1
+        }
       }
     }
   ],
@@ -89,25 +152,92 @@
       "command": "version"
     },
     {
-      "t_ms": 1,
+      "t_ms": 2,
       "phase": "handshake",
       "command": "verack"
     },
     {
-      "t_ms": 1,
+      "t_ms": 2,
       "phase": "passive",
       "command": "pong"
     },
     {
-      "t_ms": 10011,
+      "t_ms": 10012,
       "phase": "getaddr",
       "command": "getaddr"
+    },
+    {
+      "t_ms": 10013,
+      "phase": "probe",
+      "command": "ping"
+    },
+    {
+      "t_ms": 10013,
+      "phase": "probe",
+      "command": "getheaders"
+    },
+    {
+      "t_ms": 15018,
+      "phase": "probe",
+      "command": "getdata"
+    },
+    {
+      "t_ms": 15019,
+      "phase": "probe",
+      "command": "fpprobe"
     }
   ],
-  "probes": [],
+  "probes": [
+    {
+      "probe": "ping",
+      "command": "ping",
+      "expect": "pong",
+      "disconnected": false,
+      "replies": [
+        "pong"
+      ],
+      "answered": true,
+      "latency_ms": 0,
+      "reply_fields": {
+        "has_nonce": true
+      }
+    },
+    {
+      "probe": "getheaders",
+      "command": "getheaders",
+      "expect": "headers",
+      "disconnected": false,
+      "replies": [],
+      "answered": false
+    },
+    {
+      "probe": "getdata_unknown_tx",
+      "command": "getdata",
+      "expect": "notfound",
+      "disconnected": false,
+      "replies": [
+        "notfound"
+      ],
+      "answered": true,
+      "latency_ms": 0,
+      "reply_fields": {
+        "count": 1,
+        "types": {
+          "witness_tx": 1
+        }
+      }
+    },
+    {
+      "probe": "unknown_message",
+      "command": "fpprobe",
+      "expect": null,
+      "disconnected": true,
+      "replies": []
+    }
+  ],
   "closed_by_peer": {
-    "t_ms": 60004,
-    "phase": "getaddr"
+    "t_ms": 15019,
+    "phase": "probe"
   },
   "error": null,
   "session": 1

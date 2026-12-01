@@ -438,6 +438,10 @@ class Libbitcoin(Impl):
     can_mine = False
     image = "ubuntu:20.04"  # what bs was built on
     container = "fp-libbitcoin"
+    # bs has no RPC that adds an address: its book is the hosts file, read
+    # once at startup, so --crawl writes the seed there before start().
+    seeds_at_start = True
+    start_seed = None
 
     def gateway(self):
         out = subprocess.run(["docker", "network", "inspect", "bridge", "--format",
@@ -449,7 +453,9 @@ class Libbitcoin(Impl):
 
     def write_config(self, connect):
         lines = ["[network]", "identifier = 3669344250", f"inbound_port = {NODE_P2P}",
-                 "inbound_connections = 8", "outbound_connections = 0", "host_pool_capacity = 0", "seed = 127.0.0.1:1",
+                 "inbound_connections = 8", "outbound_connections = 0",
+                 f"host_pool_capacity = {len(self.start_seed) if self.start_seed else 0}",
+                 "hosts_file = /data/hosts.cache", "seed = 127.0.0.1:1",
                  "[database]", "directory = /data/blockchain", "block_table_buckets = 1000",
                  "transaction_table_buckets = 1000", "spend_table_buckets = 1000", "history_table_buckets = 1000",
                  "[blockchain]", "checkpoint = 0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206:0",
@@ -463,6 +469,16 @@ class Libbitcoin(Impl):
             lines.insert(1, f"peer = {self.gateway()}:{port}")
         with open(os.path.join(self.dir, "bs.cfg"), "w") as f:
             f.write("\n".join(lines) + "\n")
+        with open(os.path.join(self.dir, "hosts.cache"), "w") as f:
+            f.writelines(f"{ip}:{port}\n" for ip, port in self.start_seed or [])
+
+    def seed(self, addrs):
+        # Already written to the hosts file by start(); bs reports no count
+        # of what it loaded (every line with a port, up to the pool size).
+        if not self.start_seed:
+            return None
+        return {"method": "hosts_file", "offered": len(self.start_seed), "accepted": None,
+                "note": "written before start; bs reports no count"}
 
     def docker(self, *bs_args, detach=False):
         return ["docker", "run", "--rm", "--name", self.container, "--user", f"{os.getuid()}:{os.getgid()}",
@@ -630,6 +646,8 @@ def run_crawl(impl, outdir, version, extra, suffix, seed_n):
     shutil.rmtree(impl.dir, ignore_errors=True)
     impl.no_outbound = True
     note = "" if impl.can_mine else "cannot mine on regtest; never left IBD"
+    if getattr(impl, "seeds_at_start", False) and seed_n and impl.honours_no_outbound:
+        impl.start_seed = seed_addresses(seed_n)
     impl.start()
     try:
         wait_for(impl.ready, f"{impl.name} RPC")
