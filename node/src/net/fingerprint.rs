@@ -38,6 +38,13 @@ pub enum Family {
     Floresta,
     Rbitcoin,
     Satd,
+    /// hashhog/nimrod, a full node in Nim. Seen only on the live network.
+    Nimrod,
+    /// A client that names itself `bridge`, not identified. Seen only on
+    /// the live network.
+    Bridge,
+    /// Bitcoin Classic (2016-2017). Seen only on the live network.
+    Classic,
     /// The `bitcoin-seeder` DNS seed crawler.
     BitcoinSeeder,
     /// The bitnodes.io crawler.
@@ -46,7 +53,7 @@ pub enum Family {
 
 impl Family {
     /// Every family, in the order metrics and the manual list them.
-    pub const ALL: [Family; 9] = [
+    pub const ALL: [Family; 12] = [
         Family::Core,
         Family::Btcd,
         Family::Bcoin,
@@ -54,6 +61,9 @@ impl Family {
         Family::Floresta,
         Family::Rbitcoin,
         Family::Satd,
+        Family::Nimrod,
+        Family::Bridge,
+        Family::Classic,
         Family::BitcoinSeeder,
         Family::Bitnodes,
     ];
@@ -68,6 +78,9 @@ impl Family {
             Family::Floresta => "floresta",
             Family::Rbitcoin => "rbitcoin",
             Family::Satd => "satd",
+            Family::Nimrod => "nimrod",
+            Family::Bridge => "bridge",
+            Family::Classic => "classic",
             Family::BitcoinSeeder => "bitcoin-seeder",
             Family::Bitnodes => "bitnodes",
         }
@@ -92,6 +105,9 @@ impl Family {
                 "Floresta" => Some(Family::Floresta),
                 "rbitcoin" => Some(Family::Rbitcoin),
                 "satd" => Some(Family::Satd),
+                "nimrod" => Some(Family::Nimrod),
+                "bridge" => Some(Family::Bridge),
+                "Classic" => Some(Family::Classic),
                 "bitcoin-seeder" => Some(Family::BitcoinSeeder),
                 "bitnodes.io" => Some(Family::Bitnodes),
                 _ => None,
@@ -595,7 +611,8 @@ pub struct CrawlFeatures {
 pub enum Transports {
     /// v1 and BIP 324, with the same shape.
     Both,
-    /// BIP 324 only: it closed our v1 connection before its `version`.
+    /// BIP 324 only: every capture completed over it (rbitcoin closes our
+    /// v1 connection before its `version`).
     V2Only,
     /// v1 only: it failed our BIP 324 attempt, and the v1 redial completed.
     V1Only,
@@ -612,11 +629,14 @@ impl Transports {
 }
 
 /// How a probe was answered in a crawl row's captures. A disconnect
-/// matches no row: no capture shows one.
+/// matches only a row that pins it ([`Answer::Disconnects`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Answered,
     Silent,
+    /// The peer closes the connection on it (nimrod, on the unknown
+    /// message).
+    Disconnects,
     /// Not pinned: whether an answer comes depends on the peer's state or
     /// on timing (`getheaders` from a node in initial block download, a
     /// `pong` over a slow path), not on its implementation.
@@ -629,6 +649,7 @@ impl Answer {
             (self, outcome),
             (Answer::Answered, ProbeOutcome::Answered(_))
                 | (Answer::Silent, ProbeOutcome::Silent)
+                | (Answer::Disconnects, ProbeOutcome::Disconnected)
                 | (
                     Answer::Either,
                     ProbeOutcome::Answered(_) | ProbeOutcome::Silent
@@ -945,6 +966,70 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
         v2_decoys: false, v2_version_contents: false,
         probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Either],
         getaddr: None,
+    },    // The rows below rest on live captures alone (`fingerprintnode`, D24)
+    // of the one release seen on the network, from two or more sessions
+    // (D19 as amended 2026-12-01). Each is pinned to the one transport its
+    // sessions completed on: nimrod and bridge never had a v1 session to
+    // complete, and left open, bridge's row (which sets it apart by its
+    // `version` alone) would admit every v1 family's session with nothing
+    // negotiated, making bcoin and libbitcoin `low`.
+    CrawlRow {
+        // `/nimrod:0.1.0/` (hashhog/nimrod), one node.
+        captures: &["nimrod-0.1.0-live1-outbound-crawl-v2", "nimrod-0.1.0-live2-outbound-crawl-v2"],
+        family: Family::Nimrod,
+        // rbitcoin's negotiation and `sendheaders`, but its own `addrv2`
+        // straight after `sendcmpct`, where rbitcoin sends `ping`.
+        traits: &[
+            Trait::Negotiates("wtxidrelay"), Trait::Negotiates("sendaddrv2"),
+            Trait::Announces("sendheaders"), Trait::Announces("sendcmpct"), Trait::Then("addrv2"),
+        ],
+        transports: Transports::V2Only,
+        v2_decoys: false, v2_version_contents: false,
+        // It closes the connection on the unknown message, which no other
+        // capture does; the probes after it in the session's order never
+        // ran, so `getdata` is not pinned.
+        probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Disconnects],
+        // `addr`, though it negotiated `sendaddrv2`.
+        getaddr: Some(AddrKind::Addr),
+    },
+    CrawlRow {
+        // `/bridge:0.1.3/`, not identified, three nodes. It never answers
+        // `getaddr`, so the session ends before any probe.
+        captures: &[
+            "bridge-0.1.3-live1-outbound-crawl-v2", "bridge-0.1.3-live2-outbound-crawl-v2",
+            "bridge-0.1.3-live3-outbound-crawl-v2",
+        ],
+        family: Family::Bridge,
+        // 70016 with relay off, yet nothing negotiated, and nothing
+        // announced after `verack`.
+        traits: &[
+            Trait::NeverNegotiates("wtxidrelay"), Trait::NeverNegotiates("sendaddrv2"),
+            Trait::Protocol(70016), Trait::Relay(false), Trait::ServicesZero(false),
+        ],
+        transports: Transports::V2Only,
+        v2_decoys: false, v2_version_contents: false,
+        probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Either],
+        getaddr: None,
+    },
+    CrawlRow {
+        // `/Classic:1.2.0(EB3.7)/` (Bitcoin Classic), one node. Our BIP 324
+        // attempt failed and the v1 redial completed.
+        captures: &[
+            "classic-1.2.0-live1-outbound-crawl", "classic-1.2.0-live2-outbound-crawl",
+            "classic-1.2.0-live3-outbound-crawl",
+        ],
+        family: Family::Classic,
+        // Nothing negotiated and its own `ping` straight after `verack`,
+        // as libbitcoin: only the `version` fields (70012, relay on) tell
+        // the two apart, so a match of either is `low`.
+        traits: &[
+            Trait::NeverNegotiates("wtxidrelay"), Trait::NeverNegotiates("sendaddrv2"), Trait::Then("ping"),
+            Trait::Protocol(70012), Trait::Relay(true),
+        ],
+        transports: Transports::V1Only,
+        v2_decoys: false, v2_version_contents: false,
+        probes: [Answer::Either, Answer::Either, Answer::Answered, Answer::Silent],
+        getaddr: Some(AddrKind::Addr),
     },
 ];
 
@@ -1726,25 +1811,44 @@ mod tests {
 
     /// Each family's rows were checked against captures of more than one
     /// release of its client: a capture's release is its name less the
-    /// direction suffix. (satd has two rows, one per greeting it has
-    /// sent; the newer has only the development tree's captures.)
+    /// direction suffix and any `-live<n>`. (satd has two rows, one per
+    /// greeting it has sent; the newer has only the development tree's
+    /// captures.) A family captured only on the live network may rest on
+    /// one release, checked against two or more live sessions of it (D19
+    /// as amended 2026-12-01).
     #[test]
     fn every_crawl_family_was_checked_against_more_than_one_release() {
+        use crate::net::behavior::crawl_fixture_is_live;
         let families: std::collections::BTreeSet<Family> =
             CRAWL_TABLE.iter().map(|r| r.family).collect();
         for family in families {
-            let releases: std::collections::BTreeSet<&str> = CRAWL_TABLE
+            let captures: Vec<&str> = CRAWL_TABLE
                 .iter()
                 .filter(|r| r.family == family)
-                .flat_map(|r| r.captures.iter())
+                .flat_map(|r| r.captures.iter().copied())
+                .collect();
+            let releases: std::collections::BTreeSet<&str> = captures
+                .iter()
                 .map(|c| {
-                    c.strip_suffix("-v2")
+                    let release = c
+                        .strip_suffix("-v2")
                         .unwrap_or(c)
                         .strip_suffix("-outbound-crawl")
-                        .unwrap()
+                        .unwrap();
+                    release
+                        .rsplit_once("-live")
+                        .filter(|(_, n)| n.parse::<u32>().is_ok())
+                        .map_or(release, |(r, _)| r)
                 })
                 .collect();
-            assert!(releases.len() >= 2, "{family}: {releases:?}");
+            if captures.iter().all(|c| crawl_fixture_is_live(c)) {
+                assert!(
+                    captures.len() >= 2,
+                    "{family}: one live session is not enough: {captures:?}"
+                );
+            } else {
+                assert!(releases.len() >= 2, "{family}: {releases:?}");
+            }
         }
     }
 
@@ -2006,7 +2110,8 @@ mod tests {
             classify_crawl(&r.capture, r.version.as_ref(), &f),
             claimed(Family::Core)
         );
-        // A disconnect on any probe matches no row.
+        // A disconnect on any probe matches no row of Core's (nimrod's alone
+        // pins one, on the unknown message).
         for p in Probe::ALL {
             let (r, mut f) = replay_crawl_fixture("core-32.1-outbound-crawl-v2");
             f.probes.set(p, ProbeOutcome::Disconnected);
@@ -2145,18 +2250,33 @@ mod tests {
     /// The v1-only rows admit no BIP 324 session: btcd, bcoin and
     /// libbitcoin never completed one, so the same shape inside BIP 324 is
     /// some other implementation. bcoin's and libbitcoin's rows pin their
-    /// protocol versions, and libbitcoin's its relay flag.
+    /// protocol versions, and libbitcoin's its relay flag. libbitcoin and
+    /// Classic share every trait but those of the `version`, so each is
+    /// `low`.
     #[test]
     fn the_v1_only_crawl_rows_pin_their_transport_and_version() {
-        for (name, family) in [
-            ("btcd-0.27.0-outbound-crawl", Family::Btcd),
-            ("bcoin-2.2.0-outbound-crawl", Family::Bcoin),
-            ("libbitcoin-3.8.0-outbound-crawl", Family::Libbitcoin),
+        for (name, family, confidence) in [
+            ("btcd-0.27.0-outbound-crawl", Family::Btcd, Confidence::High),
+            (
+                "bcoin-2.2.0-outbound-crawl",
+                Family::Bcoin,
+                Confidence::High,
+            ),
+            (
+                "libbitcoin-3.8.0-outbound-crawl",
+                Family::Libbitcoin,
+                Confidence::Low,
+            ),
+            (
+                "classic-1.2.0-live1-outbound-crawl",
+                Family::Classic,
+                Confidence::Low,
+            ),
         ] {
             let (r, f) = replay_crawl_fixture(name);
             assert_eq!(
                 classify_crawl(&r.capture, r.version.as_ref(), &f),
-                Fingerprint::Known(family, Confidence::High),
+                Fingerprint::Known(family, confidence),
                 "{name}"
             );
             let inside_v2 = CrawlFeatures {
@@ -2176,6 +2296,7 @@ mod tests {
         for (name, protocol_version) in [
             ("bcoin-2.2.0-outbound-crawl", 70016),
             ("libbitcoin-3.8.0-outbound-crawl", 70015),
+            ("classic-1.2.0-live1-outbound-crawl", 70015),
         ] {
             let (r, f) = replay_crawl_fixture(name);
             let mut v = r.version.clone().unwrap();
@@ -2199,8 +2320,9 @@ mod tests {
     /// Where two families' rows share the traits, a session whose probe
     /// answers rule one out is `high`: the survey, which sends no probe
     /// before it judges, can only be `low` there. Only the `version`
-    /// fields telling them apart is `low`. (A table built for the test: no
-    /// two captured families share their traits; Knots is Core.)
+    /// fields telling them apart is `low`. (A table built for the test: of
+    /// the captured families only libbitcoin and Classic share their
+    /// traits, and their probes do not tell them apart; Knots is Core.)
     #[test]
     fn a_probe_answer_that_tells_families_apart_is_high_confidence() {
         let base = CRAWL_TABLE
@@ -2265,6 +2387,10 @@ mod tests {
             ("/satd:0.7.0/", Some(Family::Satd)),
             ("/bitcoin-seeder:0.01/", Some(Family::BitcoinSeeder)),
             ("/bitnodes.io:0.3/", Some(Family::Bitnodes)),
+            ("/nimrod:0.1.0/", Some(Family::Nimrod)),
+            ("/bridge:0.1.3/", Some(Family::Bridge)),
+            ("/Classic:1.2.0(EB3.7)/", Some(Family::Classic)),
+            ("/therealbitcoin.org:0.9.99.99/", None),
             ("/Satoshi:31.2.0(comment)/", Some(Family::Core)),
             ("/other:1/", None),
             ("", None),
