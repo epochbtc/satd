@@ -976,9 +976,13 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
     },
     CrawlRow {
         // libbitcoin answers our BIP 324 attempt with its v1 `version`
-        // and closes; the v1 redial completes. It closes the session 60 s
-        // in with no `getaddr` answer, before any probe: so no probe
-        // answer is pinned.
+        // and closes; the v1 redial completes. With an empty address book
+        // (the 3.6.0 captures) it gives no `getaddr` answer and closes the
+        // session 60 s in, before any probe; seeded through its hosts file
+        // (3.8.0) it answers in `addr` and closes on the unknown message, as
+        // libbitcoin-network's `proxy` stops a channel on any command it
+        // cannot load. That disconnect is what tells it from Classic, which
+        // shares every other trait but the `version` fields.
         captures: &[
             "libbitcoin-3.6.0-outbound-crawl", "libbitcoin-3.6.0-outbound-crawl-v2",
             "libbitcoin-3.8.0-outbound-crawl", "libbitcoin-3.8.0-outbound-crawl-v2",
@@ -992,8 +996,8 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
         ],
         transports: Transports::V1Only,
         v2_decoys: false, v2_version_contents: false,
-        probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Either],
-        getaddr: None,
+        probes: [Answer::Either, Answer::Either, Answer::Either, Answer::Disconnects],
+        getaddr: Some(AddrKind::Addr),
     },    // The rows below, and nimrod's above, rest on live captures alone
     // (`fingerprintnode`, D24) of the one release seen on the network, from
     // two or more sessions
@@ -1035,8 +1039,10 @@ pub const CRAWL_TABLE: &[CrawlRow] = &[
         ],
         family: Family::Classic,
         // Nothing negotiated and its own `ping` straight after `verack`,
-        // as libbitcoin: only the `version` fields (70012, relay on) tell
-        // the two apart, so a match of either is `low`.
+        // as libbitcoin; but it stays silent on the unknown message, where
+        // libbitcoin disconnects. A session whose unknown-message probe did
+        // not run is told from libbitcoin's by the `version` fields alone
+        // (70012, relay on), so `low`.
         traits: &[
             Trait::NeverNegotiates("wtxidrelay"), Trait::NeverNegotiates("sendaddrv2"), Trait::Then("ping"),
             Trait::Protocol(70012), Trait::Relay(true),
@@ -2299,8 +2305,10 @@ mod tests {
     /// libbitcoin never completed one, so the same shape inside BIP 324 is
     /// some other implementation. bcoin's and libbitcoin's rows pin their
     /// protocol versions, and libbitcoin's its relay flag. libbitcoin and
-    /// Classic share every trait but those of the `version`, so each is
-    /// `low`.
+    /// Classic share every trait but those of the `version`; the unknown
+    /// message, on which libbitcoin disconnects and Classic is silent, makes
+    /// each `high`, and without that probe each is `low` (libbitcoin 3.6.0,
+    /// captured with an empty address book, never reached it).
     #[test]
     fn the_v1_only_crawl_rows_pin_their_transport_and_version() {
         for (name, family, confidence) in [
@@ -2313,12 +2321,17 @@ mod tests {
             (
                 "libbitcoin-3.8.0-outbound-crawl",
                 Family::Libbitcoin,
+                Confidence::High,
+            ),
+            (
+                "libbitcoin-3.6.0-outbound-crawl",
+                Family::Libbitcoin,
                 Confidence::Low,
             ),
             (
                 "classic-1.2.0-live1-outbound-crawl",
                 Family::Classic,
-                Confidence::Low,
+                Confidence::High,
             ),
         ] {
             let (r, f) = replay_crawl_fixture(name);
@@ -2370,7 +2383,8 @@ mod tests {
     /// before it judges, can only be `low` there. Only the `version`
     /// fields telling them apart is `low`. (A table built for the test: of
     /// the captured families only libbitcoin and Classic share their
-    /// traits, and their probes do not tell them apart; Knots is Core.)
+    /// traits, and the unknown message tells them apart only once it runs;
+    /// Knots is Core.)
     #[test]
     fn a_probe_answer_that_tells_families_apart_is_high_confidence() {
         let base = CRAWL_TABLE

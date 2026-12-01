@@ -112,7 +112,7 @@ more live captures of that release (`fingerprintnode`):
 | rbitcoin | the same negotiation, then `sendheaders`; BIP 324 only | 0.8.0, a 0.8.99 development build, 0.9.2 |
 | btcd | `sendaddrv2` with no `wtxidrelay`; v1 only | 0.24.2, 0.25.0, 0.27.0 |
 | bcoin | protocol 70015, its own `addr` straight after `verack`; v1 only | 2.0.0, 2.1.2, 2.2.0 |
-| libbitcoin | protocol 70013, `relay` off, nothing negotiated, its own `ping` straight after `verack`; v1 only | 3.6.0, 3.8.0 |
+| libbitcoin | protocol 70013, `relay` off, nothing negotiated, its own `ping` straight after `verack`; closes on the unknown message; v1 only | 3.6.0, 3.8.0 |
 | nimrod | rbitcoin's negotiation and `sendheaders`, then `sendcmpct` and its own `addrv2`; an `addr` answer to `getaddr`; closes on the unknown message; BIP 324 only | 0.1.0, live (2 sessions, 1 node) |
 | bridge | protocol 70016, `relay` off, a service bit set, nothing negotiated; BIP 324 only | 0.1.3, live (3 nodes) |
 | classic (Bitcoin Classic) | protocol 70012, `relay` on, nothing negotiated, its own `ping` straight after `verack`; an `addr` answer; v1 only | 1.2.0, live (3 sessions, 1 node) |
@@ -121,11 +121,12 @@ A row also holds what none of its captures contradicted: no BIP 324 decoy
 packet or version-packet contents, the probe answers (`notfound` for the
 unknown transaction from all but Core, which answers it only when its
 operator grants the crawler relay; silence for the unknown message, but for
-nimrod, which closes the connection; no other disconnect) and an `addrv2`
-answer to `getaddr`, but for nimrod's and Classic's `addr`. A family
-captured over one transport only is pinned to it. libbitcoin and Classic
-share every trait but the `version` fields, so a match of either is
-`low`.
+nimrod and libbitcoin, which close the connection; no other disconnect)
+and an `addrv2` answer to `getaddr`, but for nimrod's, libbitcoin's and
+Classic's `addr`. A family captured over one transport only is pinned to
+it. libbitcoin and Classic share every other trait but the `version`
+fields, so a session whose unknown-message probe did not run is `low`
+for either.
 
 The result is `high` when the session matches one family's row, `low` when
 only the `version` fields told two families' rows apart, and a
