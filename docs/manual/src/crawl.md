@@ -131,9 +131,14 @@ for either.
 The result is `high` when the session matches one family's row, `low` when
 only the `version` fields told two families' rows apart, and a
 **mismatch** when the user agent names another family than the one
-matched. When no row matches, the family the user agent names is reported
-with confidence **`claimed`**: a release whose shape no capture has, or a
-node that closed on a probe. A claimed family is never counted as
+matched and that family's rows all rule out what the node did, its
+`version` fields aside. A mismatch accuses the node of passing for a
+client it is not, so a claim no row can check (Floresta, which accepts no
+connection, has no crawl row) or one its family's row admits too (Classic
+and libbitcoin, when the unknown-message probe that tells them apart did
+not run) is reported as `claimed` instead. When no row matches, the family the user agent names is
+likewise reported with confidence **`claimed`**: a release whose shape no
+capture has, or a node that closed on a probe. A claimed family is never counted as
 observed: `getcrawlinfo`, the metrics and the export count it under
 `claimed`, apart from both its family and `unknown`. It is never a
 mismatch. A user agent that names no family is `unknown`. Every session

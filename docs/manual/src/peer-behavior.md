@@ -38,9 +38,9 @@ result is one of:
 | Result | Means |
 |---|---|
 | `known` | The transcript matches one family's row, and the user agent names that family or none. `confidence` is `high` when the traits alone tell, `low` when another family's row has the same traits and the `version` fields told them apart. |
-| `claimed` | No row matches, and the user agent names a family: `claimed` is that family. Nothing the peer did confirmed it, so it is never counted as an observed family and is never a `mismatch`. A release that behaves unlike every captured one, or a connection that closed before showing its traits (Core's feeler, rbitcoin's catch-up connection), ends here. |
+| `claimed` | No row matches, or one matches but nothing rules out the family the user agent names (see `mismatch`): `claimed` is that family. Nothing the peer did confirmed it, so it is never counted as an observed family and is never a `mismatch`. A release that behaves unlike every captured one, or a connection that closed before showing its traits (Core's feeler, rbitcoin's catch-up connection), ends here. |
 | `unknown` | No row matches and the user agent names no family, or the transcript is not settled yet (less than 10 seconds connected and still open). |
-| `mismatch` | The user agent names one family and the transcript matches another. |
+| `mismatch` | The user agent names one family, the transcript matches another's row, and every row of the named family rules out what the peer did (its `version` fields aside, which it states as it states its user agent). A named family with no row, or one whose row admits the transcript too, is `claimed` instead: a mismatch accuses the peer, so it needs behaviour the named client does not show. |
 
 The network crawl (`-crawl`) judges its own sessions against rows of their
 own, captured against the crawl's `version` (services 0, `relay` off),

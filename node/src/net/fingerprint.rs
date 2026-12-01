@@ -158,7 +158,13 @@ pub enum Fingerprint {
     /// transcript is not settled yet.
     #[default]
     Unknown,
-    /// The user agent names one family and the transcript matches another.
+    /// The user agent names one family, the transcript matches another's
+    /// row, and the named family has rows none of which admits what the
+    /// peer did (its `version` fields aside, which it states as it states
+    /// its user agent). A claim no row can check, or one whose family's row
+    /// also admits the session, is [`Confidence::Claimed`] instead: a
+    /// mismatch accuses the peer, so it needs behaviour the claimed client
+    /// does not show.
     Mismatch { claimed: Family, observed: Family },
 }
 
@@ -542,10 +548,19 @@ fn classify_in(
         });
     };
     let observed = row.family;
+    let phases = Phases::of(capture).expect("a row matched");
     match claimed {
-        Some(claimed) if claimed != observed => Fingerprint::Mismatch { claimed, observed },
+        Some(claimed) if claimed != observed => {
+            let mut own = table.iter().filter(|r| r.family == claimed).peekable();
+            let contradicted =
+                own.peek().is_some() && !own.any(|r| r.admits_session(inbound, &phases, version));
+            if contradicted {
+                Fingerprint::Mismatch { claimed, observed }
+            } else {
+                Fingerprint::Known(claimed, Confidence::Claimed)
+            }
+        }
         _ => {
-            let phases = Phases::of(capture).expect("a row matched");
             let only_version_tells = table.iter().any(|other| {
                 other.family != observed && other.admits_session(inbound, &phases, version)
             });
@@ -1176,10 +1191,19 @@ fn classify_crawl_in(
         });
     };
     let observed = row.family;
+    let phases = Phases::of(capture).expect("a row matched");
     match claimed {
-        Some(claimed) if claimed != observed => Fingerprint::Mismatch { claimed, observed },
+        Some(claimed) if claimed != observed => {
+            let mut own = table.iter().filter(|r| r.family == claimed).peekable();
+            let contradicted =
+                own.peek().is_some() && !own.any(|r| r.admits_session(&phases, version, features));
+            if contradicted {
+                Fingerprint::Mismatch { claimed, observed }
+            } else {
+                Fingerprint::Known(claimed, Confidence::Claimed)
+            }
+        }
         _ => {
-            let phases = Phases::of(capture).expect("a row matched");
             let only_version_tells = table.iter().any(|other| {
                 other.family != observed && other.admits_session(&phases, version, features)
             });
@@ -1401,7 +1425,8 @@ mod tests {
     /// A shape with no feature negotiation pins its protocol version: the
     /// seeder and Core before 0.21 dialing us both send `version verack
     /// getaddr`, and only the protocol version tells them apart (`low`). At
-    /// a version neither row pins, the user agent's family is only claimed.
+    /// a version neither row pins, or at the other's, the user agent's
+    /// family is only claimed.
     #[test]
     fn a_shape_without_negotiation_pins_its_protocol_version() {
         let r = replay_fixture("bitcoin-seeder-92d2b46-inbound");
@@ -1415,15 +1440,15 @@ mod tests {
             classify(true, &core.capture, core.version.as_ref(), true),
             Fingerprint::Known(Family::Core, Confidence::Low)
         );
-        // The seeder's agent at Core 0.20's version is Core's shape.
+        // The seeder's agent at Core 0.20's version matches Core's row, but
+        // the seeder's row admits the same messages: only the `version`
+        // fields, which the peer states as it states its user agent, chose
+        // Core, so the claim is not contradicted.
         v.protocol_version = 70015;
         v.services = 1;
         assert_eq!(
             classify(true, &r.capture, Some(&v), true),
-            Fingerprint::Mismatch {
-                claimed: Family::BitcoinSeeder,
-                observed: Family::Core
-            }
+            Fingerprint::Known(Family::BitcoinSeeder, Confidence::Claimed)
         );
         v.protocol_version = 70014;
         assert_eq!(
@@ -2265,6 +2290,70 @@ mod tests {
         assert_eq!(
             classify_crawl(&r.capture, Some(&v), &f),
             Fingerprint::Known(Family::Core, Confidence::High)
+        );
+    }
+
+    /// A mismatch needs behaviour the claimed client does not show: a claim
+    /// whose own family's row admits the session (only the `version`
+    /// fields, which the peer states as it states its user agent, chose the
+    /// other row), or whose family has no row to check, is `claimed`. A
+    /// claim the session's behaviour rules out is still a mismatch.
+    #[test]
+    fn a_mismatch_needs_a_row_of_the_claimed_family_to_rule_the_session_out() {
+        let with_ua = |name: &str, ua: &str| {
+            let (r, f) = replay_crawl_fixture(name);
+            let mut v = r.version.clone().unwrap();
+            v.user_agent = ua.into();
+            classify_crawl(&r.capture, Some(&v), &f)
+        };
+        // libbitcoin and Classic share every trait but the `version` fields
+        // and the unknown message. Where that probe did not run (libbitcoin
+        // 3.6.0's captures), libbitcoin's shape under Classic's user agent
+        // is no contradiction; where it ran, the disconnect or the silence
+        // rules the claimed family out.
+        assert_eq!(
+            with_ua("libbitcoin-3.6.0-outbound-crawl", "/Classic:1.2.0(EB3.7)/"),
+            Fingerprint::Known(Family::Classic, Confidence::Claimed)
+        );
+        assert_eq!(
+            with_ua("libbitcoin-3.8.0-outbound-crawl", "/Classic:1.2.0(EB3.7)/"),
+            Fingerprint::Mismatch {
+                claimed: Family::Classic,
+                observed: Family::Libbitcoin
+            }
+        );
+        assert_eq!(
+            with_ua("classic-1.2.0-live1-outbound-crawl", "/libbitcoin:3.8.0/"),
+            Fingerprint::Mismatch {
+                claimed: Family::Libbitcoin,
+                observed: Family::Classic
+            }
+        );
+        // Floresta accepts no connection, so it has no crawl row to check.
+        assert_eq!(
+            with_ua("core-32.1-outbound-crawl-v2", "/Floresta:0.9.1/"),
+            Fingerprint::Known(Family::Floresta, Confidence::Claimed)
+        );
+        // btcd's row needs no `wtxidrelay`; Core's shape sends it.
+        assert_eq!(
+            with_ua("core-32.1-outbound-crawl-v2", "/btcwire:0.5.0/btcd:0.27.0/"),
+            Fingerprint::Mismatch {
+                claimed: Family::Btcd,
+                observed: Family::Core
+            }
+        );
+        // The same on node connections: btcd's inbound shape is `low`
+        // (Floresta's and bitnodes' rows share it), but no Core row admits
+        // it, so a Core user agent on it is still a mismatch.
+        let r = replay_fixture("btcd-0.27.0-inbound");
+        let mut v = r.version.clone().unwrap();
+        v.user_agent = "/Satoshi:31.2.0/".into();
+        assert_eq!(
+            classify(true, &r.capture, Some(&v), true),
+            Fingerprint::Mismatch {
+                claimed: Family::Core,
+                observed: Family::Btcd
+            }
         );
     }
 
