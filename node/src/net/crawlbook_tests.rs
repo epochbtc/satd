@@ -2002,6 +2002,54 @@ fn next_due_where_applies_the_filter_before_the_limit() {
     assert_eq!(due, vec![(onion, SessionKind::Discovery)]);
 }
 
+/// Each kind of network takes its own share of the list: a backlog of
+/// onions due first does not crowd the clearnet addresses out, and a kind
+/// with a share of 0 contributes nothing.
+/// Perturbation: one shared limit (`next_due_where` with the sum) and the
+/// clearnet addresses are left out behind the onions.
+#[test]
+fn next_due_per_network_gives_each_kind_its_share() {
+    let mut book = CrawlBook::default();
+    let onion = |i: u8| {
+        let mut key = [0u8; 32];
+        key[0] = i;
+        PeerAddr::Onion {
+            host: crate::net::peer::torv3_to_onion_host(&key),
+            port: 8333,
+        }
+    };
+    for i in 0..20 {
+        assert!(book.seed(onion(i), 0, NOW));
+    }
+    for i in 0..3 {
+        assert!(book.seed(v4(i), 0, NOW + 1));
+    }
+    let shared = book.next_due_where(NOW + 2, 5, |_| true);
+    assert!(
+        shared.iter().all(|(a, _)| a.is_onion()),
+        "the fixture's onions come first"
+    );
+
+    let due = book.next_due_per_network(NOW + 2, 3, 2, |_| true);
+    assert_eq!(due.iter().filter(|(a, _)| a.is_onion()).count(), 2);
+    assert_eq!(due.iter().filter(|(a, _)| !a.is_onion()).count(), 3);
+    assert_eq!(
+        due[..2],
+        book.next_due(NOW + 2, 2)[..],
+        "each kind in order"
+    );
+
+    let clear_only = book.next_due_per_network(NOW + 2, 10, 0, |_| true);
+    assert_eq!(clear_only.len(), 3);
+    assert!(clear_only.iter().all(|(a, _)| !a.is_onion()));
+    assert!(
+        book.next_due_per_network(NOW + 2, 10, 10, |a| !a.is_onion())
+            .iter()
+            .all(|(a, _)| !a.is_onion()),
+        "the filter still applies"
+    );
+}
+
 // ---- A session ended at the crawl proxy ----
 
 /// A session released (its dial failed at `-crawlproxy`) leaves the entry
