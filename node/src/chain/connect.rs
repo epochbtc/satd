@@ -244,7 +244,9 @@ pub(crate) fn median_of(mut timestamps: Vec<u32>) -> u32 {
 pub fn block_subsidy(chain: Chain, height: u32) -> u64 {
     let interval = match chain {
         Chain::Regtest => 150,
-        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => 210_000,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
+            210_000
+        }
     };
     let halvings = height / interval;
     if halvings >= 64 {
@@ -511,8 +513,8 @@ pub(crate) const BIP34_IMPLIES_BIP30_LIMIT: u32 = 1_983_702;
 ///   from below the BIP 34 height is checked in full.
 /// - It ends at [`BIP34_IMPLIES_BIP30_LIMIT`].
 ///
-/// On regtest, signet and testnet4 Core's `BIP34Hash` is null, so the skip
-/// never applies and BIP 30 is always enforced.
+/// On regtest, signet, testnet4 and testnet5 Core's `BIP34Hash` is null, so
+/// the skip never applies and BIP 30 is always enforced.
 fn bip30_enforced(
     chain: Chain,
     height: u32,
@@ -530,7 +532,7 @@ fn bip30_enforced(
             21_111,
             "0000000023b3a96d3484e5abb3755c413e7d41500f8e2a5c3f0dd01299cd8ef8",
         ),
-        Chain::Testnet4 | Chain::Signet | Chain::Regtest => return true,
+        Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => return true,
     };
     // `pprev->GetAncestor(BIP34Height)` is null until the parent reaches that
     // height.

@@ -272,7 +272,9 @@ pub fn template_gate(
     use crate::chain::Chain;
     match chain {
         Chain::Main => {}
-        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => return Ok(()),
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            return Ok(());
+        }
     }
     if connections == 0 {
         return Err((-9, "satd is not connected!".to_string()));

@@ -182,7 +182,9 @@ pub fn min_coin_age(chain: Chain, coin: &Coin) -> u32 {
     // age by default.
     let age = match chain {
         Chain::Main => MIN_COIN_AGE,
-        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => TEST_MIN_COIN_AGE,
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            TEST_MIN_COIN_AGE
+        }
     };
     if coin.coinbase {
         age.max(COINBASE_MATURITY)

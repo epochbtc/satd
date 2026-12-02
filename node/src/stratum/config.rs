@@ -56,10 +56,13 @@ pub struct V2Config {
 ///
 /// Mainnet's is sized for a small ASIC — a ~1 TH/s device finds a
 /// difficulty-10,000 share about every 35 seconds; vardiff adjusts from
-/// there. Signet has no entry because the server refuses to run on it.
+/// there. Testnet5 takes mainnet's: with no minimum-difficulty exception
+/// and a block difficulty of at least about a million, it is mined by
+/// ASICs, not CPUs. Signet has no entry because the server refuses to run
+/// on it.
 pub fn default_initial_difficulty(chain: Chain) -> u64 {
     match chain {
-        Chain::Main => 10_000,
+        Chain::Main | Chain::Testnet5 => 10_000,
         Chain::Regtest => 1,
         Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => 1_000,
     }
@@ -74,7 +77,9 @@ pub fn default_initial_difficulty(chain: Chain) -> u64 {
 pub fn should_issue_work(chain: Chain, initial_block_download: bool) -> bool {
     match chain {
         Chain::Regtest => true,
-        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => !initial_block_download,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
+            !initial_block_download
+        }
     }
 }
 

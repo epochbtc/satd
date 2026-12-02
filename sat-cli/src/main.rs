@@ -48,6 +48,9 @@ struct Cli {
     #[arg(long, help = "Use testnet4 network", global = true)]
     testnet4: bool,
 
+    #[arg(long, help = "Use testnet5 network", global = true)]
+    testnet5: bool,
+
     #[arg(long, help = "Use signet network", global = true)]
     signet: bool,
 
@@ -61,7 +64,8 @@ struct Cli {
     )]
     signetchallenge: Option<String>,
 
-    /// Bitcoin Core's `-chain=<name>`: main, test, testnet4, signet, regtest.
+    /// Bitcoin Core's `-chain=<name>`: main, test, testnet4, testnet5, signet,
+    /// regtest.
     #[arg(long, value_name = "NAME", help = "Chain to use", global = true)]
     chain: Option<String>,
 
@@ -360,6 +364,7 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         "regtest",
         "testnet",
         "testnet4",
+        "testnet5",
         "signet",
         "signetchallenge",
         "chain",
@@ -964,6 +969,7 @@ async fn main() {
         regtest: cli.regtest,
         testnet: cli.testnet,
         testnet4: cli.testnet4,
+        testnet5: cli.testnet5,
         signet: cli.signet,
         rpcconnect: cli.rpcconnect.clone(),
         rpcport: cli.rpcport,

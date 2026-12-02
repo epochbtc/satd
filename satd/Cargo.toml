@@ -187,7 +187,7 @@ electrum-client = { version = "0.25", default-features = false }
 bitcoincore-rpc = "0.19"
 # BIP 324 v2 connection to Core in the P2P decoding differential
 # (tests/core_p2p_differential.rs). Already in the graph through `node`.
-bip324 = "0.10"
+bip324 = "0.11.1"
 # Third-party Esplora REST client (BDK). Same parity-oracle role
 # for the Esplora surface. `default-features = false` +
 # `features = ["blocking"]` selects the `minreq` blocking

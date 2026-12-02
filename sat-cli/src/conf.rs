@@ -5,10 +5,12 @@
 //! The daemon's rules this mirrors (`satd/src/config.rs`):
 //!
 //! - **Chain:** a command-line selector (`-chain=`, `-regtest`, `-testnet`,
-//!   `-testnet4`, `-signet`) wins; otherwise the file's global-scope `chain=`
-//!   or a bare `regtest=1` / `testnet=1` / `testnet4=1` / `signet=1`. More
-//!   than one selector on either side is an error.
-//! - **Sections:** `[main]`, `[test]`, `[testnet4]`, `[signet]`, `[regtest]`.
+//!   `-testnet4`, `-testnet5`, `-signet`) wins; otherwise the file's
+//!   global-scope `chain=` or a bare `regtest=1` / `testnet=1` /
+//!   `testnet4=1` / `testnet5=1` / `signet=1`. More than one selector on
+//!   either side is an error.
+//! - **Sections:** `[main]`, `[test]`, `[testnet4]`, `[testnet5]`,
+//!   `[signet]`, `[regtest]`.
 //!   A key in the active chain's section beats the same key in the global
 //!   scope, and within one scope the **first** occurrence wins (Bitcoin Core's
 //!   config-file precedence). A top-level `rpcport=` applies on every chain,
@@ -32,6 +34,7 @@ pub enum Chain {
     Main,
     Test,
     Testnet4,
+    Testnet5,
     Signet,
     Regtest,
 }
@@ -43,10 +46,11 @@ impl Chain {
             "main" | "mainnet" | "bitcoin" => Ok(Chain::Main),
             "test" | "testnet" | "testnet3" => Ok(Chain::Test),
             "testnet4" => Ok(Chain::Testnet4),
+            "testnet5" => Ok(Chain::Testnet5),
             "signet" => Ok(Chain::Signet),
             "regtest" => Ok(Chain::Regtest),
             other => Err(format!(
-                "unknown chain {other:?}. Accepted values: main, test, testnet4, signet, regtest."
+                "unknown chain {other:?}. Accepted values: main, test, testnet4, testnet5, signet, regtest."
             )),
         }
     }
@@ -57,6 +61,7 @@ impl Chain {
             Chain::Main => "main",
             Chain::Test => "test",
             Chain::Testnet4 => "testnet4",
+            Chain::Testnet5 => "testnet5",
             Chain::Signet => "signet",
             Chain::Regtest => "regtest",
         }
@@ -68,6 +73,7 @@ impl Chain {
             Chain::Main => None,
             Chain::Test => Some("testnet3"),
             Chain::Testnet4 => Some("testnet4"),
+            Chain::Testnet5 => Some("testnet5"),
             Chain::Signet => Some("signet"),
             Chain::Regtest => Some("regtest"),
         }
@@ -78,6 +84,7 @@ impl Chain {
             Chain::Main => 8332,
             Chain::Test => 18332,
             Chain::Testnet4 => 48332,
+            Chain::Testnet5 => 18352,
             Chain::Signet => 38332,
             Chain::Regtest => 18443,
         }
@@ -87,7 +94,7 @@ impl Chain {
     pub fn signer_name(self) -> &'static str {
         match self {
             Chain::Main => "main",
-            Chain::Test | Chain::Testnet4 => "test",
+            Chain::Test | Chain::Testnet4 | Chain::Testnet5 => "test",
             Chain::Signet => "signet",
             Chain::Regtest => "regtest",
         }
@@ -180,6 +187,7 @@ impl ConfFile {
             ("regtest", Chain::Regtest),
             ("testnet", Chain::Test),
             ("testnet4", Chain::Testnet4),
+            ("testnet5", Chain::Testnet5),
             ("signet", Chain::Signet),
         ] {
             let on = self
@@ -191,7 +199,7 @@ impl ConfFile {
                 match bare {
                     Some(prev) if prev != chain => {
                         return Err("config file selects more than one chain; set only one of \
-                             regtest/testnet/testnet4/signet (or use chain=)"
+                             regtest/testnet/testnet4/testnet5/signet (or use chain=)"
                             .to_string());
                     }
                     _ => bare = Some(chain),
@@ -247,6 +255,7 @@ pub struct CliConn {
     pub regtest: bool,
     pub testnet: bool,
     pub testnet4: bool,
+    pub testnet5: bool,
     pub signet: bool,
     pub rpcconnect: Option<String>,
     pub rpcport: Option<u16>,
@@ -269,6 +278,7 @@ impl CliConn {
             (self.regtest, Chain::Regtest),
             (self.testnet, Chain::Test),
             (self.testnet4, Chain::Testnet4),
+            (self.testnet5, Chain::Testnet5),
             (self.signet, Chain::Signet),
         ] {
             if on {
@@ -277,7 +287,8 @@ impl CliConn {
         }
         if picked.len() > 1 {
             return Err(
-                "Invalid combination of -regtest, -signet, -testnet, -testnet4 and -chain. \
+                "Invalid combination of -regtest, -signet, -testnet, -testnet4, -testnet5 and \
+                 -chain. \
                  Can use at most one."
                     .to_string(),
             );
@@ -565,6 +576,8 @@ signetchallenge=51
         for (body, chain) in [
             ("chain=signet\n", Chain::Signet),
             ("testnet4=1\n", Chain::Testnet4),
+            ("testnet5=1\n", Chain::Testnet5),
+            ("chain=testnet5\n", Chain::Testnet5),
             ("testnet=1\n", Chain::Test),
             ("regtest=0\n", Chain::Main),
             ("", Chain::Main),
@@ -594,6 +607,14 @@ signetchallenge=51
             ..Default::default()
         };
         assert_eq!(resolve_str(&cli, "").unwrap().port, 48332);
+        let cli = CliConn {
+            testnet5: true,
+            ..Default::default()
+        };
+        let c = resolve_str(&cli, "").unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Testnet5, 18352));
+        assert_eq!(Chain::Testnet5.subdir(), Some("testnet5"));
+        assert_eq!(Chain::Testnet5.section(), "testnet5");
     }
 
     #[test]

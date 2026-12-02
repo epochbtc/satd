@@ -1857,9 +1857,11 @@ impl Config {
         };
 
         // Network resolution. Precedence (highest first):
-        //   1. CLI:  --chain=<name>, or --regtest/--testnet/--testnet4/--signet
+        //   1. CLI:  --chain=<name>, or --regtest/--testnet/--testnet4/
+        //      --testnet5/--signet
         //   2. config file (global scope): chain=<name>, or the bare
-        //      selectors regtest=1 / testnet=1 / testnet4=1 / signet=1
+        //      selectors regtest=1 / testnet=1 / testnet4=1 / testnet5=1 /
+        //      signet=1
         //   3. profile defaults
         //   4. mainnet
         //
@@ -1876,10 +1878,12 @@ impl Config {
             && (cli.regtest == Some(true)
                 || cli.testnet == Some(true)
                 || cli.testnet4 == Some(true)
+                || cli.testnet5 == Some(true)
                 || cli.signet == Some(true))
         {
             return Err(
-                "--chain conflicts with --regtest/--testnet/--testnet4/--signet — pass only one"
+                "--chain conflicts with --regtest/--testnet/--testnet4/--testnet5/--signet — \
+                 pass only one"
                     .to_string(),
             );
         }
@@ -1909,6 +1913,7 @@ impl Config {
             (file_select("regtest"), Chain::Regtest),
             (file_select("testnet"), Chain::Testnet3),
             (file_select("testnet4"), Chain::Testnet4),
+            (file_select("testnet5"), Chain::Testnet5),
             (file_select("signet"), Chain::Signet),
         ] {
             if selected {
@@ -1916,7 +1921,7 @@ impl Config {
                     Some(prev) if prev != net => {
                         return Err(
                             "config file selects more than one network — set only one of \
-                             regtest/testnet/testnet4/signet (or use chain=)"
+                             regtest/testnet/testnet4/testnet5/signet (or use chain=)"
                                 .to_string(),
                         );
                     }
@@ -1948,6 +1953,8 @@ impl Config {
             Chain::Testnet3
         } else if cli.testnet4 == Some(true) {
             Chain::Testnet4
+        } else if cli.testnet5 == Some(true) {
+            Chain::Testnet5
         } else if cli.signet == Some(true) {
             Chain::Signet
         } else if let Some(net) = chain_from_file_net.or(file_bool_net) {
@@ -5424,6 +5431,7 @@ pub fn chain_subdir(chain: Chain, signet_challenge: Option<&[u8]>) -> Option<Str
         Chain::Regtest => Some("regtest".to_string()),
         Chain::Testnet3 => Some("testnet3".to_string()),
         Chain::Testnet4 => Some("testnet4".to_string()),
+        Chain::Testnet5 => Some("testnet5".to_string()),
         Chain::Signet => Some(node::validation::signet::signet_data_dir(signet_challenge)),
     }
 }
@@ -5519,17 +5527,26 @@ pub struct CliArgs {
     )]
     pub testnet4: Option<bool>,
 
+    /// Use the testnet5 network (BIP 95; Bitcoin Core's `-testnet5`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Use testnet5 network"
+    )]
+    pub testnet5: Option<bool>,
+
     /// Bitcoin Core's unified network selector. Accepted values:
-    /// `main`, `test`, `signet`, `regtest`. `testnet4` is recognised
-    /// but currently rejected with a clear error — the underlying
-    /// chain params are not yet wired through satd (tracked
-    /// separately; see SATD_CLI_COMPAT_AUDIT.md). Conflicts with the
-    /// older `--regtest`/`--testnet`/`--signet` flags; the operator
-    /// must pick one form.
+    /// `main`, `test`, `testnet4`, `testnet5`, `signet`, `regtest`.
+    /// Conflicts with the single-network flags (`--regtest`, `--testnet`,
+    /// `--testnet4`, `--testnet5`, `--signet`); the operator must pick one
+    /// form.
     #[arg(
         long,
         value_name = "NAME",
-        help = "Network selector: main|test|signet|regtest. Alternative to --regtest/--testnet/--signet."
+        help = "Network selector: main|test|testnet4|testnet5|signet|regtest. Alternative to --regtest/--testnet/--testnet4/--testnet5/--signet."
     )]
     pub chain: Option<String>,
 
@@ -10127,6 +10144,7 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "regtest",
     "testnet",
     "testnet4",
+    "testnet5",
     "signet",
     "listen",
     "blocksonly",
@@ -10325,6 +10343,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "regtest",
         "testnet",
         "testnet4",
+        "testnet5",
         "signet",
         "chain",
         "datadir",
@@ -11112,6 +11131,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "regtest",
     "testnet",
     "testnet4",
+    "testnet5",
     "signet",
     "chain",
     // Filesystem
@@ -11707,6 +11727,7 @@ const CORE_V30_KEYS: &[&str] = &[
     "testactivationheight",
     "testnet",
     "testnet4",
+    "testnet5",
     "timeout",
     "torcontrol",
     "torpassword",
@@ -12198,10 +12219,11 @@ fn parse_chain_name(s: &str) -> Result<Chain, String> {
         "main" | "mainnet" | "bitcoin" => Ok(Chain::Main),
         "test" | "testnet" | "testnet3" => Ok(Chain::Testnet3),
         "testnet4" => Ok(Chain::Testnet4),
+        "testnet5" => Ok(Chain::Testnet5),
         "signet" => Ok(Chain::Signet),
         "regtest" => Ok(Chain::Regtest),
         other => Err(format!(
-            "--chain: unknown network {other:?}. Accepted values: main, test, testnet4, signet, regtest."
+            "--chain: unknown network {other:?}. Accepted values: main, test, testnet4, testnet5, signet, regtest."
         )),
     }
 }
@@ -15437,6 +15459,7 @@ testactivationheight=bip34@2
             testnet: Some(false),
             signet: Some(false),
             testnet4: None,
+            testnet5: None,
             chain: None,
             blocksdir: None,
             signetseednode: Vec::new(),
@@ -15766,6 +15789,7 @@ testactivationheight=bip34@2
             testnet: Some(false),
             signet: Some(false),
             testnet4: None,
+            testnet5: None,
             chain: None,
             blocksdir: None,
             signetseednode: Vec::new(),
@@ -18623,6 +18647,68 @@ mcpallowedhost=node.local
     #[test]
     fn parse_chain_name_accepts_testnet4() {
         assert_eq!(parse_chain_name("testnet4").unwrap(), Chain::Testnet4);
+    }
+
+    // ---- testnet5 (BIP 95) ----
+
+    #[test]
+    fn testnet5_via_chain_selector_flag_and_negation() {
+        let cfg = Config::from_cli(parse_cli(["satd", "--chain=testnet5"]).unwrap()).unwrap();
+        assert_eq!(cfg.chain, Chain::Testnet5);
+        assert_eq!(cfg.rpcport, 18352);
+        assert_eq!(cfg.port, 18353);
+        let argv = normalize_args(vec!["satd".into(), "-testnet5".into()]);
+        let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
+        assert_eq!(cfg.chain, Chain::Testnet5);
+        let argv = normalize_args(vec!["satd".into(), "-notestnet5".into()]);
+        let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
+        assert_eq!(cfg.chain, Chain::Main);
+        assert_eq!(parse_chain_name("testnet5").unwrap(), Chain::Testnet5);
+    }
+
+    #[test]
+    fn testnet5_conflicts_like_the_other_selectors() {
+        for argv in [
+            ["satd", "--chain=main", "--testnet5"],
+            ["satd", "--chain=testnet5", "--testnet4"],
+        ] {
+            assert!(
+                Config::from_cli(parse_cli(argv).unwrap()).is_err(),
+                "{argv:?}"
+            );
+        }
+        assert_eq!(network_from_conf("testnet5=1\n").unwrap(), Chain::Testnet5);
+        assert_eq!(
+            network_from_conf("chain=testnet5\n").unwrap(),
+            Chain::Testnet5
+        );
+        let err = network_from_conf("testnet4=1\ntestnet5=1\n").unwrap_err();
+        assert!(err.contains("more than one network"), "got: {err}");
+        let err = network_from_conf("chain=testnet4\ntestnet5=1\n").unwrap_err();
+        assert!(err.contains("conflicting"), "got: {err}");
+    }
+
+    /// Testnet5 keeps its data in `testnet5/`, and its hidden service gets
+    /// the next port up, 18354, as in Core #35861.
+    #[test]
+    fn testnet5_datadir_and_onion_port() {
+        let cfg = Config::from_cli(parse_cli(["satd", "--testnet5", "--datadir=/data"]).unwrap())
+            .unwrap();
+        assert_eq!(cfg.network_datadir(), PathBuf::from("/data/testnet5"));
+        assert_eq!(cfg.blocks_dir(), PathBuf::from("/data/testnet5/blocks"));
+        assert_eq!(
+            chain_subdir(Chain::Testnet5, None).as_deref(),
+            Some("testnet5")
+        );
+        let cfg = Config::from_cli(
+            parse_cli(["satd", "--testnet5", "--listenonion=1", "--listen=1"]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cfg.binds.iter().any(|b| b.onion && b.addr.port() == 18354),
+            "{:?}",
+            cfg.binds
+        );
     }
 
     // ---- bare network selectors in bitcoin.conf (Core drop-in compat) ----

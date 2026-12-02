@@ -2070,7 +2070,10 @@ const TIMESTAMP_WINDOW: i64 = 2 * 60 * 60;
 fn prune_after_height(chain: Chain) -> u32 {
     match chain {
         Chain::Main => 100_000,
-        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => 1_000,
+        // Testnet5: Core #35861's `nPruneAfterHeight`.
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            1_000
+        }
     }
 }
 

@@ -655,7 +655,7 @@ fn net_datadir_from(ctx: &RpcContext) -> Option<std::path::PathBuf> {
     let chain = ctx.chain_state.chain;
     Some(match chain {
         Chain::Main => base,
-        Chain::Testnet3 | Chain::Testnet4 | Chain::Regtest => {
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Regtest => {
             base.join(chain.datadir_name().expect("not mainnet"))
         }
         // A custom signet's own directory (#1271), as satd's config names it.

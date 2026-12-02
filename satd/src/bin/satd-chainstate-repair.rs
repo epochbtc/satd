@@ -47,7 +47,7 @@ struct Args {
     blocksdir: Option<PathBuf>,
 
     /// Network the node runs on (drives script verification):
-    /// main | testnet4 | signet | regtest.
+    /// main | testnet3 | testnet4 | testnet5 | signet | regtest.
     #[arg(long)]
     network: String,
 
@@ -97,11 +97,12 @@ fn parse_network(s: &str) -> Result<node::chain::Chain, String> {
     match s {
         "main" | "mainnet" | "bitcoin" => Ok(Chain::Main),
         "testnet4" => Ok(Chain::Testnet4),
+        "testnet5" => Ok(Chain::Testnet5),
         "testnet" | "testnet3" => Ok(Chain::Testnet3),
         "signet" => Ok(Chain::Signet),
         "regtest" => Ok(Chain::Regtest),
         other => Err(format!(
-            "unknown network {other:?} (expected main|testnet4|signet|regtest)"
+            "unknown network {other:?} (expected main|testnet3|testnet4|testnet5|signet|regtest)"
         )),
     }
 }

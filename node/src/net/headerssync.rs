@@ -49,6 +49,8 @@ impl HeadersSyncParams {
             Chain::Main => (649, 15400),
             Chain::Testnet3 => (682, 14613),
             Chain::Testnet4 => (616, 16199),
+            // Core #35861's values (marked there to be regenerated).
+            Chain::Testnet5 => (212, 5495),
             Chain::Signet => (629, 15885),
             Chain::Regtest => (275, 7017),
         };

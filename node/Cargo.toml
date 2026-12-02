@@ -53,7 +53,7 @@ miniz_oxide = "0.8"
 # IP to Country Lite or MaxMind GeoLite2 Country. Only `country.iso_code` is
 # read. ISC. No default features (no mmap): the file is read into memory.
 maxminddb = { version = "0.33", default-features = false }
-bip324 = "0.10"
+bip324 = "0.11.1"
 tls-config = { path = "../tls-config" }
 # Names the server-side TLS stream type for the Stratum listener. Already in
 # the graph through `tls-config`, with the same features.

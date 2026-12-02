@@ -85,7 +85,9 @@ pub struct AssumeUtxoData {
 pub fn assumeutxo_for_network(chain: Chain) -> Vec<AssumeUtxoData> {
     match chain {
         Chain::Main => mainnet_anchors(),
-        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => Vec::new(),
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            Vec::new()
+        }
     }
 }
 

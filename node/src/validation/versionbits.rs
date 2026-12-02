@@ -69,8 +69,9 @@ pub fn testdummy_deployment(chain: Chain) -> Bip9Deployment {
             threshold: 1815,
             period: 2016,
         },
-        // Testnet3 and testnet4 use the 75% threshold.
-        Chain::Testnet3 | Chain::Testnet4 => Bip9Deployment {
+        // Testnet3, testnet4 and testnet5 (Core #35861) use the 75%
+        // threshold.
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 => Bip9Deployment {
             bit: 28,
             start_time: NEVER_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -124,7 +125,10 @@ pub fn taproot_deployment(chain: Chain) -> Bip9Deployment {
             threshold: 1815,
             period: 2016,
         },
-        Chain::Testnet4 => Bip9Deployment {
+        // Testnet5 is newer than Core's taproot deployment, which Core
+        // #35861 does not define for it; reported as testnet4's, active
+        // from genesis.
+        Chain::Testnet4 | Chain::Testnet5 => Bip9Deployment {
             bit: 2,
             start_time: ALWAYS_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -584,7 +588,8 @@ impl UnknownBitsParams {
                 threshold: 108,
                 min_height: 0,
             },
-            Chain::Testnet4 | Chain::Signet => Self {
+            // Testnet5: Core #35861's `MinBIP9WarningHeight = 0`.
+            Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => Self {
                 period: 2016,
                 threshold: 1512,
                 min_height: 0,

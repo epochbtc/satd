@@ -107,7 +107,7 @@ pub fn now_micros() -> u64 {
 ///
 /// Core gates on `Params().IsMockableChain()`, and only regtest sets
 /// `m_is_mockable_chain = true` (`src/kernel/chainparams.cpp`); main, testnet3,
-/// testnet4 and signet all set it false. This is the whole of the safety
+/// testnet4, testnet5 and signet all set it false. This is the whole of the safety
 /// argument for shipping a clock-moving RPC, so it is a named function with a
 /// test rather than an inline comparison: on any other network a caller with
 /// RPC access could move block-timestamp acceptance, mempool expiry, and the
@@ -116,7 +116,7 @@ pub fn clock_is_mockable(chain: crate::chain::Chain) -> bool {
     use crate::chain::Chain;
     match chain {
         Chain::Regtest => true,
-        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => false,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => false,
     }
 }
 

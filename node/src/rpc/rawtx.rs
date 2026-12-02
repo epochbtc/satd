@@ -289,12 +289,14 @@ fn genesis_coinbase_txid(chain: Chain) -> bitcoin::Txid {
         static MAINNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static TESTNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static TESTNET4: OnceLock<bitcoin::Txid> = OnceLock::new();
+        static TESTNET5: OnceLock<bitcoin::Txid> = OnceLock::new();
         static SIGNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static REGTEST: OnceLock<bitcoin::Txid> = OnceLock::new();
         match chain {
             Chain::Main => &MAINNET,
             Chain::Testnet3 => &TESTNET,
             Chain::Testnet4 => &TESTNET4,
+            Chain::Testnet5 => &TESTNET5,
             Chain::Signet => &SIGNET,
             Chain::Regtest => &REGTEST,
         }

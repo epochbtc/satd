@@ -15,7 +15,7 @@ pub fn checkpoints_for_network(chain: Chain) -> Vec<Checkpoint> {
     match chain {
         Chain::Signet => signet_checkpoints(),
         Chain::Main => mainnet_checkpoints(),
-        Chain::Testnet3 | Chain::Testnet4 | Chain::Regtest => Vec::new(),
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Regtest => Vec::new(),
     }
 }
 

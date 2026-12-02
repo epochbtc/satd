@@ -39,7 +39,7 @@ satd-auth = { path = "../satd-auth" }
 satd-psbt = { path = "../satd-psbt" }
 # BIP 324 transport for the P2P decoding differential's v2 connection to
 # Core; the version `node` resolves.
-bip324 = "=0.10.0"
+bip324 = "=0.11.1"
 
 [[bin]]
 name = "block_differential"

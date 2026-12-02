@@ -1,4 +1,3 @@
-use bitcoin::Network;
 use bitcoin::consensus::serialize;
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
@@ -38,8 +37,11 @@ pub enum ConnectionWriter {
 }
 
 impl Connection {
-    pub fn new(stream: TcpStream, network: Network) -> Self {
-        Self::with_magic(stream, Magic::from(network))
+    /// A v1 connection framed with `chain`'s message start. Taken from the
+    /// chain, not a rust-bitcoin network: testnet5 has its own magic but
+    /// encodes as testnet4.
+    pub fn new(stream: TcpStream, chain: crate::chain::Chain) -> Self {
+        Self::with_magic(stream, chain.magic())
     }
 
     /// Construct a v1 connection with an explicit network magic. Used for

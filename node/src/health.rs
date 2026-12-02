@@ -148,7 +148,9 @@ pub mod defaults {
     pub fn tip_stall_for(chain: Chain) -> u64 {
         match chain {
             Chain::Regtest => 0,
-            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => TIP_STALL_SECS,
+            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
+                TIP_STALL_SECS
+            }
         }
     }
     /// 10 GiB. Enough headroom to notice before a mainnet node wedges mid-block
@@ -186,7 +188,7 @@ pub mod defaults {
     pub fn peer_floor_for(chain: Chain, connect_peers: usize) -> u64 {
         match chain {
             Chain::Regtest => 0,
-            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => {
+            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
                 if connect_peers > 0 {
                     PEER_FLOOR.min(connect_peers as u64)
                 } else {
@@ -234,7 +236,9 @@ pub mod defaults {
         match chain {
             Chain::Main => REORG_DEPTH,
             Chain::Regtest => 0,
-            Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => REORG_DEPTH_TEST_NETWORK,
+            Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
+                REORG_DEPTH_TEST_NETWORK
+            }
         }
     }
 }
