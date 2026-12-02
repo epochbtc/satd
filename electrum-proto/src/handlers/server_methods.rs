@@ -58,7 +58,7 @@ pub fn banner(state: &ElectrumState) -> Result<Value, JsonRpcError> {
     let s = state.config.banner.clone().unwrap_or_else(|| {
         format!(
             "powered by satd {}\nhttps://github.com/epochbtc/satd",
-            env!("CARGO_PKG_VERSION")
+            node::VERSION
         )
     });
     Ok(Value::String(s))
@@ -171,7 +171,7 @@ fn server_name(state: &ElectrumState) -> String {
         .config
         .server_name
         .clone()
-        .unwrap_or_else(|| format!("{DEFAULT_SERVER_NAME_PREFIX}/{}", env!("CARGO_PKG_VERSION")))
+        .unwrap_or_else(|| format!("{DEFAULT_SERVER_NAME_PREFIX}/{}", node::VERSION))
 }
 
 /// `server.peers.subscribe()` — always returns `[]`. We're not part of
@@ -194,7 +194,7 @@ mod tests {
     ///   probing only for a lowercased name containing `electrs`.
     #[test]
     fn the_default_server_name_suits_sparrow_bluewallet_and_cake() {
-        let name = format!("{DEFAULT_SERVER_NAME_PREFIX}/{}", env!("CARGO_PKG_VERSION"));
+        let name = format!("{DEFAULT_SERVER_NAME_PREFIX}/{}", node::VERSION);
         let lower = name.to_lowercase();
         assert!(
             lower.contains("electrumx"),

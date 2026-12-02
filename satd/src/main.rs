@@ -210,7 +210,7 @@ fn write_rebuild_marker(
     };
     let marker = node::rebuild_marker::RebuildMarker::now(
         kind,
-        env!("CARGO_PKG_VERSION"),
+        node::VERSION,
         node::storage::rocksdb_store::CURRENT_SCHEMA_VERSION,
         prev_tip_height.max(earlier),
     );
@@ -873,12 +873,12 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     }
 
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
+        version = node::VERSION,
         network = %config.chain.network(),
         datadir = %config.datadir.display(),
         rpcport = config.rpcport,
         "satd v{} starting",
-        env!("CARGO_PKG_VERSION")
+        node::VERSION
     );
 
     // Separate, bounded tokio runtime for the remotely-consumed *read*
@@ -4356,7 +4356,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             peer_manager: peer_manager.clone(),
             chain: config.chain,
             start_time: std::time::Instant::now(),
-            version: env!("CARGO_PKG_VERSION"),
+            version: node::VERSION,
             addr_subs: Some(address_index_concrete.subscription_registry()),
             addr_enabled: config.addressindex,
             sp_enabled: config.silentpaymentindex,
@@ -5997,7 +5997,7 @@ async fn start_metrics_startup(
 
     let status = Arc::new(node::metrics::StartupStatus {
         progress: progress.clone(),
-        version: env!("CARGO_PKG_VERSION"),
+        version: node::VERSION,
         chain: config.chain,
         status_page: config.statuspage,
     });

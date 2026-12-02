@@ -846,9 +846,10 @@ impl Connected for EventsConn {
     }
 }
 
-/// Response metadata key carrying the node's version (`CARGO_PKG_VERSION`, e.g.
-/// `0.6.0`). Every `Subscribe` and `Watch` response carries it, so an SDK can
-/// apply the compatibility rule in `STABILITY_POLICY.md` before the first
+/// Response metadata key carrying the node's version ([`node::VERSION`], e.g.
+/// `0.6.0`, or `0.8.0-pre-abcd123` for a development build). Every
+/// `Subscribe` and `Watch` response carries it, so an SDK can apply the
+/// compatibility rule in `STABILITY_POLICY.md` before the first
 /// event — a quiet `Watch` may never deliver one. A node that predates this
 /// header (0.5.x and earlier) sends neither key.
 pub const VERSION_METADATA_KEY: &str = "satd-version";
@@ -908,7 +909,7 @@ fn stamp_version<T>(mut resp: Response<T>) -> Response<T> {
     let md = resp.metadata_mut();
     md.insert(
         VERSION_METADATA_KEY,
-        tonic::metadata::MetadataValue::from_static(env!("CARGO_PKG_VERSION")),
+        tonic::metadata::MetadataValue::from_static(node::VERSION),
     );
     md.insert(
         SCHEMA_METADATA_KEY,
@@ -4244,7 +4245,7 @@ mod tests {
     fn assert_version_metadata(md: &tonic::metadata::MetadataMap) {
         assert_eq!(
             md.get(VERSION_METADATA_KEY).and_then(|v| v.to_str().ok()),
-            Some(env!("CARGO_PKG_VERSION")),
+            Some(node::VERSION),
             "stream response must carry the node version",
         );
         assert_eq!(

@@ -1383,7 +1383,7 @@ impl AppState {
     /// The two can legitimately differ (a TUI talking to an older/newer node).
     pub fn version_line(&self) -> String {
         let srv = self.server_version.as_deref().unwrap_or("?");
-        format!(" srv v{} · tui v{} ", srv, env!("CARGO_PKG_VERSION"))
+        format!(" srv v{} · tui v{} ", srv, env!("SATD_VERSION"))
     }
 
     /// Update the mempool size distribution + top-N from a `getmempoolsummary`

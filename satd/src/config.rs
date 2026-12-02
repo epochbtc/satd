@@ -1781,7 +1781,7 @@ impl Config {
                     // (including its own functional tests) greps for the word
                     // "version". clap's default is `satd <v>`, which does not
                     // contain it.
-                    println!("satd version {}", env!("CARGO_PKG_VERSION"));
+                    println!("satd version {}", node::VERSION);
                     node::shutdown::exit_now(0);
                 }
                 if e.kind() == ErrorKind::DisplayHelp {
