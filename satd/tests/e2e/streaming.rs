@@ -136,7 +136,7 @@ async fn grpc_streams_advertise_node_version() {
     ] {
         assert_eq!(
             md.get("satd-version").and_then(|v| v.to_str().ok()),
-            Some(env!("CARGO_PKG_VERSION")),
+            Some(node::VERSION),
             "{rpc}: satd-version header",
         );
         assert_eq!(

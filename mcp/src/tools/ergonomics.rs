@@ -41,7 +41,7 @@ pub fn get_metrics_snapshot(ctx: &McpContext) -> String {
         peer_manager: ctx.peer_manager.clone(),
         chain: ctx.chain_state.chain,
         start_time: ctx.start_time,
-        version: env!("CARGO_PKG_VERSION"),
+        version: node::VERSION,
         // Mirror the HTTP `/metrics` path: report the node's real
         // address-index state, not a hardcoded "disabled" / zero.
         addr_subs: ctx.addr_subs.clone(),
@@ -83,7 +83,7 @@ pub fn get_readiness(ctx: &McpContext) -> String {
         peer_manager: ctx.peer_manager.clone(),
         chain: ctx.chain_state.chain,
         start_time: ctx.start_time,
-        version: env!("CARGO_PKG_VERSION"),
+        version: node::VERSION,
         addr_subs: None,
         addr_enabled: false,
         sp_enabled: false,

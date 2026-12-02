@@ -645,7 +645,7 @@ impl SatdMcpServer {
 impl ServerHandler for SatdMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("satd-mcp", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("satd-mcp", node::VERSION))
             .with_instructions(
                 "MCP server for satd, a Bitcoin Core-compatible node. \
                  Provides tools for querying blockchain state, mempool, peers, fees, \

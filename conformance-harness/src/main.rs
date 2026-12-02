@@ -174,7 +174,7 @@ fn dispatch(op: &str, req: &Fields) -> Result<Fields, Fail> {
 fn info() -> Fields {
     let mut fields = Fields::new();
     fields.insert("name".into(), json!("satd"));
-    fields.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+    fields.insert("version".into(), json!(node::VERSION));
     fields.insert("spec_version".into(), json!(SPEC_VERSION));
     let ops: Vec<&str> = OPS.iter().chain(chain::OPS).copied().collect();
     fields.insert("ops".into(), json!(ops));

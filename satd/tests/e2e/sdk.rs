@@ -217,16 +217,10 @@ async fn sdk_learns_the_node_version() {
         .subscribe(SubscribeOptions::default())
         .await
         .expect("subscribe");
-    assert_eq!(
-        client.node_version().as_deref(),
-        Some(env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(client.node_version().as_deref(), Some(node::VERSION));
     let mut fresh = connect(&sn).await;
     let _watch = fresh.watch().await.expect("watch");
-    assert_eq!(
-        fresh.node_version().as_deref(),
-        Some(env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(fresh.node_version().as_deref(), Some(node::VERSION));
 }
 
 /// `watch` + `add_outpoints` delivers `OutpointSpent` in the mempool, then again

@@ -349,7 +349,7 @@ fn crawl_version_fields_are_exact() {
     assert_eq!(v.start_height, pm.chain_state.tip_height() as i32);
     assert_eq!(
         v.user_agent,
-        format!("/satd:{}(crawler; census)/", env!("CARGO_PKG_VERSION"))
+        format!("/satd:{}(crawler; census)/", crate::VERSION)
     );
     assert_eq!(v.receiver, Address::new(&to, ServiceFlags::NONE));
     assert_eq!(

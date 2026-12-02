@@ -32,10 +32,15 @@ pub mod validation;
 pub mod warn_budget;
 pub mod warnings;
 
-/// BIP 14 user agent string with no `-uacomment` comments, derived from
-/// Cargo.toml version at compile time. This is what a node reports unless
-/// [`set_user_agent`] has installed a commented form.
-pub const USER_AGENT: &str = concat!("/satd:", env!("CARGO_PKG_VERSION"), "/");
+/// The version this build reports: the Cargo.toml version, and for a
+/// development version (`-pre`) the commit it was built from, abbreviated
+/// to 7 hex digits (`0.8.0-pre-abcd123`). Set by `build.rs`.
+pub const VERSION: &str = env!("SATD_VERSION");
+
+/// BIP 14 user agent string with no `-uacomment` comments, carrying
+/// [`VERSION`]. This is what a node reports unless [`set_user_agent`] has
+/// installed a commented form.
+pub const USER_AGENT: &str = concat!("/satd:", env!("SATD_VERSION"), "/");
 
 /// Bitcoin Core's `MAX_SUBVERSION_LENGTH`. A peer's advertised user agent
 /// rides in every `version` message, so it is bounded.
@@ -118,11 +123,7 @@ pub fn format_user_agent(comments: &[String]) -> Result<String, String> {
     let ua = if comments.is_empty() {
         USER_AGENT.to_string()
     } else {
-        format!(
-            "/satd:{}({})/",
-            env!("CARGO_PKG_VERSION"),
-            comments.join("; ")
-        )
+        format!("/satd:{}({})/", VERSION, comments.join("; "))
     };
 
     if ua.len() > MAX_SUBVERSION_LENGTH {
@@ -175,5 +176,48 @@ mod user_agent_tests {
                 ),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    /// A development version carries the commit (7 lowercase hex digits)
+    /// when the build could tell it; a release version never does.
+    #[test]
+    fn the_version_is_the_package_version_with_a_commit_on_a_development_one() {
+        let base = env!("CARGO_PKG_VERSION");
+        if !base.contains("-pre") {
+            assert_eq!(VERSION, base);
+            return;
+        }
+        if VERSION == base {
+            return; // no git and no SATD_BUILD_COMMIT
+        }
+        let commit = VERSION
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .unwrap_or_else(|| panic!("{VERSION} is not {base}-<commit>"));
+        assert_eq!(commit.len(), 7, "{VERSION}");
+        assert!(
+            commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{VERSION}"
+        );
+        assert_eq!(USER_AGENT, format!("/satd:{VERSION}/"));
+    }
+
+    /// `node`, `sat-cli` and `sat-tui` carry one build script, copied: a
+    /// container build's dependency stage rebuilds each crate's `build.rs`
+    /// alone, so it cannot `include!` a shared file.
+    #[test]
+    fn the_three_build_scripts_are_the_same() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        let node = read("node/build.rs");
+        assert_eq!(read("sat-cli/build.rs"), node, "sat-cli/build.rs");
+        assert_eq!(read("sat-tui/build.rs"), node, "sat-tui/build.rs");
     }
 }

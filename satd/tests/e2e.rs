@@ -1927,7 +1927,7 @@ fn test_e2e_electrum_server_name_signals_compatibility_and_is_configurable() {
         "clients gate on this exact substring; `electrum` does not match, got {name:?}"
     );
     assert!(
-        name.contains(env!("CARGO_PKG_VERSION")),
+        name.contains(node::VERSION),
         "and it carries satd's version, got {name:?}"
     );
 

@@ -35,7 +35,7 @@ mod signer;
 #[derive(Parser, Debug)]
 #[command(
     name = "sat-cli",
-    version,
+    version = env!("SATD_VERSION"),
     about = "Bitcoin-Core-compatible RPC client"
 )]
 struct Cli {

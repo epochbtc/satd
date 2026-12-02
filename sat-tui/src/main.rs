@@ -24,7 +24,7 @@ use rpc::{RpcClient, RpcError};
 use state::{AppState, RpcFailure, ViewMode};
 
 #[derive(Parser, Debug)]
-#[command(name = "sat-tui", version, about = "Terminal dashboard for satd")]
+#[command(name = "sat-tui", version = env!("SATD_VERSION"), about = "Terminal dashboard for satd")]
 struct CliArgs {
     #[arg(long, help = "Use regtest network")]
     regtest: bool,

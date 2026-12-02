@@ -217,7 +217,7 @@ fn session_caps_are_the_sum_of_their_phases() {
 
 #[test]
 fn the_user_agent_declares_a_crawler() {
-    let v = env!("CARGO_PKG_VERSION");
+    let v = crate::VERSION;
     assert_eq!(user_agent(None).unwrap(), format!("/satd:{v}(crawler)/"));
     assert_eq!(
         user_agent(Some("census@example")).unwrap(),
