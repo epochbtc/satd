@@ -210,7 +210,10 @@ fetched:
 - The coinbase must commit to the next height on the current tip, pay the
   address the token was issued for, claim no more than the subsidy plus the
   declared fees, and carry a witness commitment that matches the declared
-  transactions.
+  transactions. Where BIP 54 is enforced (testnet5, regtest under
+  `-test=bip54`) its lock time must be the previous height and its input
+  sequence not final; the custom job's `coinbase_tx_locktime` and
+  `coinbase_tx_input_n_sequence` are held to the same.
 - The custom job must name the current tip and difficulty, a merkle path that
   matches the declaration, a coinbase prefix of at most eight bytes starting
   with the height, and outputs that satisfy the same payout and value rules

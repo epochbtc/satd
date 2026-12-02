@@ -174,6 +174,18 @@ pub enum MempoolError {
     PolicyScript(String, Option<String>),
     #[error("bad-txns-in-belowout")]
     BadAmounts,
+    /// BIP 54 (testnet5, regtest under `-test=bip54`): a transaction of
+    /// exactly 64 bytes without its witness can never be in a block. Core
+    /// #35793's `PreChecks` reason; consensus, so `-acceptnonstdtxn` does not
+    /// lift it.
+    #[error("txn-size-64")]
+    Bip54Size64,
+    /// BIP 54: more than 2,500 potentially executed legacy sigops over the
+    /// inputs. Core #35793's `CheckTxInputs` reason; consensus, as
+    /// [`Self::Bip54Size64`]. Other chains count the same limit as policy
+    /// (`bad-txns-nonstandard-inputs`).
+    #[error("bad-txns-legacy-sigops")]
+    Bip54LegacySigops,
     #[error("bad-txns-premature-spend-of-coinbase")]
     PrematureCoinbaseSpend,
     /// The transaction's absolute locktime is not satisfied for the next
@@ -287,6 +299,8 @@ impl MempoolError {
             // Everything else is an "invalid or rejected" verdict, which
             // Core funnels through `MEMPOOL_REJECTED` -> `-26`.
             Self::BadAmounts
+            | Self::Bip54Size64
+            | Self::Bip54LegacySigops
             | Self::Script(..)
             | Self::PolicyScript(..)
             | Self::DecodeFailed
@@ -348,6 +362,8 @@ impl MempoolError {
                 format!("mempool-script-verify-flag-failed ({s})")
             }
             MempoolError::BadAmounts => "bad-txns-in-belowout".to_string(),
+            MempoolError::Bip54Size64 => "txn-size-64".to_string(),
+            MempoolError::Bip54LegacySigops => "bad-txns-legacy-sigops".to_string(),
             MempoolError::PrematureCoinbaseSpend => {
                 "bad-txns-premature-spend-of-coinbase".to_string()
             }
@@ -406,6 +422,12 @@ impl MempoolError {
                 }
             }),
             MempoolError::NonStandardInputs(detail) => Some(detail.clone()),
+            // Core #35793's debug strings.
+            MempoolError::Bip54Size64 => Some(
+                "Transactions with a witness-stripped size of exactly 64 bytes are invalid."
+                    .to_string(),
+            ),
+            MempoolError::Bip54LegacySigops => Some("too many legacy sigops (BIP54)".to_string()),
             MempoolError::TooManySigops(cost) => Some(cost.to_string()),
             // Core: `strprintf("%d < %d", package_fee, min_relay_fee)`.
             MempoolError::InsufficientFee(fee, required) => Some(format!("{fee} < {required}")),
@@ -3134,6 +3156,38 @@ impl Mempool {
     /// standardness path (an `allow` rule may forgive these) and the eager path
     /// share one definition and can never drift. Consensus rules are **not** here
     /// — those are never exemptable (§6.2 floor).
+    /// BIP 54's 64-byte rule where the chain enforces it (testnet5, regtest
+    /// under `-test=bip54`): a transaction no block may hold is refused, as
+    /// Core #35793's `PreChecks` does on every chain. Elsewhere unchanged.
+    fn check_bip54_size(tx: &Transaction, chain: crate::chain::Chain) -> Result<(), MempoolError> {
+        if crate::validation::pow::enforces_bip54(chain)
+            && tx.base_size() == crate::chain::connect::BIP54_INVALID_TX_NONWITNESS_SIZE
+        {
+            return Err(MempoolError::Bip54Size64);
+        }
+        Ok(())
+    }
+
+    /// BIP 54's legacy sigop limit where the chain enforces it, as consensus
+    /// (Core #35793's `CheckTxInputs`, right after the inputs resolve).
+    /// Elsewhere the same count stays policy, in
+    /// [`Self::check_spend_standardness`].
+    fn check_bip54_sigops(
+        tx: &Transaction,
+        prev_outputs: &[TxOut],
+        chain: crate::chain::Chain,
+    ) -> Result<(), MempoolError> {
+        if crate::validation::pow::enforces_bip54(chain)
+            && !crate::validation::sigops::within_bip54_sigop_limit(
+                tx,
+                prev_outputs.iter().map(|p| p.script_pubkey.as_script()),
+            )
+        {
+            return Err(MempoolError::Bip54LegacySigops);
+        }
+        Ok(())
+    }
+
     /// Core's `ValidateInputsStandardness` then `IsWitnessStandard`, over the
     /// outputs `tx` spends.
     fn check_spend_standardness(
@@ -3550,6 +3604,8 @@ impl Mempool {
                 return Err(e);
             }
         }
+        // After `IsStandardTx`, as Core's `PreChecks`; never forgiven.
+        Self::check_bip54_size(&tx, chain_state.chain)?;
 
         let tx_size = bitcoin::consensus::serialize(&tx).len();
 
@@ -3689,6 +3745,7 @@ impl Mempool {
 
             return Err(MempoolError::MissingInputs);
         }
+        Self::check_bip54_sigops(&tx, &prev_outputs, chain_state.chain)?;
 
         // Before `ancestors` becomes the transitive set: the TRUC rules read
         // the direct parents.
@@ -6875,6 +6932,7 @@ impl Mempool {
             }
             deferred_nonstd = Some(e);
         }
+        Self::check_bip54_size(tx, chain_state.chain)?;
 
         // Standardness checks (dust, etc.) are deferred until after the fee
         // rate check so that a 0-fee tx is rejected as "min relay fee not met"
@@ -7002,6 +7060,7 @@ impl Mempool {
                 return Err(MempoolError::MissingInputs);
             }
         }
+        Self::check_bip54_sigops(tx, &prev_outputs, chain_state.chain)?;
 
         let sum_outputs: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
         if sum_inputs < sum_outputs {
@@ -10247,6 +10306,10 @@ impl Mempool {
 #[cfg(test)]
 #[path = "pool_sigops_tests.rs"]
 mod sigops_tests;
+
+#[cfg(test)]
+#[path = "pool_bip54_tests.rs"]
+mod bip54_tests;
 
 #[cfg(test)]
 #[path = "pool_policy_tests.rs"]

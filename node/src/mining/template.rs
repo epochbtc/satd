@@ -87,14 +87,71 @@ pub struct BlockTemplate {
 /// applies it on every network, and so does this, so a miner that honours
 /// `mintime` builds a block that passes the rule wherever it is enforced. Without the floor in `mintime`, a testnet4
 /// miner that stamps a retarget block at the advertised `mintime` builds one
-/// that fails `check_difficulty` as a timewarp.
-fn minimum_time(median_time_past: u32, height: u32, parent_time: u32, interval: u32) -> u32 {
+/// that fails `check_difficulty` as a timewarp. BIP 54's own bound on that
+/// block (two hours) is looser, so the same floor serves testnet5.
+///
+/// `period_first_time` is the timestamp of the first block of the period
+/// when the block is its last (`height % interval == interval - 1`) on a
+/// chain that enforces BIP 54: the block may not be stamped before it
+/// (`time-negative-interval`), so neither is the floor. Core raises the floor
+/// there on every network; satd only where BIP 54 is enforced, so the other
+/// networks' templates do not change (see [`period_first_time`]).
+fn minimum_time(
+    median_time_past: u32,
+    height: u32,
+    parent_time: u32,
+    interval: u32,
+    period_first_time: Option<u32>,
+) -> u32 {
     use crate::validation::pow::MAX_TIMEWARP;
-    let min_time = median_time_past + 1;
+    let mut min_time = median_time_past + 1;
     if height.is_multiple_of(interval) {
-        min_time.max(parent_time.saturating_sub(MAX_TIMEWARP))
+        min_time = min_time.max(parent_time.saturating_sub(MAX_TIMEWARP));
+    }
+    if let Some(first) = period_first_time {
+        min_time = min_time.max(first);
+    }
+    min_time
+}
+
+/// The first block's timestamp of the retarget period a block at `height`
+/// on `tip` ends, when it ends one on a chain that enforces BIP 54 (Core's
+/// `GetMinimumTime`, the Murch-Zawy floor). `None` anywhere else, and when
+/// the ancestor cannot be found: the block is then judged by `accept_block`,
+/// which fails closed on the same missing entry.
+fn period_first_time(
+    chain_state: &ChainState,
+    tip: &crate::storage::blockindex::BlockIndexEntry,
+    height: u32,
+) -> Option<u32> {
+    use crate::validation::pow::{ancestor_at, bip54_active_at, difficulty_adjustment_interval};
+    let interval = difficulty_adjustment_interval(chain_state.chain);
+    if !bip54_active_at(chain_state.chain, height) || height % interval != interval - 1 {
+        return None;
+    }
+    ancestor_at(tip, height + 1 - interval, &|hash: &BlockHash| {
+        chain_state.get_block_index(hash)
+    })
+    .ok()
+    .map(|first| first.header.time)
+}
+
+/// BIP 54 (rule 5) at height 1 and above: a coinbase's `nLockTime` is the
+/// height before its block's, and its input's `nSequence` is not final, so
+/// the lock time is enforced.
+pub const BIP54_COINBASE_SEQUENCE: u32 = 0xffff_fffe;
+
+/// The coinbase `(nLockTime, nSequence)` a template gives a block at
+/// `height` on `chain`: under BIP 54 (testnet5, regtest with `-test=bip54`)
+/// the height before and [`BIP54_COINBASE_SEQUENCE`], as Core's
+/// `CreateNewBlock` sets them; elsewhere `(0, 0xffffffff)`, as satd always
+/// has. Core uses the BIP 54 pair on every network; satd keeps the other
+/// networks' coinbases unchanged.
+pub fn coinbase_lock(chain: crate::chain::Chain, height: u32) -> (u32, u32) {
+    if crate::validation::pow::bip54_active_at(chain, height) {
+        (height - 1, BIP54_COINBASE_SEQUENCE)
     } else {
-        min_time
+        (0, u32::MAX)
     }
 }
 
@@ -330,6 +387,7 @@ fn assemble_template(
         height,
         tip_entry.header.time,
         crate::validation::pow::difficulty_adjustment_interval(chain_state.chain),
+        period_first_time(chain_state, &tip_entry, height),
     );
     let cur_time = std::cmp::max(now, min_time);
 
@@ -870,11 +928,11 @@ pub(crate) mod tests {
         // Parent stamped far ahead of the median: only a retarget height
         // brings it into play.
         assert_eq!(
-            minimum_time(1_700_000_000, 2015, 1_700_010_000, 2016),
+            minimum_time(1_700_000_000, 2015, 1_700_010_000, 2016, None),
             1_700_000_001
         );
         assert_eq!(
-            minimum_time(1_700_000_000, 2017, 1_700_010_000, 2016),
+            minimum_time(1_700_000_000, 2017, 1_700_010_000, 2016, None),
             1_700_000_001
         );
     }
@@ -889,18 +947,21 @@ pub(crate) mod tests {
         let parent_time = mtp + 10_000;
         for height in [2016, 4032] {
             assert_eq!(
-                minimum_time(mtp, height, parent_time, 2016),
+                minimum_time(mtp, height, parent_time, 2016, None),
                 parent_time - 600
             );
         }
         // The median already above the floor wins.
-        assert_eq!(minimum_time(mtp, 2016, mtp + 300, 2016), mtp + 1);
+        assert_eq!(minimum_time(mtp, 2016, mtp + 300, 2016, None), mtp + 1);
         // A parent stamped before 600 s past the epoch does not underflow.
-        assert_eq!(minimum_time(0, 2016, 100, 2016), 1);
+        assert_eq!(minimum_time(0, 2016, 100, 2016, None), 1);
         // Regtest's period is 144 blocks: 144 is a period start there and
         // not on the other networks.
-        assert_eq!(minimum_time(mtp, 144, parent_time, 144), parent_time - 600);
-        assert_eq!(minimum_time(mtp, 144, parent_time, 2016), mtp + 1);
+        assert_eq!(
+            minimum_time(mtp, 144, parent_time, 144, None),
+            parent_time - 600
+        );
+        assert_eq!(minimum_time(mtp, 144, parent_time, 2016, None), mtp + 1);
 
         // On testnet4 a block stamped at the advertised minimum passes BIP 94,
         // where one stamped at the median plus one is a timewarp.
@@ -916,7 +977,7 @@ pub(crate) mod tests {
             chainwork: [0u8; 32],
         };
         let mut header = parent_header;
-        header.time = minimum_time(mtp, 2016, parent_time, 2016);
+        header.time = minimum_time(mtp, 2016, parent_time, 2016, None);
         let res = check_difficulty(&header, &parent, Chain::Testnet4, |_| None);
         assert!(
             !matches!(res, Err(ValidationError::TimewarpAttack)),
@@ -1074,6 +1135,15 @@ pub(crate) mod tests {
         coins: &[(bitcoin::OutPoint, crate::storage::coinview::Coin)],
         verifier: Box<dyn crate::validation::script::ScriptVerifier>,
     ) -> (ChainState, Mempool, std::path::PathBuf) {
+        make_funded_chain_env(Chain::Regtest, coins, verifier)
+    }
+
+    /// [`make_funded_template_env_with`] on `chain`.
+    pub(crate) fn make_funded_chain_env(
+        chain: Chain,
+        coins: &[(bitcoin::OutPoint, crate::storage::coinview::Coin)],
+        verifier: Box<dyn crate::validation::script::ScriptVerifier>,
+    ) -> (ChainState, Mempool, std::path::PathBuf) {
         use crate::storage::Store as _;
         let dir = std::env::temp_dir().join(format!(
             "satd-template-test-{}-{}",
@@ -1095,7 +1165,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Chain::Regtest,
+            chain,
             verifier,
             AssumeValid::Disabled,
             450,
@@ -1119,6 +1189,87 @@ pub(crate) mod tests {
         assert_eq!(template.height, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BIP 54's last block of a period may not precede the period's first:
+    /// the floor rises to that block's time when it is given, and only then.
+    #[test]
+    fn minimum_time_at_a_periods_last_block_is_its_first_blocks_time() {
+        let mtp = 1_700_000_000;
+        assert_eq!(minimum_time(mtp, 2015, mtp, 2016, Some(mtp + 50)), mtp + 50);
+        // The median above it wins.
+        assert_eq!(minimum_time(mtp, 2015, mtp, 2016, Some(mtp - 50)), mtp + 1);
+        assert_eq!(minimum_time(mtp, 2015, mtp, 2016, None), mtp + 1);
+    }
+
+    #[test]
+    fn the_coinbase_is_timelocked_to_the_height_before_under_bip54_only() {
+        assert_eq!(
+            coinbase_lock(Chain::Testnet5, 1),
+            (0, BIP54_COINBASE_SEQUENCE)
+        );
+        assert_eq!(
+            coinbase_lock(Chain::Testnet5, 5_000),
+            (4_999, BIP54_COINBASE_SEQUENCE)
+        );
+        for chain in [
+            Chain::Main,
+            Chain::Testnet3,
+            Chain::Testnet4,
+            Chain::Signet,
+            Chain::Regtest,
+        ] {
+            assert_eq!(coinbase_lock(chain, 5_000), (0, u32::MAX), "{chain:?}");
+        }
+    }
+
+    /// A testnet5 template builds a block that passes every `connect_block`
+    /// rule but proof of work (`TestBlockValidity`), so BIP 54's coinbase
+    /// rules among them; the same block with the coinbase lock time or
+    /// sequence of the other networks does not. `getblocktemplate` says so
+    /// in its rules.
+    #[test]
+    fn a_testnet5_template_block_passes_bip54() {
+        use crate::chain::state::TemplateVerdict;
+        let (cs, mp, dir) = make_funded_chain_env(Chain::Testnet5, &[], Box::new(NoopVerifier));
+        let template = create_template(&cs, &mp);
+        assert_eq!(template.height, 1);
+        let block = crate::mining::miner::unsolved_block(
+            &cs,
+            &template,
+            &bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            template.coinbase_value,
+            Vec::new(),
+        );
+        assert_eq!(block.txdata[0].lock_time.to_consensus_u32(), 0);
+        assert_eq!(block.txdata[0].input[0].sequence.0, 0xffff_fffe);
+        assert!(matches!(
+            cs.check_template_block(&block, false),
+            TemplateVerdict::Valid
+        ));
+        let mut final_sequence = block.clone();
+        final_sequence.txdata[0].input[0].sequence = bitcoin::Sequence::MAX;
+        final_sequence.header.merkle_root = final_sequence.compute_merkle_root().unwrap();
+        match cs.check_template_block(&final_sequence, false) {
+            TemplateVerdict::Invalid(reason) => {
+                assert!(reason.contains("bad-cb-sequence"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let gbt = crate::rpc::mining::get_block_template(&cs, &mp).unwrap();
+        assert_eq!(
+            gbt["rules"],
+            serde_json::json!(["csv", "!segwit", "taproot", "!consensuscleanup"])
+        );
+        let (rcs, rmp, rdir) = make_template_env();
+        let gbt = crate::rpc::mining::get_block_template(&rcs, &rmp).unwrap();
+        assert_eq!(
+            gbt["rules"],
+            serde_json::json!(["csv", "!segwit", "taproot"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&rdir);
     }
 
     #[test]

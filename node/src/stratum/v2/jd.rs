@@ -363,6 +363,10 @@ pub fn check_declaration(
         ));
     }
 
+    if let Some(detail) = bip54_coinbase_fault(work, &coinbase) {
+        return Err(refuse("invalid-job-param-value-coinbase_tx_suffix", detail));
+    }
+
     if mempool.over_weight {
         return Err(refuse(
             "invalid-job-param-value-wtxid_list",
@@ -553,6 +557,9 @@ pub fn check_custom_job(
         min_time: work.min_time,
         min_difficulty_after: work.min_difficulty_after,
         coinbase_value,
+        coinbase_lock_time: msg.coinbase_tx_locktime,
+        coinbase_sequence: msg.coinbase_tx_input_n_sequence,
+        bip54: work.bip54,
         fees: job.fees,
         witness_commitment: [0u8; 32],
         merkle_branch: job.merkle_branch.clone(),
@@ -571,6 +578,25 @@ pub fn check_custom_job(
             "the coinbase does not assemble",
         )
     })?;
+    // BIP 54: the lock time and sequence are fields of their own here, so a
+    // fault is reported against the field that carries it.
+    if work.bip54 {
+        if msg.coinbase_tx_locktime != work.coinbase_lock_time {
+            return Err(refuse(
+                "invalid-job-param-value-coinbase_tx_locktime",
+                format!(
+                    "BIP 54 needs the coinbase lock time to be {}, the height before the block's",
+                    work.coinbase_lock_time
+                ),
+            ));
+        }
+        if msg.coinbase_tx_input_n_sequence == u32::MAX {
+            return Err(refuse(
+                "invalid-job-param-value-coinbase_tx_input_n_sequence",
+                "BIP 54 needs a coinbase sequence that is not final",
+            ));
+        }
+    }
     // The custom job's coinbase is its own — any outputs that pay the token's
     // address — so the declared transactions' sigops are checked again with
     // it. The extranonce ends the scriptSig here.
@@ -672,6 +698,28 @@ fn check_outputs(outputs: &[TxOut], payout: &ScriptBuf, max_value: u64) -> Resul
 
 /// Find the extranonce length that makes `prefix ++ zeros ++ suffix` exactly
 /// one coinbase transaction with the hole inside its scriptSig.
+/// Why a coinbase a miner built itself makes a block BIP 54's rule 5
+/// refuses (`bad-cb-locktime`, `bad-cb-sequence`), on a chain that enforces
+/// it: `None` when it does not, or the coinbase passes. Rule 4 (64 bytes)
+/// cannot bite here: the coinbase pays the token's address, whose script is
+/// at least 4 bytes, after a scriptSig of at least 2, which puts its
+/// non-witness size at 66 or more.
+fn bip54_coinbase_fault(work: &Work, coinbase: &Transaction) -> Option<String> {
+    if !work.bip54 {
+        return None;
+    }
+    if coinbase.lock_time.to_consensus_u32() != work.coinbase_lock_time {
+        return Some(format!(
+            "BIP 54 needs the coinbase lock time to be {}, the height before the block's",
+            work.coinbase_lock_time
+        ));
+    }
+    if coinbase.input.first().map(|i| i.sequence) == Some(bitcoin::Sequence::MAX) {
+        return Some("BIP 54 needs a coinbase sequence that is not final".to_string());
+    }
+    None
+}
+
 fn decode_split_coinbase(prefix: &[u8], suffix: &[u8]) -> Option<(Transaction, usize, usize)> {
     for len in 0..=crate::stratum::template::MAX_EXTRANONCE_LEN {
         let mut bytes = Vec::with_capacity(prefix.len() + len + suffix.len());
@@ -812,6 +860,11 @@ mod tests {
 
     /// Work over `txs`, each paying `FEE`, and the mempool holding them.
     fn setup(txs: Vec<Transaction>) -> (Arc<Work>, MempoolView) {
+        setup_on(Chain::Regtest, txs)
+    }
+
+    /// [`setup`] on `chain`.
+    fn setup_on(chain: Chain, txs: Vec<Transaction>) -> (Arc<Work>, MempoolView) {
         let template = BlockTemplate {
             version: 0x2000_0000,
             prev_hash: BlockHash::from_byte_array([7; 32]),
@@ -845,10 +898,82 @@ mod tests {
             txids: txs.iter().map(|t| t.compute_txid()).collect(),
             over_weight: false,
         };
-        (
-            Arc::new(Work::new(template, Chain::Regtest, 1_699_999_900)),
-            mempool,
+        (Arc::new(Work::new(template, chain, 1_699_999_900)), mempool)
+    }
+
+    /// Under BIP 54 (testnet5) a miner's own coinbase must carry the lock
+    /// time and sequence the block needs: a declaration or custom job that
+    /// would make a `bad-cb-locktime` or `bad-cb-sequence` block is refused,
+    /// naming the field. The work's own coinbase carries them; on regtest
+    /// nothing changes.
+    #[test]
+    fn under_bip54_a_miners_coinbase_must_be_timelocked() {
+        let txs = three_txs();
+        let (work, mempool) = setup_on(Chain::Testnet5, txs.clone());
+        let (regtest_work, _) = setup(txs.clone());
+        assert!(work.bip54 && !regtest_work.bip54);
+        assert_eq!(
+            (work.coinbase_lock_time, work.coinbase_sequence),
+            (320, 0xffff_fffe)
+        );
+        assert_eq!(
+            (
+                regtest_work.coinbase_lock_time,
+                regtest_work.coinbase_sequence
+            ),
+            (0, u32::MAX)
+        );
+        let own = ActiveTemplate::build(work.clone(), 1, payout(1).script, 8).unwrap();
+        let coinbase = own.reassemble_coinbase(&[0; 8]);
+        assert_eq!(coinbase.lock_time.to_consensus_u32(), 320);
+        assert_eq!(coinbase.input[0].sequence.0, 0xffff_fffe);
+
+        // A coinbase built as before BIP 54: lock time 0, final sequence.
+        let err = check_declaration(
+            &declaration(&regtest_work, &payout(1), wtxids(&txs)),
+            payout(1),
+            &work,
+            SUBSIDY,
+            &mempool,
         )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid-job-param-value-coinbase_tx_suffix");
+        assert!(err.details.contains("lock time to be 320"), "{err:?}");
+        // Our own, timelocked, is taken.
+        let declared = check_declaration(
+            &declaration(&work, &payout(1), wtxids(&txs)),
+            payout(1),
+            &work,
+            SUBSIDY,
+            &mempool,
+        )
+        .expect("a timelocked coinbase");
+
+        let mut msg = custom_job_msg(&work, &declared, declared.max_coinbase_value, true);
+        msg.coinbase_prefix.push(8);
+        let err = check_custom_job(&msg, &declared, &work, 8).err().unwrap();
+        assert_eq!(err.code, "invalid-job-param-value-coinbase_tx_locktime");
+        msg.coinbase_tx_locktime = 320;
+        let err = check_custom_job(&msg, &declared, &work, 8).err().unwrap();
+        assert_eq!(
+            err.code,
+            "invalid-job-param-value-coinbase_tx_input_n_sequence"
+        );
+        msg.coinbase_tx_input_n_sequence = 0xffff_fffe;
+        let custom = check_custom_job(&msg, &declared, &work, 8).expect("timelocked");
+        assert!(custom.work.bip54);
+        let job = ActiveTemplate::from_parts(
+            custom.work.clone(),
+            5,
+            declared.payout.script.clone(),
+            custom.coinbase_prefix,
+            custom.coinbase_suffix,
+            8,
+        );
+        let block = job.reconstruct_block(&[7; 8], work.cur_time, 0, 0x2000_0000);
+        assert_eq!(block.txdata[0].lock_time.to_consensus_u32(), 320);
+        assert_eq!(block.txdata[0].input[0].sequence.0, 0xffff_fffe);
+        assert!(block.check_merkle_root());
     }
 
     fn three_txs() -> Vec<Transaction> {

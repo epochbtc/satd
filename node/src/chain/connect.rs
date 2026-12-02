@@ -528,7 +528,7 @@ pub(crate) fn check_transaction_context_with(
 }
 
 /// Core's `INVALID_TX_NONWITNESS_SIZE` (BIP 54).
-const BIP54_INVALID_TX_NONWITNESS_SIZE: usize = 64;
+pub const BIP54_INVALID_TX_NONWITNESS_SIZE: usize = 64;
 
 /// [`check_transaction_context`] for every transaction of `block` at
 /// `height`, whose parent's median time past is `median_time_past`.

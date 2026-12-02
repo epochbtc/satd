@@ -291,7 +291,7 @@ where
 /// `prev`'s ancestor at `height` (at most `prev.height`), reached through
 /// parent links. Fails closed (`BadDifficulty`) if a link is missing or
 /// inconsistent.
-fn ancestor_at<G>(
+pub(crate) fn ancestor_at<G>(
     prev: &BlockIndexEntry,
     height: u32,
     get_by_hash: &G,

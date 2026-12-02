@@ -288,6 +288,31 @@ pub fn template_gate(
     Ok(())
 }
 
+/// BIP 54's deployment name, as Core #35793 gives it (`consensuscleanup`).
+pub const CONSENSUS_CLEANUP_RULE: &str = "consensuscleanup";
+
+/// Core's refusal of a `getblocktemplate` client that does not name an
+/// active deployment which is not an optional rule (`rpc/mining.cpp`,
+/// `RPC_INVALID_PARAMETER`): with BIP 54 enforced (testnet5, regtest under
+/// `-test=bip54`) the client must list `consensuscleanup` in `rules`, since
+/// the coinbase it builds has to carry BIP 54's lock time and sequence.
+/// `client_rules` are the strings of the request's `rules` array. Other
+/// chains have no such deployment and refuse nothing here.
+pub fn check_client_rules(
+    chain: crate::chain::Chain,
+    client_rules: &[&str],
+) -> Result<(), (i32, String)> {
+    if crate::validation::pow::enforces_bip54(chain)
+        && !client_rules.contains(&CONSENSUS_CLEANUP_RULE)
+    {
+        return Err((
+            -8,
+            format!("Support for '{CONSENSUS_CLEANUP_RULE}' rule requires explicit client support"),
+        ));
+    }
+    Ok(())
+}
+
 /// Handle the `getblocktemplate` RPC call.
 ///
 /// The template is checked before it is returned, as Core's `CreateNewBlock`
@@ -364,13 +389,18 @@ pub fn get_block_template(
     // witness commitment (#548). Stock regtest activates segwit at genesis;
     // `-testactivationheight=segwit@N` is what makes the pre-segwit shape
     // reachable.
-    let rules: Vec<&str> = if pre_segwit {
+    let mut rules: Vec<&str> = if pre_segwit {
         vec!["csv"]
     } else {
         // Core marks segwit with `!`: a client that does not understand the
         // rule must not use the template as-is (BIP 9 / BIP 22).
         vec!["csv", "!segwit", "taproot"]
     };
+    // BIP 54 after the fixed rules, where Core lists its active versionbits
+    // deployments, with `!`: it is not an optional rule (#35793).
+    if crate::validation::pow::bip54_active_at(chain_state.chain, template.height) {
+        rules.push("!consensuscleanup");
+    }
     let mut result = json!({
         "version": template.version,
         "rules": rules,
