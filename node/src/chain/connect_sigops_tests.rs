@@ -81,7 +81,7 @@ fn block_spending_p2wsh(witness_scripts: &[ScriptBuf]) -> (InMemoryStore, Block)
             witness: Witness::new(),
         }],
         output: vec![TxOut {
-            value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+            value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
             script_pubkey: ScriptBuf::new(),
         }],
     };
@@ -122,7 +122,7 @@ fn connect_at_height_1(store: &InMemoryStore, block: &Block) -> Result<StoreBatc
         },
         script_verifier: &NoopVerifier,
         median_time_past: 0,
-        network: Network::Regtest,
+        chain: Chain::Regtest,
         pre_verified_txs: None,
         num_threads: 1,
         precomputed_txids: None,
@@ -177,14 +177,14 @@ fn the_block_sigop_cost_of_a_p2wsh_spend_follows_cores_count() {
     }];
     let flags = |net| crate::validation::script::script_verify_flags(net, 1);
     assert_eq!(
-        transaction_sigop_cost(&block.txdata[1], flags(Network::Regtest), &prevouts),
+        transaction_sigop_cost(&block.txdata[1], flags(Chain::Regtest), &prevouts),
         21
     );
     // Mainnet counts it the same at height 1: Core's flags have P2SH and
     // WITNESS on every block (#1244). Only an exception block's flags,
     // none at all here, leave legacy sigops alone, and this transaction has none.
     assert_eq!(
-        transaction_sigop_cost(&block.txdata[1], flags(Network::Bitcoin), &prevouts),
+        transaction_sigop_cost(&block.txdata[1], flags(Chain::Main), &prevouts),
         21
     );
     assert_eq!(transaction_sigop_cost(&block.txdata[1], 0, &prevouts), 0);

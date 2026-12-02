@@ -112,8 +112,12 @@ pub fn now_micros() -> u64 {
 /// test rather than an inline comparison: on any other network a caller with
 /// RPC access could move block-timestamp acceptance, mempool expiry, and the
 /// IBD tip-age test.
-pub fn clock_is_mockable(network: bitcoin::Network) -> bool {
-    matches!(network, bitcoin::Network::Regtest)
+pub fn clock_is_mockable(chain: crate::chain::Chain) -> bool {
+    use crate::chain::Chain;
+    match chain {
+        Chain::Regtest => true,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => false,
+    }
 }
 
 /// Install (`Some`) or clear (`None`) the mock clock.
@@ -142,6 +146,7 @@ pub static CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
 
     /// Core's `FormatISO8601DateTime`, including a leap day and the epoch.
     #[test]
@@ -190,14 +195,8 @@ mod tests {
     /// `m_is_mockable_chain`.
     #[test]
     fn only_regtest_has_a_mockable_clock() {
-        use bitcoin::Network;
-        assert!(clock_is_mockable(Network::Regtest));
-        for n in [
-            Network::Bitcoin,
-            Network::Testnet,
-            Network::Testnet4,
-            Network::Signet,
-        ] {
+        assert!(clock_is_mockable(Chain::Regtest));
+        for n in [Chain::Main, Chain::Testnet3, Chain::Testnet4, Chain::Signet] {
             assert!(!clock_is_mockable(n), "{n:?} must not accept setmocktime");
         }
     }

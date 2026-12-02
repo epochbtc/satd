@@ -158,7 +158,6 @@ fn getnetworkinfo_fee_floors_are_amounts() {
         Arc::new(cs),
         Arc::new(pool()),
         Arc::new(crate::mempool::fee::FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
     );
     // Core: `ValueFromAmount(min_relay_feerate.GetFeePerK())` (src/rpc/net.cpp).
@@ -198,7 +197,6 @@ fn getnetworkinfo_networks_follow_the_reachable_set() {
         cs.clone(),
         Arc::new(pool()),
         Arc::new(crate::mempool::fee::FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx.clone(),
     );
     // No -onlynet and no proxy: clearnet only.
@@ -220,7 +218,6 @@ fn getnetworkinfo_networks_follow_the_reachable_set() {
         cs,
         Arc::new(pool()),
         Arc::new(crate::mempool::fee::FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
         0,
         125,

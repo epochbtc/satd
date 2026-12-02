@@ -10,6 +10,7 @@ use node_filter_index::cursor::BackfillState;
 use node_filter_index::{FILTER_TYPE_BASIC, FilterHeaderRow, FilterIndexConfig, FilterKey};
 
 use super::{HeaderChainCheck, check_filter_header_chain};
+use crate::chain::Chain;
 use crate::chain::state::tests::build_test_block;
 use crate::chain::state::{AssumeValid, ChainState};
 use crate::index::filter::emit::GENESIS_PREV_FILTER_HEADER;
@@ -33,7 +34,7 @@ fn chain(dir: &std::path::Path) -> ChainState {
     let cs = ChainState::new(
         Box::new(InMemoryStore::new()),
         FlatFileManager::new(&dir.join("blocks")).unwrap(),
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         AssumeValid::Disabled,
         16,

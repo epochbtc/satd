@@ -23,7 +23,7 @@ fn mk_pm_with_proxy(proxy: Option<String>) -> (Arc<PeerManager>, tempfile::TempD
         ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -41,7 +41,6 @@ fn mk_pm_with_proxy(proxy: Option<String>) -> (Arc<PeerManager>, tempfile::TempD
         chain_state,
         mempool,
         fee_estimator,
-        Network::Regtest,
         shutdown_rx,
         0,
         125,

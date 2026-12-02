@@ -18,7 +18,9 @@
 //! caller may name any block, including one on a stale fork, and the height
 //! index describes the active chain alone.
 
-use bitcoin::{BlockHash, Network};
+use bitcoin::BlockHash;
+
+use crate::chain::Chain;
 
 /// `nStartTime` meaning "active from genesis" (Core's
 /// `BIP9Deployment::ALWAYS_ACTIVE`).
@@ -49,9 +51,9 @@ pub struct Bip9Deployment {
 /// Regtest is the only network where it runs: `nStartTime = 0`, a 144-block
 /// period and a threshold of 108. Everywhere else it is [`NEVER_ACTIVE`],
 /// which is why this is cheap to answer on a real chain.
-pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
-    match network {
-        Network::Regtest => Bip9Deployment {
+pub fn testdummy_deployment(chain: Chain) -> Bip9Deployment {
+    match chain {
+        Chain::Regtest => Bip9Deployment {
             bit: 28,
             start_time: 0,
             timeout: NO_TIMEOUT,
@@ -59,7 +61,7 @@ pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
             threshold: 108,
             period: 144,
         },
-        Network::Bitcoin | Network::Signet => Bip9Deployment {
+        Chain::Main | Chain::Signet => Bip9Deployment {
             bit: 28,
             start_time: NEVER_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -68,7 +70,7 @@ pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
             period: 2016,
         },
         // Testnet3 and testnet4 use the 75% threshold.
-        _ => Bip9Deployment {
+        Chain::Testnet3 | Chain::Testnet4 => Bip9Deployment {
             bit: 28,
             start_time: NEVER_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -88,9 +90,9 @@ pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
 /// parameters are still Core's, because a client reading them is asking what
 /// the deployment *is*, and on every network satd supports the outcome is
 /// already settled: taproot is active from a fixed height.
-pub fn taproot_deployment(network: Network) -> Bip9Deployment {
-    match network {
-        Network::Bitcoin => Bip9Deployment {
+pub fn taproot_deployment(chain: Chain) -> Bip9Deployment {
+    match chain {
+        Chain::Main => Bip9Deployment {
             bit: 2,
             start_time: 1_619_222_400,
             timeout: 1_628_640_000,
@@ -98,7 +100,7 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 1815,
             period: 2016,
         },
-        Network::Testnet => Bip9Deployment {
+        Chain::Testnet3 => Bip9Deployment {
             bit: 2,
             start_time: 1_619_222_400,
             timeout: 1_628_640_000,
@@ -106,7 +108,7 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 1512,
             period: 2016,
         },
-        Network::Regtest => Bip9Deployment {
+        Chain::Regtest => Bip9Deployment {
             bit: 2,
             start_time: ALWAYS_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -114,7 +116,7 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 108,
             period: 144,
         },
-        Network::Signet => Bip9Deployment {
+        Chain::Signet => Bip9Deployment {
             bit: 2,
             start_time: ALWAYS_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -122,8 +124,7 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 1815,
             period: 2016,
         },
-        // Testnet4.
-        _ => Bip9Deployment {
+        Chain::Testnet4 => Bip9Deployment {
             bit: 2,
             start_time: ALWAYS_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -502,13 +503,13 @@ pub fn set_testdummy_override(dep: Bip9Deployment) -> Result<(), &'static str> {
 }
 
 /// [`testdummy_deployment`] with any regtest `-vbparams` override applied.
-pub fn testdummy_deployment_configured(network: Network) -> Bip9Deployment {
-    if network == Network::Regtest
+pub fn testdummy_deployment_configured(chain: Chain) -> Bip9Deployment {
+    if chain == Chain::Regtest
         && let Some(o) = TESTDUMMY_OVERRIDE.get()
     {
         return *o;
     }
-    testdummy_deployment(network)
+    testdummy_deployment(chain)
 }
 
 /// The block index, for the state machines here: any block, on any branch,
@@ -564,26 +565,26 @@ pub struct UnknownBitsParams {
 }
 
 impl UnknownBitsParams {
-    pub fn for_network(network: Network) -> Self {
-        match network {
+    pub fn for_network(chain: Chain) -> Self {
+        match chain {
             // Taproot's activation height plus a confirmation window.
-            Network::Bitcoin => Self {
+            Chain::Main => Self {
                 period: 2016,
                 threshold: 1815,
                 min_height: 711_648,
             },
-            Network::Testnet => Self {
+            Chain::Testnet3 => Self {
                 period: 2016,
                 threshold: 1512,
                 min_height: 2_013_984,
             },
             // Regtest retargets daily (`nPowTargetTimespan` of a day).
-            Network::Regtest => Self {
+            Chain::Regtest => Self {
                 period: 144,
                 threshold: 108,
                 min_height: 0,
             },
-            _ => Self {
+            Chain::Testnet4 | Chain::Signet => Self {
                 period: 2016,
                 threshold: 1512,
                 min_height: 0,
@@ -798,7 +799,7 @@ mod tests {
         // Period 1 (heights 2016..=4031) signals bit 5 in 1512 blocks.
         let chain = FakeChain::new(6100, 5, |h| (2016..2016 + 1512).contains(&h));
         let mon = UnknownBitsMonitor::default();
-        let td = testdummy_deployment(Network::Testnet4);
+        let td = testdummy_deployment(Chain::Testnet4);
         assert_eq!(
             mon.check(&chain, &chain.by_height[4030], P, &td),
             vec![],
@@ -853,7 +854,7 @@ mod tests {
                 &chain,
                 &chain.by_height[6047],
                 P,
-                &testdummy_deployment(Network::Testnet4)
+                &testdummy_deployment(Chain::Testnet4)
             ),
             vec![(28, true)]
         );
@@ -864,7 +865,7 @@ mod tests {
     #[test]
     fn blocks_below_the_warning_height_do_not_count() {
         let chain = FakeChain::new(6100, 2, |h| (2016..4032).contains(&h));
-        let td = testdummy_deployment(Network::Testnet4);
+        let td = testdummy_deployment(Chain::Testnet4);
         let params = UnknownBitsParams {
             min_height: 4032,
             ..P
@@ -884,7 +885,7 @@ mod tests {
     #[test]
     fn a_second_check_reuses_the_cached_periods() {
         let chain = FakeChain::new(6100, 5, |_| false);
-        let td = testdummy_deployment(Network::Testnet4);
+        let td = testdummy_deployment(Chain::Testnet4);
         let mon = UnknownBitsMonitor::default();
         let first = Counting(&chain, std::cell::Cell::new(0));
         mon.check(&first, &chain.by_height[6050], P, &td);
@@ -899,7 +900,7 @@ mod tests {
     }
 
     fn regtest_testdummy() -> Bip9Deployment {
-        testdummy_deployment(Network::Regtest)
+        testdummy_deployment(Chain::Regtest)
     }
 
     /// A deployment nobody signals for stays `started` forever once the
@@ -1077,33 +1078,33 @@ mod tests {
     /// report a window the network does not have.
     #[test]
     fn deployment_parameters_match_core_v31_1() {
-        let rt = testdummy_deployment(Network::Regtest);
+        let rt = testdummy_deployment(Chain::Regtest);
         assert_eq!((rt.bit, rt.start_time, rt.timeout), (28, 0, NO_TIMEOUT));
         assert_eq!((rt.threshold, rt.period), (108, 144));
 
-        for net in [Network::Bitcoin, Network::Testnet, Network::Signet] {
+        for net in [Chain::Main, Chain::Testnet3, Chain::Signet] {
             let d = testdummy_deployment(net);
-            assert_eq!(d.start_time, NEVER_ACTIVE, "{net}: testdummy never runs");
+            assert_eq!(d.start_time, NEVER_ACTIVE, "{net:?}: testdummy never runs");
         }
-        assert_eq!(testdummy_deployment(Network::Bitcoin).threshold, 1815);
-        assert_eq!(testdummy_deployment(Network::Testnet).threshold, 1512);
+        assert_eq!(testdummy_deployment(Chain::Main).threshold, 1815);
+        assert_eq!(testdummy_deployment(Chain::Testnet3).threshold, 1512);
 
-        let main = taproot_deployment(Network::Bitcoin);
+        let main = taproot_deployment(Chain::Main);
         assert_eq!(main.bit, 2);
         assert_eq!(main.start_time, 1_619_222_400);
         assert_eq!(main.timeout, 1_628_640_000);
         assert_eq!(main.min_activation_height, 709_632);
         assert_eq!((main.threshold, main.period), (1815, 2016));
 
-        let t3 = taproot_deployment(Network::Testnet);
+        let t3 = taproot_deployment(Chain::Testnet3);
         assert_eq!(
             t3.min_activation_height, 0,
             "no activation delay on testnet3"
         );
         assert_eq!(t3.threshold, 1512);
 
-        for net in [Network::Regtest, Network::Signet] {
-            assert_eq!(taproot_deployment(net).start_time, ALWAYS_ACTIVE, "{net}");
+        for net in [Chain::Regtest, Chain::Signet] {
+            assert_eq!(taproot_deployment(net).start_time, ALWAYS_ACTIVE, "{net:?}");
         }
 
         // Every field, on every network, so no network can borrow another's
@@ -1121,23 +1122,17 @@ mod tests {
         };
         for (net, want) in [
             (
-                Network::Testnet,
+                Chain::Testnet3,
                 (2, 1_619_222_400, 1_628_640_000, 0, 1512, 2016),
             ),
             (
-                Network::Testnet4,
+                Chain::Testnet4,
                 (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 1512, 2016),
             ),
-            (
-                Network::Signet,
-                (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 1815, 2016),
-            ),
-            (
-                Network::Regtest,
-                (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 108, 144),
-            ),
+            (Chain::Signet, (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 1815, 2016)),
+            (Chain::Regtest, (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 108, 144)),
         ] {
-            assert_eq!(field(taproot_deployment(net)), want, "{net}");
+            assert_eq!(field(taproot_deployment(net)), want, "{net:?}");
         }
     }
 }

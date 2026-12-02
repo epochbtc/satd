@@ -513,6 +513,7 @@ fn read_state(status_path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
     use std::path::Path;
 
     /// Every thread here wakes on its stop and can be joined straight away,
@@ -594,7 +595,7 @@ mod tests {
         }];
         let before = progress(&cs);
         crate::validation::script::counting_progress(|| {
-            ConsensusVerifier::new(bitcoin::Network::Regtest).verify_transaction(
+            ConsensusVerifier::new(Chain::Regtest).verify_transaction(
                 &tx,
                 &spent,
                 crate::validation::script::ScriptContext::unmined(200),

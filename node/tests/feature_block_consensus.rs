@@ -70,6 +70,7 @@ use bitcoin::{
     Amount, Block, BlockHash, Network, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, TxOut,
     Txid, Witness,
 };
+use node::chain::Chain;
 
 use node::chain::connect::{ConnectParams, block_subsidy, check_block_version, connect_block};
 use node::storage::blockindex::{BlockIndexEntry, BlockStatus};
@@ -265,7 +266,7 @@ fn spending_tx(
 fn cb(block: &Block) -> Satd {
     // Regtest, where segwit is active from height 0 — the same context the
     // live differential's blocks are judged in.
-    check_block(block, Network::Regtest, 1).map_err(|e| e.to_string())
+    check_block(block, Chain::Regtest, 1).map_err(|e| e.to_string())
 }
 
 fn tx(tx: &Transaction) -> Satd {
@@ -282,7 +283,7 @@ fn connect(store: &dyn Store, block: &Block, height: u32, mtp: u32) -> Satd {
         flat_pos: pos(),
         script_verifier: &NoopVerifier,
         median_time_past: mtp,
-        network: Network::Regtest,
+        chain: node::chain::Chain::Regtest,
         pre_verified_txs: None,
         num_threads: 1,
         precomputed_txids: None,
@@ -572,7 +573,7 @@ fn case_immature_coinbase_spend() -> Satd {
     // coinbase coin at height 50, spent at height 149 (only 99 confirmations).
     let (store, op) = store_with_coin(50_000_000, 50, true);
     let block = block_of(vec![
-        coinbase(149, block_subsidy(Network::Regtest, 149)),
+        coinbase(149, block_subsidy(Chain::Regtest, 149)),
         spending_tx(op, 50_000_000, 2, 0xffff_ffff, 0),
     ]);
     connect(&store, &block, 149, 0)
@@ -581,7 +582,7 @@ fn case_immature_coinbase_spend() -> Satd {
 fn case_mature_coinbase_spend_ok() -> Satd {
     let (store, op) = store_with_coin(50_000_000, 50, true);
     let block = block_of(vec![
-        coinbase(150, block_subsidy(Network::Regtest, 150)),
+        coinbase(150, block_subsidy(Chain::Regtest, 150)),
         spending_tx(op, 50_000_000, 2, 0xffff_ffff, 0),
     ]);
     connect(&store, &block, 150, 0)
@@ -591,7 +592,7 @@ fn case_inputs_below_outputs() -> Satd {
     let (store, op) = store_with_coin(50_000_000, 10, false);
     // Spend 50_000_000 but pay out 60_000_000.
     let block = block_of(vec![
-        coinbase(60, block_subsidy(Network::Regtest, 60)),
+        coinbase(60, block_subsidy(Chain::Regtest, 60)),
         spending_tx(op, 60_000_000, 2, 0xffff_ffff, 0),
     ]);
     connect(&store, &block, 60, 0)
@@ -600,14 +601,14 @@ fn case_inputs_below_outputs() -> Satd {
 fn case_coinbase_value_too_high() -> Satd {
     // No fees; coinbase claims subsidy + 1.
     let store = differential_store();
-    let block = block_of(vec![coinbase(1, block_subsidy(Network::Regtest, 1) + 1)]);
+    let block = block_of(vec![coinbase(1, block_subsidy(Chain::Regtest, 1) + 1)]);
     connect(&store, &block, 1, 0)
 }
 
 fn case_bad_coinbase_height_bip34() -> Satd {
     // Coinbase encodes height 999 but the block is at height 1.
     let store = differential_store();
-    let block = block_of(vec![coinbase(999, block_subsidy(Network::Regtest, 1))]);
+    let block = block_of(vec![coinbase(999, block_subsidy(Chain::Regtest, 1))]);
     connect(&store, &block, 1, 0)
 }
 
@@ -615,7 +616,7 @@ fn case_locktime_not_final() -> Satd {
     let (store, op) = store_with_coin(50_000_000, 10, false);
     // Height-based locktime 50, block at height 49, non-final sequence.
     let block = block_of(vec![
-        coinbase(49, block_subsidy(Network::Regtest, 49)),
+        coinbase(49, block_subsidy(Chain::Regtest, 49)),
         spending_tx(op, 50_000_000, 2, 0, 50),
     ]);
     connect(&store, &block, 49, 0)
@@ -625,7 +626,7 @@ fn case_bip68_sequence_not_met() -> Satd {
     let (store, op) = store_with_coin(50_000_000, 50, false);
     // tx v2, sequence requires 10 blocks, coin at 50, block at 55.
     let block = block_of(vec![
-        coinbase(55, block_subsidy(Network::Regtest, 55)),
+        coinbase(55, block_subsidy(Chain::Regtest, 55)),
         spending_tx(op, 50_000_000, 2, 10, 0),
     ]);
     connect(&store, &block, 55, 0)
@@ -634,7 +635,7 @@ fn case_bip68_sequence_not_met() -> Satd {
 /// Spend an output created earlier in the same block (valid ordering).
 fn case_intra_block_spend_ok() -> Satd {
     let store = differential_store();
-    let cbtx = coinbase(1, block_subsidy(Network::Regtest, 1));
+    let cbtx = coinbase(1, block_subsidy(Chain::Regtest, 1));
     let cb_txid = cbtx.compute_txid();
     // The coinbase output is immature (height 1, spent at height 1), so to
     // get a clean accept we instead fund via a non-coinbase intermediate.
@@ -654,7 +655,7 @@ fn case_intra_block_spend_ok() -> Satd {
     );
     let _ = (store, cbtx, cb_txid);
     let block = block_of(vec![
-        coinbase(1, block_subsidy(Network::Regtest, 1)),
+        coinbase(1, block_subsidy(Chain::Regtest, 1)),
         mid,
         child,
     ]);
@@ -679,7 +680,7 @@ fn case_intra_block_child_before_parent() -> Satd {
     );
     // child placed before its parent `mid`.
     let block = block_of(vec![
-        coinbase(1, block_subsidy(Network::Regtest, 1)),
+        coinbase(1, block_subsidy(Chain::Regtest, 1)),
         child,
         mid,
     ]);
@@ -700,7 +701,7 @@ fn case_bad_diffbits() -> Satd {
     let prev = block_index_entry(0, BASE_TIME, REGTEST_POWLIMIT_BITS);
     let mut header = bitcoin::constants::genesis_block(Network::Regtest).header;
     header.bits = CompactTarget::from_consensus(0x1d00_ffff); // wrong for regtest
-    check_difficulty(&header, &prev, Network::Regtest, |_| None).map_err(|e| e.to_string())
+    check_difficulty(&header, &prev, Chain::Regtest, |_| None).map_err(|e| e.to_string())
 }
 
 fn case_time_too_old_mtp() -> Satd {
@@ -768,7 +769,7 @@ fn case_gap_bip30() -> Satd {
     ));
     store.write_batch(batch).unwrap();
     let block = block_of(vec![
-        coinbase(200, block_subsidy(Network::Regtest, 200)),
+        coinbase(200, block_subsidy(Chain::Regtest, 200)),
         spend,
     ]);
     connect(&store, &block, 200, 0)
@@ -785,10 +786,10 @@ fn case_gap_time_too_new() -> Satd {
 fn case_gap_block_version() -> Satd {
     // Block version 1 at a height where BIP34/66/65 are active → Core:
     // `bad-version(0x00000001)`. Now enforced by check_block_version.
-    let mut b = block_of(vec![coinbase(1, block_subsidy(Network::Regtest, 1))]);
+    let mut b = block_of(vec![coinbase(1, block_subsidy(Chain::Regtest, 1))]);
     b.header.version = bitcoin::block::Version::from_consensus(1);
     b.header.merkle_root = b.compute_merkle_root().unwrap();
-    check_block_version(&b.header, 1, Network::Regtest).map_err(|e| e.to_string())
+    check_block_version(&b.header, 1, Chain::Regtest).map_err(|e| e.to_string())
 }
 
 // -- audit-discovered edge cases (deeper than feature_block.py) --

@@ -2,6 +2,7 @@
 //! that was asked for, above the connect cursor.
 
 use super::*;
+use crate::chain::Chain;
 use crate::chain::state::AssumeValid;
 use crate::storage::db::InMemoryStore;
 use crate::storage::flatfile::FlatFileManager;
@@ -14,7 +15,7 @@ fn chain(num_blocks: u32) -> (ChainState, tempfile::TempDir) {
     let cs = ChainState::new(
         Box::new(InMemoryStore::new()),
         flat_files,
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         AssumeValid::Disabled,
         450,

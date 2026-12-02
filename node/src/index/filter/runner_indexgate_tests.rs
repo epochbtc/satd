@@ -19,6 +19,7 @@ use node_filter_index::{
     FILTER_TYPE_BASIC, FilterHeaderRow, FilterIndexConfig, FilterKey, FilterRow,
 };
 
+use crate::chain::Chain;
 use crate::chain::state::tests::build_test_block;
 use crate::chain::state::{AssumeValid, ChainState};
 use crate::index::filter::backfill::BackfillHandle;
@@ -42,7 +43,7 @@ fn chain(dir: &std::path::Path, live_filters: bool) -> ChainState {
     ChainState::new(
         Box::new(InMemoryStore::new()),
         FlatFileManager::new(&dir.join("blocks")).unwrap(),
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         AssumeValid::Disabled,
         16,

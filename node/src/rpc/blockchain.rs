@@ -1,8 +1,8 @@
 use bitcoin::BlockHash;
-use bitcoin::Network;
 use bitcoin::consensus::serialize;
 use serde_json::{Value, json};
 
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
 use crate::mempool::pool::Mempool;
 use crate::mining::fee_profile::{BlockFeeProfile, sat_per_vb_core, truncated_median};
@@ -222,13 +222,7 @@ pub fn opreturn_prune_json(chain_state: &ChainState, detailed: bool) -> Value {
 }
 
 pub fn get_blockchain_info(chain_state: &ChainState, prune: PruneMode) -> Value {
-    let chain = match chain_state.network {
-        Network::Regtest => "regtest",
-        Network::Testnet => "test",
-        Network::Testnet4 => "testnet4",
-        Network::Signet => "signet",
-        Network::Bitcoin => "main",
-    };
+    let chain = chain_state.chain.chain_name();
 
     // One read: `tip_snapshot`'s own docs require it of any caller needing both
     // fields, because two reads can straddle a connect and report a height
@@ -344,8 +338,8 @@ impl crate::validation::versionbits::BlockView for ChainBlockView<'_> {
 /// lower than the `active` field of a deployment entry, which is
 /// `DeploymentActiveAfter`. The names come out sorted because Core reads
 /// them from a `std::map<std::string, …>`.
-fn block_script_flag_names(network: Network, height: u32, hash: &BlockHash) -> Vec<&'static str> {
-    let flags = crate::validation::script::block_script_flags(network, height, hash);
+fn block_script_flag_names(chain: Chain, height: u32, hash: &BlockHash) -> Vec<&'static str> {
+    let flags = crate::validation::script::block_script_flags(chain, height, hash);
     let mut names: Vec<&'static str> = [
         (consensus::VERIFY_P2SH, "P2SH"),
         (consensus::VERIFY_TAPROOT, "TAPROOT"),
@@ -460,8 +454,8 @@ pub fn get_deployment_info(
         }
     };
     let next_height = height + 1;
-    let network = chain_state.network;
-    let heights = crate::validation::script::activation_heights(network);
+    let chain = chain_state.chain;
+    let heights = crate::validation::script::activation_heights(chain);
 
     // Helper: one buried deployment object.
     let buried = |height: u32| -> Value {
@@ -480,7 +474,7 @@ pub fn get_deployment_info(
     map.insert("segwit".to_string(), buried(heights.segwit));
 
     let view = ChainBlockView(chain_state);
-    let testdummy = vb::testdummy_deployment_configured(network);
+    let testdummy = vb::testdummy_deployment_configured(chain);
     map.insert(
         "testdummy".to_string(),
         bip9_entry(&testdummy, &vb::info(&view, &hash, &testdummy), height),
@@ -488,7 +482,7 @@ pub fn get_deployment_info(
 
     // Taproot: satd's height model, rendered in Core's BIP 9 shape. See the
     // doc comment above for why this does not run the state machine.
-    let taproot_dep = vb::taproot_deployment(network);
+    let taproot_dep = vb::taproot_deployment(chain);
     let taproot_active = next_height >= heights.taproot.max(1) || heights.taproot == 0;
     let taproot_state = if taproot_active {
         vb::ThresholdState::Active
@@ -515,7 +509,7 @@ pub fn get_deployment_info(
     Ok(json!({
         "hash": hash.to_string(),
         "height": height,
-        "script_flags": block_script_flag_names(network, height, &hash),
+        "script_flags": block_script_flag_names(chain, height, &hash),
         "deployments": map,
     }))
 }
@@ -790,7 +784,7 @@ pub fn get_block(
                     None,
                     per_tx.as_ref().and_then(|p| p[i]),
                     verbosity >= 3,
-                    chain_state.network,
+                    chain_state.network(),
                 )
             })
             .collect();
@@ -1036,7 +1030,7 @@ pub fn get_tx_out_view(
                 "bestblock": tip_hash.to_string(),
                 "confirmations": 0,
                 "value": format_amount(output.value.to_sat(), unit),
-                "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&output.script_pubkey, chain_state.network),
+                "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&output.script_pubkey, chain_state.network()),
                 "coinbase": false,
             });
             annotate_units(&mut response, unit);
@@ -1067,7 +1061,7 @@ pub fn get_tx_out_view(
         "bestblock": tip_hash.to_string(),
         "confirmations": confirmations,
         "value": value,
-        "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&coin.script_pubkey, chain_state.network),
+        "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&coin.script_pubkey, chain_state.network()),
         "coinbase": coin.coinbase,
     });
     annotate_units(&mut response, unit);
@@ -1491,7 +1485,7 @@ pub fn get_block_stats(chain_state: &ChainState, hash_or_height: &str) -> Result
     let mut utxos_actual: i64 = 0;
     let mut inputs: i64 = 0;
     let coinbase_not_in_set = entry.height == 0
-        || crate::chain::connect::bip30_exempt(chain_state.network, entry.height, &hash);
+        || crate::chain::connect::bip30_exempt(chain_state.chain, entry.height, &hash);
 
     for tx in &block.txdata {
         utxo_increase += tx.output.len() as i64;
@@ -1587,7 +1581,7 @@ pub fn get_block_stats(chain_state: &ChainState, hash_or_height: &str) -> Result
     let median_tx_size = truncated_median(&mut tx_sizes);
     let feerate_percentiles = profile.feerate_percentiles();
 
-    let subsidy = crate::chain::connect::block_subsidy(chain_state.network, entry.height);
+    let subsidy = crate::chain::connect::block_subsidy(chain_state.chain, entry.height);
 
     Ok(json!({
         "avgfee": avg_fee,
@@ -2073,10 +2067,10 @@ const TIMESTAMP_WINDOW: i64 = 2 * 60 * 60;
 
 /// Core's `PruneAfterHeight` (`kernel/chainparams.cpp`): the chain must be at
 /// least this tall before `pruneblockchain` will do anything.
-fn prune_after_height(network: Network) -> u32 {
-    match network {
-        Network::Bitcoin => 100_000,
-        _ => 1_000,
+fn prune_after_height(chain: Chain) -> u32 {
+    match chain {
+        Chain::Main => 100_000,
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => 1_000,
     }
 }
 
@@ -2160,7 +2154,7 @@ pub fn prune_blockchain(
     };
 
     let chain_height = chain_state.tip_height();
-    if chain_height < prune_after_height(chain_state.network) {
+    if chain_height < prune_after_height(chain_state.chain) {
         return Err((-1, "Blockchain is too short for pruning.".to_string()));
     } else if height > chain_height {
         return Err((
@@ -2375,7 +2369,7 @@ pub fn load_txout_set(
     drop(header_reader);
 
     let anchor =
-        assumeutxo::lookup_by_blockhash(chain_state.network, &meta.base_blockhash).ok_or((
+        assumeutxo::lookup_by_blockhash(chain_state.chain, &meta.base_blockhash).ok_or((
             -22,
             format!(
                 "unknown snapshot: base block {} is not a recognized AssumeUTXO anchor for this \
@@ -2404,6 +2398,7 @@ pub fn load_txout_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::Network;
     use bitcoin::hashes::Hash as _;
 
     // ---- utxo_age_distribution ----
@@ -2618,7 +2613,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -3087,8 +3082,8 @@ pub fn scan_tx_out_set_start(
     let mut needles: std::collections::HashMap<bitcoin::ScriptBuf, String> =
         std::collections::HashMap::new();
     for obj in objects {
-        for script in crate::rpc::descriptor::scan_object_to_scripts(obj, chain_state.network)? {
-            let inferred = crate::rpc::descriptor::infer_descriptor(&script, chain_state.network);
+        for script in crate::rpc::descriptor::scan_object_to_scripts(obj, chain_state.network())? {
+            let inferred = crate::rpc::descriptor::infer_descriptor(&script, chain_state.network());
             needles.insert(script, inferred);
         }
     }

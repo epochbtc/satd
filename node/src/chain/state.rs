@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::chain::Chain;
 use crate::chain::checkpoints::{self, Checkpoint};
 use crate::chain::{connect, disconnect};
 use crate::storage::blockindex::{BlockIndexEntry, BlockStatus, add_u256, work_for_bits};
@@ -57,21 +58,21 @@ pub enum AssumeValid {
 /// A custom signet (`-signetchallenge`) has none: the default signet's block
 /// is not on its chain. Core's `SigNetParams` clears `defaultAssumeValid` when
 /// a challenge is given.
-pub fn default_assumevalid(network: Network, custom_signet: bool) -> AssumeValid {
-    let hex = match network {
-        Network::Signet if custom_signet => return AssumeValid::Disabled,
+pub fn default_assumevalid(chain: Chain, custom_signet: bool) -> AssumeValid {
+    let hex = match chain {
+        Chain::Signet if custom_signet => return AssumeValid::Disabled,
         // Height 966,143.
-        Network::Bitcoin => "00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3",
+        Chain::Main => "00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3",
         // Height 5,128,859.
-        Network::Testnet => "00000000b318a3703d14a844c55ef507f4c2fc8f8766e24271fd43c180c51637",
+        Chain::Testnet3 => "00000000b318a3703d14a844c55ef507f4c2fc8f8766e24271fd43c180c51637",
         // Height 151,604. Past block 51,540, whose 14,200 inputs a full
         // script check could not get through without tripping the stall
         // watchdog (#1216).
-        Network::Testnet4 => "0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865",
+        Chain::Testnet4 => "0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865",
         // Height 321,295.
-        Network::Signet => "00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923",
+        Chain::Signet => "00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923",
         // Regtest has none, as in Core.
-        Network::Regtest => return AssumeValid::Disabled,
+        Chain::Regtest => return AssumeValid::Disabled,
     };
     AssumeValid::Hash(hex.parse().expect("a 64-digit hex block hash"))
 }
@@ -170,8 +171,8 @@ pub enum ChainError {
 ///
 /// Every signet shares one genesis block, so this cannot tell two signets
 /// apart.
-pub fn check_genesis(store: &dyn Store, network: Network) -> Result<(), ChainError> {
-    let genesis_hash = bitcoin::constants::genesis_block(network).block_hash();
+pub fn check_genesis(store: &dyn Store, chain: Chain) -> Result<(), ChainError> {
+    let genesis_hash = chain.genesis_block().block_hash();
     if store.get_block_index(&genesis_hash).is_some() {
         return Ok(());
     }
@@ -492,7 +493,7 @@ pub struct ChainState {
     /// (`read_block_direct`, the prefetch pipeline) de-obfuscate the same way.
     blocks_xor_key: [u8; 8],
     tip: RwLock<ChainTip>,
-    pub network: Network,
+    pub chain: Chain,
     script_verifier: Arc<dyn ScriptVerifier>,
     assumevalid: AssumeValid,
     checkpoints: Vec<Checkpoint>,
@@ -1043,7 +1044,7 @@ impl ChainState {
     pub fn new(
         store: Box<dyn Store>,
         flat_files: FlatFileManager,
-        network: Network,
+        chain: Chain,
         script_verifier: Box<dyn ScriptVerifier>,
         assumevalid: AssumeValid,
         dbcache_mb: u64,
@@ -1055,7 +1056,7 @@ impl ChainState {
         Self::new_with_signet_challenge(
             store,
             flat_files,
-            network,
+            chain,
             script_verifier,
             assumevalid,
             dbcache_mb,
@@ -1075,7 +1076,7 @@ impl ChainState {
     pub fn new_with_signet_challenge(
         store: Box<dyn Store>,
         mut flat_files: FlatFileManager,
-        network: Network,
+        chain: Chain,
         script_verifier: Box<dyn ScriptVerifier>,
         assumevalid: AssumeValid,
         dbcache_mb: u64,
@@ -1092,12 +1093,12 @@ impl ChainState {
         #[cfg(not(feature = "block-filter-index"))]
         let _ = filter_index;
 
-        let genesis = bitcoin::constants::genesis_block(network);
+        let genesis = chain.genesis_block();
         let genesis_hash = genesis.block_hash();
         let blocks_dir = flat_files.blocks_dir().to_path_buf();
         let blocks_xor_key = flat_files.xor_key();
 
-        let checkpoints = checkpoints::checkpoints_for_network(network);
+        let checkpoints = checkpoints::checkpoints_for_network(chain);
 
         // Share the script verifier with any background chainstate
         // (AssumeUTXO) via Arc. Callers still pass a Box; the conversion
@@ -1106,7 +1107,7 @@ impl ChainState {
 
         // A datadir from another network is refused before anything is
         // read from or written to it (#1270).
-        check_genesis(&*store, network)?;
+        check_genesis(&*store, chain)?;
 
         // Wrap the store in a CoinCache for batched UTXO writes
         let store = std::sync::Arc::new(CoinCache::new(store, dbcache_mb));
@@ -1184,7 +1185,7 @@ impl ChainState {
                     hash: tip_hash,
                     height: entry.height,
                 }),
-                network,
+                chain,
                 script_verifier,
                 assumevalid,
                 checkpoints,
@@ -1289,7 +1290,7 @@ impl ChainState {
             let pos = flat_files
                 .write_block(
                     &block_data,
-                    block_magic(network, signet_challenge.as_deref()),
+                    block_magic(chain, signet_challenge.as_deref()),
                     0,
                 )
                 .map_err(|e| ChainError::FlatFile(e.to_string()))?;
@@ -1314,7 +1315,7 @@ impl ChainState {
             flat_pos,
             script_verifier: &noop,
             median_time_past: 0,
-            network,
+            chain,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1337,7 +1338,7 @@ impl ChainState {
                 hash: genesis_hash,
                 height: 0,
             }),
-            network,
+            chain,
             script_verifier,
             assumevalid,
             checkpoints,
@@ -1472,7 +1473,7 @@ impl ChainState {
         self.checkpoints = if challenge.is_some() {
             Vec::new()
         } else {
-            checkpoints::checkpoints_for_network(self.network)
+            checkpoints::checkpoints_for_network(self.chain)
         };
         self.signet_challenge = challenge;
     }
@@ -1497,7 +1498,7 @@ impl ChainState {
     /// Core reports it as `signet_challenge` in `getblockchaininfo` and
     /// `getmininginfo`.
     pub fn signet_challenge(&self) -> Option<&[u8]> {
-        if self.network != Network::Signet {
+        if self.chain != Chain::Signet {
             return None;
         }
         Some(
@@ -1532,14 +1533,14 @@ impl ChainState {
     /// whatever `-minimumchainwork` says. A custom signet has none, as in
     /// Core: its chain starts wherever its operator started it.
     pub fn network_minimum_chain_work(&self) -> [u8; 32] {
-        let hex = match self.network {
-            Network::Bitcoin => "000000000000000000000000000000000000000145ec036acc5ba740052af1a0",
-            Network::Testnet => "0000000000000000000000000000000000000000000017f49f702147f10c0eb6",
-            Network::Testnet4 => "000000000000000000000000000000000000000000000e346a558455ade8eca9",
-            Network::Signet if self.signet_challenge.is_none() => {
+        let hex = match self.chain {
+            Chain::Main => "000000000000000000000000000000000000000145ec036acc5ba740052af1a0",
+            Chain::Testnet3 => "0000000000000000000000000000000000000000000017f49f702147f10c0eb6",
+            Chain::Testnet4 => "000000000000000000000000000000000000000000000e346a558455ade8eca9",
+            Chain::Signet if self.signet_challenge.is_none() => {
                 "00000000000000000000000000000000000000000000000000001090e9dc1520"
             }
-            _ => return [0u8; 32],
+            Chain::Signet | Chain::Regtest => return [0u8; 32],
         };
         let mut work = [0u8; 32];
         hex::decode_to_slice(hex, &mut work).expect("a 64-digit hex constant");
@@ -1679,15 +1680,20 @@ impl ChainState {
         Some(crate::net::headerssync::ChainStart::new(*hash, &entry, mtp))
     }
 
+    /// The rust-bitcoin network whose address and script encodings this
+    /// node's chain uses ([`Chain::network`]). For encoding only: a rule
+    /// decision matches on [`Self::chain`].
+    pub fn network(&self) -> Network {
+        self.chain.network()
+    }
+
     /// Effective P2P network magic. Custom-signet challenges derive their
     /// own magic (BIP 325); everything else uses the `bitcoin` crate's
     /// per-network value.
     pub fn p2p_magic(&self) -> bitcoin::p2p::Magic {
         match &self.signet_challenge {
-            Some(ch) if self.network == Network::Signet => {
-                crate::validation::signet::signet_magic(ch)
-            }
-            _ => bitcoin::p2p::Magic::from(self.network),
+            Some(ch) if self.chain == Chain::Signet => crate::validation::signet::signet_magic(ch),
+            _ => self.chain.magic(),
         }
     }
 
@@ -1698,7 +1704,7 @@ impl ChainState {
     /// (`node/blockstorage.cpp`) and `SnapshotMetadata::m_network_magic`
     /// (`node/utxo_snapshot.h`). Reads do not check it (#1283).
     pub(crate) fn block_magic(&self) -> [u8; 4] {
-        block_magic(self.network, self.signet_challenge.as_deref())
+        block_magic(self.chain, self.signet_challenge.as_deref())
     }
 
     /// Verify a block's signet solution (BIP 325) against this node's
@@ -1766,7 +1772,7 @@ impl ChainState {
             self.script_verifier.clone(),
             self.checkpoints.clone(),
             self.enforce_checkpoints,
-            self.network,
+            self.chain,
             self.block_magic(),
             self.num_threads,
             bg_dir,
@@ -2173,7 +2179,7 @@ impl ChainState {
     /// no coin to restore; the transaction still holds ordinal 0 and the
     /// series counts it.
     fn seed_genesis_chain_rows(&self) -> Result<(), ChainError> {
-        let genesis = bitcoin::constants::genesis_block(self.network);
+        let genesis = self.chain.genesis_block();
         let genesis_txid = genesis.txdata[0].compute_txid();
         let mut seed = crate::storage::StoreBatch::default();
         seed.chain_tx_puts
@@ -2205,7 +2211,7 @@ impl ChainState {
         if let Err(e) = self.seed_genesis_chain_rows() {
             tracing::error!(error = %e, "snapshot rollback: genesis re-seed failed");
         }
-        let genesis = bitcoin::constants::genesis_block(self.network).block_hash();
+        let genesis = self.chain.genesis_block().block_hash();
         let reset = crate::storage::StoreBatch {
             tip: Some(genesis),
             ..Default::default()
@@ -3258,12 +3264,12 @@ impl ChainState {
 
         // PoW validation, bounded by the network's limit (Core's
         // `CheckProofOfWork` with `powLimit`).
-        validation::pow::check_proof_of_work_bounded(header, self.network)?;
+        validation::pow::check_proof_of_work_bounded(header, self.chain)?;
 
         // Difficulty check. The retarget seed and the testnet min-difficulty
         // walk-back follow parent pointers, so they stay on this header's own
         // branch and are immune to height→hash index gaps.
-        validation::pow::check_difficulty(header, &parent, self.network, |h| {
+        validation::pow::check_difficulty(header, &parent, self.chain, |h| {
             self.store.get_block_index(h)
         })?;
 
@@ -3279,7 +3285,7 @@ impl ChainState {
             header,
             &parent,
             new_height,
-            self.network,
+            self.chain,
             unix_now_secs(),
             |h| self.store.get_block_index(h),
         )?;
@@ -3594,13 +3600,13 @@ impl ChainState {
 
             // PoW validation, against the network's limit as well as the
             // header's own claim (Core's `CheckProofOfWork` with `powLimit`).
-            if let Err(e) = validation::pow::check_proof_of_work_bounded(header, self.network) {
+            if let Err(e) = validation::pow::check_proof_of_work_bounded(header, self.chain) {
                 refused = Some(e.into());
                 break;
             }
 
             // Difficulty check
-            if let Err(e) = validation::pow::check_difficulty(header, &parent, self.network, |h| {
+            if let Err(e) = validation::pow::check_difficulty(header, &parent, self.chain, |h| {
                 // Ancestors by parent hash (retarget seed and testnet
                 // walk-back): in-batch headers (this batch's predecessors)
                 // first, then the store. Parent pointers, not the height
@@ -3623,7 +3629,7 @@ impl ChainState {
             // ancestors the same way the difficulty check does: this batch's
             // predecessors first, then the store.
             if let Err(e) =
-                connect::check_header_context(header, &parent, new_height, self.network, now, |h| {
+                connect::check_header_context(header, &parent, new_height, self.chain, now, |h| {
                     batch_index
                         .get(h)
                         .cloned()
@@ -3738,7 +3744,7 @@ impl ChainState {
             time: entry.header.time,
             chain_tx_count: self.store.get_cumulative_tx_count(hash),
         };
-        let data = vp::chain_tx_data(self.network, self.signet_challenge.is_some());
+        let data = vp::chain_tx_data(self.chain, self.signet_challenge.is_some());
         // Clamped like Core's own clock read: `now_secs` is a u64 and the
         // estimate works in i64 seconds.
         let now = i64::try_from(crate::time::now_secs()).unwrap_or(i64::MAX);
@@ -4007,7 +4013,7 @@ impl ChainState {
     ) -> Result<u32, String> {
         let tip_hash = self.tip_hash();
         let tip_height = self.tip_height();
-        let genesis = bitcoin::constants::genesis_block(self.network).block_hash();
+        let genesis = self.chain.genesis_block().block_hash();
 
         // Under AssumeUTXO the active (snapshot) chainstate is authoritative
         // only for [snapshot_height, tip]: `adopt_snapshot_tip` seeds a single
@@ -4088,7 +4094,7 @@ impl ChainState {
                 if floor == 0 && hash != genesis {
                     return Err(format!(
                         "active chain bottoms out at {hash}, not the {:?} genesis {genesis}",
-                        self.network
+                        self.chain
                     ));
                 }
                 break;
@@ -4933,7 +4939,7 @@ impl ChainState {
             let (base_hash, base_num_tx) = *collected
                 .last()
                 .expect("loop pushes at least one entry before a gap break");
-            match crate::chain::assumeutxo::lookup_by_blockhash(self.network, &base_hash) {
+            match crate::chain::assumeutxo::lookup_by_blockhash(self.chain, &base_hash) {
                 Some(anchor) => resume_cum = Some(anchor.nchaintx.saturating_sub(base_num_tx)),
                 None => {
                     // Active chain starts above genesis but the base isn't a
@@ -5410,7 +5416,7 @@ impl ChainState {
             flat_pos: pre.flat_pos,
             script_verifier: base_verifier,
             median_time_past: mtp,
-            network: self.network,
+            chain: self.chain,
             pre_verified_txs: pre_verified,
             num_threads: self.num_threads,
             precomputed_txids: Some(&pre.txids),
@@ -5840,7 +5846,7 @@ impl ChainState {
         median_time_past: u32,
         holds_accept_lock: bool,
     ) -> Result<(), ChainError> {
-        let Err(e) = connect::check_block_context(block, height, median_time_past, self.network)
+        let Err(e) = connect::check_block_context(block, height, median_time_past, self.chain)
         else {
             return Ok(());
         };
@@ -5911,15 +5917,15 @@ impl ChainState {
 
         // Structural + witness block validation
         crate::chain::connect::debug_assert_block_height(&*self.store, block, new_height);
-        validation::block::check_block(block, self.network, new_height)?;
+        validation::block::check_block(block, self.chain, new_height)?;
 
         // PoW validation, bounded by the network's limit (Core's
         // `CheckProofOfWork` with `powLimit`).
-        validation::pow::check_proof_of_work_bounded(&block.header, self.network)?;
+        validation::pow::check_proof_of_work_bounded(&block.header, self.chain)?;
 
         // Difficulty check
         let store_ref = &*self.store;
-        validation::pow::check_difficulty(&block.header, &parent, self.network, |h| {
+        validation::pow::check_difficulty(&block.header, &parent, self.chain, |h| {
             store_ref.get_block_index(h)
         })?;
 
@@ -5937,7 +5943,7 @@ impl ChainState {
             &block.header,
             &parent,
             new_height,
-            self.network,
+            self.chain,
             unix_now_secs(),
             |h| store_ref.get_block_index(h),
         )?;
@@ -6201,14 +6207,14 @@ impl ChainState {
         // the guarantee does not depend on the caller.
         if validation::block::is_block_mutated(
             block,
-            validation::block::segwit_active_at(self.network, height),
+            validation::block::segwit_active_at(self.chain, height),
         ) {
             return Err(ChainError::Validation(
                 validation::ValidationError::BadTxDuplicate,
             ));
         }
         crate::chain::connect::debug_assert_block_height(&*self.store, block, height);
-        validation::block::check_block(block, self.network, height)?;
+        validation::block::check_block(block, self.chain, height)?;
 
         // Only *now* decide whether there is anything to do. The check is
         // "are the stored bytes the canonical block", not "do they parse":
@@ -6220,7 +6226,7 @@ impl ChainState {
         // displace a good stored copy — they are rejected before we look.
         crate::chain::connect::debug_assert_block_height(&*self.store, block, height);
         if let Some(stored) = self.get_block(&hash)
-            && validation::block::check_block(&stored, self.network, height).is_ok()
+            && validation::block::check_block(&stored, self.chain, height).is_ok()
         {
             return Ok(BlockDataRepair::AlreadyPresent { height });
         }
@@ -6275,7 +6281,7 @@ impl ChainState {
         // parse-able bad one is still a hole.
         crate::chain::connect::debug_assert_block_height(&*self.store, block, height);
         if let Some(stored) = self.get_block(&hash)
-            && validation::block::check_block(&stored, self.network, height).is_ok()
+            && validation::block::check_block(&stored, self.chain, height).is_ok()
         {
             return Ok(BlockDataRepair::AlreadyPresent { height });
         }
@@ -6515,7 +6521,7 @@ impl ChainState {
             flat_pos,
             script_verifier: verifier,
             median_time_past: mtp,
-            network: self.network,
+            chain: self.chain,
             pre_verified_txs: None,
             num_threads: self.num_threads,
             precomputed_txids: None,
@@ -6601,7 +6607,7 @@ impl ChainState {
         // (the only caller) the cache is empty and this is a no-op; it is here
         // so the planner's view can never be a partial one.
         self.store.flush()?;
-        let genesis_hash = bitcoin::constants::genesis_block(self.network).block_hash();
+        let genesis_hash = self.chain.genesis_block().block_hash();
         // The pre-clear tip doubles as the tie-break incumbent: on an exact
         // chainwork tie the branch the node was already on wins, matching the
         // consensus first-seen rule that `find_best_valid_tip` implements by
@@ -6780,7 +6786,7 @@ impl ChainState {
             128, // lookahead blocks, matching the IBD connect loop
             self.is_assumevalid_active(),
             self.primary_engine(),
-            self.network,
+            self.chain,
         );
 
         // Weight-aware ETA over the replay, reused from the IBD connect loop.
@@ -6797,7 +6803,7 @@ impl ChainState {
         let mut eta_est = crate::ibd_eta::IbdEtaEstimator::new(
             start_height,
             target_height,
-            self.network == Network::Bitcoin,
+            self.chain == Chain::Main,
         );
         let mut interval_start = std::time::Instant::now();
         let mut last_interval: u32 = start_height / 1000;
@@ -7068,7 +7074,7 @@ impl ChainState {
             if h == 0 {
                 // Genesis has no flat-file record to compare against on every
                 // datadir; the constant is the authority.
-                let genesis = bitcoin::constants::genesis_block(self.network);
+                let genesis = self.chain.genesis_block();
                 if entry.header != genesis.header {
                     tracing::error!(
                         block = %hash,
@@ -7132,7 +7138,7 @@ impl ChainState {
                 &pre.block,
                 &pre.txids,
                 pre.wtxids.as_deref(),
-                self.network,
+                self.chain,
                 pre.height,
             )?;
         }
@@ -7163,7 +7169,7 @@ impl ChainState {
             flat_pos: pre.flat_pos,
             script_verifier: verifier,
             median_time_past: pre.mtp,
-            network: self.network,
+            chain: self.chain,
             pre_verified_txs: pre_verified,
             num_threads: self.num_threads,
             precomputed_txids: Some(&pre.txids),
@@ -7234,7 +7240,7 @@ impl ChainState {
         // header still hashes to the planned block. Only re-deriving the block
         // from its own bytes catches it (issue #505).
         crate::chain::connect::debug_assert_block_height(&*self.store, block, height);
-        replay.check_block(block, self.network, height)?;
+        replay.check_block(block, self.chain, height)?;
         // As on the prefetched path: Core verifies a signet solution on every
         // connect from disk.
         self.check_signet_solution(block)?;
@@ -7272,7 +7278,7 @@ impl ChainState {
             flat_pos,
             script_verifier: verifier,
             median_time_past: mtp,
-            network: self.network,
+            chain: self.chain,
             pre_verified_txs: None,
             num_threads: self.num_threads,
             precomputed_txids: replay.txids(),
@@ -7521,14 +7527,14 @@ impl ChainState {
         checkpoint_chain: Option<&[BlockHash]>,
     ) -> Result<(), ChainError> {
         let height = parent.height + 1;
-        validation::pow::check_difficulty(header, parent, self.network, ancestor)?;
+        validation::pow::check_difficulty(header, parent, self.chain, ancestor)?;
         if let Some(chain) = checkpoint_chain
             && chain.get(height as usize) != Some(hash)
         {
             Self::check_fork_after_checkpoint(height, Some(chain.len() as u32 - 1))?;
         }
         let mtp = validation::pow::median_time_past_of(parent, ancestor);
-        connect::check_header_time_and_version(header, height, mtp, self.network)?;
+        connect::check_header_time_and_version(header, height, mtp, self.chain)?;
         if self.enforce_checkpoints
             && !checkpoints::check_against_checkpoints(height, hash, &self.checkpoints)
         {
@@ -7732,8 +7738,7 @@ impl ChainState {
                     // does not meet is rejected, and an easier one only lowers
                     // its own score. The target must also be one the network
                     // allows (`powLimit`), as in `accept_header`.
-                    if validation::pow::check_proof_of_work_bounded(&header, self.network).is_err()
-                    {
+                    if validation::pow::check_proof_of_work_bounded(&header, self.chain).is_err() {
                         tracing::warn!(
                             block = %hash,
                             "reindex: flat-file record fails proof of work; not indexing it"
@@ -7805,7 +7810,7 @@ impl ChainState {
 
         // Phase 2: pick the branch to replay, then fetch each block from disk
         // and connect it in chain order.
-        let genesis_hash = bitcoin::constants::genesis_block(self.network).block_hash();
+        let genesis_hash = self.chain.genesis_block().block_hash();
 
         // The Phase-1 scan counts every physical block record on disk. On a node
         // whose flat files accumulated duplicate, orphaned (non-genesis-
@@ -7820,7 +7825,7 @@ impl ChainState {
             &children,
             &header_by_hash,
             genesis_hash,
-            &bitcoin::constants::genesis_block(self.network).header,
+            &self.chain.genesis_block().header,
             &|hash, header, parent, ancestor| {
                 self.check_reindex_header(
                     hash,
@@ -8010,7 +8015,7 @@ impl ChainState {
         let mut eta_est = crate::ibd_eta::IbdEtaEstimator::new(
             resume_from,
             target_height,
-            self.network == Network::Bitcoin,
+            self.chain == Chain::Main,
         );
         let mut interval_start = std::time::Instant::now();
         let mut last_interval: u32 = resume_from / 1000;
@@ -8097,7 +8102,7 @@ impl ChainState {
             // checked that the length fits the file; this is what validates
             // the payload (issue #505).
             crate::chain::connect::debug_assert_block_height(&*self.store, block, height);
-            if let Err(e) = replay.check_block(block, self.network, height) {
+            if let Err(e) = replay.check_block(block, self.chain, height) {
                 halted = Some((hash, height, format!("fails validation: {e}")));
                 break;
             }
@@ -8126,7 +8131,7 @@ impl ChainState {
                 flat_pos: entry.pos,
                 script_verifier: verifier,
                 median_time_past: mtp,
-                network: self.network,
+                chain: self.chain,
                 pre_verified_txs: None,
                 num_threads: self.num_threads,
                 precomputed_txids: replay.txids(),
@@ -8367,7 +8372,7 @@ impl ChainState {
                  block files do not hold that block there"
             ));
         }
-        let genesis = bitcoin::constants::genesis_block(self.network).block_hash();
+        let genesis = self.chain.genesis_block().block_hash();
         let Some(mut chainwork) = self.store.get_block_index(&genesis).map(|e| e.chainwork) else {
             return fail("genesis is not in the block index".to_string());
         };
@@ -8467,7 +8472,7 @@ impl ChainState {
         // comparable with the ones `connect_block` writes.
         let genesis_work = self
             .store
-            .get_block_index(&bitcoin::constants::genesis_block(self.network).block_hash())
+            .get_block_index(&self.chain.genesis_block().block_hash())
             .map(|e| e.chainwork)
             .unwrap_or([0u8; 32]);
 
@@ -8493,7 +8498,7 @@ impl ChainState {
                 not_indexed.insert(*hash);
                 continue;
             }
-            if validation::pow::check_proof_of_work_bounded(&entry.header, self.network).is_err() {
+            if validation::pow::check_proof_of_work_bounded(&entry.header, self.chain).is_err() {
                 tracing::warn!(
                     block = %hash,
                     height,
@@ -8546,7 +8551,7 @@ impl ChainState {
                 continue;
             }
             crate::chain::connect::debug_assert_block_height(&*self.store, block, *height);
-            if let Err(e) = replay.check_block(block, self.network, *height) {
+            if let Err(e) = replay.check_block(block, self.chain, *height) {
                 tracing::warn!(
                     block = %hash,
                     height,
@@ -8695,17 +8700,15 @@ impl ChainState {
 
         // Structural + witness block validation (check_block).
         crate::chain::connect::debug_assert_block_height(&*self.store, block, height);
-        if let Err(e) = validation::block::check_block(block, self.network, height) {
+        if let Err(e) = validation::block::check_block(block, self.chain, height) {
             return Ok(Some(e.to_string()));
         }
 
         // Difficulty bits must match the expected value.
         let store_ref = &*self.store;
-        if let Err(e) =
-            validation::pow::check_difficulty(&block.header, &parent, self.network, |h| {
-                store_ref.get_block_index(h)
-            })
-        {
+        if let Err(e) = validation::pow::check_difficulty(&block.header, &parent, self.chain, |h| {
+            store_ref.get_block_index(h)
+        }) {
             return Ok(Some(e.to_string()));
         }
 
@@ -8720,7 +8723,7 @@ impl ChainState {
         }
 
         // Block version gate (BIP 34/66/65).
-        if let Err(e) = connect::check_block_version(&block.header, height, self.network) {
+        if let Err(e) = connect::check_block_version(&block.header, height, self.chain) {
             return Ok(Some(e.to_string()));
         }
 
@@ -8760,7 +8763,7 @@ impl ChainState {
             },
             script_verifier,
             median_time_past: mtp,
-            network: self.network,
+            chain: self.chain,
             pre_verified_txs: None,
             num_threads: self.num_threads,
             precomputed_txids: None,
@@ -8869,7 +8872,7 @@ impl ChainState {
         // row yet is refused unmarked, at the cost of re-running this check if
         // it is sent again.
         crate::chain::connect::debug_assert_block_height(&*self.store, block, new_height);
-        if let Err(e) = validation::block::check_block(block, self.network, new_height) {
+        if let Err(e) = validation::block::check_block(block, self.chain, new_height) {
             if matches!(e, validation::ValidationError::OverweightBlock)
                 && self
                     .store
@@ -8883,11 +8886,11 @@ impl ChainState {
 
         // PoW validation, bounded by the network's limit (Core's
         // `CheckProofOfWork` with `powLimit`).
-        validation::pow::check_proof_of_work_bounded(&block.header, self.network)?;
+        validation::pow::check_proof_of_work_bounded(&block.header, self.chain)?;
 
         // Difficulty check
         let store_ref = &*self.store;
-        validation::pow::check_difficulty(&block.header, &parent, self.network, |h| {
+        validation::pow::check_difficulty(&block.header, &parent, self.chain, |h| {
             store_ref.get_block_index(h)
         })?;
 
@@ -8910,7 +8913,7 @@ impl ChainState {
         validation::pow::check_future_timestamp(&block.header, unix_now_secs())?;
 
         // Mandatory block-version gate (Core: bad-version) — BIP34/66/65.
-        if let Err(e) = connect::check_block_version(&block.header, new_height, self.network) {
+        if let Err(e) = connect::check_block_version(&block.header, new_height, self.chain) {
             // Core rejects a stale block version in
             // `ContextualCheckBlockHeader` and logs the header and the
             // reason together. `feature_dersig` and `feature_cltv` read the
@@ -9276,7 +9279,7 @@ impl ChainState {
                         flat_pos: side_flat_pos,
                         script_verifier: verifier,
                         median_time_past: mtp,
-                        network: self.network,
+                        chain: self.chain,
                         pre_verified_txs: None,
                         num_threads: 1,
                         precomputed_txids: None,
@@ -9444,7 +9447,7 @@ impl ChainState {
                 flat_pos,
                 script_verifier: verifier,
                 median_time_past: mtp,
-                network: self.network,
+                chain: self.chain,
                 pre_verified_txs: None,
                 num_threads: self.num_threads,
                 precomputed_txids: None,
@@ -11330,7 +11333,7 @@ impl ChainState {
                     flat_pos,
                     script_verifier: verifier,
                     median_time_past: mtp,
-                    network: self.network,
+                    chain: self.chain,
                     pre_verified_txs: None,
                     num_threads: 1,
                     precomputed_txids: None,
@@ -11832,7 +11835,7 @@ impl node_sp_index::SpIndex for ChainState {
         // keeps a height-0 row from existing on one path and not the other;
         // it is not merely defensive. Sharing the definition keeps all three
         // from drifting the way the progress origin did.
-        crate::index::silent_payments::walk_start(self.network)
+        crate::index::silent_payments::walk_start(self.chain)
     }
 
     fn is_complete(&self) -> bool {
@@ -11918,7 +11921,7 @@ impl ReplayHashes {
     fn check_block(
         &self,
         block: &Block,
-        network: Network,
+        chain: Chain,
         height: u32,
     ) -> Result<(), crate::validation::ValidationError> {
         match &self.stripped {
@@ -11926,10 +11929,10 @@ impl ReplayHashes {
                 block,
                 &s.txids,
                 Some(&s.wtxids),
-                network,
+                chain,
                 height,
             ),
-            None => validation::block::check_block(block, network, height),
+            None => validation::block::check_block(block, chain, height),
         }
     }
 
@@ -12200,22 +12203,12 @@ impl Drop for TempFileGuard {
 }
 
 /// [`ChainState::block_magic`] before a `ChainState` exists.
-fn block_magic(network: Network, signet_challenge: Option<&[u8]>) -> [u8; 4] {
+fn block_magic(chain: Chain, signet_challenge: Option<&[u8]>) -> [u8; 4] {
     match signet_challenge {
-        Some(ch) if network == Network::Signet => {
+        Some(ch) if chain == Chain::Signet => {
             crate::validation::signet::signet_magic(ch).to_bytes()
         }
-        _ => network_magic(network),
-    }
-}
-
-pub(crate) fn network_magic(network: Network) -> [u8; 4] {
-    match network {
-        Network::Bitcoin => [0xf9, 0xbe, 0xb4, 0xd9],
-        Network::Testnet => [0x0b, 0x11, 0x09, 0x07],
-        Network::Testnet4 => [0x1c, 0x16, 0x3f, 0x28],
-        Network::Signet => [0x0a, 0x03, 0xcf, 0x40],
-        Network::Regtest => [0xfa, 0xbf, 0xb5, 0xda],
+        _ => chain.magic_bytes(),
     }
 }
 
@@ -12250,7 +12243,7 @@ pub(crate) mod tests {
     /// has none.
     #[test]
     fn minimum_chain_work_follows_cores_chainparams() {
-        let hex_of = |network: Network, challenge: Option<Vec<u8>>| {
+        let hex_of = |network: Chain, challenge: Option<Vec<u8>>| {
             let dir = tempfile::TempDir::new().unwrap();
             let mut cs = ChainState::new(
                 Box::new(InMemoryStore::new()),
@@ -12269,23 +12262,23 @@ pub(crate) mod tests {
             hex::encode(cs.minimum_chain_work())
         };
         assert_eq!(
-            hex_of(Network::Bitcoin, None),
+            hex_of(Chain::Main, None),
             "000000000000000000000000000000000000000145ec036acc5ba740052af1a0"
         );
         assert_eq!(
-            hex_of(Network::Testnet, None),
+            hex_of(Chain::Testnet3, None),
             "0000000000000000000000000000000000000000000017f49f702147f10c0eb6"
         );
         assert_eq!(
-            hex_of(Network::Testnet4, None),
+            hex_of(Chain::Testnet4, None),
             "000000000000000000000000000000000000000000000e346a558455ade8eca9"
         );
         assert_eq!(
-            hex_of(Network::Signet, None),
+            hex_of(Chain::Signet, None),
             "00000000000000000000000000000000000000000000000000001090e9dc1520"
         );
-        assert_eq!(hex_of(Network::Signet, Some(vec![0x51])), "0".repeat(64));
-        assert_eq!(hex_of(Network::Regtest, None), "0".repeat(64));
+        assert_eq!(hex_of(Chain::Signet, Some(vec![0x51])), "0".repeat(64));
+        assert_eq!(hex_of(Chain::Regtest, None), "0".repeat(64));
     }
 
     /// The commit-to-tip-write window is exactly the one a paired
@@ -12726,7 +12719,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -13704,7 +13697,7 @@ pub(crate) mod tests {
         // tip but never touches `best_header`, so the pointer is left behind at
         // genesis. The audit must flag the selection pointer lagging the chain
         // (this is what made every reindex integration test hang at startup).
-        let genesis = bitcoin::constants::genesis_block(cs.network);
+        let genesis = cs.chain.genesis_block();
         *cs.best_header.write() = (genesis.block_hash(), work_for_bits(genesis.header.bits));
         let err = cs
             .check_block_index(None)
@@ -14390,7 +14383,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             Box::new(store),
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -15979,7 +15972,7 @@ pub(crate) mod tests {
     fn prune_keeps_a_file_holding_a_record_the_index_has_not_committed() {
         let (cs, dir) = make_chain_state();
         let blocks = unaccepted_chain(9);
-        let magic = network_magic(Network::Regtest);
+        let magic = Chain::Regtest.magic_bytes();
 
         // File 0: blocks 1..=4 connected, then block 9's bytes, with no entry.
         for b in &blocks[..4] {
@@ -16237,7 +16230,7 @@ pub(crate) mod tests {
     fn prune_keeps_a_file_appended_to_after_the_plan() {
         let (cs, dir) = make_chain_state();
         let blocks = unaccepted_chain(8);
-        let magic = network_magic(Network::Regtest);
+        let magic = Chain::Regtest.magic_bytes();
 
         // File 0: blocks 1..=4. File 1: blocks 5..=8.
         for b in &blocks[..4] {
@@ -16337,7 +16330,7 @@ pub(crate) mod tests {
             let pos = cs
                 .flat_files
                 .lock()
-                .write_block(&serialize(b), network_magic(Network::Regtest), height)
+                .write_block(&serialize(b), Chain::Regtest.magic_bytes(), height)
                 .expect("write the copy");
             assert_eq!(pos.file_number, 1);
             repoint_block_record(&cs, &b.block_hash(), pos);
@@ -16385,7 +16378,7 @@ pub(crate) mod tests {
                 flat.set_fast_prune(true);
                 let filler = vec![0u8; crate::storage::flatfile::FAST_PRUNE_FILE_SIZE as usize];
                 let pos = flat
-                    .write_block(&filler, network_magic(Network::Regtest), 0)
+                    .write_block(&filler, Chain::Regtest.magic_bytes(), 0)
                     .expect("filler");
                 assert_eq!(pos.file_number, 2, "the append moved past file 1");
             }
@@ -17493,7 +17486,7 @@ pub(crate) mod tests {
         let mut buf = Vec::new();
         let meta = cc::SnapshotMetadata {
             version: cc::SNAPSHOT_VERSION,
-            network_magic: network_magic(Network::Regtest),
+            network_magic: Chain::Regtest.magic_bytes(),
             base_blockhash: base,
             coins_count: declared_count,
         };
@@ -17727,8 +17720,8 @@ pub(crate) mod tests {
 
         for with_tip in [true, false] {
             let store = seeded(with_tip);
-            assert!(check_genesis(&store, Network::Regtest).is_ok());
-            for network in [Network::Testnet4, Network::Signet, Network::Bitcoin] {
+            assert!(check_genesis(&store, Chain::Regtest).is_ok());
+            for network in [Chain::Testnet4, Chain::Signet, Chain::Main] {
                 assert!(
                     matches!(
                         check_genesis(&store, network),
@@ -17738,7 +17731,7 @@ pub(crate) mod tests {
                 );
             }
         }
-        assert!(check_genesis(&InMemoryStore::new(), Network::Testnet4).is_ok());
+        assert!(check_genesis(&InMemoryStore::new(), Chain::Testnet4).is_ok());
 
         let dir = std::env::temp_dir().join(format!(
             "satd-wrong-genesis-{}-{}",
@@ -17753,7 +17746,7 @@ pub(crate) mod tests {
         let result = ChainState::new(
             Box::new(seeded(true)),
             FlatFileManager::new(&blocks_dir).unwrap(),
-            Network::Testnet4,
+            Chain::Testnet4,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -17837,7 +17830,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -17961,10 +17954,7 @@ pub(crate) mod tests {
         let coinbase_output = TxOut {
             // Exactly the height's subsidy: regtest halves every 150 blocks,
             // and tests here build chains past that boundary.
-            value: Amount::from_sat(crate::chain::connect::block_subsidy(
-                Network::Regtest,
-                height,
-            )),
+            value: Amount::from_sat(crate::chain::connect::block_subsidy(Chain::Regtest, height)),
             script_pubkey: ScriptBuf::new(),
         };
 
@@ -19356,7 +19346,7 @@ pub(crate) mod tests {
         let mut cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -22601,7 +22591,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -22741,7 +22731,7 @@ pub(crate) mod tests {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.join("blocks")).unwrap(),
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -22803,7 +22793,7 @@ pub(crate) mod tests {
             .lock()
             .write_block(
                 &bitcoin::consensus::serialize(&sibling),
-                network_magic(Network::Regtest),
+                Chain::Regtest.magic_bytes(),
                 2,
             )
             .expect("write corrupt sibling record");
@@ -22817,7 +22807,7 @@ pub(crate) mod tests {
             .lock()
             .write_block(
                 &bitcoin::consensus::serialize(&child),
-                network_magic(Network::Regtest),
+                Chain::Regtest.magic_bytes(),
                 3,
             )
             .expect("write the sibling's child");
@@ -22925,7 +22915,7 @@ pub(crate) mod tests {
     /// One framed `blk*.dat` record: magic, payload length, payload.
     fn blk_record(block: &Block) -> Vec<u8> {
         let payload = serialize(block);
-        let mut record = network_magic(Network::Regtest).to_vec();
+        let mut record = Chain::Regtest.magic_bytes().to_vec();
         record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         record.extend_from_slice(&payload);
         record
@@ -23102,7 +23092,7 @@ pub(crate) mod tests {
     fn a_reindex_skips_a_record_shorter_than_a_header() {
         let tmp = tempfile::TempDir::new().unwrap();
         let blocks = six_blocks_in_three_files(tmp.path());
-        let mut short = network_magic(Network::Regtest).to_vec();
+        let mut short = Chain::Regtest.magic_bytes().to_vec();
         short.extend_from_slice(&40u32.to_le_bytes());
         short.extend_from_slice(&[0xab; 40]);
         let file: Vec<u8> = [blk_record(&blocks[0]), short, blk_record(&blocks[1])].concat();
@@ -23695,7 +23685,7 @@ pub(crate) mod tests {
             .lock()
             .write_block(
                 &bitcoin::consensus::serialize(block),
-                network_magic(Network::Regtest),
+                Chain::Regtest.magic_bytes(),
                 height,
             )
             .expect("write block record");
@@ -23773,7 +23763,7 @@ pub(crate) mod tests {
             .lock()
             .write_block(
                 &bitcoin::consensus::serialize(&corrupted),
-                network_magic(Network::Regtest),
+                Chain::Regtest.magic_bytes(),
                 2,
             )
             .expect("write corrupted record");
@@ -24042,7 +24032,7 @@ pub(crate) mod tests {
             13,
             false,
             cs.primary_engine(),
-            Network::Regtest,
+            Chain::Regtest,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("the worker must preprocess block 13");
@@ -24304,11 +24294,11 @@ pub(crate) mod tests {
         {
             let mut flat = cs.flat_files.lock();
             for _ in 0..2 {
-                flat.write_block(&serialize(&genesis), network_magic(Network::Regtest), 0)
+                flat.write_block(&serialize(&genesis), Chain::Regtest.magic_bytes(), 0)
                     .expect("write duplicate genesis record");
             }
             for (b, height) in blocks[1..3].iter().zip(2..) {
-                flat.write_block(&serialize(b), network_magic(Network::Regtest), height)
+                flat.write_block(&serialize(b), Chain::Regtest.magic_bytes(), height)
                     .expect("write duplicate record");
             }
         }
@@ -24616,8 +24606,7 @@ pub(crate) mod tests {
     fn mined_at_bits(mut block: Block, bits: u32) -> Block {
         block.header.bits = bitcoin::pow::CompactTarget::from_consensus(bits);
         block.header.nonce = 0;
-        while validation::pow::check_proof_of_work_bounded(&block.header, Network::Regtest).is_err()
-        {
+        while validation::pow::check_proof_of_work_bounded(&block.header, Chain::Regtest).is_err() {
             block.header.nonce += 1;
         }
         block
@@ -24628,7 +24617,7 @@ pub(crate) mod tests {
     fn write_unaccepted(cs: &ChainState, block: &Block, height: u32) {
         cs.flat_files
             .lock()
-            .write_block(&serialize(block), network_magic(Network::Regtest), height)
+            .write_block(&serialize(block), Chain::Regtest.magic_bytes(), height)
             .expect("write record");
     }
 
@@ -25233,12 +25222,12 @@ pub(crate) mod tests {
     #[test]
     fn genesis_is_reused_only_where_blk00000_begins_with_it() {
         let genesis = bitcoin::constants::genesis_block(Network::Regtest);
-        let magic = network_magic(Network::Regtest);
+        let magic = Chain::Regtest.magic_bytes();
         let open = |blocks: &std::path::Path| {
             ChainState::new(
                 Box::new(InMemoryStore::new()),
                 FlatFileManager::new(blocks).unwrap(),
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -25871,7 +25860,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.join("blocks")).unwrap(),
-            Network::Signet,
+            Chain::Signet,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -25980,16 +25969,16 @@ pub(crate) mod tests {
     #[test]
     fn a_custom_signet_has_no_default_assumevalid() {
         assert!(matches!(
-            default_assumevalid(Network::Signet, false),
+            default_assumevalid(Chain::Signet, false),
             AssumeValid::Hash(_)
         ));
         assert!(matches!(
-            default_assumevalid(Network::Signet, true),
+            default_assumevalid(Chain::Signet, true),
             AssumeValid::Disabled
         ));
         // Only signet has a challenge to customise.
         assert!(matches!(
-            default_assumevalid(Network::Bitcoin, true),
+            default_assumevalid(Chain::Main, true),
             AssumeValid::Hash(_)
         ));
     }
@@ -26005,26 +25994,26 @@ pub(crate) mod tests {
         };
         // 966143
         assert_eq!(
-            hash(Network::Bitcoin),
+            hash(Chain::Main),
             "00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3"
         );
         // 5128859
         assert_eq!(
-            hash(Network::Testnet),
+            hash(Chain::Testnet3),
             "00000000b318a3703d14a844c55ef507f4c2fc8f8766e24271fd43c180c51637"
         );
         // 151604
         assert_eq!(
-            hash(Network::Testnet4),
+            hash(Chain::Testnet4),
             "0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865"
         );
         // 321295
         assert_eq!(
-            hash(Network::Signet),
+            hash(Chain::Signet),
             "00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923"
         );
         assert!(matches!(
-            default_assumevalid(Network::Regtest, false),
+            default_assumevalid(Chain::Regtest, false),
             AssumeValid::Disabled
         ));
     }
@@ -26066,7 +26055,7 @@ pub(crate) mod tests {
         let cs = ChainState::new_with_signet_challenge(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&blocks).unwrap(),
-            Network::Signet,
+            Chain::Signet,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -26084,7 +26073,7 @@ pub(crate) mod tests {
         let custom = crate::validation::signet::signet_magic(&[0x51]).to_bytes();
         assert_ne!(
             custom,
-            network_magic(Network::Signet),
+            Chain::Signet.magic_bytes(),
             "premise: the magics differ"
         );
         assert_eq!(cs.block_magic(), custom);
@@ -26123,7 +26112,7 @@ pub(crate) mod tests {
         cs.accept_block(&b2).expect("block 2 under OP_TRUE");
         cs.flat_files.lock().sync_all().unwrap();
 
-        let default = network_magic(Network::Signet);
+        let default = Chain::Signet.magic_bytes();
         let custom = crate::validation::signet::signet_magic(&[0x51]).to_bytes();
         assert_eq!(record_magics(&blocks), vec![default, default, custom]);
         assert_eq!(cs.get_block(&b1.block_hash()), Some(b1));
@@ -26142,7 +26131,7 @@ pub(crate) mod tests {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.join("blocks")).unwrap(),
-            Network::Signet,
+            Chain::Signet,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,

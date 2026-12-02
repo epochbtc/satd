@@ -42,11 +42,12 @@ use std::time::{Duration, Instant};
 use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::CompactTarget;
-use bitcoin::{Block, BlockHash, Network, TxMerkleNode};
+use bitcoin::{Block, BlockHash, TxMerkleNode};
 
 use bitcoincore_rpc::{Auth, Client, RpcApi};
 use libfuzzer_sys::fuzz_target;
 
+use node::chain::Chain;
 use node::chain::connect::{check_block_version, connect_block, ConnectParams};
 use node::storage::db::InMemoryStore;
 use node::storage::flatfile::FlatFilePos;
@@ -223,10 +224,10 @@ fn spawn_base() -> Base {
 /// (`check_block_version`), then the contextual checks + real script
 /// verification (`connect_block`). `true` = accept.
 fn satd_accepts(b: &Block, base: &Base) -> bool {
-    if check_block(b, Network::Regtest, base.height + 1).is_err() {
+    if check_block(b, Chain::Regtest, base.height + 1).is_err() {
         return false;
     }
-    if check_block_version(&b.header, base.height + 1, Network::Regtest).is_err() {
+    if check_block_version(&b.header, base.height + 1, Chain::Regtest).is_err() {
         return false;
     }
     connect_block(&ConnectParams {
@@ -238,9 +239,9 @@ fn satd_accepts(b: &Block, base: &Base) -> bool {
         height: base.height + 1,
         parent_chainwork: &[0u8; 32],
         flat_pos: FlatFilePos { file_number: 0, data_pos: 0 },
-        script_verifier: &ConsensusVerifier::new(Network::Regtest),
+        script_verifier: &ConsensusVerifier::new(Chain::Regtest),
         median_time_past: base.mtp,
-        network: Network::Regtest,
+        chain: Chain::Regtest,
         pre_verified_txs: None,
         num_threads: 1,
         precomputed_txids: None,

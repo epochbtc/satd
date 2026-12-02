@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use bitcoin::{Amount, Block, Network, OutPoint, ScriptBuf, TxOut};
 
+use crate::chain::Chain;
 use crate::chain::state::tests::{build_test_block, build_test_block_spending};
 use crate::chain::state::{AssumeValid, ChainState};
 use crate::index::address::backfill::{BackfillError, BackfillHandle};
@@ -40,7 +41,7 @@ fn chain(dir: &std::path::Path, live_address_index: bool) -> ChainState {
     ChainState::new(
         Box::new(store),
         FlatFileManager::new(&dir.join("blocks")).unwrap(),
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         AssumeValid::Disabled,
         16,

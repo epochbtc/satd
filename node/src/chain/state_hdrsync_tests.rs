@@ -12,7 +12,7 @@ use super::*;
 use crate::storage::db::InMemoryStore;
 use crate::storage::flatfile::FlatFileManager;
 
-fn chain_state_on(network: Network) -> (ChainState, tempfile::TempDir) {
+fn chain_state_on(network: Chain) -> (ChainState, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().unwrap();
     let cs = ChainState::new(
         Box::new(InMemoryStore::new()),
@@ -31,9 +31,9 @@ fn chain_state_on(network: Network) -> (ChainState, tempfile::TempDir) {
 }
 
 /// A block on `network`'s genesis claiming the regtest target `0x207fffff`.
-fn easy_block(network: Network) -> Block {
-    let parent = bitcoin::constants::genesis_block(network).block_hash();
-    let genesis_time = bitcoin::constants::genesis_block(network).header.time;
+fn easy_block(network: Chain) -> Block {
+    let parent = network.genesis_block().block_hash();
+    let genesis_time = network.genesis_block().header.time;
     let mut block = build_test_block(parent, 1, genesis_time + 600);
     block.header.bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
     grind_test_pow(&mut block);
@@ -49,8 +49,8 @@ fn is_bad_pow(e: &ChainError) -> bool {
 
 #[test]
 fn signet_header_easier_than_pow_limit_is_rejected() {
-    let (cs, _dir) = chain_state_on(Network::Signet);
-    let block = easy_block(Network::Signet);
+    let (cs, _dir) = chain_state_on(Chain::Signet);
+    let block = easy_block(Chain::Signet);
     let hash = block.block_hash();
 
     let (accepted, err) = cs.accept_headers(&[block.header]);
@@ -69,8 +69,8 @@ fn signet_header_easier_than_pow_limit_is_rejected() {
 
 #[test]
 fn signet_block_easier_than_pow_limit_is_rejected() {
-    let (cs, _dir) = chain_state_on(Network::Signet);
-    let block = easy_block(Network::Signet);
+    let (cs, _dir) = chain_state_on(Chain::Signet);
+    let block = easy_block(Chain::Signet);
     let err = cs.accept_block(&block).unwrap_err();
     assert!(is_bad_pow(&err), "accept_block: {err:?}");
 }
@@ -80,7 +80,7 @@ fn signet_block_easier_than_pow_limit_is_rejected() {
 #[test]
 fn regtest_header_and_block_at_pow_limit_are_accepted() {
     let (cs, _path) = make_chain_state();
-    let block = easy_block(Network::Regtest);
+    let block = easy_block(Chain::Regtest);
     let (accepted, err) = cs.accept_headers(&[block.header]);
     assert_eq!((accepted, err.map(|e| e.to_string())), (1, None));
     cs.accept_block(&block)

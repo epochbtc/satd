@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::chain::state::tests::{build_test_block, make_chain_state};
+use bitcoin::Network;
 
 fn peer_manager_over(chain_state: Arc<ChainState>) -> Arc<PeerManager> {
     let mempool = Arc::new(Mempool::new(1_000_000, 0));
@@ -14,13 +15,7 @@ fn peer_manager_over(chain_state: Arc<ChainState>) -> Arc<PeerManager> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     // Leak the sender so the channel stays open for the manager's life.
     std::mem::forget(shutdown_tx);
-    PeerManager::new(
-        chain_state,
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    )
+    PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx)
 }
 
 fn tip_reaches(cs: &ChainState, hash: bitcoin::BlockHash, within: Duration) -> bool {

@@ -27,13 +27,14 @@
 use std::collections::BTreeMap;
 
 use bitcoin::hashes::Hash as _;
-use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, Sequence};
+use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Sequence};
 
 use super::{
     Attestation, COINBASE_MATURITY, FRESHNESS_WINDOW, MIN_COIN_AGE, MIN_COIN_VALUE, NapSignature,
     TEST_MIN_COIN_AGE,
 };
 use crate::bip322::{self, Proof, Verification};
+use crate::chain::Chain;
 use crate::rpc::signmessage;
 
 /// A coin in the UTXO set.
@@ -50,8 +51,8 @@ pub struct Coin {
 /// The chain state an evaluation reads. All of it is the active chain at
 /// one tip; a pruned node has all of it.
 pub trait ChainView {
-    /// The network, which sets the minimum coin age.
-    fn network(&self) -> Network;
+    /// The chain, which sets the minimum coin age.
+    fn chain(&self) -> Chain;
     fn tip_height(&self) -> u32;
     /// The active chain's block at `height`, if the chain reaches it.
     fn block_hash(&self, height: u32) -> Option<BlockHash>;
@@ -159,7 +160,7 @@ pub fn check_chain(att: &Attestation, view: &dyn ChainView) -> Result<Coin, Reje
     }
     let coin = view.coin(&att.outpoint()).ok_or(Rejection::CoinNotFound)?;
     check_coin_value(&coin)?;
-    check_coin_age(view.network(), &coin, att.anchor_height())?;
+    check_coin_age(view.chain(), &coin, att.anchor_height())?;
     Ok(coin)
 }
 
@@ -176,14 +177,12 @@ pub fn check_coin_value(coin: &Coin) -> Result<(), Rejection> {
 }
 
 /// The age `coin` must have at the anchor on `network`.
-pub fn min_coin_age(network: Network, coin: &Coin) -> u32 {
-    // No wildcard arm: a network rust-bitcoin adds must be placed here,
-    // not given the short age by default.
-    let age = match network {
-        Network::Bitcoin => MIN_COIN_AGE,
-        Network::Testnet | Network::Testnet4 | Network::Signet | Network::Regtest => {
-            TEST_MIN_COIN_AGE
-        }
+pub fn min_coin_age(chain: Chain, coin: &Coin) -> u32 {
+    // No wildcard arm: a new chain must be placed here, not given the short
+    // age by default.
+    let age = match chain {
+        Chain::Main => MIN_COIN_AGE,
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => TEST_MIN_COIN_AGE,
     };
     if coin.coinbase {
         age.max(COINBASE_MATURITY)
@@ -194,8 +193,8 @@ pub fn min_coin_age(network: Network, coin: &Coin) -> u32 {
 
 /// Rule 4 alone: `coin` confirmed at least [`min_coin_age`] blocks below
 /// `anchor_height`.
-pub fn check_coin_age(network: Network, coin: &Coin, anchor_height: u32) -> Result<(), Rejection> {
-    let min_age = min_coin_age(network, coin);
+pub fn check_coin_age(chain: Chain, coin: &Coin, anchor_height: u32) -> Result<(), Rejection> {
+    let min_age = min_coin_age(chain, coin);
     if u64::from(coin.height) + u64::from(min_age) > u64::from(anchor_height) {
         return Err(Rejection::CoinTooYoung {
             coin_height: coin.height,

@@ -25,7 +25,7 @@ pub(super) const VALUE: Amount = Amount::from_sat(150_000);
 /// Blocks `0..=tip`, each with a hash derived from its height and, from
 /// `fork_at` up, a fork byte: the same chain reorganised from `fork_at`.
 pub(super) struct Chain {
-    pub(super) network: Network,
+    pub(super) chain: crate::chain::Chain,
     pub(super) tip: u32,
     pub(super) fork_at: u32,
     pub(super) coins: HashMap<OutPoint, Coin>,
@@ -34,7 +34,7 @@ pub(super) struct Chain {
 impl Chain {
     pub(super) fn new() -> Self {
         Chain {
-            network: Network::Bitcoin,
+            chain: crate::chain::Chain::Main,
             tip: TIP,
             fork_at: u32::MAX,
             coins: HashMap::new(),
@@ -56,8 +56,8 @@ pub(super) fn mtp(height: u32) -> u32 {
 }
 
 impl ChainView for Chain {
-    fn network(&self) -> Network {
-        self.network
+    fn chain(&self) -> crate::chain::Chain {
+        self.chain
     }
     fn tip_height(&self) -> u32 {
         self.tip
@@ -558,16 +558,16 @@ fn coin_age_covers_coinbase_maturity() {
 fn test_networks_take_the_short_coin_age() {
     let signer = p2wpkh();
     for network in [
-        Network::Testnet,
-        Network::Testnet4,
-        Network::Signet,
-        Network::Regtest,
+        crate::chain::Chain::Testnet3,
+        crate::chain::Chain::Testnet4,
+        crate::chain::Chain::Signet,
+        crate::chain::Chain::Regtest,
     ] {
         let (mut chain, att) = setup(&signer, ANCHOR - TEST_MIN_COIN_AGE, ANCHOR);
-        chain.network = network;
-        assert!(evaluate(&att, &chain).is_ok(), "{network}");
+        chain.chain = network;
+        assert!(evaluate(&att, &chain).is_ok(), "{network:?}");
         let (mut chain, att) = setup(&signer, ANCHOR - TEST_MIN_COIN_AGE + 1, ANCHOR);
-        chain.network = network;
+        chain.chain = network;
         assert_eq!(
             evaluate(&att, &chain),
             Err(Rejection::CoinTooYoung {
@@ -575,7 +575,7 @@ fn test_networks_take_the_short_coin_age() {
                 anchor_height: ANCHOR,
                 min_age: TEST_MIN_COIN_AGE
             }),
-            "{network}"
+            "{network:?}"
         );
     }
     // Mainnet keeps the long age.
@@ -595,7 +595,7 @@ fn test_networks_take_the_short_coin_age() {
 fn a_test_network_coinbase_waits_for_maturity() {
     let signer = p2wpkh();
     let (mut chain, att) = setup(&signer, ANCHOR - COINBASE_MATURITY + 1, ANCHOR);
-    chain.network = Network::Signet;
+    chain.chain = crate::chain::Chain::Signet;
     chain.coins.get_mut(&att.outpoint()).unwrap().coinbase = true;
     assert_eq!(
         evaluate(&att, &chain),
@@ -610,7 +610,7 @@ fn a_test_network_coinbase_waits_for_maturity() {
     assert!(evaluate(&att, &chain).is_ok());
     // A coinbase at maturity attests.
     let (mut chain, att) = setup(&signer, ANCHOR - COINBASE_MATURITY, ANCHOR);
-    chain.network = Network::Signet;
+    chain.chain = crate::chain::Chain::Signet;
     chain.coins.get_mut(&att.outpoint()).unwrap().coinbase = true;
     assert!(evaluate(&att, &chain).is_ok());
 }

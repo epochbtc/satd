@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bitcoin::{Network, OutPoint, Txid};
+use node::chain::Chain;
 use node::chain::state::{AssumeValid, ChainState};
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -103,7 +104,7 @@ async fn serve(
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             16,

@@ -71,6 +71,7 @@ use bitcoin::{
 
 use common::TestNode;
 use common::core_node::{CoreNode, Outcome, pull_core_image};
+use node::chain::Chain;
 use node::chain::connect::block_subsidy;
 
 // ── consensus constants for regtest ───────────────────────────────────
@@ -192,7 +193,7 @@ fn assemble(
 fn valid_block(prev: BlockHash, height: u32, time: u32, mut txdata: Vec<Transaction>) -> Block {
     let mut txs = vec![coinbase(
         height,
-        block_subsidy(Network::Regtest, height),
+        block_subsidy(Chain::Regtest, height),
         op_true(),
     )];
     txs.append(&mut txdata);
@@ -338,7 +339,7 @@ fn build_shared_base(satd: &TestNode, core: &CoreNode) -> Ctx {
                 txid: cb_txid,
                 vout: 0,
             },
-            amount: block_subsidy(Network::Regtest, h),
+            amount: block_subsidy(Chain::Regtest, h),
             height: h,
         });
         ctx.advance_to(&block);
@@ -490,8 +491,8 @@ fn is_connectivity(o: &Outcome) -> bool {
 fn c_multiple_coinbase(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
     let txs = vec![
-        coinbase(h, block_subsidy(Network::Regtest, h), op_true()),
-        coinbase(h, block_subsidy(Network::Regtest, h) / 2, op_true()),
+        coinbase(h, block_subsidy(Chain::Regtest, h), op_true()),
+        coinbase(h, block_subsidy(Chain::Regtest, h) / 2, op_true()),
     ];
     Submission::Block(assemble(
         ctx.tip_hash,
@@ -505,7 +506,7 @@ fn c_multiple_coinbase(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 
 fn c_bad_merkle_root(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let txs = vec![coinbase(h, block_subsidy(Network::Regtest, h), op_true())];
+    let txs = vec![coinbase(h, block_subsidy(Chain::Regtest, h), op_true())];
     // Valid PoW over a deliberately wrong merkle root → bad-txnmrklroot
     // (the wrong root is set BEFORE grinding so PoW is valid; otherwise Core
     // would reject `high-hash` first).
@@ -532,7 +533,7 @@ fn c_oversize_and_bad_merkle(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
         })
         .collect();
     let cb = {
-        let mut c = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+        let mut c = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
         c.output = outputs;
         c
     };
@@ -555,7 +556,7 @@ fn c_oversize_block(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
         })
         .collect();
     let cb = {
-        let mut c = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+        let mut c = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
         c.output = outputs;
         c
     };
@@ -571,7 +572,7 @@ fn c_oversize_block(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 
 fn c_coinbase_scriptsig_too_short(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     cb.input[0].script_sig = ScriptBuf::from(vec![0xff]); // 1 byte < 2
     Submission::Block(assemble(
         ctx.tip_hash,
@@ -585,7 +586,7 @@ fn c_coinbase_scriptsig_too_short(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission 
 
 fn c_coinbase_scriptsig_too_long(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     cb.input[0].script_sig = ScriptBuf::from(vec![0xff; 101]); // > 100
     Submission::Block(assemble(
         ctx.tip_hash,
@@ -625,7 +626,7 @@ fn c_merkle_mutation(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
         op_true(),
     );
     let txs = vec![
-        coinbase(h, block_subsidy(Network::Regtest, h), op_true()),
+        coinbase(h, block_subsidy(Chain::Regtest, h), op_true()),
         t1,
         t2.clone(),
         t2,
@@ -660,7 +661,7 @@ fn c_tx_no_inputs(_ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 /// commitment. Core decodes it and `CheckBlock` refuses it.
 fn c_block_tx_no_inputs(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     let empty = bitcoin::Txid::hash(&EMPTY_TX);
     let root = bitcoin::merkle_tree::calculate_root(
         [cb.compute_txid(), empty]
@@ -789,7 +790,7 @@ fn c_tx_oversize(_ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 
 fn c_high_hash(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let txs = vec![coinbase(h, block_subsidy(Network::Regtest, h), op_true())];
+    let txs = vec![coinbase(h, block_subsidy(Chain::Regtest, h), op_true())];
     // Hard (mainnet-ish) bits, NOT ground → hash fails the claimed target.
     Submission::Block(assemble(
         ctx.tip_hash,
@@ -803,7 +804,7 @@ fn c_high_hash(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 
 fn c_time_too_new(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let txs = vec![coinbase(h, block_subsidy(Network::Regtest, h), op_true())];
+    let txs = vec![coinbase(h, block_subsidy(Chain::Regtest, h), op_true())];
     // 3 hours ahead of real now → beyond the 2h future-time slack.
     Submission::Block(assemble(
         ctx.tip_hash,
@@ -817,7 +818,7 @@ fn c_time_too_new(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 
 fn c_time_too_old(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let txs = vec![coinbase(h, block_subsidy(Network::Regtest, h), op_true())];
+    let txs = vec![coinbase(h, block_subsidy(Chain::Regtest, h), op_true())];
     // At/below the median-time-past of the last 11 blocks → time-too-old.
     Submission::Block(assemble(
         ctx.tip_hash,
@@ -847,7 +848,7 @@ fn c_spend_nonexistent(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 
 fn c_coinbase_value_too_high(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let cb = coinbase(h, block_subsidy(Network::Regtest, h) + 1, op_true()); // no fees → over subsidy
+    let cb = coinbase(h, block_subsidy(Chain::Regtest, h) + 1, op_true()); // no fees → over subsidy
     Submission::Block(assemble(
         ctx.tip_hash,
         ctx.candidate_time(),
@@ -861,7 +862,7 @@ fn c_coinbase_value_too_high(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 fn c_bad_coinbase_height(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
     // BIP34 height encodes 999, but the block is at `h`.
-    let cb = coinbase(999, block_subsidy(Network::Regtest, h), op_true());
+    let cb = coinbase(999, block_subsidy(Chain::Regtest, h), op_true());
     Submission::Block(assemble(
         ctx.tip_hash,
         ctx.candidate_time(),
@@ -876,7 +877,7 @@ fn c_block_sigops(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
     // 4001 bare OP_CHECKMULTISIG → 4001·20·4 sigop cost > 80_000.
     let script = ScriptBuf::from(vec![bitcoin::opcodes::all::OP_CHECKMULTISIG.to_u8(); 4001]);
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     cb.output = vec![TxOut {
         value: Amount::from_sat(0),
         script_pubkey: script,
@@ -940,7 +941,7 @@ fn c_coinbase_nonfinal(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     // height locktime plus a non-final sequence → bad-txns-nonfinal.
     // Found live by the block-differential fuzzer (issue #581): satd
     // exempted the coinbase from the finality check entirely.
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     cb.lock_time = LockTime::from_consensus(1_000_000);
     cb.input[0].sequence = Sequence(0);
     Submission::Block(assemble(
@@ -1075,7 +1076,7 @@ const COINBASE_ONLY_WITNESS_ROOT: [u8; 32] = [0u8; 32];
 /// indistinguishable from the honest one.
 fn c_witness_nonce_size(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     cb.output
         .push(commitment_output(COINBASE_ONLY_WITNESS_ROOT, [0u8; 32]));
     cb.input[0].witness.push([0x11; 7]);
@@ -1093,7 +1094,7 @@ fn c_witness_nonce_size(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 /// ran over `txdata[1..]`, so this was invisible to it.
 fn c_unexpected_witness_coinbase(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     cb.input[0].witness.push([0u8; 32]);
     Submission::Block(assemble(
         ctx.tip_hash,
@@ -1150,7 +1151,7 @@ fn c_overweight_block(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
             .as_byte_array(),
     );
     let witness_root = bitcoin::hashes::sha256d::Hash::hash(&preimage).to_byte_array();
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     cb.output.push(commitment_output(witness_root, [0u8; 32]));
     cb.input[0].witness.push([0u8; 32]);
     let block = assemble(
@@ -1179,7 +1180,7 @@ fn c_overweight_block(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
 /// no witness transactions — the case satd skipped outright.
 fn c_witness_commitment_mismatch(ctx: &Ctx, _u: &mut Vec<usize>) -> Submission {
     let h = ctx.candidate_height();
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     let mut wrong = commitment_output(COINBASE_ONLY_WITNESS_ROOT, [0u8; 32]);
     let mut spk = wrong.script_pubkey.to_bytes();
     spk[37] ^= 0x01; // flip one bit of the committed hash
@@ -1683,7 +1684,7 @@ fn out_of(tx: &Transaction, vout: u32) -> Utxo {
 /// commitment whenever any of them carries witness data.
 fn fee_block(ctx: &Ctx, txs: Vec<Transaction>) -> Block {
     let h = ctx.candidate_height();
-    let mut cb = coinbase(h, block_subsidy(Network::Regtest, h), op_true());
+    let mut cb = coinbase(h, block_subsidy(Chain::Regtest, h), op_true());
     let has_witness = txs
         .iter()
         .any(|t| t.input.iter().any(|i| !i.witness.is_empty()));

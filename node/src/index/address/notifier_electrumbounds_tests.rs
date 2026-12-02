@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitcoin::hashes::Hash as _;
-use bitcoin::{BlockHash, Network, Txid};
+use bitcoin::{BlockHash, Txid};
 use parking_lot::RwLock;
 use tokio::sync::{broadcast, watch};
 
 use super::notifier_task;
+use crate::chain::Chain;
 use crate::chain::events::ChainEvent;
 use crate::chain::state::{AssumeValid, ChainState};
 use crate::index::address::config::AddressIndexConfig;
@@ -60,7 +61,7 @@ fn fixture() -> Fixture {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             16,

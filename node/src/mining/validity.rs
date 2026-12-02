@@ -156,7 +156,7 @@ fn offending_transaction(
     check: Check,
 ) -> Option<Txid> {
     let txs = &block.txdata[1..];
-    let subsidy = crate::chain::connect::block_subsidy(chain_state.network, height);
+    let subsidy = crate::chain::connect::block_subsidy(chain_state.chain, height);
     let shell = BlockTemplate {
         version: block.header.version.to_consensus(),
         prev_hash: block.header.prev_blockhash,
@@ -450,6 +450,7 @@ impl FullChecker {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::mempool::pool::{Mempool, QuarantineScope};
     use crate::mining::template::tests::{
         confirmed_prev, make_funded_template_env_with, tx_spending,
@@ -457,7 +458,6 @@ pub(crate) mod tests {
     use crate::validation::script::{
         ConsensusVerifier, RustVerifier, ScriptVerifier, ShadowVerifier,
     };
-    use bitcoin::Network;
 
     /// A confirmed 100,000-sat coin locked by `script`.
     fn coin(script: &[u8]) -> crate::storage::coinview::Coin {
@@ -497,7 +497,7 @@ pub(crate) mod tests {
     }
 
     fn rust() -> Box<dyn ScriptVerifier> {
-        Box::new(RustVerifier::new(Network::Regtest))
+        Box::new(RustVerifier::new(Chain::Regtest))
     }
 
     fn template(cs: &ChainState, mp: &Mempool) -> BlockTemplate {
@@ -605,7 +605,7 @@ pub(crate) mod tests {
         let shadow = || -> Box<dyn ScriptVerifier> {
             Box::new(ShadowVerifier::new(
                 rust(),
-                Box::new(ConsensusVerifier::new(Network::Regtest)),
+                Box::new(ConsensusVerifier::new(Chain::Regtest)),
                 "rust",
                 "cpp",
                 64,

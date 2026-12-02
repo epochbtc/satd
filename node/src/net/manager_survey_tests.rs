@@ -4,6 +4,7 @@
 use super::*;
 use crate::net::fingerprint::{Confidence, Family, Fingerprint};
 use crate::net::survey::{Probe, ProbeOutcome, Verdict};
+use bitcoin::Network;
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::address::Address;
 
@@ -53,7 +54,7 @@ pub(super) fn mk_pm_proxies(
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -69,7 +70,6 @@ pub(super) fn mk_pm_proxies(
         chain_state,
         Arc::new(Mempool::new(1_000_000, 0)),
         Arc::new(FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
         0,
         125,
@@ -1028,7 +1028,6 @@ fn the_getheaders_probe_asks_for_one_header_past_genesis() {
         Arc::new(cs),
         Arc::new(Mempool::new(1_000_000, 0)),
         Arc::new(FeeEstimator::new()),
-        Network::Regtest,
         tokio::sync::watch::channel(false).1,
     );
     assert_eq!(pm.survey_locator(), None, "none at genesis");

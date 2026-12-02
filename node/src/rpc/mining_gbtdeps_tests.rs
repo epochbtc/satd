@@ -4,6 +4,7 @@
 //! transaction, that transaction's 1-based index in `transactions`, in input
 //! order and with repeats.
 
+use crate::chain::Chain;
 use crate::mempool::pool::TxSource;
 use crate::mining::template::tests::make_funded_template_env_with;
 use crate::storage::coinview::Coin;
@@ -134,20 +135,19 @@ fn template_transactions_carry_cores_hash_and_depends() {
 #[test]
 fn template_gate_refuses_mainnet_without_peers_or_in_ibd() {
     use super::template_gate;
-    use bitcoin::Network;
-    assert_eq!(template_gate(Network::Bitcoin, 0, false).unwrap_err().0, -9);
+    assert_eq!(template_gate(Chain::Main, 0, false).unwrap_err().0, -9);
     assert_eq!(
-        template_gate(Network::Bitcoin, 0, true).unwrap_err().0,
+        template_gate(Chain::Main, 0, true).unwrap_err().0,
         -9,
         "no peers is reported first"
     );
-    assert_eq!(template_gate(Network::Bitcoin, 3, true).unwrap_err().0, -10);
-    assert!(template_gate(Network::Bitcoin, 3, false).is_ok());
+    assert_eq!(template_gate(Chain::Main, 3, true).unwrap_err().0, -10);
+    assert!(template_gate(Chain::Main, 3, false).is_ok());
     for net in [
-        Network::Testnet,
-        Network::Testnet4,
-        Network::Signet,
-        Network::Regtest,
+        Chain::Testnet3,
+        Chain::Testnet4,
+        Chain::Signet,
+        Chain::Regtest,
     ] {
         assert!(
             template_gate(net, 0, true).is_ok(),

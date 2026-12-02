@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::storage::blockindex::{add_u256, work_for_bits};
+use bitcoin::Network;
 
 /// A regtest peer manager whose `-minimumchainwork` is `min_work`.
 fn mk_pm(min_work: Option<[u8; 32]>) -> (Arc<PeerManager>, tempfile::TempDir) {
@@ -17,7 +18,7 @@ fn mk_pm(min_work: Option<[u8; 32]>) -> (Arc<PeerManager>, tempfile::TempDir) {
     let mut cs = ChainState::new(
         Box::new(InMemoryStore::new()),
         flat_files,
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         AssumeValid::Disabled,
         450,
@@ -31,13 +32,7 @@ fn mk_pm(min_work: Option<[u8; 32]>) -> (Arc<PeerManager>, tempfile::TempDir) {
     let mempool = Arc::new(Mempool::new(1_000_000, 0));
     let fee_estimator = Arc::new(FeeEstimator::new());
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let pm = PeerManager::new(
-        Arc::new(cs),
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    );
+    let pm = PeerManager::new(Arc::new(cs), mempool, fee_estimator, shutdown_rx);
     (pm, dir)
 }
 

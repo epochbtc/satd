@@ -2794,7 +2794,7 @@ impl Mempool {
         let ruleset = self.policy.load_full();
         let policy_active = ruleset.as_ref().map(|r| !r.is_empty()).unwrap_or(false);
         let tip_height = chain_state.tip_height();
-        let network = chain_state.network;
+        let chain = chain_state.chain;
 
         let mut promoted: Vec<Txid> = Vec::new();
         // (txid, new scope, responsible rule) — for the Demoted event.
@@ -2884,7 +2884,7 @@ impl Mempool {
                 let (own_scope, own_rule): (QuarantineScope, Option<String>) = if policy_active {
                     let rs = ruleset.as_ref().expect("policy_active ⇒ Some");
                     let ctx = PolicyCtx {
-                        network,
+                        chain,
                         height: tip_height,
                         mempool_bytes: inner.total_bytes,
                     };
@@ -3839,7 +3839,7 @@ impl Mempool {
                 .as_ref()
                 .expect("policy_active is set only when the ruleset is Some");
             let ctx = PolicyCtx {
-                network: chain_state.network,
+                chain: chain_state.chain,
                 height: tip_height,
                 mempool_bytes: inner.total_bytes,
             };
@@ -7240,7 +7240,7 @@ impl Mempool {
                 }
             }
             let ctx = PolicyCtx {
-                network: chain_state.network,
+                chain: chain_state.chain,
                 height: tip_height,
                 mempool_bytes: mempool_bytes.unwrap_or(inner.total_bytes),
             };
@@ -10290,6 +10290,7 @@ mod mempoolrpc_tests;
 
 #[cfg(test)]
 mod tests {
+    use crate::chain::Chain;
 
     /// Core's `IsWellFormedPackage`, check by check. Each of these bounds work
     /// that happens after it, so a missing one is a DoS or a wrong answer, not
@@ -10434,7 +10435,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            bitcoin::Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -10559,7 +10560,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            bitcoin::Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -13402,7 +13403,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            bitcoin::Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,

@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use bitcoin::{Block, BlockHash, Network};
+use bitcoin::{Block, BlockHash};
 
 use crate::storage::flatfile::{FlatFilePos, read_record_read_only};
 use crate::storage::rocksdb_store::read_tip_read_only;
@@ -85,7 +85,7 @@ pub fn inspect(
             errors.join("; ")
         ));
     };
-    let genesis = bitcoin::constants::genesis_block(Network::Signet).block_hash();
+    let genesis = crate::chain::Chain::Signet.genesis_hash();
     if check_signet_block_solution(&block, &DEFAULT_SIGNET_CHALLENGE, genesis).is_ok() {
         SignetDirContents::DefaultSignet
     } else if check_signet_block_solution(&block, challenge, genesis).is_ok() {
@@ -108,6 +108,7 @@ mod tests {
     use crate::storage::rocksdb_store::RocksDbStore;
     use crate::storage::{Store, StoreBatch};
     use crate::validation::signet::fixtures::default_signet_block;
+    use bitcoin::Network;
     use bitcoin::blockdata::script::Builder;
     use bitcoin::consensus::serialize;
     use bitcoin::{

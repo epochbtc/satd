@@ -18,7 +18,7 @@ fn chain_state() -> (ChainState, tempfile::TempDir) {
     let cs = ChainState::new(
         Box::new(InMemoryStore::new()),
         FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         AssumeValid::Disabled,
         450,

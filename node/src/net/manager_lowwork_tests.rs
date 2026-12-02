@@ -10,6 +10,7 @@
 
 use super::txrequest_tests::{MockClock, add_peer};
 use super::*;
+use bitcoin::Network;
 
 fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
     use crate::chain::state::AssumeValid;
@@ -23,7 +24,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -38,13 +39,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
     let fee_estimator = Arc::new(FeeEstimator::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     std::mem::forget(shutdown_tx);
-    let pm = PeerManager::new(
-        chain_state,
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    );
+    let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
     (pm, dir)
 }
 

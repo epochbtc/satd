@@ -269,7 +269,7 @@ pub fn policy_test(
 
     let cfg = mempool.policy();
     let ctx = PolicyCtx {
-        network: chain_state.network,
+        chain: chain_state.chain,
         height: chain_state.tip_height(),
         mempool_bytes: mempool.acting_bytes() + mempool.quarantine_bytes(),
     };

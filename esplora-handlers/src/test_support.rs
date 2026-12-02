@@ -10,6 +10,7 @@ use bitcoin::{
     Amount, Block, BlockHash, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut,
     Txid, Witness, transaction,
 };
+use node::chain::Chain;
 use node::chain::state::{AssumeValid, ChainState};
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -85,7 +86,7 @@ pub fn regtest_state() -> (EsploraState, tempfile::TempDir) {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             16,
@@ -136,10 +137,7 @@ pub fn anyone_can_spend_witness() -> Witness {
 /// [`anyone_can_spend`], then `txs`.
 pub fn spendable_block(parent: BlockHash, height: u32, salt: u32, txs: Vec<Transaction>) -> Block {
     let payout = TxOut {
-        value: Amount::from_sat(node::chain::connect::block_subsidy(
-            Network::Regtest,
-            height,
-        )),
+        value: Amount::from_sat(node::chain::connect::block_subsidy(Chain::Regtest, height)),
         script_pubkey: anyone_can_spend(),
     };
     build_block(parent, height, salt, payout, txs)

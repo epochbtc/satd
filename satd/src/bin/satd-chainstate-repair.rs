@@ -92,13 +92,14 @@ fn default_threads() -> usize {
         .unwrap_or(4)
 }
 
-fn parse_network(s: &str) -> Result<bitcoin::Network, String> {
+fn parse_network(s: &str) -> Result<node::chain::Chain, String> {
+    use node::chain::Chain;
     match s {
-        "main" | "mainnet" | "bitcoin" => Ok(bitcoin::Network::Bitcoin),
-        "testnet4" => Ok(bitcoin::Network::Testnet4),
-        "testnet" | "testnet3" => Ok(bitcoin::Network::Testnet),
-        "signet" => Ok(bitcoin::Network::Signet),
-        "regtest" => Ok(bitcoin::Network::Regtest),
+        "main" | "mainnet" | "bitcoin" => Ok(Chain::Main),
+        "testnet4" => Ok(Chain::Testnet4),
+        "testnet" | "testnet3" => Ok(Chain::Testnet3),
+        "signet" => Ok(Chain::Signet),
+        "regtest" => Ok(Chain::Regtest),
         other => Err(format!(
             "unknown network {other:?} (expected main|testnet4|signet|regtest)"
         )),

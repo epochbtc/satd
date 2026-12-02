@@ -19,6 +19,7 @@ pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:2000\0";
 
 use config::Config;
 use config::ConsensusEngine;
+use node::chain::Chain;
 use node::chain::state::ChainState;
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -260,7 +261,7 @@ fn check_old_signet_datadir(config: &Config, net_datadir: &std::path::Path) {
     let Some(new_name) = net_datadir.file_name().map(|n| n.to_os_string()) else {
         return;
     };
-    if config.network != bitcoin::Network::Signet
+    if config.chain != Chain::Signet
         || new_name == old_name
         // A directory left by an aborted start, or made by hand, holds no
         // chainstate and does not count as this signet's.
@@ -296,7 +297,7 @@ fn check_old_signet_datadir(config: &Config, net_datadir: &std::path::Path) {
     let new_blocks = config::resolve_blocks_dir(
         blocksdir.as_deref(),
         &datadir,
-        bitcoin::Network::Signet,
+        Chain::Signet,
         Some(challenge),
     );
     let found_blocks = match &contents {
@@ -787,7 +788,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // `-mocktime=N`: install the mock clock at startup (regtest only).
     if let Some(t) = config.mocktime
         && t > 0
-        && node::time::clock_is_mockable(config.network)
+        && node::time::clock_is_mockable(config.chain)
     {
         node::time::set_mock_time(Some(t));
     }
@@ -873,7 +874,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        network = %config.network,
+        network = %config.chain.network(),
         datadir = %config.datadir.display(),
         rpcport = config.rpcport,
         "satd v{} starting",
@@ -1180,7 +1181,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // checks again for every other caller. A full `-reindex` wipes the block
     // index first, as Core's does, so there is nothing to check.
     if (!reindex || continue_reindex)
-        && let Err(e) = node::chain::state::check_genesis(&raw_store, config.network)
+        && let Err(e) = node::chain::state::check_genesis(&raw_store, config.chain)
     {
         eprintln!("Error: {e}");
         node::shutdown::exit_now(1);
@@ -1434,7 +1435,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // Costs one extra block-index scan (seconds) on a job measured in
         // minutes to hours.
         if let Some((prev_hash, prev_height)) = prev_chainstate_tip {
-            let genesis = bitcoin::constants::genesis_block(config.network).block_hash();
+            let genesis = config.chain.genesis_hash();
             match node::chain::replay_plan::plan_replay_from_block_index(
                 &*store,
                 genesis,
@@ -1496,7 +1497,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         }
     };
     flat_files.set_fast_prune(config.fastprune);
-    if config.allow_test_strip && config.network != bitcoin::Network::Regtest {
+    if config.allow_test_strip && config.chain != Chain::Regtest {
         eprintln!("Error: -allowteststrip is a test option and is only accepted with -regtest");
         auth.cleanup();
         node::shutdown::exit_now(1);
@@ -1516,7 +1517,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     let assumevalid = match config.assumevalid.as_deref() {
         None | Some("") => {
             let av = node::chain::state::default_assumevalid(
-                config.network,
+                config.chain,
                 config.signet_challenge.is_some(),
             );
             match &av {
@@ -1564,7 +1565,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 "Consensus: cpp (single engine, no shadow cross-check). Default 'cpp-shadow' \
                  runs two independent engines and is recommended."
             );
-            Box::new(ConsensusVerifier::new(config.network))
+            Box::new(ConsensusVerifier::new(config.chain))
         }
         ConsensusEngine::Rust => {
             tracing::warn!(
@@ -1574,14 +1575,14 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                  either engine alone forgoes the dual-engine cross-check. Default 'cpp-shadow' \
                  is recommended."
             );
-            Box::new(RustVerifier::new(config.network))
+            Box::new(RustVerifier::new(config.chain))
         }
         ConsensusEngine::RustShadow => {
             tracing::info!("Consensus: rust-shadow (cpp authoritative, rust shadow)");
             Box::new(
                 ShadowVerifier::new(
-                    Box::new(ConsensusVerifier::new(config.network)),
-                    Box::new(RustVerifier::new(config.network)),
+                    Box::new(ConsensusVerifier::new(config.chain)),
+                    Box::new(RustVerifier::new(config.chain)),
                     "cpp",
                     "rust",
                     config.shadow_queue_size,
@@ -1594,8 +1595,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             tracing::info!("Consensus: cpp-shadow (rust authoritative, cpp shadow)");
             Box::new(
                 ShadowVerifier::new(
-                    Box::new(RustVerifier::new(config.network)),
-                    Box::new(ConsensusVerifier::new(config.network)),
+                    Box::new(RustVerifier::new(config.chain)),
+                    Box::new(ConsensusVerifier::new(config.chain)),
                     "rust",
                     "cpp",
                     config.shadow_queue_size,
@@ -1608,7 +1609,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     let chain_state = match ChainState::new_with_signet_challenge(
         store,
         flat_files,
-        config.network,
+        config.chain,
         verifier,
         assumevalid,
         coincache_mb as u64,
@@ -1714,7 +1715,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     config.opreturn_prune_peers.as_str()
                 );
             }
-            if cs.network == bitcoin::Network::Signet {
+            if cs.chain == Chain::Signet {
                 tracing::info!(
                     "Signet derived magic (message start): {}",
                     hex::encode(cs.p2p_magic().to_bytes())
@@ -2341,13 +2342,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // Core applies `-blockversion` only under `MineBlocksOnDemand()`, which is
     // regtest alone: it exists to test forking scenarios, and honouring it on a
     // live network would signal for deployments the node knows nothing about.
-    node::mining::template::set_block_version_override(
-        if config.network == bitcoin::Network::Regtest {
-            config.blockversion
-        } else {
-            None
-        },
-    );
+    node::mining::template::set_block_version_override(if config.chain == Chain::Regtest {
+        config.blockversion
+    } else {
+        None
+    });
 
     // Core's `nBytesPerSigOp`, process-wide, before anything is priced.
     node::mempool::policy::set_bytes_per_sigop(config.bytespersigop);
@@ -2973,7 +2972,6 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         chain_state.clone(),
         mempool.clone(),
         fee_estimator.clone(),
-        config.network,
         shutdown_rx.clone(),
         config.prune,
         max_connections,
@@ -4219,7 +4217,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             peer_manager: peer_manager.clone(),
             fee_estimator: fee_estimator.clone(),
             start_time: std::time::Instant::now(),
-            network: config.network,
+            network: config.chain.network(),
             effective_config: config.effective_view(),
             mempool_history: mempool_history.clone(),
             addr_enabled: config.addressindex,
@@ -4356,7 +4354,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             chain_state: chain_state.clone(),
             mempool: mempool.clone(),
             peer_manager: peer_manager.clone(),
-            network: config.network,
+            chain: config.chain,
             start_time: std::time::Instant::now(),
             version: env!("CARGO_PKG_VERSION"),
             addr_subs: Some(address_index_concrete.subscription_registry()),
@@ -4574,7 +4572,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     }),
                 )),
                 fee_estimator: fee_estimator.clone(),
-                network: config.network,
+                network: config.chain.network(),
                 config: Arc::new(esplora_cfg),
                 sse_semaphore: sse_cap,
                 work_permits: esplora_handlers::work_permits_for(config.esplora_max_conns),
@@ -4858,7 +4856,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // `blockchain.tweaks.subscribe` refuse in-band.
             sp_index: sp_tweak_source.clone(),
             electrum_extras,
-            network: config.network,
+            network: config.chain.network(),
             config: std::sync::Arc::new(electrum_cfg.clone()),
             fee_histogram_cache: std::sync::Arc::new(
                 electrum_proto::handlers::mempool::FeeHistogramCache::new(
@@ -4953,7 +4951,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             );
         }
         let stratum_cfg = node::stratum::StratumConfig {
-            network: config.network,
+            chain: config.chain,
             bind: stratum_bind,
             tls_bind: stratum_tls_bind,
             tls_cert: config.stratum_tls_cert.clone(),
@@ -4964,7 +4962,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             fallback_address,
             initial_difficulty: config
                 .stratum_difficulty
-                .unwrap_or_else(|| node::stratum::default_initial_difficulty(config.network)),
+                .unwrap_or_else(|| node::stratum::default_initial_difficulty(config.chain)),
             max_conns: config.stratum_max_conns,
             vardiff: Default::default(),
             v2: stratum_v2,
@@ -5181,8 +5179,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // opens every `-seednode` (`AddAddrFetch`; its `ConnectNode` hands
         // the name to the proxy). Core uses none under -connect.
         if config.proxy.is_some() {
-            for (host, port) in
-                node::net::dns::operator_seed_names(&config.seednode, config.network)
+            for (host, port) in node::net::dns::operator_seed_names(&config.seednode, config.chain)
             {
                 if config.automatic_outbound {
                     peer_manager.add_addr_fetch(host, port);
@@ -5197,7 +5194,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         }
         let seed_addrs = node::net::dns::resolve_operator_seeds(
             &config.seednode,
-            config.network,
+            config.chain,
             config.proxy.as_deref(),
         )
         .await;
@@ -5227,7 +5224,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     }
     if dns_seeding {
         let pm = peer_manager.clone();
-        let network = config.network;
+        let chain = config.chain;
         let proxy = config.proxy.clone();
         let signet_seeds = config.signet_seed_nodes.clone();
         let force = config.forcednsseed;
@@ -5237,7 +5234,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // `ThreadDNSAddressSeed` with a name proxy (#994). The built-in
         // .onion seeds are added as well.
         let fetch = if proxy.is_some() {
-            node::net::dns::proxied_seed_names(network, &signet_seeds)
+            node::net::dns::proxied_seed_names(chain, &signet_seeds)
         } else {
             Vec::new()
         };
@@ -5251,8 +5248,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 force,
                 node::net::seeding::SeedTimings::CORE,
                 || async move {
-                    node::net::dns::resolve_seeds_with(network, proxy.as_deref(), &signet_seeds)
-                        .await
+                    node::net::dns::resolve_seeds_with(chain, proxy.as_deref(), &signet_seeds).await
                 },
                 fetch,
                 shutdown,
@@ -5262,7 +5258,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     }
     if config.fixedseeds && config.automatic_outbound {
         let pm = peer_manager.clone();
-        let fixed = node::net::dns::fixed_seeds_for_network(config.network);
+        let fixed = node::net::dns::fixed_seeds_for_network(config.chain);
         // Core adds them at once only when nothing else can fill the book.
         let other_sources =
             dns_seeding || !config.seednode.is_empty() || !config.addnode.is_empty();
@@ -6002,7 +5998,7 @@ async fn start_metrics_startup(
     let status = Arc::new(node::metrics::StartupStatus {
         progress: progress.clone(),
         version: env!("CARGO_PKG_VERSION"),
-        network: config.network,
+        chain: config.chain,
         status_page: config.statuspage,
     });
     let (stop, stop_rx) = tokio::sync::watch::channel(false);

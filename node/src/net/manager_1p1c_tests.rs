@@ -74,7 +74,6 @@ pub(super) fn pm_with_coins(tags: &[u8]) -> (Arc<PeerManager>, std::path::PathBu
         Arc::new(cs),
         Arc::new(mp),
         Arc::new(FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
     );
     let tip = pm.chain_state.tip_hash();

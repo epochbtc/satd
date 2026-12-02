@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::{Network, OutPoint, Txid};
+use node::chain::Chain;
 use node::chain::state::{AssumeValid, ChainState};
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -156,7 +157,7 @@ pub(super) fn electrum_state(cap: usize) -> (ElectrumState, tempfile::TempDir) {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             16,

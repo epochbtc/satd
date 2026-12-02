@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use bitcoin::{Block, Network};
+use bitcoin::Block;
 use tls_config::{ClientAllowList, ClientAuthPolicy, TlsAcceptor, TlsConfigError};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, watch};
 
 use super::config::{StratumConfig, should_issue_work};
 use super::template::Work;
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
 use crate::mempool::pool::Mempool;
 use crate::net::manager::PeerManager;
@@ -249,7 +250,7 @@ impl Shared {
     /// Shared state over an empty in-memory regtest chain, for driving a
     /// session directly. No work is issued until a test sends some.
     pub(crate) fn for_test(config: StratumConfig) -> Arc<Self> {
-        let chain = Self::test_chain(config.network);
+        let chain = Self::test_chain(config.chain);
         Self::for_test_with(config, chain, Mempool::new(1_000_000, 0))
     }
 
@@ -274,7 +275,7 @@ impl Shared {
         })
     }
 
-    fn test_chain(network: Network) -> ChainState {
+    fn test_chain(chain: Chain) -> ChainState {
         use crate::chain::state::AssumeValid;
         use crate::storage::db::InMemoryStore;
         use crate::storage::flatfile::FlatFileManager;
@@ -288,7 +289,7 @@ impl Shared {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.join("blocks")).unwrap(),
-            network,
+            chain,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -716,7 +717,7 @@ async fn refresh_loop(
     let mut withheld_warned = false;
     let mut no_peers_warned = false;
     let mut next_work_id = 1u64;
-    let network = shared.config.network;
+    let chain_kind = shared.config.chain;
     let mut verdicts = shared
         .chain
         .template_validity()
@@ -788,7 +789,7 @@ async fn refresh_loop(
         let mempool = shared.mempool.clone();
         let was_coinbase_only = shared.coinbase_only.load(Ordering::Relaxed);
         let built = tokio::task::spawn_blocking(move || {
-            if !should_issue_work(network, chain.is_initial_block_download()) {
+            if !should_issue_work(chain_kind, chain.is_initial_block_download()) {
                 return None;
             }
             let checked = checked_template(&chain, &mempool, was_coinbase_only);
@@ -796,7 +797,7 @@ async fn refresh_loop(
                 .get_block_index(&checked.template.prev_hash)
                 .map(|e| e.header.time)
                 .unwrap_or(0);
-            let work = Work::new(checked.template, network, prev_time);
+            let work = Work::new(checked.template, chain_kind, prev_time);
             Some((work, checked.full_check, checked.coinbase_only))
         })
         .await;
@@ -854,7 +855,7 @@ async fn refresh_loop(
                     tracing::info!(target: "node::stratum", "stratum: initial block download finished; issuing work");
                     withheld_warned = false;
                 }
-                if network != Network::Regtest
+                if chain_kind != Chain::Regtest
                     && !no_peers_warned
                     && peers.as_ref().is_some_and(|p| p.connection_count() == 0)
                 {
@@ -1117,7 +1118,7 @@ mod tests {
     use crate::validation::script::RustVerifier;
 
     fn rust() -> Box<dyn crate::validation::script::ScriptVerifier> {
-        Box::new(RustVerifier::new(Network::Regtest))
+        Box::new(RustVerifier::new(Chain::Regtest))
     }
 
     /// A structural failure gets a coinbase-only template, and nothing is

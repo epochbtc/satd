@@ -68,7 +68,7 @@ impl PeerManager {
     ) -> Result<Value, FingerprintRefused> {
         let addr = PeerAddr::parse_with_default_port(
             target.trim(),
-            default_p2p_port(self.chain_state.network),
+            default_p2p_port(self.chain_state.chain),
         )
         .map_err(FingerprintRefused::BadAddress)?;
         let run = self.session_run().ok_or(FingerprintRefused::Off)?;
@@ -313,7 +313,7 @@ impl PeerManager {
             "label": null,
             "implementation": null,
             "implementation_version": null,
-            "network": self.chain_state.network.to_core_arg(),
+            "network": self.chain_state.chain.chain_name(),
             "connection": "outbound",
             "peer_state": null,
             "recorder": {

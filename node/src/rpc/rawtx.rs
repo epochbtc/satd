@@ -1,3 +1,4 @@
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
 use crate::mempool::pool::Mempool;
 use crate::rpc::amounts::{
@@ -121,7 +122,7 @@ pub fn get_raw_transaction(
                 None,
                 false,
                 true,
-                chain_state.network,
+                chain_state.network(),
             );
             // Core's `getrawtransaction` adds the sigop-adjusted size of
             // a mempool transaction (`info.vsize`, src/rpc/rawtransaction.cpp).
@@ -213,7 +214,7 @@ pub fn get_raw_transaction(
                             None,
                             None,
                             false,
-                            chain_state.network,
+                            chain_state.network(),
                         )),
                     }
                 } else {
@@ -278,31 +279,27 @@ fn validate_blockhash_str(s: &str) -> Result<(), (i32, String)> {
 /// RPC that monitoring polls; it must not do block I/O to answer a question
 /// whose answer cannot change.
 fn is_genesis_coinbase(chain_state: &ChainState, txid: &bitcoin::Txid) -> bool {
-    *txid == genesis_coinbase_txid(chain_state.network)
+    *txid == genesis_coinbase_txid(chain_state.chain)
 }
 
-/// The genesis coinbase txid for a network, computed once per process.
-fn genesis_coinbase_txid(network: bitcoin::Network) -> bitcoin::Txid {
+/// The genesis coinbase txid for a chain, computed once per process.
+fn genesis_coinbase_txid(chain: Chain) -> bitcoin::Txid {
     use std::sync::OnceLock;
-    fn cell(network: bitcoin::Network) -> &'static OnceLock<bitcoin::Txid> {
+    fn cell(chain: Chain) -> &'static OnceLock<bitcoin::Txid> {
         static MAINNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static TESTNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static TESTNET4: OnceLock<bitcoin::Txid> = OnceLock::new();
         static SIGNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static REGTEST: OnceLock<bitcoin::Txid> = OnceLock::new();
-        match network {
-            bitcoin::Network::Bitcoin => &MAINNET,
-            bitcoin::Network::Testnet4 => &TESTNET4,
-            bitcoin::Network::Signet => &SIGNET,
-            bitcoin::Network::Regtest => &REGTEST,
-            // `Network` is non_exhaustive; Testnet3 and anything added later
-            // share a cell, which is correct as long as one process serves one
-            // network — which satd does.
-            _ => &TESTNET,
+        match chain {
+            Chain::Main => &MAINNET,
+            Chain::Testnet3 => &TESTNET,
+            Chain::Testnet4 => &TESTNET4,
+            Chain::Signet => &SIGNET,
+            Chain::Regtest => &REGTEST,
         }
     }
-    *cell(network)
-        .get_or_init(|| bitcoin::constants::genesis_block(network).txdata[0].compute_txid())
+    *cell(chain).get_or_init(|| chain.genesis_block().txdata[0].compute_txid())
 }
 
 /// `decoderawtransaction` — decode a raw transaction hex to JSON.
@@ -653,7 +650,7 @@ fn confirmed_tx_verbose(
         Some(ctx),
         spent,
         true,
-        chain_state.network,
+        chain_state.network(),
     ))
 }
 
@@ -3454,19 +3451,15 @@ mod tests {
     #[test]
     fn genesis_coinbase_txid_matches_the_known_constants() {
         assert_eq!(
-            genesis_coinbase_txid(bitcoin::Network::Bitcoin).to_string(),
+            genesis_coinbase_txid(Chain::Main).to_string(),
             "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
         );
         // Testnet3, signet and regtest reuse Satoshi's coinbase verbatim, so
         // they share mainnet's txid even though their block hashes differ.
-        for n in [
-            bitcoin::Network::Testnet,
-            bitcoin::Network::Signet,
-            bitcoin::Network::Regtest,
-        ] {
+        for n in [Chain::Testnet3, Chain::Signet, Chain::Regtest] {
             assert_eq!(
                 genesis_coinbase_txid(n),
-                genesis_coinbase_txid(bitcoin::Network::Bitcoin),
+                genesis_coinbase_txid(Chain::Main),
                 "{n:?} reuses the mainnet genesis coinbase"
             );
         }
@@ -3474,7 +3467,7 @@ mod tests {
         // Testnet4 does not: it carries its own coinbase message, which is
         // why the cache is keyed per network rather than computed once.
         assert_eq!(
-            genesis_coinbase_txid(bitcoin::Network::Testnet4).to_string(),
+            genesis_coinbase_txid(Chain::Testnet4).to_string(),
             "7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e"
         );
     }

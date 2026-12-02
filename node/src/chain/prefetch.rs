@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 
+use crate::chain::Chain;
 use crate::chain::replay_plan::ReplayPlan;
 use crate::storage::Store;
 use crate::storage::blockindex::{BlockIndexEntry, BlockStatus};
@@ -101,7 +102,7 @@ pub fn prefetch_block(
     height: u32,
     _assumevalid: bool,
     primary_engine: PrimaryEngine,
-    network: bitcoin::Network,
+    chain: Chain,
     cancel: &AtomicBool,
 ) -> Option<PreprocessedBlock> {
     // 1. Get block hash and entry. During a chainstate reindex the chain to
@@ -181,7 +182,7 @@ pub fn prefetch_block(
         &block,
         &txids,
         wtxids.as_deref(),
-        network,
+        chain,
         height,
     ) {
         tracing::warn!(
@@ -276,7 +277,7 @@ pub fn prefetch_block(
         verify_speculatively(
             &verifiable,
             primary_engine,
-            network,
+            chain,
             ScriptContext::block(height, hash),
             cancel,
         )
@@ -305,7 +306,7 @@ pub fn prefetch_block(
 fn verify_speculatively(
     verifiable: &[(usize, &Transaction, Vec<TxOut>)],
     primary_engine: PrimaryEngine,
-    network: bitcoin::Network,
+    chain: Chain,
     at: ScriptContext,
     cancel: &AtomicBool,
 ) -> HashSet<usize> {
@@ -332,10 +333,10 @@ fn verify_speculatively(
                         .filter(|(_, tx, prev_outputs)| {
                             !cancel.load(Ordering::Relaxed)
                                 && match primary_engine {
-                                    PrimaryEngine::Cpp => ConsensusVerifier::new(network)
+                                    PrimaryEngine::Cpp => ConsensusVerifier::new(chain)
                                         .verify_transaction(tx, prev_outputs, at)
                                         .is_ok(),
-                                    PrimaryEngine::Rust => RustVerifier::new(network)
+                                    PrimaryEngine::Rust => RustVerifier::new(chain)
                                         .verify_transaction(tx, prev_outputs, at)
                                         .is_ok(),
                                 }
@@ -417,7 +418,7 @@ pub fn start_prefetcher(
     lookahead: usize,
     assumevalid: bool,
     primary_engine: PrimaryEngine,
-    network: bitcoin::Network,
+    chain: Chain,
 ) -> PrefetchHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
     let cursor = Arc::new(AtomicU32::new(start_height));
@@ -454,7 +455,7 @@ pub fn start_prefetcher(
                                     height,
                                     assumevalid,
                                     primary_engine,
-                                    network,
+                                    chain,
                                     &w_shutdown,
                                 ) {
                                     w_buffer.lock().insert(height, pre);
@@ -593,7 +594,7 @@ mod tests {
             script_pubkey: bitcoin::ScriptBuf::from(vec![0x51]),
         }];
         let verifiable = vec![(1usize, &tx, spent)];
-        let network = bitcoin::Network::Regtest;
+        let network = crate::chain::Chain::Regtest;
 
         let running = AtomicBool::new(false);
         assert_eq!(

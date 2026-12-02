@@ -1,4 +1,4 @@
-use bitcoin::Network;
+use crate::chain::Chain;
 use std::net::SocketAddr;
 
 use super::peer::PeerAddr;
@@ -1193,17 +1193,6 @@ const SIGNET_ONION_SEEDS: &[(&str, u16)] = &[
     ),
 ];
 
-/// Returns the default P2P port for the given network.
-fn default_port(network: Network) -> u16 {
-    match network {
-        Network::Bitcoin => 8333,
-        Network::Testnet => 18333,
-        Network::Testnet4 => 48333,
-        Network::Signet => 38333,
-        Network::Regtest => 18444,
-    }
-}
-
 /// Split a seed entry into `(host, port)`, defaulting the port when the
 /// entry doesn't specify one. Handles every form an operator might write
 /// for `-signetseednode`:
@@ -1244,24 +1233,24 @@ fn split_seed_host_port(s: &str, default_port: u16) -> (String, u16) {
 }
 
 /// Returns the DNS seed list for the given network.
-fn seeds_for_network(network: Network) -> &'static [&'static str] {
-    match network {
-        Network::Bitcoin => MAINNET_SEEDS,
-        Network::Testnet => TESTNET_SEEDS,
-        Network::Testnet4 => TESTNET4_SEEDS,
-        Network::Signet => SIGNET_SEEDS,
-        Network::Regtest => REGTEST_SEEDS,
+fn seeds_for_network(chain: Chain) -> &'static [&'static str] {
+    match chain {
+        Chain::Main => MAINNET_SEEDS,
+        Chain::Testnet3 => TESTNET_SEEDS,
+        Chain::Testnet4 => TESTNET4_SEEDS,
+        Chain::Signet => SIGNET_SEEDS,
+        Chain::Regtest => REGTEST_SEEDS,
     }
 }
 
 /// Returns hardcoded .onion seed nodes for the given network.
-fn onion_seeds_for_network(network: Network) -> &'static [(&'static str, u16)] {
-    match network {
-        Network::Bitcoin => MAINNET_ONION_SEEDS,
-        Network::Testnet => TESTNET_ONION_SEEDS,
-        Network::Testnet4 => TESTNET4_ONION_SEEDS,
-        Network::Signet => SIGNET_ONION_SEEDS,
-        Network::Regtest => &[],
+fn onion_seeds_for_network(chain: Chain) -> &'static [(&'static str, u16)] {
+    match chain {
+        Chain::Main => MAINNET_ONION_SEEDS,
+        Chain::Testnet3 => TESTNET_ONION_SEEDS,
+        Chain::Testnet4 => TESTNET4_ONION_SEEDS,
+        Chain::Signet => SIGNET_ONION_SEEDS,
+        Chain::Regtest => &[],
     }
 }
 
@@ -1272,8 +1261,8 @@ fn onion_seeds_for_network(network: Network) -> &'static [(&'static str, u16)] {
 /// double as the Tor-mode fallback); clearnet fixed-IP seeds are not
 /// embedded (they go stale), so on clearnet this list is `.onion`-only
 /// and only reachable via a configured proxy.
-pub fn fixed_seeds_for_network(network: Network) -> Vec<PeerAddr> {
-    onion_seeds_for_network(network)
+pub fn fixed_seeds_for_network(chain: Chain) -> Vec<PeerAddr> {
+    onion_seeds_for_network(chain)
         .iter()
         .map(|(host, port)| PeerAddr::Onion {
             host: host.to_string(),
@@ -1290,14 +1279,14 @@ pub fn fixed_seeds_for_network(network: Network) -> Vec<PeerAddr> {
 /// when `HaveNameProxy()`, rather than `LookupHost`), so a proxied node
 /// whose `-onlynet` leaves out onion still bootstraps, and nothing is looked
 /// up on the local resolver.
-pub fn proxied_seed_names(network: Network, extra_signet_seeds: &[String]) -> Vec<(String, u16)> {
-    let port = default_port(network);
-    let mut out: Vec<(String, u16)> = seeds_for_network(network)
+pub fn proxied_seed_names(chain: Chain, extra_signet_seeds: &[String]) -> Vec<(String, u16)> {
+    let port = chain.default_p2p_port();
+    let mut out: Vec<(String, u16)> = seeds_for_network(chain)
         .iter()
         .map(|seed| split_seed_host_port(seed, port))
         .collect();
-    if network == Network::Signet {
-        out.extend(operator_seed_names(extra_signet_seeds, network));
+    if chain == Chain::Signet {
+        out.extend(operator_seed_names(extra_signet_seeds, chain));
     }
     out
 }
@@ -1307,8 +1296,8 @@ pub fn proxied_seed_names(network: Network, extra_signet_seeds: &[String]) -> Ve
 /// `-proxy` these are reached by name, as `addr-fetch` connections the proxy
 /// resolves (Core's `AddAddrFetch` with a name proxy); without one
 /// [`resolve_operator_seeds`] looks them up.
-pub fn operator_seed_names(seeds: &[String], network: Network) -> Vec<(String, u16)> {
-    let port = default_port(network);
+pub fn operator_seed_names(seeds: &[String], chain: Chain) -> Vec<(String, u16)> {
+    let port = chain.default_p2p_port();
     seeds
         .iter()
         .map(|seed| split_seed_host_port(seed, port))
@@ -1320,8 +1309,8 @@ pub fn operator_seed_names(seeds: &[String], network: Network) -> Vec<(String, u
 ///
 /// When a proxy is configured, uses hardcoded .onion seeds instead of
 /// clearnet DNS to avoid DNS leaks through the local network.
-pub async fn resolve_seeds(network: Network, proxy: Option<&str>) -> Vec<PeerAddr> {
-    resolve_seeds_with(network, proxy, &[]).await
+pub async fn resolve_seeds(chain: Chain, proxy: Option<&str>) -> Vec<PeerAddr> {
+    resolve_seeds_with(chain, proxy, &[]).await
 }
 
 /// Resolve DNS / .onion seeds, prepending any operator-supplied
@@ -1490,10 +1479,10 @@ pub fn is_name_target(s: &str) -> bool {
 
 pub async fn resolve_operator_seeds(
     seeds: &[String],
-    network: Network,
+    chain: Chain,
     proxy: Option<&str>,
 ) -> Vec<PeerAddr> {
-    let port = default_port(network);
+    let port = chain.default_p2p_port();
     let mut out: Vec<PeerAddr> = Vec::new();
     for seed in seeds {
         let (host, p) = split_seed_host_port(seed, port);
@@ -1517,13 +1506,13 @@ pub async fn resolve_operator_seeds(
 }
 
 pub async fn resolve_seeds_with(
-    network: Network,
+    chain: Chain,
     proxy: Option<&str>,
     extra_signet_seeds: &[String],
 ) -> Vec<PeerAddr> {
     let mut prepend: Vec<PeerAddr> = Vec::new();
-    if network == Network::Signet {
-        prepend = resolve_operator_seeds(extra_signet_seeds, network, proxy).await;
+    if chain == Chain::Signet {
+        prepend = resolve_operator_seeds(extra_signet_seeds, chain, proxy).await;
         if !prepend.is_empty() {
             tracing::info!(
                 count = prepend.len(),
@@ -1534,9 +1523,9 @@ pub async fn resolve_seeds_with(
 
     let builtins: Vec<PeerAddr> = if proxy.is_some() {
         // Tor mode: use hardcoded .onion seeds to avoid DNS leaks
-        let onion_seeds = onion_seeds_for_network(network);
+        let onion_seeds = onion_seeds_for_network(chain);
         if onion_seeds.is_empty() {
-            tracing::debug!("No .onion seeds configured for network {}", network);
+            tracing::debug!("No .onion seeds configured for network {}", chain.network());
             Vec::new()
         } else {
             tracing::info!(
@@ -1553,7 +1542,7 @@ pub async fn resolve_seeds_with(
         }
     } else {
         // Clearnet: normal DNS resolution
-        resolve_dns_seeds(network)
+        resolve_dns_seeds(chain)
             .await
             .into_iter()
             .map(PeerAddr::Socket)
@@ -1567,12 +1556,12 @@ pub async fn resolve_seeds_with(
 /// Resolve DNS seeds for the given network, returning a list of socket
 /// addresses (IP + default P2P port). Returns an empty vec if all lookups
 /// fail or no seeds are configured (e.g. regtest).
-pub async fn resolve_dns_seeds(network: Network) -> Vec<SocketAddr> {
-    let seeds = seeds_for_network(network);
-    let port = default_port(network);
+pub async fn resolve_dns_seeds(chain: Chain) -> Vec<SocketAddr> {
+    let seeds = seeds_for_network(chain);
+    let port = chain.default_p2p_port();
 
     if seeds.is_empty() {
-        tracing::debug!("No DNS seeds configured for network {}", network);
+        tracing::debug!("No DNS seeds configured for network {}", chain.network());
         return Vec::new();
     }
 
@@ -1626,12 +1615,12 @@ mod tests {
         // Counts track Bitcoin Core v28.0 `vSeeds` per network. Mainnet keeps
         // one extra (`seed.bitcoinstats.com`) that Core has since dropped, so
         // it is Core's 9 + 1.
-        assert_eq!(seeds_for_network(Network::Bitcoin).len(), 10);
-        assert_eq!(seeds_for_network(Network::Testnet).len(), 5);
-        assert_eq!(seeds_for_network(Network::Testnet4).len(), 2);
+        assert_eq!(seeds_for_network(Chain::Main).len(), 10);
+        assert_eq!(seeds_for_network(Chain::Testnet3).len(), 5);
+        assert_eq!(seeds_for_network(Chain::Testnet4).len(), 2);
         // Two DNS seeds + Core's default-signet clearnet literal.
-        assert_eq!(seeds_for_network(Network::Signet).len(), 3);
-        assert!(seeds_for_network(Network::Regtest).is_empty());
+        assert_eq!(seeds_for_network(Chain::Signet).len(), 3);
+        assert!(seeds_for_network(Chain::Regtest).is_empty());
     }
 
     #[test]
@@ -1639,22 +1628,22 @@ mod tests {
         // Golden membership checks: the seeds Core v28.0 added that satd was
         // previously missing must be present, so a future edit can't silently
         // drop Core parity.
-        let mainnet = seeds_for_network(Network::Bitcoin);
+        let mainnet = seeds_for_network(Chain::Main);
         assert!(mainnet.contains(&"seed.bitcoin.wiz.biz"));
         assert!(mainnet.contains(&"seed.mainnet.achownodes.xyz"));
 
-        let testnet = seeds_for_network(Network::Testnet);
+        let testnet = seeds_for_network(Chain::Testnet3);
         assert!(testnet.contains(&"seed.testnet.bitcoin.sprovoost.nl"));
         assert!(testnet.contains(&"seed.testnet.achownodes.xyz"));
 
-        let signet = seeds_for_network(Network::Signet);
+        let signet = seeds_for_network(Chain::Signet);
         assert!(signet.contains(&"seed.signet.achownodes.xyz"));
         // Core's default-signet clearnet seed (a literal IP in vSeeds).
         assert!(signet.contains(&"178.128.221.177"));
 
         // Core seeds the default signet with this Tor v3 node.
         assert!(
-            onion_seeds_for_network(Network::Signet)
+            onion_seeds_for_network(Chain::Signet)
                 .iter()
                 .any(|(h, p)| *h
                     == "v7ajjeirttkbnt32wpy3c6w3emwnfr3fkla7hpxcfokr3ysd3kqtzmqd.onion"
@@ -1667,8 +1656,8 @@ mod tests {
         // The default-signet clearnet seed is a numeric literal, so the same
         // `lookup_host("{seed}:{port}")` path the seeder uses returns it
         // directly with no DNS query — proving it's a usable bootstrap target.
-        let port = default_port(Network::Signet);
-        let literal = seeds_for_network(Network::Signet)
+        let port = Chain::Signet.default_p2p_port();
+        let literal = seeds_for_network(Chain::Signet)
             .iter()
             .find(|s| s.parse::<std::net::IpAddr>().is_ok())
             .expect("signet should carry a clearnet literal seed");
@@ -1681,15 +1670,15 @@ mod tests {
 
     #[test]
     fn test_default_port() {
-        assert_eq!(default_port(Network::Bitcoin), 8333);
-        assert_eq!(default_port(Network::Testnet), 18333);
-        assert_eq!(default_port(Network::Signet), 38333);
-        assert_eq!(default_port(Network::Regtest), 18444);
+        assert_eq!(Chain::Main.default_p2p_port(), 8333);
+        assert_eq!(Chain::Testnet3.default_p2p_port(), 18333);
+        assert_eq!(Chain::Signet.default_p2p_port(), 38333);
+        assert_eq!(Chain::Regtest.default_p2p_port(), 18444);
     }
 
     #[test]
     fn test_onion_seeds_mainnet() {
-        let seeds = onion_seeds_for_network(Network::Bitcoin);
+        let seeds = onion_seeds_for_network(Chain::Main);
         assert!(!seeds.is_empty());
         for (host, port) in seeds {
             assert!(host.ends_with(".onion"));
@@ -1703,43 +1692,43 @@ mod tests {
     #[test]
     fn every_public_network_has_well_formed_onion_seeds() {
         for (network, at_least) in [
-            (Network::Bitcoin, 100),
-            (Network::Testnet, 20),
-            (Network::Testnet4, 20),
-            (Network::Signet, 20),
+            (Chain::Main, 100),
+            (Chain::Testnet3, 20),
+            (Chain::Testnet4, 20),
+            (Chain::Signet, 20),
         ] {
             let seeds = onion_seeds_for_network(network);
             assert!(
                 seeds.len() >= at_least,
-                "{network}: only {} onion seeds",
+                "{network:?}: only {} onion seeds",
                 seeds.len()
             );
             let mut seen = std::collections::HashSet::new();
             for (host, port) in seeds {
                 let label = host
                     .strip_suffix(".onion")
-                    .unwrap_or_else(|| panic!("{network}: {host} is not .onion"));
+                    .unwrap_or_else(|| panic!("{network:?}: {host} is not .onion"));
                 assert!(
                     label.len() == 56
                         && label
                             .bytes()
                             .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)),
-                    "{network}: {host} is not a Tor v3 address"
+                    "{network:?}: {host} is not a Tor v3 address"
                 );
-                assert_eq!(*port, default_port(network), "{network}: {host}");
-                assert!(seen.insert(*host), "{network}: {host} listed twice");
+                assert_eq!(*port, network.default_p2p_port(), "{network:?}: {host}");
+                assert!(seen.insert(*host), "{network:?}: {host} listed twice");
             }
         }
     }
 
     #[test]
     fn test_onion_seeds_regtest_empty() {
-        assert!(onion_seeds_for_network(Network::Regtest).is_empty());
+        assert!(onion_seeds_for_network(Chain::Regtest).is_empty());
     }
 
     #[tokio::test]
     async fn test_resolve_seeds_proxy_returns_onion() {
-        let addrs = resolve_seeds(Network::Bitcoin, Some("127.0.0.1:9050")).await;
+        let addrs = resolve_seeds(Chain::Main, Some("127.0.0.1:9050")).await;
         assert!(!addrs.is_empty());
         for addr in &addrs {
             assert!(addr.is_onion());
@@ -1753,7 +1742,7 @@ mod tests {
         // single multi-section config can leave `signetseednode=` in
         // the `[signet]` block without contaminating mainnet runs.
         let extras = vec!["192.0.2.5:38333".to_string()];
-        let addrs = resolve_seeds_with(Network::Regtest, None, &extras).await;
+        let addrs = resolve_seeds_with(Chain::Regtest, None, &extras).await;
         // Regtest has no built-in seeds, so this should be empty.
         assert!(addrs.is_empty(), "regtest seeds should be empty");
     }
@@ -1764,7 +1753,7 @@ mod tests {
         // (RFC 5737) address that's guaranteed unroutable so this test
         // doesn't accidentally rely on the network.
         let extras = vec!["192.0.2.7:39333".to_string()];
-        let addrs = resolve_seeds_with(Network::Signet, None, &extras).await;
+        let addrs = resolve_seeds_with(Chain::Signet, None, &extras).await;
         assert!(!addrs.is_empty());
         match &addrs[0] {
             PeerAddr::Socket(sa) => {
@@ -1778,7 +1767,7 @@ mod tests {
     async fn extra_signet_seeds_default_port_when_missing() {
         // Bare host (no `:port`) inherits signet's default P2P port.
         let extras = vec!["192.0.2.42".to_string()];
-        let addrs = resolve_seeds_with(Network::Signet, None, &extras).await;
+        let addrs = resolve_seeds_with(Chain::Signet, None, &extras).await;
         match &addrs[0] {
             PeerAddr::Socket(sa) => {
                 assert_eq!(sa.port(), 38333);
@@ -1794,18 +1783,17 @@ mod tests {
     async fn operator_seed_literal_ip_gets_default_port() {
         // The review's `1.2.3.4`-style case: a port-less literal IP must
         // resolve to the network default port, not silently no-op.
-        let out = resolve_operator_seeds(&["192.0.2.7".to_string()], Network::Bitcoin, None).await;
+        let out = resolve_operator_seeds(&["192.0.2.7".to_string()], Chain::Main, None).await;
         assert_eq!(out.len(), 1);
         match &out[0] {
-            PeerAddr::Socket(sa) => assert_eq!(sa.port(), default_port(Network::Bitcoin)),
+            PeerAddr::Socket(sa) => assert_eq!(sa.port(), Chain::Main.default_p2p_port()),
             _ => panic!("expected a socket addr with the default port"),
         }
     }
 
     #[tokio::test]
     async fn operator_seed_ip_with_port_is_preserved() {
-        let out =
-            resolve_operator_seeds(&["192.0.2.7:8333".to_string()], Network::Bitcoin, None).await;
+        let out = resolve_operator_seeds(&["192.0.2.7:8333".to_string()], Chain::Main, None).await;
         match &out[0] {
             PeerAddr::Socket(sa) => assert_eq!(sa.port(), 8333),
             _ => panic!("expected socket addr"),
@@ -1816,7 +1804,7 @@ mod tests {
     async fn operator_seed_onion_preserved_under_proxy() {
         let out = resolve_operator_seeds(
             &["abcdefghij234567.onion:8333".to_string()],
-            Network::Bitcoin,
+            Chain::Main,
             Some("127.0.0.1:9050"),
         )
         .await;
@@ -1832,7 +1820,7 @@ mod tests {
         // (no local lookup), rather than leaking the query.
         let out = resolve_operator_seeds(
             &["seed.example.com".to_string()],
-            Network::Bitcoin,
+            Chain::Main,
             Some("127.0.0.1:9050"),
         )
         .await;
@@ -1846,14 +1834,14 @@ mod tests {
     /// `operator_seed_names` and `192.0.2.7` is listed.
     #[test]
     fn a_proxied_node_reaches_dns_seeds_and_seed_hostnames_by_name() {
-        let names = proxied_seed_names(Network::Bitcoin, &[]);
+        let names = proxied_seed_names(Chain::Main, &[]);
         assert_eq!(names.len(), MAINNET_SEEDS.len());
         assert!(
             names
                 .iter()
                 .all(|(h, p)| *p == 8333 && MAINNET_SEEDS.contains(&h.as_str()))
         );
-        assert!(proxied_seed_names(Network::Regtest, &[]).is_empty());
+        assert!(proxied_seed_names(Chain::Regtest, &[]).is_empty());
 
         let ops = vec![
             "seed.example.com".to_string(),
@@ -1866,12 +1854,12 @@ mod tests {
             ("seed.example.com".to_string(), 38333),
             ("seed2.example.com".to_string(), 39333),
         ];
-        assert_eq!(operator_seed_names(&ops, Network::Signet), expected);
-        let signet = proxied_seed_names(Network::Signet, &ops);
+        assert_eq!(operator_seed_names(&ops, Chain::Signet), expected);
+        let signet = proxied_seed_names(Chain::Signet, &ops);
         assert!(signet.ends_with(&expected), "{signet:?}");
         // The extras are signet's only.
         assert_eq!(
-            proxied_seed_names(Network::Bitcoin, &ops).len(),
+            proxied_seed_names(Chain::Main, &ops).len(),
             MAINNET_SEEDS.len()
         );
     }
@@ -1923,7 +1911,7 @@ mod tests {
     #[tokio::test]
     async fn extra_signet_seeds_bracketed_ipv6_prepends() {
         let extras = vec!["[2001:db8::1]:39333".to_string()];
-        let addrs = resolve_seeds_with(Network::Signet, None, &extras).await;
+        let addrs = resolve_seeds_with(Chain::Signet, None, &extras).await;
         match &addrs[0] {
             PeerAddr::Socket(sa) => {
                 assert!(sa.is_ipv6());
@@ -1936,7 +1924,7 @@ mod tests {
     #[tokio::test]
     async fn extra_signet_seeds_bare_ipv6_default_port() {
         let extras = vec!["2001:db8::5".to_string()];
-        let addrs = resolve_seeds_with(Network::Signet, None, &extras).await;
+        let addrs = resolve_seeds_with(Chain::Signet, None, &extras).await;
         match &addrs[0] {
             PeerAddr::Socket(sa) => {
                 assert!(sa.is_ipv6());
@@ -1953,7 +1941,7 @@ mod tests {
         // dropped, so only the built-in .onion seeds remain and nothing
         // in the result is a clearnet Socket.
         let extras = vec!["seed.example.invalid".to_string()];
-        let addrs = resolve_seeds_with(Network::Signet, Some("127.0.0.1:9050"), &extras).await;
+        let addrs = resolve_seeds_with(Chain::Signet, Some("127.0.0.1:9050"), &extras).await;
         assert!(
             addrs.iter().all(|a| a.is_onion()),
             "DNS seed must be skipped under proxy; got a non-onion entry: {addrs:?}",
@@ -1966,7 +1954,7 @@ mod tests {
         // it correctly. The proxy is set so the built-in onion seeds
         // also come through.
         let extras = vec!["abcd1234.onion:38333".to_string()];
-        let addrs = resolve_seeds_with(Network::Signet, Some("127.0.0.1:9050"), &extras).await;
+        let addrs = resolve_seeds_with(Chain::Signet, Some("127.0.0.1:9050"), &extras).await;
         match &addrs[0] {
             PeerAddr::Onion { host, port } => {
                 assert_eq!(host, "abcd1234.onion");

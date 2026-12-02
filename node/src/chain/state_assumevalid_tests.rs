@@ -15,7 +15,7 @@ fn chain_state(assumevalid: AssumeValid) -> (ChainState, tempfile::TempDir) {
     let cs = ChainState::new(
         Box::new(InMemoryStore::new()),
         FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         assumevalid,
         450,

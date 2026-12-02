@@ -1,5 +1,5 @@
+use crate::chain::Chain;
 use bitcoin::BlockHash;
-use bitcoin::Network;
 
 /// A checkpoint: a known-good block hash at a specific height.
 /// During IBD, if a block at a checkpoint height has a different hash,
@@ -11,11 +11,11 @@ pub struct Checkpoint {
 }
 
 /// Return hardcoded checkpoints for the given network.
-pub fn checkpoints_for_network(network: Network) -> Vec<Checkpoint> {
-    match network {
-        Network::Signet => signet_checkpoints(),
-        Network::Bitcoin => mainnet_checkpoints(),
-        _ => Vec::new(),
+pub fn checkpoints_for_network(chain: Chain) -> Vec<Checkpoint> {
+    match chain {
+        Chain::Signet => signet_checkpoints(),
+        Chain::Main => mainnet_checkpoints(),
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Regtest => Vec::new(),
     }
 }
 
@@ -139,10 +139,11 @@ pub fn check_against_checkpoints(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::Network;
 
     #[test]
     fn test_mainnet_genesis_checkpoint() {
-        let cps = checkpoints_for_network(Network::Bitcoin);
+        let cps = checkpoints_for_network(Chain::Main);
         assert!(!cps.is_empty());
         let genesis = bitcoin::constants::genesis_block(Network::Bitcoin);
         assert!(check_against_checkpoints(0, &genesis.block_hash(), &cps));
@@ -150,7 +151,7 @@ mod tests {
 
     #[test]
     fn test_signet_genesis_checkpoint() {
-        let cps = checkpoints_for_network(Network::Signet);
+        let cps = checkpoints_for_network(Chain::Signet);
         assert!(!cps.is_empty());
         let genesis = bitcoin::constants::genesis_block(Network::Signet);
         assert!(check_against_checkpoints(0, &genesis.block_hash(), &cps));
@@ -158,7 +159,7 @@ mod tests {
 
     #[test]
     fn test_wrong_hash_rejected() {
-        let cps = checkpoints_for_network(Network::Bitcoin);
+        let cps = checkpoints_for_network(Chain::Main);
         let fake_hash: BlockHash =
             "0000000000000000000000000000000000000000000000000000000000000001"
                 .parse()
@@ -168,7 +169,7 @@ mod tests {
 
     #[test]
     fn test_non_checkpoint_height_passes() {
-        let cps = checkpoints_for_network(Network::Bitcoin);
+        let cps = checkpoints_for_network(Chain::Main);
         let any_hash: BlockHash =
             "0000000000000000000000000000000000000000000000000000000000000001"
                 .parse()
@@ -179,7 +180,7 @@ mod tests {
 
     #[test]
     fn test_regtest_no_checkpoints() {
-        let cps = checkpoints_for_network(Network::Regtest);
+        let cps = checkpoints_for_network(Chain::Regtest);
         assert!(cps.is_empty());
     }
 }

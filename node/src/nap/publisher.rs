@@ -312,16 +312,15 @@ impl Publisher {
                     anchor_height,
                     v.block_hash(anchor_height),
                     v.coin(&outpoint),
-                    v.network(),
+                    v.chain(),
                 ))
             })
             .ok_or(PublishError::Busy)?;
-        let (anchor_height, anchor_hash, coin, network) =
-            read.ok_or(PublishError::ChainTooShort)?;
+        let (anchor_height, anchor_hash, coin, chain) = read.ok_or(PublishError::ChainTooShort)?;
         let anchor_hash = anchor_hash.ok_or(PublishError::Busy)?;
         let coin = coin.ok_or(PublishError::Rejected(Rejection::CoinNotFound))?;
         check_coin_value(&coin).map_err(PublishError::Rejected)?;
-        check_coin_age(network, &coin, anchor_height).map_err(PublishError::Rejected)?;
+        check_coin_age(chain, &coin, anchor_height).map_err(PublishError::Rejected)?;
 
         let text = message::render(&outpoint, key, value, anchor_height, &anchor_hash);
         let mut warnings = Vec::new();

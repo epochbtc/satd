@@ -1,6 +1,7 @@
-use bitcoin::{Block, BlockHash, Network, OutPoint, Transaction, TxOut};
+use bitcoin::{Block, BlockHash, OutPoint, Transaction, TxOut};
 use std::collections::{HashMap, HashSet};
 
+use crate::chain::Chain;
 use crate::storage::blockindex::{BlockIndexEntry, BlockStatus, add_u256, work_for_bits};
 use crate::storage::coinview::Coin;
 use crate::storage::flatfile::FlatFilePos;
@@ -240,10 +241,10 @@ pub(crate) fn median_of(mut timestamps: Vec<u32>) -> u32 {
 /// The halving interval is per-network: Core's `nSubsidyHalvingInterval` is
 /// 150 on regtest and 210,000 everywhere else (#608). A network-blind
 /// 210,000 made satd accept regtest coinbases Core rejects from height 150.
-pub fn block_subsidy(network: Network, height: u32) -> u64 {
-    let interval = match network {
-        Network::Regtest => 150,
-        _ => 210_000,
+pub fn block_subsidy(chain: Chain, height: u32) -> u64 {
+    let interval = match chain {
+        Chain::Regtest => 150,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => 210_000,
     };
     let halvings = height / interval;
     if halvings >= 64 {
@@ -265,11 +266,11 @@ pub fn block_subsidy(network: Network, height: u32) -> u64 {
 /// The genesis block (height 0) is special: its coinbase is NOT added to the UTXO set,
 /// matching Bitcoin Core behavior.
 /// BIP 34 activation height per network.
-pub fn bip34_activation_height(network: Network) -> u32 {
+pub fn bip34_activation_height(chain: Chain) -> u32 {
     // Sourced from the shared buried-deployment table so a
     // `-testactivationheight=bip34@N` override reaches it; floored at 1
     // because genesis is never subject to the height-in-coinbase rule.
-    crate::validation::script::activation_heights(network)
+    crate::validation::script::activation_heights(chain)
         .bip34
         .max(1)
 }
@@ -277,33 +278,33 @@ pub fn bip34_activation_height(network: Network) -> u32 {
 /// BIP 113 (MTP for locktime) / BIP 68 (sequence locks) activation height.
 /// Before this height, time-based locktimes compare against block timestamp,
 /// not MTP. BIP 68 sequence locks are not enforced before this height.
-pub fn bip113_activation_height(network: Network) -> u32 {
+pub fn bip113_activation_height(chain: Chain) -> u32 {
     // Sourced from the shared buried-deployment table (BIP 113 is part of the
     // csv deployment) so a `-testactivationheight=csv@N` override reaches it.
     // Floored at 1: the table says 0 for the always-active networks, but this
     // gate has always treated them as active from height 1 (genesis is never
     // transaction-validated).
-    crate::validation::script::activation_heights(network)
+    crate::validation::script::activation_heights(chain)
         .csv
         .max(1)
 }
 
 /// BIP 66 (strict DER) activation height per network. Used by the mandatory
 /// block-version gate (`version >= 3` at/after this height).
-pub fn bip66_activation_height(network: Network) -> u32 {
+pub fn bip66_activation_height(chain: Chain) -> u32 {
     // dersig in the shared table; see `bip113_activation_height` for the
     // delegation and the `.max(1)` floor.
-    crate::validation::script::activation_heights(network)
+    crate::validation::script::activation_heights(chain)
         .dersig
         .max(1)
 }
 
 /// BIP 65 (CHECKLOCKTIMEVERIFY) activation height per network. Used by the
 /// mandatory block-version gate (`version >= 4` at/after this height).
-pub fn bip65_activation_height(network: Network) -> u32 {
+pub fn bip65_activation_height(chain: Chain) -> u32 {
     // cltv in the shared table; see `bip113_activation_height` for the
     // delegation and the `.max(1)` floor.
-    crate::validation::script::activation_heights(network)
+    crate::validation::script::activation_heights(chain)
         .cltv
         .max(1)
 }
@@ -316,12 +317,12 @@ pub fn bip65_activation_height(network: Network) -> u32 {
 pub fn check_block_version(
     header: &bitcoin::block::Header,
     height: u32,
-    network: Network,
+    chain: Chain,
 ) -> Result<(), crate::validation::ValidationError> {
     let version = header.version.to_consensus();
-    let too_low = (version < 2 && height >= bip34_activation_height(network))
-        || (version < 3 && height >= bip66_activation_height(network))
-        || (version < 4 && height >= bip65_activation_height(network));
+    let too_low = (version < 2 && height >= bip34_activation_height(chain))
+        || (version < 3 && height >= bip66_activation_height(chain))
+        || (version < 4 && height >= bip65_activation_height(chain));
     if too_low {
         return Err(crate::validation::ValidationError::BadVersion(
             version as u32,
@@ -344,12 +345,12 @@ pub(crate) fn check_header_time_and_version(
     header: &bitcoin::block::Header,
     height: u32,
     median_time_past: u32,
-    network: Network,
+    chain: Chain,
 ) -> Result<(), crate::validation::ValidationError> {
     if header.time <= median_time_past {
         return Err(crate::validation::ValidationError::TimeTooOld);
     }
-    check_block_version(header, height, network)
+    check_block_version(header, height, chain)
 }
 
 /// Core's `ContextualCheckBlockHeader` beyond the difficulty bits, for a
@@ -364,7 +365,7 @@ pub(crate) fn check_header_context<G>(
     header: &bitcoin::block::Header,
     parent: &BlockIndexEntry,
     height: u32,
-    network: Network,
+    chain: Chain,
     now: u64,
     get_by_hash: G,
 ) -> Result<u32, crate::validation::ValidationError>
@@ -372,7 +373,7 @@ where
     G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
 {
     let mtp = crate::validation::pow::median_time_past_of(parent, get_by_hash);
-    check_header_time_and_version(header, height, mtp, network)
+    check_header_time_and_version(header, height, mtp, chain)
         .and_then(|()| crate::validation::pow::check_future_timestamp(header, now))
         .inspect_err(|e| {
             // Core logs every refusal here with this line, and its
@@ -394,9 +395,9 @@ pub(crate) fn lock_time_cutoff(
     height: u32,
     median_time_past: u32,
     block_time: u32,
-    network: Network,
+    chain: Chain,
 ) -> u32 {
-    if height >= bip113_activation_height(network) {
+    if height >= bip113_activation_height(chain) {
         median_time_past
     } else {
         block_time
@@ -415,7 +416,7 @@ pub(crate) fn check_transaction_context(
     tx: &Transaction,
     height: u32,
     lock_time_cutoff: u32,
-    network: Network,
+    chain: Chain,
 ) -> Result<(), ConnectError> {
     // Context-free transaction checks
     check_transaction(tx)?;
@@ -457,7 +458,7 @@ pub(crate) fn check_transaction_context(
     // bytes, not the decoded number, so a non-minimal push of the right
     // height is `bad-cb-height` too.
     if tx.is_coinbase()
-        && height >= bip34_activation_height(network)
+        && height >= bip34_activation_height(chain)
         && !tx.input[0]
             .script_sig
             .as_bytes()
@@ -480,13 +481,13 @@ pub(crate) fn check_block_context(
     block: &Block,
     height: u32,
     median_time_past: u32,
-    network: Network,
+    chain: Chain,
 ) -> Result<(), ConnectError> {
-    let cutoff = lock_time_cutoff(height, median_time_past, block.header.time, network);
+    let cutoff = lock_time_cutoff(height, median_time_past, block.header.time, chain);
     block
         .txdata
         .iter()
-        .try_for_each(|tx| check_transaction_context(tx, height, cutoff, network))
+        .try_for_each(|tx| check_transaction_context(tx, height, cutoff, chain))
 }
 
 /// Core's `BIP34_IMPLIES_BIP30_LIMIT`: from this height BIP 30 is checked
@@ -513,23 +514,23 @@ pub(crate) const BIP34_IMPLIES_BIP30_LIMIT: u32 = 1_983_702;
 /// On regtest, signet and testnet4 Core's `BIP34Hash` is null, so the skip
 /// never applies and BIP 30 is always enforced.
 fn bip30_enforced(
-    network: Network,
+    chain: Chain,
     height: u32,
     ancestor_at: impl FnOnce(u32) -> Option<BlockHash>,
 ) -> bool {
     if height >= BIP34_IMPLIES_BIP30_LIMIT {
         return true;
     }
-    let (bip34_height, bip34_hash) = match network {
-        Network::Bitcoin => (
+    let (bip34_height, bip34_hash) = match chain {
+        Chain::Main => (
             227_931,
             "000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8",
         ),
-        Network::Testnet => (
+        Chain::Testnet3 => (
             21_111,
             "0000000023b3a96d3484e5abb3755c413e7d41500f8e2a5c3f0dd01299cd8ef8",
         ),
-        _ => return true,
+        Chain::Testnet4 | Chain::Signet | Chain::Regtest => return true,
     };
     // `pprev->GetAncestor(BIP34Height)` is null until the parent reaches that
     // height.
@@ -542,8 +543,8 @@ fn bip30_enforced(
 /// The two pre-BIP34 mainnet blocks (CVE-2012-1909) that intentionally
 /// duplicate an earlier coinbase txid and were grandfathered in. BIP 30 is
 /// suspended for exactly these so historical replay reproduces Core.
-pub(crate) fn bip30_exempt(network: Network, height: u32, hash: &BlockHash) -> bool {
-    if network != Network::Bitcoin {
+pub(crate) fn bip30_exempt(chain: Chain, height: u32, hash: &BlockHash) -> bool {
+    if chain != Chain::Main {
         return false;
     }
     (height == 91_842
@@ -580,7 +581,7 @@ pub struct ConnectParams<'a> {
     pub flat_pos: FlatFilePos,
     pub script_verifier: &'a dyn ScriptVerifier,
     pub median_time_past: u32,
-    pub network: Network,
+    pub chain: Chain,
     /// Tx indices whose scripts were pre-verified by the prefetch pipeline.
     /// Those txs skip re-verification.
     pub pre_verified_txs: Option<&'a std::collections::HashSet<usize>>,
@@ -667,7 +668,7 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
         flat_pos,
         script_verifier,
         median_time_past,
-        network,
+        chain,
         pre_verified_txs,
         num_threads,
         precomputed_txids,
@@ -688,7 +689,7 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
         flat_pos,
         script_verifier,
         median_time_past,
-        network,
+        chain,
         pre_verified_txs,
         num_threads,
         precomputed_txids,
@@ -703,7 +704,7 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
     let script_verifier: &dyn ScriptVerifier = *script_verifier;
     let height = *height;
     let median_time_past = *median_time_past;
-    let network = *network;
+    let chain = *chain;
     let address_index: &crate::index::address::AddressIndexConfig = address_index;
     #[cfg(feature = "block-filter-index")]
     let filter_index: &crate::index::filter::FilterIndexConfig = filter_index;
@@ -740,14 +741,14 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
     // Which script flags this block is checked under: Core's
     // `GetBlockScriptFlags`, which reads the hash for its exceptions.
     let script_at = crate::validation::script::ScriptContext::block(height, block_hash);
-    let block_flags = script_at.flags(network);
+    let block_flags = script_at.flags(chain);
 
     // `time-too-old` and `bad-version`, for every connect path; see
     // `check_header_time_and_version`. Genesis has no parent to compare with.
     if !is_genesis {
-        check_header_time_and_version(&block.header, height, median_time_past, network)?;
+        check_header_time_and_version(&block.header, height, median_time_past, chain)?;
     }
-    let lock_time_cutoff = lock_time_cutoff(height, median_time_past, block.header.time, network);
+    let lock_time_cutoff = lock_time_cutoff(height, median_time_past, block.header.time, chain);
 
     // The chain-order ordinal this block's first transaction takes.
     // Read here, before the transaction loop, because every index row
@@ -780,10 +781,10 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
     let mut block_sigops: u64 = 0;
     // BIP 30: enforce the no-overwrite-of-an-unspent-txid rule unless this
     // block is past the buried BIP 34 height or is a grandfathered exception.
-    let enforce_bip30 = bip30_enforced(network, height, |h| match replay_plan {
+    let enforce_bip30 = bip30_enforced(chain, height, |h| match replay_plan {
         Some(p) => p.hash_at(h),
         None => store.get_block_hash_by_height(h),
-    }) && !bip30_exempt(network, height, &block_hash);
+    }) && !bip30_exempt(chain, height, &block_hash);
 
     // Pre-allocate based on block size
     let total_inputs: usize = block.txdata.iter().map(|tx| tx.input.len()).sum();
@@ -911,7 +912,7 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
         let txseq = first_txseq + tx_idx as u64;
 
         // `CheckTransaction`, finality and the BIP 34 coinbase height.
-        check_transaction_context(tx, height, lock_time_cutoff, network)?;
+        check_transaction_context(tx, height, lock_time_cutoff, chain)?;
 
         // Spend inputs (skip for coinbase which has no real inputs)
         let mut sum_inputs: u64 = 0;
@@ -965,7 +966,7 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
                 // set — negative as the i32 rust-bitcoin exposes — still
                 // enforces BIP 68. Compared as i32, 0x80000002 would skip
                 // enforcement and accept a block Core rejects.
-                if height >= bip113_activation_height(network)
+                if height >= bip113_activation_height(chain)
                     && (tx.version.0 as u32) >= 2
                     && input.sequence != bitcoin::Sequence::MAX
                 {
@@ -1321,7 +1322,7 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
             .iter()
             .map(|o| o.value.to_sat())
             .sum();
-        let max_coinbase = block_subsidy(network, height) + total_fees;
+        let max_coinbase = block_subsidy(chain, height) + total_fees;
         if coinbase_value > max_coinbase {
             return Err(ConnectError::BadCoinbaseValue);
         }
@@ -1373,7 +1374,7 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
     // datadir and a backfilled one must not differ in which heights carry a
     // row.
     if sp_index.enabled
-        && height >= crate::index::silent_payments::walk_start(network)
+        && height >= crate::index::silent_payments::walk_start(chain)
         && let Some(row) = crate::index::silent_payments::build_sp_row(
             sp_index,
             block,
@@ -1491,7 +1492,7 @@ mod tests {
             flat_pos: pos,
             script_verifier: &verifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1524,7 +1525,7 @@ mod tests {
         let genesis = bitcoin::constants::genesis_block(Network::Regtest);
         let sp_index = crate::index::silent_payments::SpIndexConfig { enabled: true };
         assert_eq!(
-            crate::validation::script::activation_heights(Network::Regtest).taproot,
+            crate::validation::script::activation_heights(Chain::Regtest).taproot,
             0,
             "fixture premise: regtest activates taproot at genesis"
         );
@@ -1541,7 +1542,7 @@ mod tests {
             },
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1559,7 +1560,7 @@ mod tests {
             batch.sp_tweak_puts.is_empty(),
             "genesis must not carry an sp_tweaks row; the backfill floor \
              (walk_start = {}) does not cover it",
-            crate::index::silent_payments::walk_start(Network::Regtest)
+            crate::index::silent_payments::walk_start(Chain::Regtest)
         );
     }
 
@@ -1634,7 +1635,7 @@ mod tests {
                     script_pubkey: op_return,
                 },
                 TxOut {
-                    value: Amount::from_sat(block_subsidy(Network::Regtest, 1)),
+                    value: Amount::from_sat(block_subsidy(Chain::Regtest, 1)),
                     script_pubkey: normal,
                 },
                 TxOut {
@@ -1665,7 +1666,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1691,20 +1692,20 @@ mod tests {
     #[test]
     fn test_block_subsidy() {
         // Mainnet (and every non-regtest network): 210,000-block interval.
-        assert_eq!(block_subsidy(Network::Bitcoin, 0), 50 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Bitcoin, 209_999), 50 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Bitcoin, 210_000), 25 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Bitcoin, 420_000), 1_250_000_000);
-        assert_eq!(block_subsidy(Network::Bitcoin, 210_000 * 64), 0);
-        assert_eq!(block_subsidy(Network::Signet, 210_000), 25 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Testnet, 210_000), 25 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Testnet4, 210_000), 25 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Main, 0), 50 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Main, 209_999), 50 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Main, 210_000), 25 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Main, 420_000), 1_250_000_000);
+        assert_eq!(block_subsidy(Chain::Main, 210_000 * 64), 0);
+        assert_eq!(block_subsidy(Chain::Signet, 210_000), 25 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Testnet3, 210_000), 25 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Testnet4, 210_000), 25 * 100_000_000);
         // Regtest halves every 150 blocks, per Core's nSubsidyHalvingInterval.
-        assert_eq!(block_subsidy(Network::Regtest, 0), 50 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Regtest, 149), 50 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Regtest, 150), 25 * 100_000_000);
-        assert_eq!(block_subsidy(Network::Regtest, 300), 12_5000_0000);
-        assert_eq!(block_subsidy(Network::Regtest, 150 * 64), 0);
+        assert_eq!(block_subsidy(Chain::Regtest, 0), 50 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Regtest, 149), 50 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Regtest, 150), 25 * 100_000_000);
+        assert_eq!(block_subsidy(Chain::Regtest, 300), 12_5000_0000);
+        assert_eq!(block_subsidy(Chain::Regtest, 150 * 64), 0);
     }
 
     // ── BIP30 gating / exemption (historical-correctness, untestable on
@@ -1719,26 +1720,18 @@ mod tests {
             .parse()
             .unwrap();
         // The two grandfathered duplicate-coinbase blocks are exempt.
-        assert!(bip30_exempt(Network::Bitcoin, 91_842, &h91842));
-        assert!(bip30_exempt(Network::Bitcoin, 91_880, &h91880));
+        assert!(bip30_exempt(Chain::Main, 91_842, &h91842));
+        assert!(bip30_exempt(Chain::Main, 91_880, &h91880));
         // Right height, wrong hash → not exempt (must match both).
-        assert!(!bip30_exempt(
-            Network::Bitcoin,
-            91_842,
-            &BlockHash::all_zeros()
-        ));
+        assert!(!bip30_exempt(Chain::Main, 91_842, &BlockHash::all_zeros()));
         // Right hash, wrong height → not exempt.
-        assert!(!bip30_exempt(Network::Bitcoin, 91_843, &h91842));
+        assert!(!bip30_exempt(Chain::Main, 91_843, &h91842));
         // The same holds for the second pair.
-        assert!(!bip30_exempt(
-            Network::Bitcoin,
-            91_880,
-            &BlockHash::all_zeros()
-        ));
-        assert!(!bip30_exempt(Network::Bitcoin, 91_881, &h91880));
+        assert!(!bip30_exempt(Chain::Main, 91_880, &BlockHash::all_zeros()));
+        assert!(!bip30_exempt(Chain::Main, 91_881, &h91880));
         // Other networks are never exempt.
-        assert!(!bip30_exempt(Network::Regtest, 91_842, &h91842));
-        assert!(!bip30_exempt(Network::Testnet, 91_880, &h91880));
+        assert!(!bip30_exempt(Chain::Regtest, 91_842, &h91842));
+        assert!(!bip30_exempt(Chain::Testnet3, 91_880, &h91880));
     }
 
     #[test]
@@ -1754,15 +1747,15 @@ mod tests {
             |_| -> Option<BlockHash> { panic!("not consulted at or below the BIP 34 height") };
         // Mainnet: enforced up to and including the buried BIP34 height,
         // skipped above it on the chain whose BIP 34 block is Core's.
-        assert!(bip30_enforced(Network::Bitcoin, 91_842, unreachable));
-        assert!(bip30_enforced(Network::Bitcoin, 227_931, unreachable));
-        assert!(!bip30_enforced(Network::Bitcoin, 227_932, on(main34)));
-        assert!(bip30_enforced(Network::Testnet, 21_111, unreachable));
-        assert!(!bip30_enforced(Network::Testnet, 21_112, on(test34)));
+        assert!(bip30_enforced(Chain::Main, 91_842, unreachable));
+        assert!(bip30_enforced(Chain::Main, 227_931, unreachable));
+        assert!(!bip30_enforced(Chain::Main, 227_932, on(main34)));
+        assert!(bip30_enforced(Chain::Testnet3, 21_111, unreachable));
+        assert!(!bip30_enforced(Chain::Testnet3, 21_112, on(test34)));
         // Regtest/Signet: always enforced (Core's BIP34Hash is null there,
         // so the buried-skip never triggers).
-        assert!(bip30_enforced(Network::Regtest, 5_000_000, |_| None));
-        assert!(bip30_enforced(Network::Signet, 5_000_000, |_| None));
+        assert!(bip30_enforced(Chain::Regtest, 5_000_000, |_| None));
+        assert!(bip30_enforced(Chain::Signet, 5_000_000, |_| None));
     }
 
     /// The skip needs Core's `BIP34Hash` at the BIP 34 height, so a fork from
@@ -1780,30 +1773,26 @@ mod tests {
             .unwrap();
         let other = BlockHash::all_zeros();
         assert!(
-            bip30_enforced(Network::Bitcoin, 300_000, |_| Some(other)),
+            bip30_enforced(Chain::Main, 300_000, |_| Some(other)),
             "a fork below BIP 34"
         );
         assert!(
-            bip30_enforced(Network::Bitcoin, 300_000, |_| None),
+            bip30_enforced(Chain::Main, 300_000, |_| None),
             "no ancestor found"
         );
         assert!(!bip30_enforced(
-            Network::Bitcoin,
+            Chain::Main,
             BIP34_IMPLIES_BIP30_LIMIT - 1,
             |_| Some(main34)
         ));
         assert!(bip30_enforced(
-            Network::Bitcoin,
+            Chain::Main,
             BIP34_IMPLIES_BIP30_LIMIT,
             |_| Some(main34)
         ));
-        assert!(bip30_enforced(Network::Testnet, 4_000_000, |_| Some(
-            test34
-        )));
+        assert!(bip30_enforced(Chain::Testnet3, 4_000_000, |_| Some(test34)));
         // The ancestor is looked up at the BIP 34 height itself.
-        assert!(!bip30_enforced(Network::Bitcoin, 300_000, |h| (h
-            == 227_931)
-            .then_some(main34)));
+        assert!(!bip30_enforced(Chain::Main, 300_000, |h| (h == 227_931).then_some(main34)));
     }
 
     // ── Mandatory block-version floors (Core: bad-version) ─────────────
@@ -1817,27 +1806,27 @@ mod tests {
             h
         };
         // Below all mainnet activations: any version is accepted.
-        assert!(check_block_version(&hdr(1), 1, Network::Bitcoin).is_ok());
+        assert!(check_block_version(&hdr(1), 1, Chain::Main).is_ok());
         // BIP34 (>= 227_931): v < 2 rejected, v2 ok.
         assert!(matches!(
-            check_block_version(&hdr(1), 227_931, Network::Bitcoin),
+            check_block_version(&hdr(1), 227_931, Chain::Main),
             Err(ValidationError::BadVersion(1))
         ));
-        assert!(check_block_version(&hdr(2), 227_931, Network::Bitcoin).is_ok());
+        assert!(check_block_version(&hdr(2), 227_931, Chain::Main).is_ok());
         // BIP66 (>= 363_725): v < 3 rejected, v3 ok.
         assert!(matches!(
-            check_block_version(&hdr(2), 363_725, Network::Bitcoin),
+            check_block_version(&hdr(2), 363_725, Chain::Main),
             Err(ValidationError::BadVersion(2))
         ));
-        assert!(check_block_version(&hdr(3), 363_725, Network::Bitcoin).is_ok());
+        assert!(check_block_version(&hdr(3), 363_725, Chain::Main).is_ok());
         // BIP65 (>= 388_381): v < 4 rejected, v4 ok.
         assert!(matches!(
-            check_block_version(&hdr(3), 388_381, Network::Bitcoin),
+            check_block_version(&hdr(3), 388_381, Chain::Main),
             Err(ValidationError::BadVersion(3))
         ));
-        assert!(check_block_version(&hdr(4), 388_381, Network::Bitcoin).is_ok());
+        assert!(check_block_version(&hdr(4), 388_381, Chain::Main).is_ok());
         // Modern high version is always accepted.
-        assert!(check_block_version(&hdr(0x2000_0000), 800_000, Network::Bitcoin).is_ok());
+        assert!(check_block_version(&hdr(0x2000_0000), 800_000, Chain::Main).is_ok());
     }
 
     // ── Sigop-cost height gating ───────────────────────────────────────
@@ -1867,13 +1856,13 @@ mod tests {
         use crate::validation::script::script_verify_flags;
         assert_eq!(transaction_sigop_cost(&cb, 0, &[]), 800);
         assert_eq!(
-            transaction_sigop_cost(&cb, script_verify_flags(Network::Bitcoin, 0), &[]),
+            transaction_sigop_cost(&cb, script_verify_flags(Chain::Main, 0), &[]),
             800
         );
         // Regtest/signet: P2SH active from genesis, so the witness-aware
         // path is taken even at height 0 (same cost here — no P2SH data).
         assert_eq!(
-            transaction_sigop_cost(&cb, script_verify_flags(Network::Regtest, 0), &[]),
+            transaction_sigop_cost(&cb, script_verify_flags(Chain::Regtest, 0), &[]),
             800
         );
     }
@@ -1954,7 +1943,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -2029,7 +2018,7 @@ mod tests {
             // Claims only the subsidy, so an under-claim can never be what
             // rejects this block.
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -2077,7 +2066,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &verifier,
             median_time_past: 1_600_000_000,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2156,7 +2145,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &ChecksNothing,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 4,
             precomputed_txids: None,
@@ -2208,7 +2197,7 @@ mod tests {
                 flat_pos: default_pos(),
                 script_verifier: &AcceptsAll,
                 median_time_past: 0,
-                network: Network::Regtest,
+                chain: Chain::Regtest,
                 pre_verified_txs: None,
                 num_threads: 1,
                 precomputed_txids: None,
@@ -2254,7 +2243,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2283,7 +2272,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2312,7 +2301,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2341,7 +2330,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2370,7 +2359,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2401,7 +2390,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2430,7 +2419,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2459,7 +2448,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 500_000_000,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2488,7 +2477,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2522,7 +2511,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -2569,7 +2558,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -2728,7 +2717,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2798,7 +2787,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2879,7 +2868,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -2964,7 +2953,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: mtp,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3072,7 +3061,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3104,7 +3093,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3133,7 +3122,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3237,7 +3226,7 @@ mod tests {
                     flat_pos: default_pos(),
                     script_verifier: &NoopVerifier,
                     median_time_past: mtp_block,
-                    network: Network::Regtest,
+                    chain: Chain::Regtest,
                     pre_verified_txs: None,
                     num_threads: 1,
                     precomputed_txids: None,
@@ -3331,7 +3320,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: mtp_block,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3405,7 +3394,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: mtp_block,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3487,7 +3476,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3527,7 +3516,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -3590,7 +3579,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3634,7 +3623,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -3698,7 +3687,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3731,7 +3720,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3770,7 +3759,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, 101)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, 101)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -3812,7 +3801,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -3852,7 +3841,7 @@ mod tests {
                     witness: Witness::new(),
                 }],
                 output: vec![TxOut {
-                    value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                    value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                     script_pubkey: bitcoin::ScriptBuf::new(),
                 }],
             };
@@ -3891,7 +3880,7 @@ mod tests {
                 flat_pos: default_pos(),
                 script_verifier: &NoopVerifier,
                 median_time_past: 0,
-                network: Network::Regtest,
+                chain: Chain::Regtest,
                 pre_verified_txs: None,
                 num_threads: 1,
                 precomputed_txids: None,
@@ -3973,7 +3962,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, 101)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, 101)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -4016,7 +4005,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4049,7 +4038,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4106,18 +4095,18 @@ mod tests {
 
     #[test]
     fn test_bip34_activation_heights() {
-        assert_eq!(bip34_activation_height(Network::Bitcoin), 227_931);
-        assert_eq!(bip34_activation_height(Network::Testnet), 21_111);
-        assert_eq!(bip34_activation_height(Network::Signet), 1);
-        assert_eq!(bip34_activation_height(Network::Regtest), 1);
+        assert_eq!(bip34_activation_height(Chain::Main), 227_931);
+        assert_eq!(bip34_activation_height(Chain::Testnet3), 21_111);
+        assert_eq!(bip34_activation_height(Chain::Signet), 1);
+        assert_eq!(bip34_activation_height(Chain::Regtest), 1);
     }
 
     #[test]
     fn test_bip113_activation_heights() {
-        assert_eq!(bip113_activation_height(Network::Bitcoin), 419_328);
-        assert_eq!(bip113_activation_height(Network::Testnet), 770_112);
-        assert_eq!(bip113_activation_height(Network::Signet), 1);
-        assert_eq!(bip113_activation_height(Network::Regtest), 1);
+        assert_eq!(bip113_activation_height(Chain::Main), 419_328);
+        assert_eq!(bip113_activation_height(Chain::Testnet3), 770_112);
+        assert_eq!(bip113_activation_height(Chain::Signet), 1);
+        assert_eq!(bip113_activation_height(Chain::Regtest), 1);
     }
 
     #[test]
@@ -4143,7 +4132,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -4185,7 +4174,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Bitcoin,
+            chain: Chain::Main,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4232,7 +4221,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: mtp,
-            network: Network::Bitcoin,
+            chain: Chain::Main,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4274,7 +4263,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Bitcoin,
+            chain: Chain::Main,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4312,7 +4301,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4362,7 +4351,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4420,7 +4409,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4465,7 +4454,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4503,7 +4492,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4546,7 +4535,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4587,7 +4576,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -4628,7 +4617,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,

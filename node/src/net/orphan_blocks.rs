@@ -28,8 +28,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use bitcoin::{Block, BlockHash, Network};
+use bitcoin::{Block, BlockHash};
 
+use crate::chain::Chain;
 use crate::net::peer::PeerId;
 
 /// Core's `MAX_BLOCK_SERIALIZED_SIZE` (`consensus/consensus.h:13`). A block's
@@ -128,8 +129,8 @@ impl OrphanBlocks {
     /// Keep `block`, received from `from`, until its parent connects.
     /// Returns whether it is waiting afterwards; a copy of a block that is
     /// already waiting counts as waiting and is not kept twice.
-    pub fn insert(&mut self, from: PeerId, block: Block, network: Network, now: Instant) -> bool {
-        if crate::validation::pow::check_proof_of_work_bounded(&block.header, network).is_err() {
+    pub fn insert(&mut self, from: PeerId, block: Block, chain: Chain, now: Instant) -> bool {
+        if crate::validation::pow::check_proof_of_work_bounded(&block.header, chain).is_err() {
             return false;
         }
         let size = block.total_size();
@@ -254,7 +255,7 @@ mod tests {
         let mut buf = OrphanBlocks::new();
         let b = block_on(prev(1), 1, 0, true);
         let now = Instant::now();
-        assert!(buf.insert(7, b.clone(), Network::Regtest, now));
+        assert!(buf.insert(7, b.clone(), Chain::Regtest, now));
         assert_eq!((buf.len(), buf.bytes()), (1, b.total_size()));
         assert!(
             buf.take_child_of(&prev(2)).is_none(),
@@ -275,7 +276,7 @@ mod tests {
         let now = Instant::now();
         let misses = block_on(prev(1), 2, 0, false);
         assert!(
-            !buf.insert(7, misses, Network::Regtest, now),
+            !buf.insert(7, misses, Chain::Regtest, now),
             "the hash misses its target"
         );
 
@@ -288,16 +289,16 @@ mod tests {
             "fixture: meets its own target"
         );
         assert!(
-            !buf.insert(7, easy, Network::Regtest, now),
+            !buf.insert(7, easy, Chain::Regtest, now),
             "the target is above powLimit"
         );
 
         // The same rule on mainnet, where regtest's work is far too little.
         let regtest_work = block_on(prev(1), 4, 0, true);
-        assert!(!buf.insert(7, regtest_work.clone(), Network::Bitcoin, now));
+        assert!(!buf.insert(7, regtest_work.clone(), Chain::Main, now));
         assert!(buf.is_empty());
         assert!(
-            buf.insert(7, regtest_work, Network::Regtest, now),
+            buf.insert(7, regtest_work, Chain::Regtest, now),
             "but it is enough on regtest"
         );
     }
@@ -311,7 +312,7 @@ mod tests {
             over.total_size() > MAX_BLOCK_SERIALIZED_SIZE,
             "fixture: over the limit"
         );
-        assert!(!buf.insert(7, over, Network::Regtest, now));
+        assert!(!buf.insert(7, over, Chain::Regtest, now));
         assert!(buf.is_empty());
 
         let at = block_on(prev(1), 6, MAX_BLOCK_SERIALIZED_SIZE - 200, true);
@@ -320,7 +321,7 @@ mod tests {
             "fixture: within the limit"
         );
         assert!(
-            buf.insert(7, at, Network::Regtest, now),
+            buf.insert(7, at, Chain::Regtest, now),
             "a block within the limit is kept"
         );
     }
@@ -335,12 +336,12 @@ mod tests {
         });
         let now = Instant::now();
         let other = block_on(prev(9), 9, 0, true);
-        assert!(buf.insert(8, other.clone(), Network::Regtest, now));
+        assert!(buf.insert(8, other.clone(), Chain::Regtest, now));
         let mine: Vec<Block> = (1..=3)
             .map(|i| block_on(prev(i), 10 + u32::from(i), 0, true))
             .collect();
         for b in &mine {
-            assert!(buf.insert(7, b.clone(), Network::Regtest, now));
+            assert!(buf.insert(7, b.clone(), Chain::Regtest, now));
         }
         assert_eq!(buf.len(), 3, "two from peer 7, one from peer 8");
         assert!(!buf.contains(&mine[0].block_hash()), "peer 7's oldest went");
@@ -364,7 +365,7 @@ mod tests {
             .collect();
         for (peer, b) in blocks.iter().enumerate() {
             assert_eq!(b.total_size(), probe, "fixture: equal sizes");
-            assert!(buf.insert(peer as PeerId, b.clone(), Network::Regtest, now));
+            assert!(buf.insert(peer as PeerId, b.clone(), Chain::Regtest, now));
             assert!(buf.bytes() <= 3 * probe, "never over the byte cap");
         }
         assert_eq!(buf.len(), 3);
@@ -380,7 +381,7 @@ mod tests {
             .map(|i| block_on(prev(i), 30 + u32::from(i), 0, true))
             .collect();
         for (peer, b) in blocks.iter().enumerate() {
-            assert!(buf.insert(peer as PeerId, b.clone(), Network::Regtest, now));
+            assert!(buf.insert(peer as PeerId, b.clone(), Chain::Regtest, now));
         }
         assert_eq!(buf.len(), 2);
         assert!(!buf.contains(&blocks[0].block_hash()), "the oldest went");
@@ -395,11 +396,11 @@ mod tests {
         let start = Instant::now();
         let old = block_on(prev(1), 40, 0, true);
         let young = block_on(prev(2), 41, 0, true);
-        assert!(buf.insert(7, old.clone(), Network::Regtest, start));
+        assert!(buf.insert(7, old.clone(), Chain::Regtest, start));
         assert!(buf.insert(
             8,
             young.clone(),
-            Network::Regtest,
+            Chain::Regtest,
             start + Duration::from_secs(30)
         ));
 
@@ -419,10 +420,10 @@ mod tests {
         let now = Instant::now();
         let a = block_on(prev(1), 50, 0, true);
         let b = block_on(prev(1), 51, 0, true);
-        assert!(buf.insert(7, a.clone(), Network::Regtest, now));
-        assert!(buf.insert(8, b.clone(), Network::Regtest, now));
+        assert!(buf.insert(7, a.clone(), Chain::Regtest, now));
+        assert!(buf.insert(8, b.clone(), Chain::Regtest, now));
         assert!(
-            buf.insert(9, a.clone(), Network::Regtest, now),
+            buf.insert(9, a.clone(), Chain::Regtest, now),
             "already waiting"
         );
         assert_eq!(

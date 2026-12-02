@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use bitcoin::Network;
+use node::chain::Chain;
 use node::chain::state::{AssumeValid, ChainState};
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -26,7 +27,7 @@ fn make_test_ctx() -> (McpContext, tempfile::TempDir) {
         ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -44,7 +45,6 @@ fn make_test_ctx() -> (McpContext, tempfile::TempDir) {
         chain_state.clone(),
         mempool.clone(),
         fee_estimator.clone(),
-        Network::Regtest,
         shutdown_rx,
     );
 
@@ -778,6 +778,7 @@ mod construction {
 
 mod mining {
     use super::*;
+    use node::chain::Chain;
     use satd_mcp::tools::mining as mine;
 
     #[test]
@@ -811,7 +812,7 @@ mod mining {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Bitcoin,
+                Chain::Main,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -829,7 +830,6 @@ mod mining {
             chain_state.clone(),
             mempool.clone(),
             fee_estimator.clone(),
-            Network::Bitcoin,
             rx,
         );
 

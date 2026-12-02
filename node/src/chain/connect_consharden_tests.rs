@@ -12,6 +12,7 @@ use super::tests::{default_pos, make_block_spending, make_test_store_with_coin, 
 use super::*;
 use crate::storage::db::InMemoryStore;
 use crate::validation::script::NoopVerifier;
+use bitcoin::Network;
 use bitcoin::hashes::Hash;
 
 const BASE: u32 = 1_700_000_000;
@@ -172,7 +173,7 @@ fn connect_time_locked_spend(
         flat_pos: default_pos(),
         script_verifier: &NoopVerifier,
         median_time_past: block_mtp,
-        network: Network::Regtest,
+        chain: Chain::Regtest,
         pre_verified_txs: None,
         num_threads: 1,
         precomputed_txids: None,

@@ -60,7 +60,7 @@ fn script(op: u8) -> ScriptBuf {
 #[test]
 fn naming_runs_only_the_failing_input() {
     let (tx, prevs) = p2wsh_spend(&[script(OP_0.to_u8()), script(OP_RETURN.to_u8())]);
-    let cpp = ConsensusVerifier::new(Network::Regtest);
+    let cpp = ConsensusVerifier::new(Chain::Regtest);
     let coarse = ScriptError::VerifyFailed {
         input: 1,
         reason: "ERR_SCRIPT".into(),
@@ -75,19 +75,19 @@ fn naming_runs_only_the_failing_input() {
 #[test]
 fn verify_transaction_names_the_failure() {
     let (tx, prevs) = p2wsh_spend(&[script(OP_PUSHNUM_1.to_u8()), script(OP_RETURN.to_u8())]);
-    let err = ConsensusVerifier::new(Network::Regtest)
+    let err = ConsensusVerifier::new(Chain::Regtest)
         .verify_transaction(&tx, &prevs, ScriptContext::unmined(HEIGHT))
         .expect_err("input 1 fails");
     assert_eq!((err.input(), err.reason()), (1, OP_RETURN_HIT));
 
     let (tx, prevs) = p2wsh_spend(&[script(OP_0.to_u8())]);
-    let err = ConsensusVerifier::new(Network::Regtest)
+    let err = ConsensusVerifier::new(Chain::Regtest)
         .verify_transaction(&tx, &prevs, ScriptContext::unmined(HEIGHT))
         .expect_err("input 0 fails");
     assert_eq!((err.input(), err.reason()), (0, EVAL_FALSE));
 
     let (tx, prevs) = p2wsh_spend(&[script(OP_PUSHNUM_1.to_u8())]);
-    ConsensusVerifier::new(Network::Regtest)
+    ConsensusVerifier::new(Chain::Regtest)
         .verify_transaction(&tx, &prevs, ScriptContext::unmined(HEIGHT))
         .expect("a true script passes");
 }
@@ -99,15 +99,15 @@ fn verify_transaction_names_the_failure() {
 fn the_unnamed_verify_leaves_the_name_for_later() {
     let (tx, prevs) = p2wsh_spend(&[script(OP_PUSHNUM_1.to_u8()), script(OP_RETURN.to_u8())]);
     let shadow = ShadowVerifier::new(
-        Box::new(ConsensusVerifier::new(Network::Regtest)),
-        Box::new(RustVerifier::new(Network::Regtest)),
+        Box::new(ConsensusVerifier::new(Chain::Regtest)),
+        Box::new(RustVerifier::new(Chain::Regtest)),
         "cpp",
         "rust",
         16,
         1,
     );
     let verifiers: [(&str, &dyn ScriptVerifier); 2] = [
-        ("cpp", &ConsensusVerifier::new(Network::Regtest)),
+        ("cpp", &ConsensusVerifier::new(Chain::Regtest)),
         ("rust-shadow", &shadow),
     ];
     for (name, v) in verifiers {

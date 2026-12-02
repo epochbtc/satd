@@ -100,7 +100,7 @@ fn retarget_seed_is_the_branchs_own_ancestor() {
         "fixture: the two seeds must give different bits"
     );
 
-    for network in [Network::Bitcoin, Network::Testnet, Network::Testnet4] {
+    for network in [Chain::Main, Chain::Testnet3, Chain::Testnet4] {
         let bits = next_bits(network, &b_tip, b_tip.header.time + 600, |h| {
             index.get(h).cloned()
         })
@@ -132,7 +132,7 @@ fn retarget_seed_missing_ancestor_fails_closed() {
     }
     index.remove(&hole.header.block_hash());
     assert!(matches!(
-        next_bits(Network::Bitcoin, &tip, tip.header.time + 600, |h| index
+        next_bits(Chain::Main, &tip, tip.header.time + 600, |h| index
             .get(h)
             .cloned()),
         Err(ValidationError::BadDifficulty)
@@ -145,7 +145,7 @@ fn retarget_seed_missing_ancestor_fails_closed() {
 #[test]
 fn testnet_min_difficulty_rule_does_not_overflow() {
     let prev = entry(BlockHash::all_zeros(), 5, u32::MAX - 100, 0x1c00_ffff, 0);
-    for network in [Network::Testnet, Network::Testnet4] {
+    for network in [Chain::Testnet3, Chain::Testnet4] {
         let bits = next_bits(network, &prev, u32::MAX, |_| None).unwrap();
         assert_eq!(
             bits.to_consensus(),
@@ -154,7 +154,7 @@ fn testnet_min_difficulty_rule_does_not_overflow() {
         );
     }
     let prev = entry(BlockHash::all_zeros(), 5, u32::MAX - 2000, 0x1c00_ffff, 0);
-    for network in [Network::Testnet, Network::Testnet4] {
+    for network in [Chain::Testnet3, Chain::Testnet4] {
         let bits = next_bits(network, &prev, u32::MAX, |_| None).unwrap();
         assert_eq!(
             bits.to_consensus(),
@@ -171,14 +171,9 @@ fn testnet_min_difficulty_rule_does_not_overflow() {
 #[test]
 fn permitted_difficulty_transition_follows_core() {
     let old = 0x1b04_04cb;
-    assert!(permitted_difficulty_transition(
-        Network::Bitcoin,
-        2017,
-        old,
-        old
-    ));
+    assert!(permitted_difficulty_transition(Chain::Main, 2017, old, old));
     assert!(
-        !permitted_difficulty_transition(Network::Bitcoin, 2017, old, 0x1b04_04cc),
+        !permitted_difficulty_transition(Chain::Main, 2017, old, 0x1b04_04cc),
         "off a boundary"
     );
 
@@ -194,35 +189,35 @@ fn permitted_difficulty_transition_follows_core() {
     let easiest = scaled(4, 1);
     let hardest = scaled(1, 4);
     assert!(permitted_difficulty_transition(
-        Network::Bitcoin,
+        Chain::Main,
         4032,
         old,
         easiest
     ));
     assert!(permitted_difficulty_transition(
-        Network::Bitcoin,
+        Chain::Main,
         4032,
         old,
         hardest
     ));
     assert!(
-        !permitted_difficulty_transition(Network::Bitcoin, 4032, old, easiest + 1),
+        !permitted_difficulty_transition(Chain::Main, 4032, old, easiest + 1),
         "easier than x4"
     );
     assert!(
-        !permitted_difficulty_transition(Network::Bitcoin, 4032, old, hardest - 1),
+        !permitted_difficulty_transition(Chain::Main, 4032, old, hardest - 1),
         "harder than /4"
     );
 
     // At the limit the target cannot get easier.
     assert!(permitted_difficulty_transition(
-        Network::Bitcoin,
+        Chain::Main,
         4032,
         0x1d00_ffff,
         0x1d00_ffff
     ));
     assert!(!permitted_difficulty_transition(
-        Network::Bitcoin,
+        Chain::Main,
         4032,
         0x1d00_ffff,
         0x1d01_fffe
@@ -230,12 +225,12 @@ fn permitted_difficulty_transition_follows_core() {
 
     // Signet is checked; the min-difficulty networks are not.
     assert!(!permitted_difficulty_transition(
-        Network::Signet,
+        Chain::Signet,
         1,
         0x1e03_77ae,
         0x1d00_ffff
     ));
-    for n in [Network::Testnet, Network::Testnet4, Network::Regtest] {
+    for n in [Chain::Testnet3, Chain::Testnet4, Chain::Regtest] {
         assert!(permitted_difficulty_transition(
             n,
             1,

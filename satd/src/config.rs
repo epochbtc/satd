@@ -1,6 +1,6 @@
-use bitcoin::Network;
 use clap::CommandFactory;
 use clap::Parser;
+use node::chain::Chain;
 use node::events::core_zmq::{CoreZmqNotifier, CoreZmqTopic, DEFAULT_ZMQ_SNDHWM};
 use node::mempool::pool::PrevoutMetaLevel;
 use node::rpc::allowip::IpAllowEntry;
@@ -428,7 +428,7 @@ pub struct ProfileDefaults {
 /// Esplora and webhook secrets.
 #[derive(Clone)]
 pub struct Config {
-    pub network: Network,
+    pub chain: Chain,
     pub datadir: PathBuf,
     /// Alternative location for `blocks/`. `None` means use the
     /// default `<datadir>/blocks` (or network-suffixed equivalent
@@ -1625,7 +1625,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("network", &self.network)
+            .field("network", &self.chain.network())
             .field("datadir", &self.datadir)
             .finish_non_exhaustive()
     }
@@ -1887,7 +1887,7 @@ impl Config {
         // `chain=` in the config-file global scope. The section-keyed
         // lookup is intentionally skipped because sections are themselves
         // chain-keyed — a `chain=` line inside `[main]` would be circular.
-        let chain_from_file_net: Option<Network> = config_file
+        let chain_from_file_net: Option<Chain> = config_file
             .as_ref()
             .and_then(|cf| cf.global.get("chain"))
             .and_then(|v: &Vec<String>| v.last())
@@ -1904,12 +1904,12 @@ impl Config {
                 .map(|v| conf_bool(v))
                 .unwrap_or(false)
         };
-        let mut file_bool_net: Option<Network> = None;
+        let mut file_bool_net: Option<Chain> = None;
         for (selected, net) in [
-            (file_select("regtest"), Network::Regtest),
-            (file_select("testnet"), Network::Testnet),
-            (file_select("testnet4"), Network::Testnet4),
-            (file_select("signet"), Network::Signet),
+            (file_select("regtest"), Chain::Regtest),
+            (file_select("testnet"), Chain::Testnet3),
+            (file_select("testnet4"), Chain::Testnet4),
+            (file_select("signet"), Chain::Signet),
         ] {
             if selected {
                 match file_bool_net {
@@ -1940,24 +1940,24 @@ impl Config {
         // `chain=`/`signet=1` in the file overrides a network-setting profile
         // (matching "explicit settings override the profile"); they sit BELOW
         // the CLI flags so the command line still wins over the file.
-        let network = if let Some(name) = chain_from_cli {
+        let chain = if let Some(name) = chain_from_cli {
             parse_chain_name(name)?
         } else if cli.regtest == Some(true) {
-            Network::Regtest
+            Chain::Regtest
         } else if cli.testnet == Some(true) {
-            Network::Testnet
+            Chain::Testnet3
         } else if cli.testnet4 == Some(true) {
-            Network::Testnet4
+            Chain::Testnet4
         } else if cli.signet == Some(true) {
-            Network::Signet
+            Chain::Signet
         } else if let Some(net) = chain_from_file_net.or(file_bool_net) {
             net
         } else if profile_defaults.network_regtest {
-            Network::Regtest
+            Chain::Regtest
         } else if profile_defaults.network_signet {
-            Network::Signet
+            Chain::Signet
         } else {
-            Network::Bitcoin
+            Chain::Main
         };
 
         // Section name for the active network. Matches Bitcoin Core's
@@ -1966,13 +1966,7 @@ impl Config {
         // picked up correctly. Before this PR, Signet fell through
         // to `[main]` — that silently merged mainnet operator
         // settings into a signet node, a real misconfiguration risk.
-        let section = match network {
-            Network::Regtest => "regtest",
-            Network::Testnet => "test",
-            Network::Testnet4 => "testnet4",
-            Network::Signet => "signet",
-            Network::Bitcoin => "main",
-        };
+        let section = chain.chain_name();
 
         // Resolve `includeconf` directives now that the active network
         // section is known. Core processes includes from the global
@@ -2123,7 +2117,7 @@ impl Config {
         let rpcport = cli
             .rpcport
             .or_else(|| file_get("rpcport").and_then(|v| v.parse().ok()))
-            .unwrap_or_else(|| default_rpc_port(network));
+            .unwrap_or_else(|| default_rpc_port(chain));
 
         // --rpcbind resolution: command line, then config file
         // (`merge_list`); if neither, single default loopback. Each entry
@@ -2490,10 +2484,11 @@ impl Config {
             }
             match raw.into_iter().next() {
                 Some(hex) => {
-                    if network != Network::Signet {
+                    if chain != Chain::Signet {
                         return Err(format!(
-                            "signetchallenge is only valid on signet (network is {network:?}); \
-                             remove it or select signet with --signet / --chain=signet"
+                            "signetchallenge is only valid on signet (network is {:?}); \
+                             remove it or select signet with --signet / --chain=signet",
+                            chain.network()
                         ));
                     }
                     // An empty challenge is a custom signet in Core
@@ -2670,8 +2665,8 @@ impl Config {
             if let Ok(sa) = s.parse::<SocketAddr>() {
                 externalip.push(sa);
             } else if let Ok(ip) = s.parse::<std::net::IpAddr>() {
-                externalip.push(SocketAddr::new(ip, default_p2p_port(network)));
-            } else if let Some(onion) = parse_onion_externalip(s, default_p2p_port(network)) {
+                externalip.push(SocketAddr::new(ip, default_p2p_port(chain)));
+            } else if let Some(onion) = parse_onion_externalip(s, default_p2p_port(chain)) {
                 // Core's manual hidden-service setup: the service is in
                 // `torrc`, and `-externalip` tells the node its address
                 // (#973). satd refused it at startup.
@@ -2737,7 +2732,7 @@ impl Config {
             let sa = if let Ok(sa) = addr_str.parse::<SocketAddr>() {
                 sa
             } else if let Ok(ip) = addr_str.parse::<std::net::IpAddr>() {
-                SocketAddr::new(ip, default_p2p_port(network))
+                SocketAddr::new(ip, default_p2p_port(chain))
             } else {
                 return Err(format!("whitebind: {addr_str:?} is not an IP or IP:port"));
             };
@@ -2789,7 +2784,7 @@ impl Config {
         let port = cli
             .port
             .or_else(|| file_get("port").and_then(|v| v.parse().ok()))
-            .unwrap_or_else(|| default_p2p_port(network));
+            .unwrap_or_else(|| default_p2p_port(chain));
 
         // -bind: every listener the operator asked for. An explicit -bind
         // replaces the default listener entirely, as in Core -- it does not
@@ -3062,12 +3057,12 @@ impl Config {
             .or_else(|| file_get("alertpeerfloor").and_then(|v| v.parse().ok()))
             .unwrap_or_else(|| {
                 if automatic_outbound {
-                    node::health::defaults::peer_floor_for(network, 0)
+                    node::health::defaults::peer_floor_for(chain, 0)
                 } else {
                     // A node told to dial N specific peers should alert below
                     // N, and one told to dial none should never alert for
                     // having none.
-                    node::health::defaults::peer_floor_for(network, named_connect_peers)
+                    node::health::defaults::peer_floor_for(chain, named_connect_peers)
                         .min(named_connect_peers as u64)
                 }
             });
@@ -3099,7 +3094,7 @@ impl Config {
             values.extend(file_get_all("testactivationheight"));
             if values.is_empty() {
                 None
-            } else if network != Network::Regtest {
+            } else if chain != Chain::Regtest {
                 eprintln!("Warning: ignoring -testactivationheight, which applies only to regtest");
                 None
             } else {
@@ -3149,7 +3144,7 @@ impl Config {
         let regtest_bip94 = {
             let mut values: Vec<String> = cli.test.clone();
             values.extend(file_get_all("test"));
-            if !values.is_empty() && network != Network::Regtest {
+            if !values.is_empty() && chain != Chain::Regtest {
                 return Err("-test=<option> can only be used with regtest".to_string());
             }
             let mut bip94 = false;
@@ -3179,7 +3174,7 @@ impl Config {
             values.extend(file_get_all("vbparams"));
             if values.is_empty() {
                 None
-            } else if network != Network::Regtest {
+            } else if chain != Chain::Regtest {
                 eprintln!("Warning: ignoring -vbparams, which applies only to regtest");
                 None
             } else {
@@ -3219,7 +3214,7 @@ impl Config {
                             format!("Invalid min_activation_height ({h}) for -vbparams")
                         })?,
                     };
-                    let base = node::validation::versionbits::testdummy_deployment(network);
+                    let base = node::validation::versionbits::testdummy_deployment(chain);
                     out = Some(node::validation::versionbits::Bip9Deployment {
                         start_time: start,
                         timeout,
@@ -4071,7 +4066,7 @@ impl Config {
             stratum_v2_key,
             stratum_v2_max_channels,
             stratum_v2_jd,
-        } = resolve_stratum(cli.stratum_args, network, &file_get, &file_get_all)?;
+        } = resolve_stratum(cli.stratum_args, chain, &file_get, &file_get_all)?;
 
         // BIP 158 filter index. CLI `--blockfilterindex=<0|1|basic>`,
         // config `blockfilterindex=<0|1|basic>`, or
@@ -4439,14 +4434,14 @@ impl Config {
 
         let alt_slots =
             resolve_alt_slots(&cli.alt_slot_args, &file_get, &file_get_all, maxconnections)?;
-        let crawl = resolve_crawl(&cli.crawl_args, &file_get, &file_get_all, network)?;
+        let crawl = resolve_crawl(&cli.crawl_args, &file_get, &file_get_all, chain)?;
         // Literal addresses only here: this runs on every SIGHUP reload
         // too, where a name lookup could stall. Names are compared once, at
         // startup (`Config::check_crawlproxy_tor_names`).
         check_crawlproxy_not_tor(crawl.proxy, proxy.as_deref(), onion.as_deref(), false)?;
 
         Ok(Config {
-            network,
+            chain,
             datadir: base_datadir,
             blocksdir,
             signet_seed_nodes,
@@ -4691,7 +4686,7 @@ impl Config {
             check_block_index: cli
                 .checkblockindex
                 .or_else(|| file_get("checkblockindex").map(|v| conf_bool(&v)))
-                .unwrap_or(network == Network::Regtest),
+                .unwrap_or(chain == Chain::Regtest),
             maxconnections,
             maxinboundperip: cli
                 .maxinboundperip
@@ -5030,7 +5025,7 @@ impl Config {
             alert_tip_stall_seconds: cli
                 .alert_tip_stall_seconds
                 .or_else(|| file_get("alerttipstallseconds").and_then(|v| v.parse().ok()))
-                .unwrap_or_else(|| node::health::defaults::tip_stall_for(network)),
+                .unwrap_or_else(|| node::health::defaults::tip_stall_for(chain)),
             alert_disk_free_mb: cli
                 .alert_disk_free_mb
                 .or_else(|| file_get("alertdiskfreemb").and_then(|v| v.parse().ok()))
@@ -5043,7 +5038,7 @@ impl Config {
             alert_reorg_depth: cli
                 .alert_reorg_depth
                 .or_else(|| file_get("alertreorgdepth").and_then(|v| v.parse().ok()))
-                .unwrap_or(node::health::defaults::reorg_depth_for(network)),
+                .unwrap_or(node::health::defaults::reorg_depth_for(chain)),
             startup_notify: cli
                 .startupnotify
                 .clone()
@@ -5202,7 +5197,7 @@ impl Config {
             "v2_jd": if self.stratum { Some(self.stratum_v2_jd) } else { None },
         });
         let mut out = serde_json::json!({
-            "network": self.network.to_string(),
+            "network": self.chain.network().to_string(),
             "datadir": self.datadir.display().to_string(),
             "prune": self.prune,
             "prune_manual": self.prune_manual,
@@ -5399,7 +5394,7 @@ impl Config {
     /// Returns the network-specific data directory (e.g. ~/.bitcoin/regtest/).
     /// A custom signet has one of its own, `signet_<message start>` (#1271).
     pub fn network_datadir(&self) -> PathBuf {
-        match chain_subdir(self.network, self.signet_challenge.as_deref()) {
+        match chain_subdir(self.chain, self.signet_challenge.as_deref()) {
             Some(sub) => self.datadir.join(sub),
             None => self.datadir.clone(),
         }
@@ -5412,7 +5407,7 @@ impl Config {
         resolve_blocks_dir(
             self.blocksdir.as_deref(),
             &self.datadir,
-            self.network,
+            self.chain,
             self.signet_challenge.as_deref(),
         )
     }
@@ -5423,13 +5418,13 @@ impl Config {
 /// directory name. Centralised so `network_datadir` and `blocks_dir`
 /// can't drift apart. A signet's name depends on its challenge, as in
 /// Core's `GetSignetDataDir` (#1271).
-pub fn chain_subdir(network: Network, signet_challenge: Option<&[u8]>) -> Option<String> {
-    match network {
-        Network::Bitcoin => None,
-        Network::Regtest => Some("regtest".to_string()),
-        Network::Testnet => Some("testnet3".to_string()),
-        Network::Testnet4 => Some("testnet4".to_string()),
-        Network::Signet => Some(node::validation::signet::signet_data_dir(signet_challenge)),
+pub fn chain_subdir(chain: Chain, signet_challenge: Option<&[u8]>) -> Option<String> {
+    match chain {
+        Chain::Main => None,
+        Chain::Regtest => Some("regtest".to_string()),
+        Chain::Testnet3 => Some("testnet3".to_string()),
+        Chain::Testnet4 => Some("testnet4".to_string()),
+        Chain::Signet => Some(node::validation::signet::signet_data_dir(signet_challenge)),
     }
 }
 
@@ -5449,14 +5444,14 @@ pub fn chain_subdir(network: Network, signet_challenge: Option<&[u8]>) -> Option
 pub fn resolve_blocks_dir(
     blocksdir: Option<&std::path::Path>,
     datadir: &std::path::Path,
-    network: Network,
+    chain: Chain,
     signet_challenge: Option<&[u8]>,
 ) -> PathBuf {
     let mut p = match blocksdir {
         Some(root) => root.to_path_buf(),
         None => datadir.to_path_buf(),
     };
-    if let Some(sub) = chain_subdir(network, signet_challenge) {
+    if let Some(sub) = chain_subdir(chain, signet_challenge) {
         p.push(sub);
     }
     p.push("blocks");
@@ -8930,7 +8925,7 @@ fn resolve_crawl(
     cli: &CrawlArgs,
     file_get: &dyn Fn(&str) -> Option<String>,
     file_get_all: &dyn Fn(&str) -> Vec<String>,
-    network: Network,
+    chain: Chain,
 ) -> Result<CrawlSettings, String> {
     use node::net::crawl;
     let number =
@@ -9039,7 +9034,7 @@ fn resolve_crawl(
             Some(sa)
         }
     };
-    let port = node::net::peer::default_p2p_port(network);
+    let port = node::net::peer::default_p2p_port(chain);
     let mut seeds = Vec::new();
     for v in list(&cli.crawlseed, "crawlseed") {
         let mut v = v.trim().to_string();
@@ -9190,7 +9185,7 @@ impl Config {
                 .filter_map(|n| crawl::parse_network(n).ok())
                 .collect()
         });
-        let port = node::net::peer::default_p2p_port(self.network);
+        let port = node::net::peer::default_p2p_port(self.chain);
         crawl::CrawlConfig {
             limits: crawl::Limits::new(
                 self.crawlconcurrency,
@@ -9882,7 +9877,7 @@ fn resolve_cmpctblock_prefill(
 #[inline(never)]
 fn resolve_stratum(
     cli: StratumArgs,
-    network: bitcoin::Network,
+    chain: Chain,
     file_get: &dyn Fn(&str) -> Option<String>,
     file_get_all: &dyn Fn(&str) -> Vec<String>,
 ) -> Result<StratumFields, String> {
@@ -9957,7 +9952,7 @@ fn resolve_stratum(
         return Err("--stratumv2jd=1 requires --stratumv2bind".to_string());
     }
     validate_stratum(&StratumSettings {
-        network,
+        chain,
         enabled: stratum,
         bind: &stratum_bind,
         tls_bind: stratum_tls_bind.as_deref(),
@@ -9995,7 +9990,7 @@ fn resolve_stratum(
 /// The Stratum settings [`validate_stratum`] judges, resolved from CLI and
 /// config file.
 struct StratumSettings<'a> {
-    network: bitcoin::Network,
+    chain: Chain,
     enabled: bool,
     bind: &'a str,
     tls_bind: Option<&'a str>,
@@ -10038,7 +10033,7 @@ fn validate_stratum(s: &StratumSettings<'_>) -> Result<(), String> {
     }
     // No template carries a signet block solution (BIP 325), so every block
     // a miner found would be invalid.
-    if s.network == bitcoin::Network::Signet {
+    if s.chain == Chain::Signet {
         return Err(
             "--stratum is not available on signet: signet blocks require the network's signing key"
                 .to_string(),
@@ -10068,7 +10063,7 @@ fn validate_stratum(s: &StratumSettings<'_>) -> Result<(), String> {
         address
             .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
             .map_err(|e| format!("invalid --stratumaddress {address:?}: {e}"))?
-            .require_network(s.network)
+            .require_network(s.chain.network())
             .map_err(|_| {
                 format!("--stratumaddress {address:?} is not an address for this network")
             })?;
@@ -12032,24 +12027,12 @@ fn default_api_threads() -> usize {
     (cores / 4).max(2)
 }
 
-fn default_rpc_port(network: Network) -> u16 {
-    match network {
-        Network::Bitcoin => 8332,
-        Network::Testnet => 18332,
-        Network::Testnet4 => 48332,
-        Network::Signet => 38332,
-        Network::Regtest => 18443,
-    }
+fn default_rpc_port(chain: Chain) -> u16 {
+    chain.default_rpc_port()
 }
 
-fn default_p2p_port(network: Network) -> u16 {
-    match network {
-        Network::Bitcoin => 8333,
-        Network::Testnet => 18333,
-        Network::Testnet4 => 48333,
-        Network::Signet => 38333,
-        Network::Regtest => 18444,
-    }
+fn default_p2p_port(chain: Chain) -> u16 {
+    chain.default_p2p_port()
 }
 
 /// Parse a single `-rpcbind=<addr>[:port]` value. Accepts:
@@ -12210,13 +12193,13 @@ fn parse_maxuploadtarget(s: &str) -> Result<u64, String> {
     Ok((num * mult as f64) as u64)
 }
 
-fn parse_chain_name(s: &str) -> Result<Network, String> {
+fn parse_chain_name(s: &str) -> Result<Chain, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "main" | "mainnet" | "bitcoin" => Ok(Network::Bitcoin),
-        "test" | "testnet" | "testnet3" => Ok(Network::Testnet),
-        "testnet4" => Ok(Network::Testnet4),
-        "signet" => Ok(Network::Signet),
-        "regtest" => Ok(Network::Regtest),
+        "main" | "mainnet" | "bitcoin" => Ok(Chain::Main),
+        "test" | "testnet" | "testnet3" => Ok(Chain::Testnet3),
+        "testnet4" => Ok(Chain::Testnet4),
+        "signet" => Ok(Chain::Signet),
+        "regtest" => Ok(Chain::Regtest),
         other => Err(format!(
             "--chain: unknown network {other:?}. Accepted values: main, test, testnet4, signet, regtest."
         )),
@@ -14625,9 +14608,9 @@ rpcport=8332
 
     #[test]
     fn test_default_ports() {
-        assert_eq!(default_rpc_port(Network::Regtest), 18443);
-        assert_eq!(default_rpc_port(Network::Bitcoin), 8332);
-        assert_eq!(default_p2p_port(Network::Regtest), 18444);
+        assert_eq!(default_rpc_port(Chain::Regtest), 18443);
+        assert_eq!(default_rpc_port(Chain::Main), 8332);
+        assert_eq!(default_p2p_port(Chain::Regtest), 18444);
     }
 
     #[test]
@@ -15726,7 +15709,7 @@ testactivationheight=bip34@2
             events_zmq_nodeevent: None,
         };
         let config = Config::from_cli(cli).unwrap();
-        assert_eq!(config.network, Network::Regtest);
+        assert_eq!(config.chain, Chain::Regtest);
         assert_eq!(config.rpcport, 18443);
         assert_eq!(
             config.network_datadir(),
@@ -15744,34 +15727,34 @@ testactivationheight=bip34@2
         // No -blocksdir: blocks live under the network datadir. Mainnet
         // has no chain subdir; the others do.
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Bitcoin, None),
+            resolve_blocks_dir(None, data, Chain::Main, None),
             PathBuf::from("/data/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Regtest, None),
+            resolve_blocks_dir(None, data, Chain::Regtest, None),
             PathBuf::from("/data/regtest/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Signet, None),
+            resolve_blocks_dir(None, data, Chain::Signet, None),
             PathBuf::from("/data/signet/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Testnet, None),
+            resolve_blocks_dir(None, data, Chain::Testnet3, None),
             PathBuf::from("/data/testnet3/blocks")
         );
 
         // With -blocksdir: the flag is the ROOT; the chain subdir + blocks
         // are appended so different networks never share a flat-file dir.
         assert_eq!(
-            resolve_blocks_dir(Some(blk), data, Network::Bitcoin, None),
+            resolve_blocks_dir(Some(blk), data, Chain::Main, None),
             PathBuf::from("/mnt/blocks/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(Some(blk), data, Network::Regtest, None),
+            resolve_blocks_dir(Some(blk), data, Chain::Regtest, None),
             PathBuf::from("/mnt/blocks/regtest/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(Some(blk), data, Network::Signet, None),
+            resolve_blocks_dir(Some(blk), data, Chain::Signet, None),
             PathBuf::from("/mnt/blocks/signet/blocks")
         );
     }
@@ -17679,17 +17662,17 @@ testactivationheight=bip34@2
 
     #[test]
     fn chain_selector_parses_core_names() {
-        assert_eq!(parse_chain_name("main").unwrap(), Network::Bitcoin);
-        assert_eq!(parse_chain_name("mainnet").unwrap(), Network::Bitcoin);
-        assert_eq!(parse_chain_name("bitcoin").unwrap(), Network::Bitcoin);
-        assert_eq!(parse_chain_name("test").unwrap(), Network::Testnet);
-        assert_eq!(parse_chain_name("testnet").unwrap(), Network::Testnet);
-        assert_eq!(parse_chain_name("testnet3").unwrap(), Network::Testnet);
-        assert_eq!(parse_chain_name("signet").unwrap(), Network::Signet);
-        assert_eq!(parse_chain_name("regtest").unwrap(), Network::Regtest);
+        assert_eq!(parse_chain_name("main").unwrap(), Chain::Main);
+        assert_eq!(parse_chain_name("mainnet").unwrap(), Chain::Main);
+        assert_eq!(parse_chain_name("bitcoin").unwrap(), Chain::Main);
+        assert_eq!(parse_chain_name("test").unwrap(), Chain::Testnet3);
+        assert_eq!(parse_chain_name("testnet").unwrap(), Chain::Testnet3);
+        assert_eq!(parse_chain_name("testnet3").unwrap(), Chain::Testnet3);
+        assert_eq!(parse_chain_name("signet").unwrap(), Chain::Signet);
+        assert_eq!(parse_chain_name("regtest").unwrap(), Chain::Regtest);
         // Case-insensitive.
-        assert_eq!(parse_chain_name("REGTEST").unwrap(), Network::Regtest);
-        assert_eq!(parse_chain_name("Signet").unwrap(), Network::Signet);
+        assert_eq!(parse_chain_name("REGTEST").unwrap(), Chain::Regtest);
+        assert_eq!(parse_chain_name("Signet").unwrap(), Chain::Signet);
     }
 
     #[test]
@@ -17703,7 +17686,7 @@ testactivationheight=bip34@2
         let cli =
             parse_cli(["satd", "--chain=regtest", "--datadir=/tmp/satd-chain-test1"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Regtest);
+        assert_eq!(cfg.chain, Chain::Regtest);
     }
 
     #[test]
@@ -17833,7 +17816,7 @@ rpcport=39999
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Regtest);
+        assert_eq!(cfg.chain, Chain::Regtest);
     }
 
     /// `-stopatheight=0` is Core's default, and off, whether it comes from
@@ -18537,11 +18520,7 @@ mcpallowedhost=node.local
             "-noregtest",
         ])
         .unwrap();
-        assert_eq!(
-            cfg.network,
-            Network::Bitcoin,
-            "-noregtest should leave mainnet"
-        );
+        assert_eq!(cfg.chain, Chain::Main, "-noregtest should leave mainnet");
     }
 
     #[test]
@@ -18615,7 +18594,7 @@ mcpallowedhost=node.local
     fn testnet4_via_chain_selector() {
         let cli = parse_cli(["satd", "--chain=testnet4"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Testnet4);
+        assert_eq!(cfg.chain, Chain::Testnet4);
         assert_eq!(cfg.rpcport, 48332);
         assert_eq!(cfg.port, 48333);
     }
@@ -18624,7 +18603,7 @@ mcpallowedhost=node.local
     fn testnet4_via_flag() {
         let cli = parse_cli(["satd", "--testnet4"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Testnet4);
+        assert_eq!(cfg.chain, Chain::Testnet4);
     }
 
     #[test]
@@ -18632,7 +18611,7 @@ mcpallowedhost=node.local
         let argv = normalize_args(vec!["satd".into(), "-notestnet4".into()]);
         let cli = parse_cli(argv).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Bitcoin);
+        assert_eq!(cfg.chain, Chain::Main);
     }
 
     #[test]
@@ -18643,7 +18622,7 @@ mcpallowedhost=node.local
 
     #[test]
     fn parse_chain_name_accepts_testnet4() {
-        assert_eq!(parse_chain_name("testnet4").unwrap(), Network::Testnet4);
+        assert_eq!(parse_chain_name("testnet4").unwrap(), Chain::Testnet4);
     }
 
     // ---- bare network selectors in bitcoin.conf (Core drop-in compat) ----
@@ -18651,7 +18630,7 @@ mcpallowedhost=node.local
     /// Resolve the active network from a config-file body with NO CLI
     /// network selector (datadir + --conf only). Returns the resolved
     /// network or the load error.
-    fn network_from_conf(body: &str) -> Result<Network, String> {
+    fn network_from_conf(body: &str) -> Result<Chain, String> {
         let tmpdir = tempfile::tempdir().unwrap();
         let conf_path = tmpdir.path().join("bitcoin.conf");
         std::fs::write(&conf_path, body).unwrap();
@@ -18663,32 +18642,29 @@ mcpallowedhost=node.local
             conf_path.to_str().unwrap(),
         ])
         .unwrap();
-        Config::from_cli(cli).map(|c| c.network)
+        Config::from_cli(cli).map(|c| c.chain)
     }
 
     #[test]
     fn config_file_signet_selector_selects_signet() {
         // Core honours `signet=1` in bitcoin.conf; before this fix satd
         // silently treated it as mainnet.
-        assert_eq!(network_from_conf("signet=1\n").unwrap(), Network::Signet);
+        assert_eq!(network_from_conf("signet=1\n").unwrap(), Chain::Signet);
     }
 
     #[test]
     fn config_file_testnet4_selector_selects_testnet4() {
-        assert_eq!(
-            network_from_conf("testnet4=1\n").unwrap(),
-            Network::Testnet4
-        );
+        assert_eq!(network_from_conf("testnet4=1\n").unwrap(), Chain::Testnet4);
     }
 
     #[test]
     fn config_file_testnet_selector_selects_testnet() {
-        assert_eq!(network_from_conf("testnet=1\n").unwrap(), Network::Testnet);
+        assert_eq!(network_from_conf("testnet=1\n").unwrap(), Chain::Testnet3);
     }
 
     #[test]
     fn config_file_regtest_selector_selects_regtest() {
-        assert_eq!(network_from_conf("regtest=1\n").unwrap(), Network::Regtest);
+        assert_eq!(network_from_conf("regtest=1\n").unwrap(), Chain::Regtest);
     }
 
     /// Core's `InterpretBool` reads an empty value as true and otherwise the
@@ -18696,13 +18672,10 @@ mcpallowedhost=node.local
     /// nothing, and a conf meant for regtest or signet started mainnet.
     #[test]
     fn config_file_empty_or_integer_selector_selects() {
-        assert_eq!(network_from_conf("regtest=\n").unwrap(), Network::Regtest);
-        assert_eq!(network_from_conf("signet=\n").unwrap(), Network::Signet);
-        assert_eq!(
-            network_from_conf("testnet4=2\n").unwrap(),
-            Network::Testnet4
-        );
-        assert_eq!(network_from_conf("regtest=00\n").unwrap(), Network::Bitcoin);
+        assert_eq!(network_from_conf("regtest=\n").unwrap(), Chain::Regtest);
+        assert_eq!(network_from_conf("signet=\n").unwrap(), Chain::Signet);
+        assert_eq!(network_from_conf("testnet4=2\n").unwrap(), Chain::Testnet4);
+        assert_eq!(network_from_conf("regtest=00\n").unwrap(), Chain::Main);
         let err = network_from_conf("regtest=\nsignet=\n").unwrap_err();
         assert!(err.contains("more than one network"), "got: {err}");
     }
@@ -18767,14 +18740,14 @@ mcpallowedhost=node.local
             "-nolisten",
         ])
         .unwrap();
-        assert_eq!(cfg.network, Network::Regtest);
+        assert_eq!(cfg.chain, Chain::Regtest);
         assert!(!cfg.listen, "-nolisten beats listen=");
     }
 
     #[test]
     fn config_file_false_selector_resolves_to_mainnet() {
         // An explicit `signet=0` selects nothing → mainnet.
-        assert_eq!(network_from_conf("signet=0\n").unwrap(), Network::Bitcoin);
+        assert_eq!(network_from_conf("signet=0\n").unwrap(), Chain::Main);
     }
 
     #[test]
@@ -18794,7 +18767,7 @@ mcpallowedhost=node.local
         // chain= and a bare selector that agree are not a conflict.
         assert_eq!(
             network_from_conf("chain=signet\nsignet=1\n").unwrap(),
-            Network::Signet
+            Chain::Signet
         );
     }
 
@@ -18813,7 +18786,7 @@ mcpallowedhost=node.local
             conf_path.to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(Config::from_cli(cli).unwrap().network, Network::Regtest);
+        assert_eq!(Config::from_cli(cli).unwrap().chain, Chain::Regtest);
     }
 
     #[test]
@@ -18833,7 +18806,7 @@ mcpallowedhost=node.local
             conf_path.to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(Config::from_cli(cli).unwrap().network, Network::Signet);
+        assert_eq!(Config::from_cli(cli).unwrap().chain, Chain::Signet);
     }
 
     #[test]
@@ -18847,7 +18820,7 @@ mcpallowedhost=node.local
             tmpdir.path().to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(Config::from_cli(cli).unwrap().network, Network::Regtest);
+        assert_eq!(Config::from_cli(cli).unwrap().chain, Chain::Regtest);
     }
 
     // ---- forcednsseed / fixedseeds ----
@@ -19616,7 +19589,7 @@ mcpallowedhost=node.local
         let hex = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
         let cli = parse_cli(["satd", "--signet", "--signetchallenge", hex]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Signet);
+        assert_eq!(cfg.chain, Chain::Signet);
         let ch = cfg.signet_challenge.expect("challenge should be set");
         use bitcoin::hashes::hex::DisplayHex;
         assert_eq!(ch.as_hex().to_string(), hex);

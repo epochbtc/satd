@@ -311,12 +311,12 @@ fn create_anchors_below_the_tip_and_checks_the_coin() {
     chain.coins.get_mut(&op).unwrap().height = TIP - ANCHOR_DEPTH - MIN_COIN_AGE;
     assert!(p.create(&chain, op, "k", "v").is_ok());
     // A test network takes the short age, at the anchor too.
-    chain.network = bitcoin::Network::Signet;
+    chain.chain = crate::chain::Chain::Signet;
     chain.coins.get_mut(&op).unwrap().height = TIP - ANCHOR_DEPTH - TEST_MIN_COIN_AGE + 1;
     assert_eq!(rule(p.create(&chain, op, "k", "v")), "coin-too-young");
     chain.coins.get_mut(&op).unwrap().height = TIP - ANCHOR_DEPTH - TEST_MIN_COIN_AGE;
     assert!(p.create(&chain, op, "k", "v").is_ok());
-    chain.network = bitcoin::Network::Bitcoin;
+    chain.chain = crate::chain::Chain::Main;
 
     assert_eq!(
         rule(p.create(&chain, outpoint(99), "k", "v")),
@@ -1099,8 +1099,8 @@ struct Signed {
 }
 
 impl ChainView for Signed {
-    fn network(&self) -> bitcoin::Network {
-        bitcoin::Network::Signet
+    fn chain(&self) -> crate::chain::Chain {
+        crate::chain::Chain::Signet
     }
     fn tip_height(&self) -> u32 {
         self.anchor_height + ANCHOR_DEPTH

@@ -9,6 +9,7 @@ use crate::chain::state::PeerBlockGate;
 use crate::chain::state::tests::{build_test_block, make_chain_state};
 use crate::net::flow::{InFlight, PeerFlow};
 use crate::storage::blockindex::BlockStatus;
+use bitcoin::Network;
 
 const T0: u32 = 1_707_200_000;
 
@@ -42,13 +43,7 @@ fn peer_manager_over(chain_state: Arc<ChainState>) -> Arc<PeerManager> {
     let fee_estimator = Arc::new(FeeEstimator::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     std::mem::forget(shutdown_tx);
-    PeerManager::new(
-        chain_state,
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    )
+    PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx)
 }
 
 /// Hand `block` to the manager as peer 7's and wait until the block

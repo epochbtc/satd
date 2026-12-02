@@ -777,9 +777,10 @@ fn block_with(mut coinbase: Transaction, txdata: &[Transaction], work: &Work) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::mining::template::{BlockTemplate, TemplateTx};
     use crate::stratum::template::ActiveTemplate;
-    use bitcoin::{Network, OutPoint, Sequence, TxIn};
+    use bitcoin::{OutPoint, Sequence, TxIn};
 
     fn payout(seed: u8) -> Payout {
         Payout {
@@ -845,7 +846,7 @@ mod tests {
             over_weight: false,
         };
         (
-            Arc::new(Work::new(template, Network::Regtest, 1_699_999_900)),
+            Arc::new(Work::new(template, Chain::Regtest, 1_699_999_900)),
             mempool,
         )
     }

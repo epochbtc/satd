@@ -24,8 +24,9 @@ use std::collections::VecDeque;
 
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash as _;
-use bitcoin::{BlockHash, CompactTarget, Network, TxMerkleNode};
+use bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
 
+use crate::chain::Chain;
 use crate::chain::state::compare_u256;
 use crate::net::peer::PeerId;
 use crate::storage::blockindex::{BlockIndexEntry, add_u256, work_for_bits};
@@ -43,13 +44,13 @@ pub struct HeadersSyncParams {
 impl HeadersSyncParams {
     /// Core v32.1's values (`kernel/chainparams.cpp`). A custom signet takes
     /// the default signet's, as Core's `SigNetParams` does.
-    pub fn for_network(network: Network) -> Self {
-        let (commitment_period, redownload_buffer_size) = match network {
-            Network::Bitcoin => (649, 15400),
-            Network::Testnet => (682, 14613),
-            Network::Testnet4 => (616, 16199),
-            Network::Signet => (629, 15885),
-            _ => (275, 7017),
+    pub fn for_network(chain: Chain) -> Self {
+        let (commitment_period, redownload_buffer_size) = match chain {
+            Chain::Main => (649, 15400),
+            Chain::Testnet3 => (682, 14613),
+            Chain::Testnet4 => (616, 16199),
+            Chain::Signet => (629, 15885),
+            Chain::Regtest => (275, 7017),
         };
         Self {
             commitment_period,
@@ -200,7 +201,7 @@ impl BitQueue {
 #[derive(Debug)]
 pub struct HeadersSyncState {
     id: PeerId,
-    network: Network,
+    chain: Chain,
     params: HeadersSyncParams,
     /// Commitments are kept at heights `h` where
     /// `h % commitment_period == commit_offset`. Secret, so the peer cannot
@@ -235,7 +236,7 @@ impl HeadersSyncState {
     /// [`MAX_FUTURE_BLOCK_TIME`] behind the chain start's median time past.
     pub fn new(
         id: PeerId,
-        network: Network,
+        chain: Chain,
         params: HeadersSyncParams,
         chain_start: ChainStart,
         minimum_required_work: [u8; 32],
@@ -251,7 +252,7 @@ impl HeadersSyncState {
         let hash_keys = (rng.r#gen(), rng.r#gen());
         Self::with_salt(
             id,
-            network,
+            chain,
             params,
             chain_start,
             minimum_required_work,
@@ -265,7 +266,7 @@ impl HeadersSyncState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_salt(
         id: PeerId,
-        network: Network,
+        chain: Chain,
         params: HeadersSyncParams,
         chain_start: ChainStart,
         minimum_required_work: [u8; 32],
@@ -292,7 +293,7 @@ impl HeadersSyncState {
         );
         Ok(Self {
             id,
-            network,
+            chain,
             params,
             commit_offset,
             hash_keys,
@@ -460,7 +461,7 @@ impl HeadersSyncState {
         let id = self.id;
         let next_height = self.current_height + 1;
         if !permitted_difficulty_transition(
-            self.network,
+            self.chain,
             next_height as u32,
             self.last_header_received.bits.to_consensus(),
             current.bits.to_consensus(),
@@ -502,7 +503,7 @@ impl HeadersSyncState {
             None => self.chain_start.header.bits.to_consensus(),
         };
         if !permitted_difficulty_transition(
-            self.network,
+            self.chain,
             next_height as u32,
             previous_bits,
             header.bits.to_consensus(),

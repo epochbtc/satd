@@ -571,9 +571,9 @@ pub struct BookParams {
 impl BookParams {
     /// The defaults for `network`: local addresses are admitted on regtest
     /// alone.
-    pub fn for_network(network: bitcoin::Network) -> Self {
+    pub fn for_network(chain: crate::chain::Chain) -> Self {
         BookParams {
-            allow_local: network == bitcoin::Network::Regtest,
+            allow_local: chain == crate::chain::Chain::Regtest,
             ..BookParams::default()
         }
     }
