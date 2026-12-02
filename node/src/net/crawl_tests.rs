@@ -413,3 +413,16 @@ fn the_chain_check_reads_an_answer_that_starts_at_genesis() {
     theirs.extend(branch(genesis.block_hash(), 2, 5));
     assert_eq!(ours.check(&theirs, 2), ChainCheck::OtherChain);
 }
+
+/// The room is each kind's limit less its open sessions, the rate aside.
+#[test]
+fn room_is_counted_per_kind() {
+    let mut s = Scheduler::new(Limits::new(3, 2, 100), 0);
+    assert_eq!(s.room(), (3, 2));
+    assert_eq!(s.try_start(&spread(0), 0), Ok(()));
+    assert_eq!(s.try_start(&onion(1), 0), Ok(()));
+    assert_eq!(s.try_start(&onion(2), 0), Ok(()));
+    assert_eq!(s.room(), (2, 0));
+    s.finish(&onion(1));
+    assert_eq!(s.room(), (2, 1));
+}

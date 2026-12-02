@@ -920,6 +920,51 @@ impl CrawlBook {
         limit: usize,
         dialable: impl Fn(&PeerAddr) -> bool,
     ) -> Vec<(PeerAddr, SessionKind)> {
+        self.due_in_order(now, dialable)
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, kind, peer)| (peer.clone(), kind))
+            .collect()
+    }
+
+    /// [`Self::next_due_where`] with a limit for each kind of network: at
+    /// most `clearnet` clearnet addresses and `tor` onions, in the order of
+    /// [`Self::next_due`]. The engine passes each kind's room, so a backlog
+    /// of one kind (onions, waiting on the lower Tor limit) cannot fill the
+    /// list ahead of addresses the other kind has sessions free for.
+    pub fn next_due_per_network(
+        &self,
+        now: u64,
+        clearnet: usize,
+        tor: usize,
+        dialable: impl Fn(&PeerAddr) -> bool,
+    ) -> Vec<(PeerAddr, SessionKind)> {
+        let (mut clear_taken, mut tor_taken) = (0usize, 0usize);
+        let mut out = Vec::new();
+        for (_, _, kind, peer) in self.due_in_order(now, dialable) {
+            let (taken, limit) = if peer.is_onion() {
+                (&mut tor_taken, tor)
+            } else {
+                (&mut clear_taken, clearnet)
+            };
+            if *taken < limit {
+                *taken += 1;
+                out.push((peer.clone(), kind));
+            }
+            if clear_taken >= clearnet && tor_taken >= tor {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Every address due at `now` that `dialable` accepts, in the order to
+    /// dial them (see [`Self::next_due`]).
+    fn due_in_order(
+        &self,
+        now: u64,
+        dialable: impl Fn(&PeerAddr) -> bool,
+    ) -> Vec<(bool, u64, SessionKind, &PeerAddr)> {
         let liveness = self.params.liveness_secs;
         let mut due: Vec<(bool, u64, SessionKind, &PeerAddr)> = self
             .entries
@@ -936,10 +981,7 @@ impl CrawlBook {
             })
             .collect();
         due.sort_unstable();
-        due.into_iter()
-            .take(limit)
-            .map(|(_, _, kind, peer)| (peer.clone(), kind))
-            .collect()
+        due
     }
 
     /// Note a session opened to `addr`: it is not due again until

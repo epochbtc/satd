@@ -436,6 +436,15 @@ impl Scheduler {
         self.clearnet < self.limits.clearnet || self.tor < self.limits.tor
     }
 
+    /// Sessions that could still start on each kind of network, the rate
+    /// and network groups aside: clearnet, then Tor.
+    pub fn room(&self) -> (usize, usize) {
+        (
+            self.limits.clearnet.saturating_sub(self.clearnet),
+            self.limits.tor.saturating_sub(self.tor),
+        )
+    }
+
     /// Whole sessions the rate allows now.
     pub fn budget(&mut self, now_ms: u64) -> usize {
         self.refill(now_ms);

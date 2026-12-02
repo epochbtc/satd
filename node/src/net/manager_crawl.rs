@@ -180,7 +180,7 @@ pub(super) struct CrawlRun {
 }
 
 impl CrawlRun {
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
 
@@ -1332,10 +1332,22 @@ impl PeerManager {
         if budget == 0 || !sched.has_room() {
             return;
         }
-        let candidates = run
-            .book
-            .lock()
-            .next_due_where(now, budget * 4 + 16, |a| self.crawl_may_dial(a));
+        // Each kind of network gets its own share of the list, as large as
+        // its room allows, so the addresses of a kind with no session free
+        // (onions behind the lower Tor limit, most often) cannot fill it
+        // ahead of those the other kind could start. The slack over the
+        // room covers addresses refused for their network group.
+        let (clear_room, tor_room) = sched.room();
+        let share = |room: usize| match room {
+            0 => 0,
+            room => room.min(budget) * 4 + 16,
+        };
+        let candidates =
+            run.book
+                .lock()
+                .next_due_per_network(now, share(clear_room), share(tor_room), |a| {
+                    self.crawl_may_dial(a)
+                });
         let rate = u64::from(sched.limits().rate.max(1));
         let mut started = 0u64;
         for (addr, kind) in candidates {
