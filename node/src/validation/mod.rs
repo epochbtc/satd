@@ -7,6 +7,10 @@ pub mod sigops;
 pub mod tx;
 pub mod versionbits;
 
+#[cfg(test)]
+#[path = "bip54_vectors_tests.rs"]
+pub(crate) mod bip54_vectors_tests;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
     #[error("high-hash")]
@@ -88,6 +92,11 @@ pub enum ValidationError {
     BadSignetSolution,
     #[error("time-timewarp-attack")]
     TimewarpAttack,
+    /// BIP 54: the last block of a retarget period is timestamped before
+    /// the period's first block (the Murch-Zawy attack). Core #35793's
+    /// `time-negative-interval`.
+    #[error("time-negative-interval")]
+    NegativeInterval,
 }
 
 impl ValidationError {

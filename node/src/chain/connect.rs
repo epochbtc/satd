@@ -74,6 +74,22 @@ pub enum ConnectError {
     SequenceLockNotMet,
     #[error("bad-cb-height")]
     BadCoinbaseHeight,
+    /// BIP 54: a transaction whose witness-stripped size is exactly 64
+    /// bytes, which can be read as an inner merkle node. Core #35793.
+    #[error("bad-txns-size")]
+    BadTxSize,
+    /// BIP 54: the coinbase's `nLockTime` is not the height before the
+    /// block's. Core #35793.
+    #[error("bad-cb-locktime")]
+    BadCoinbaseLocktime,
+    /// BIP 54: the coinbase's input `nSequence` is final, which disables its
+    /// lock time. Core #35793.
+    #[error("bad-cb-sequence")]
+    BadCoinbaseSequence,
+    /// BIP 54: a transaction's inputs carry more than 2,500 potentially
+    /// executed legacy sigops. Core #35793's `CheckTxInputs`.
+    #[error("bad-txns-legacy-sigops")]
+    LegacySigops,
     #[error("{0}")]
     TxValidation(#[from] crate::validation::ValidationError),
     /// BIP 158 filter construction failed for the connecting block.
@@ -408,8 +424,10 @@ pub(crate) fn lock_time_cutoff(
 
 /// The per-transaction rules a block's transactions must meet before any of
 /// their inputs are looked at: Core's `CheckTransaction` (from `CheckBlock`),
-/// and from `ContextualCheckBlock` finality (`bad-txns-nonfinal`) and the
-/// BIP 34 coinbase height (`bad-cb-height`).
+/// and from `ContextualCheckBlock` BIP 54's 64-byte rule (`bad-txns-size`),
+/// finality (`bad-txns-nonfinal`), the BIP 34 coinbase height
+/// (`bad-cb-height`) and BIP 54's coinbase lock time (`bad-cb-locktime`,
+/// `bad-cb-sequence`).
 ///
 /// `connect_block` runs this for each transaction as it connects it, and
 /// [`check_block_context`] runs it for the whole block before the block is
@@ -420,8 +438,33 @@ pub(crate) fn check_transaction_context(
     lock_time_cutoff: u32,
     chain: Chain,
 ) -> Result<(), ConnectError> {
+    check_transaction_context_with(
+        tx,
+        height,
+        lock_time_cutoff,
+        chain,
+        crate::validation::pow::bip54_active_at(chain, height),
+    )
+}
+
+/// [`check_transaction_context`] with BIP 54 given, so tests can apply it to
+/// mainnet data (the BIP's vectors) without a process-wide option.
+pub(crate) fn check_transaction_context_with(
+    tx: &Transaction,
+    height: u32,
+    lock_time_cutoff: u32,
+    chain: Chain,
+    bip54: bool,
+) -> Result<(), ConnectError> {
     // Context-free transaction checks
     check_transaction(tx)?;
+
+    // BIP 54: no transaction, the coinbase included, may be 64 bytes
+    // without its witness. Core checks it in `ContextualCheckBlock`'s
+    // transaction loop, ahead of each transaction's finality.
+    if bip54 && tx.base_size() == BIP54_INVALID_TX_NONWITNESS_SIZE {
+        return Err(ConnectError::BadTxSize);
+    }
 
     // Finality (Core: `ContextualCheckBlock` → `IsFinalTx`). Applies to
     // every transaction in the block — the coinbase included; Core's
@@ -468,8 +511,24 @@ pub(crate) fn check_transaction_context(
     {
         return Err(ConnectError::BadCoinbaseHeight);
     }
+
+    // BIP 54: above genesis, the coinbase is time-locked to the height
+    // before its block's, and its sequence leaves that lock time enforced.
+    // Core checks both right after BIP 34's height. Together with the
+    // finality rule above, no two coinbases can share a txid.
+    if bip54 && tx.is_coinbase() && height > 0 {
+        if tx.lock_time.to_consensus_u32() != height - 1 {
+            return Err(ConnectError::BadCoinbaseLocktime);
+        }
+        if tx.input[0].sequence == bitcoin::Sequence::MAX {
+            return Err(ConnectError::BadCoinbaseSequence);
+        }
+    }
     Ok(())
 }
+
+/// Core's `INVALID_TX_NONWITNESS_SIZE` (BIP 54).
+const BIP54_INVALID_TX_NONWITNESS_SIZE: usize = 64;
 
 /// [`check_transaction_context`] for every transaction of `block` at
 /// `height`, whose parent's median time past is `median_time_past`.
@@ -485,11 +544,29 @@ pub(crate) fn check_block_context(
     median_time_past: u32,
     chain: Chain,
 ) -> Result<(), ConnectError> {
+    check_block_context_with(
+        block,
+        height,
+        median_time_past,
+        chain,
+        crate::validation::pow::bip54_active_at(chain, height),
+    )
+}
+
+/// [`check_block_context`] with BIP 54 given; see
+/// [`check_transaction_context_with`].
+pub(crate) fn check_block_context_with(
+    block: &Block,
+    height: u32,
+    median_time_past: u32,
+    chain: Chain,
+    bip54: bool,
+) -> Result<(), ConnectError> {
     let cutoff = lock_time_cutoff(height, median_time_past, block.header.time, chain);
     block
         .txdata
         .iter()
-        .try_for_each(|tx| check_transaction_context(tx, height, cutoff, chain))
+        .try_for_each(|tx| check_transaction_context_with(tx, height, cutoff, chain, bip54))
 }
 
 /// Core's `BIP34_IMPLIES_BIP30_LIMIT`: from this height BIP 30 is checked
@@ -781,6 +858,10 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
     // Block-wide signature-operation cost accumulator (Core: nSigOpsCost),
     // checked against MAX_BLOCK_SIGOPS_COST as each transaction is processed.
     let mut block_sigops: u64 = 0;
+    // BIP 54 (testnet5, regtest under `-test=bip54`): the per-transaction
+    // legacy sigop limit below; its other block rules are in
+    // `check_transaction_context`.
+    let bip54 = crate::validation::pow::bip54_active_at(chain, height);
     // BIP 30: enforce the no-overwrite-of-an-unspent-txid rule unless this
     // block is past the buried BIP 34 height or is a grandfathered exception.
     let enforce_bip30 = bip30_enforced(chain, height, |h| match replay_plan {
@@ -921,6 +1002,11 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
         let mut prev_outputs: Vec<TxOut> = Vec::new();
 
         if !is_coinbase {
+            // Resolve every input before judging any of them, as Core's
+            // `CheckTxInputs` opens with `HaveInputs`: a missing or
+            // already-spent input is reported ahead of anything the
+            // others break.
+            let mut coins: Vec<Coin> = Vec::with_capacity(tx.input.len());
             for (in_idx, input) in tx.input.iter().enumerate() {
                 let outpoint = input.previous_output;
 
@@ -955,6 +1041,25 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
                     );
                     return Err(ConnectError::MissingOrSpentInput { outpoint });
                 };
+                coins.push(coin);
+            }
+
+            // BIP 54: the inputs' potentially executed legacy sigops, in
+            // their scriptSigs and the outputs they spend (an output created
+            // earlier in this block included), are at most 2,500. Core
+            // checks it in `CheckTxInputs` right after `HaveInputs`, ahead
+            // of coinbase maturity, the amounts and BIP 68.
+            if bip54
+                && !crate::validation::sigops::within_bip54_sigop_limit(
+                    tx,
+                    coins.iter().map(|c| c.script_pubkey.as_script()),
+                )
+            {
+                return Err(ConnectError::LegacySigops);
+            }
+
+            for ((in_idx, input), coin) in tx.input.iter().enumerate().zip(coins) {
+                let outpoint = input.previous_output;
 
                 // Check coinbase maturity
                 if coin.coinbase && height - coin.height < COINBASE_MATURITY {
@@ -1428,6 +1533,10 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
 #[cfg(test)]
 #[path = "connect_sigops_tests.rs"]
 mod sigops_tests;
+
+#[cfg(test)]
+#[path = "connect_bip54_tests.rs"]
+mod bip54_tests;
 
 #[cfg(test)]
 #[path = "connect_consharden_tests.rs"]

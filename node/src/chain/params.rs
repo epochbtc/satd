@@ -163,6 +163,12 @@ impl Chain {
     pub fn enforces_bip94(self) -> bool {
         crate::validation::pow::enforces_bip94(self)
     }
+
+    /// Whether the chain enforces BIP 54, the consensus cleanup: testnet5,
+    /// and regtest under `-test=bip54`.
+    pub fn enforces_bip54(self) -> bool {
+        crate::validation::pow::enforces_bip54(self)
+    }
 }
 
 /// BIP 95's genesis block, built from its fields as Core #35861's
@@ -279,8 +285,12 @@ mod tests {
         assert_eq!(chain.pow_limit_bits(), 0x1a0f_ffff);
         assert!(!chain.allows_min_difficulty());
         assert!(!chain.enforces_bip94());
+        assert!(chain.enforces_bip54());
         // No other chain shares its magic, name or ports.
         for other in Chain::ALL.into_iter().filter(|c| *c != chain) {
+            // BIP 54 is testnet5's alone (regtest has it only under
+            // `-test=bip54`, which no unit test installs).
+            assert!(!other.enforces_bip54(), "{other:?}");
             assert_ne!(other.magic_bytes(), chain.magic_bytes(), "{other:?}");
             assert_ne!(other.chain_name(), chain.chain_name(), "{other:?}");
             assert_ne!(

@@ -952,7 +952,17 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("stopatheight", stopatheight),
         restart!("testactivationheight", test_activation_overrides),
         restart!("vbparams", vbparams_testdummy),
-        restart!("test", regtest_bip94),
+        // `-test` carries both switches; either changing needs a restart.
+        FieldSpec {
+            key: "test",
+            diff: |old, new| {
+                let o = format!("{:?}", (old.regtest_bip94, old.regtest_bip54));
+                let n = format!("{:?}", (new.regtest_bip94, new.regtest_bip54));
+                if o != n { Some((o, n)) } else { None }
+            },
+            apply: None,
+            sensitive: false,
+        },
         restart!("mocktime", mocktime),
         restart!("consensus", consensus),
         // ---- Indexing ----
