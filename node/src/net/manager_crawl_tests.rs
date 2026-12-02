@@ -950,6 +950,7 @@ async fn the_survey_is_superseded_by_the_crawl() {
         interval: Duration::from_secs(60),
         probes: false,
         path: None,
+        country_min_k: crate::net::crawlsnapshot::DEFAULT_EXPORT_MIN_K,
     });
     book_add(&pm, SocketAddr::from(([5, 5, 5, 5], 8333)));
     assert_eq!(pm.get_peer_survey(false)["superseded_by_crawl"], false);
@@ -1181,6 +1182,7 @@ fn getcrawlinfo_reports_the_limits_in_force() {
         interval: Duration::from_secs(60),
         probes: false,
         path: None,
+        country_min_k: crate::net::crawlsnapshot::DEFAULT_EXPORT_MIN_K,
     });
     let limits = Limits::new(1000, 3, 500);
     enable(

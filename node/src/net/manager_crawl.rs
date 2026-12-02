@@ -756,8 +756,9 @@ impl PeerManager {
         agg
     }
 
-    /// `-countryfile`'s map, for the crawl's per-country totals. Call once,
-    /// at startup; a second map is ignored.
+    /// `-countryfile`'s map, for the crawl's and the survey's per-country
+    /// totals. Call once, at startup, before [`Self::enable_survey`]; a
+    /// second map is ignored.
     pub fn set_country_map(&self, map: Arc<crate::net::country::CountryMap>) {
         let _ = self.country_map.set(map);
     }

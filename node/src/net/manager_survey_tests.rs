@@ -90,6 +90,7 @@ fn enable(pm: &PeerManager, probes: bool) {
         interval: Duration::from_secs(60),
         probes,
         path: None,
+        country_min_k: crate::net::crawlsnapshot::DEFAULT_EXPORT_MIN_K,
     });
 }
 
@@ -1245,4 +1246,104 @@ async fn a_settled_record_survives_a_later_closed_early_session() {
         json["retries"],
         serde_json::json!({ "pending": 0, "exhausted": 0 })
     );
+}
+
+// ---- Per-country totals (-countryfile) ----
+
+/// A survey whose store holds, under the test country file: two records
+/// in `DE`, one in `JP`, one IP the file has no country for and an onion,
+/// with a fold minimum of 2, so `JP` is `other`.
+fn survey_with_countries(map: bool) -> (Arc<PeerManager>, tempfile::TempDir, Vec<PeerAddr>) {
+    let (pm, dir) = mk_pm();
+    if map {
+        let m = crate::net::country::CountryMap::from_bytes(crate::net::country::testing::mmdb(
+            crate::net::country::testing::FIXTURE,
+        ))
+        .unwrap();
+        pm.set_country_map(Arc::new(m));
+    }
+    pm.enable_survey(SurveyConfig {
+        interval: Duration::from_secs(60),
+        probes: false,
+        path: None,
+        country_min_k: 2,
+    });
+    let now = crate::time::now_secs();
+    let peers = vec![
+        PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333))),
+        PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 2], 8333))),
+        PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 130], 8333))),
+        PeerAddr::Socket(SocketAddr::from(([203, 0, 113, 200], 8333))),
+        PeerAddr::Onion {
+            host: ONION.to_string(),
+            port: 8333,
+        },
+    ];
+    for peer in &peers {
+        // Closed early or not, every record is an address the survey
+        // reached, and each is counted under one country.
+        assert!(pm.insert_survey_record(peer.clone(), closed_early_record(now), now));
+    }
+    (pm, dir, peers)
+}
+
+/// With `-countryfile`, `getpeersurvey` (with and without `verbose`) and
+/// the metrics give the records per country under the crawl's fold: `JP`,
+/// below the minimum of 2, is `other`; the IP the file has no country for
+/// is `unknown`; the onion is `onion`; every record is counted once. No
+/// row carries a country.
+#[test]
+fn country_totals_in_getpeersurvey_and_the_metrics() {
+    let (pm, _dir, peers) = survey_with_countries(true);
+    for verbose in [false, true] {
+        let json = pm.get_peer_survey(verbose);
+        let c = &json["countries"];
+        assert_eq!(c["DE"]["count"], 2, "verbose={verbose}: {c}");
+        assert_eq!(c["other"]["count"], 1, "JP folded: {c}");
+        assert!(c.get("JP").is_none(), "{c}");
+        assert_eq!(c["unknown"]["count"], 1, "{c}");
+        assert_eq!(c["onion"]["count"], 1, "{c}");
+        assert_eq!(c["DE"]["share"], 0.4, "{c}");
+        assert_eq!(c.as_object().unwrap().len(), 4, "{c}");
+        let total: u64 = c
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(total, peers.len() as u64);
+        if verbose {
+            let rows = json["peers"].as_array().unwrap();
+            assert_eq!(rows.len(), peers.len());
+            for row in rows {
+                let text = row.to_string();
+                for needle in ["\"DE\"", "\"JP\"", "country", "countries"] {
+                    assert!(!text.contains(needle), "{needle} in a row: {text}");
+                }
+            }
+        }
+    }
+    let m = pm.survey_metrics().unwrap();
+    let want: std::collections::BTreeMap<String, usize> =
+        [("DE", 2), ("other", 1), ("unknown", 1), ("onion", 1)]
+            .into_iter()
+            .map(|(k, n)| (k.to_string(), n))
+            .collect();
+    assert_eq!(m.countries, Some(want), "the metrics read the same fold");
+}
+
+/// Without `-countryfile` the survey's country totals are null, not an
+/// empty object that would read as no addresses, with the survey on and
+/// off; the metrics carry none.
+#[test]
+fn without_a_country_file_the_survey_country_totals_are_null() {
+    let (off, _d) = mk_pm();
+    assert!(off.get_peer_survey(false)["countries"].is_null());
+    let (pm, _dir, _peers) = survey_with_countries(false);
+    for verbose in [false, true] {
+        let json = pm.get_peer_survey(verbose);
+        assert!(json["countries"].is_null(), "{json}");
+        assert_eq!(json["addresses"], 5, "the records are there: {json}");
+    }
+    assert!(pm.survey_metrics().unwrap().countries.is_none());
 }

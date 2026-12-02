@@ -696,3 +696,59 @@ fn a_settled_address_keeps_its_fingerprint_when_it_later_closes_early() {
     assert_eq!(survey["retries"], json!({ "pending": 0, "exhausted": 0 }));
     node.stop();
 }
+
+/// With `-countryfile`, `getpeersurvey` counts the records per country:
+/// the scripted loopback peer is in no country of the committed test file
+/// (documentation ranges only), so it is `unknown`, and the totals add up
+/// to `addresses`. The metric carries the same, and no row carries a
+/// country. Without the option the totals are null.
+#[test]
+fn getpeersurvey_counts_countries_with_a_country_file() {
+    let metrics_port = find_available_port();
+    let country =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/country-test.mmdb");
+    let mut node = TestNode::start(&[
+        "--maxconnections=0",
+        "--peersurvey=1",
+        "--peersurveyinterval=1",
+        &format!("--countryfile={}", country.display()),
+        &format!("--metricsport={metrics_port}"),
+    ]);
+    leave_ibd(&node);
+    let port = scripted(core()).0;
+    add_address(&node, port);
+
+    let survey = poll_until_json(
+        || node.rpc_ok("getpeersurvey", vec![]),
+        |v| v["addresses"] == 1,
+        test_timeout(240).as_secs(),
+    );
+    assert_eq!(
+        survey["countries"],
+        json!({
+            "unknown": {"count": 1, "share": 1.0},
+            "other": {"count": 0, "share": 0.0},
+            "onion": {"count": 0, "share": 0.0},
+        }),
+        "{survey}"
+    );
+    let verbose = node.rpc_ok("getpeersurvey", vec![json!(true)]);
+    let rows = verbose["peers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{verbose}");
+    assert!(!rows[0].to_string().contains("countr"), "{}", rows[0]);
+    let body = reqwest::blocking::get(format!("http://127.0.0.1:{metrics_port}/metrics"))
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(
+        body.lines()
+            .any(|l| l == "satd_peer_survey_country{country=\"unknown\"} 1"),
+        "{body}"
+    );
+    node.stop();
+
+    let mut plain = TestNode::start(&["--maxconnections=0", "--peersurvey=1"]);
+    let survey = plain.rpc_ok("getpeersurvey", vec![]);
+    assert!(survey["countries"].is_null(), "{survey}");
+    plain.stop();
+}

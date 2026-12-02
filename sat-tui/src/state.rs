@@ -1909,7 +1909,7 @@ impl AppState {
         match poll {
             Poll::On(s) => {
                 self.rpc_failures.remove("getpeersurvey");
-                self.peer_survey = Some(s);
+                self.peer_survey = Some(*s);
             }
             Poll::Hidden => {
                 self.rpc_failures.remove("getpeersurvey");

@@ -1499,7 +1499,7 @@ pub struct PeerManager {
     alt_slots: altslot_conn::AltSlots,
     /// `-asmap`, for the survey's autonomous systems.
     asmap: std::sync::OnceLock<Arc<crate::net::asmap::AsMap>>,
-    /// `-countryfile`, for the crawl's per-country totals.
+    /// `-countryfile`, for the crawl's and the survey's per-country totals.
     country_map: std::sync::OnceLock<Arc<crate::net::country::CountryMap>>,
     /// The flags each departed peer carried as it left, for tests.
     #[cfg(test)]

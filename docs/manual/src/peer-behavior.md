@@ -339,6 +339,7 @@ node's own peers.
   "mismatches": 3,
   "v2": {"count": 402, "share": 0.495},
   "top_as": [{"asn": 64496, "count": 57}],
+  "countries": null,
   "probed": 405,
   "retries": {"pending": 5, "exhausted": 2},
   "enabled": true,
@@ -359,6 +360,7 @@ node's own peers.
 | `mismatches` | Records whose user agent names one family and handshake matches another. |
 | `v2` | Records reached over BIP 324. |
 | `top_as` | The ten autonomous systems with the most records. Empty without `-asmap`. |
+| `countries` | With [`-countryfile`](crawl.md#country-totals--countryfile), the records per country, each with its share of `addresses`: ISO codes, `other` (countries with fewer records than `-crawlexportmink`, the crawl's fold), `unknown` and `onion`. `null` without one. No row carries a country. |
 
 Each record is counted once among `families`, `claimed`, `fake` and
 `closed_early`, so their counts add up to `addresses`. Every `share` is of
@@ -447,6 +449,8 @@ the survey starts empty.
 - `satd_peer_survey_connections_total{result}`: `completed` and `failed`
   survey connections.
 - `satd_peer_survey_probes_total{probe,outcome}`: probe outcomes.
+- `satd_peer_survey_country{country}`: with `-countryfile` only, the
+  records per country, under the same keys as `countries`.
 
 None carries an address.
 

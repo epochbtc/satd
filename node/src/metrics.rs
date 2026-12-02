@@ -1001,9 +1001,9 @@ fn render_peer_flags(out: &mut String, counts: &crate::net::flags::FlagCounts) {
 /// The network survey (`-peersurvey`): `satd_peer_survey_enabled`, and with
 /// the survey on, its records by observed family, claimed family and fake
 /// claimed family, the closed-early ones, mismatches and v2, the survey
-/// connections and the probe outcomes this run. Each record is in one of
-/// the family, claimed, fake and closed-early series only. Counts only, no
-/// address.
+/// connections and the probe outcomes this run, and with `-countryfile`
+/// its records per country. Each record is in one of the family, claimed,
+/// fake and closed-early series only. Counts only, no address.
 fn render_peer_survey(out: &mut String, m: Option<&crate::net::manager::SurveyMetrics>) {
     use crate::net::fingerprint::Family;
     use crate::net::survey::Probe;
@@ -1106,6 +1106,23 @@ fn render_peer_survey(out: &mut String, m: Option<&crate::net::manager::SurveyMe
         &[],
         m.v2 as u64,
     );
+    // Only with -countryfile, as the crawl's: no series at all without one.
+    if let Some(countries) = &m.countries {
+        metric_header(
+            out,
+            "satd_peer_survey_country",
+            "Survey records by country under -countryfile: an ISO 3166-1 alpha-2 code, other (every country with fewer than -crawlexportmink), unknown (an IP the file has no country for) or onion.",
+            "gauge",
+        );
+        for (country, n) in countries {
+            metric_sample(
+                out,
+                "satd_peer_survey_country",
+                &[("country", country.as_str())],
+                *n as u64,
+            );
+        }
+    }
     metric_header(
         out,
         "satd_peer_survey_connections_total",
@@ -2484,6 +2501,33 @@ mod tests {
         }
         assert!(!out.contains("satd_crawl_claimed{family=\"unknown\"}"));
         assert!(!out.contains("satd_crawl_fake{family=\"unknown\"}"));
+    }
+
+    /// `satd_peer_survey_country` carries the survey's folded totals, and
+    /// is absent without `-countryfile`, as the crawl's series is.
+    #[test]
+    fn the_survey_country_series_only_with_a_country_file() {
+        let mut m = crate::net::manager::SurveyMetrics::default();
+        let mut out = String::new();
+        render_peer_survey(&mut out, Some(&m));
+        assert!(!out.contains("satd_peer_survey_country"), "{out}");
+        m.countries = Some(
+            [("NL", 11), ("other", 2), ("unknown", 0), ("onion", 5)]
+                .into_iter()
+                .map(|(k, n)| (k.to_string(), n))
+                .collect(),
+        );
+        let mut out = String::new();
+        render_peer_survey(&mut out, Some(&m));
+        for line in [
+            "# TYPE satd_peer_survey_country gauge",
+            "satd_peer_survey_country{country=\"NL\"} 11",
+            "satd_peer_survey_country{country=\"other\"} 2",
+            "satd_peer_survey_country{country=\"unknown\"} 0",
+            "satd_peer_survey_country{country=\"onion\"} 5",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in:\n{out}");
+        }
     }
 
     /// `satd_crawl_country` carries the aggregate's folded totals, and is

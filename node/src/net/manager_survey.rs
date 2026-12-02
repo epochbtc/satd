@@ -52,6 +52,9 @@ pub struct SurveyConfig {
     /// Where the store is kept (`peersurvey.dat`); `None` keeps it in
     /// memory only.
     pub path: Option<std::path::PathBuf>,
+    /// `-crawlexportmink`: with `-countryfile`, a country with fewer
+    /// records than this is counted as `other`, as the crawl folds it.
+    pub country_min_k: u32,
 }
 
 /// The survey while it runs.
@@ -119,6 +122,8 @@ pub struct SurveyMetrics {
     pub v2: usize,
     /// By [`Probe::ALL`] then answered, silent, disconnected.
     pub probe_outcomes: [[u64; 3]; 4],
+    /// Records per country under `-countryfile`; `None` without one.
+    pub countries: Option<std::collections::BTreeMap<String, usize>>,
 }
 
 /// Clears [`SurveyRun::dialing`] when the dial ends, however it ends.
@@ -356,9 +361,10 @@ impl PeerManager {
             }
             None => SurveyStore::default(),
         };
+        let aggregate = store.aggregate_in(self.survey_countries(config.country_min_k));
         let run = SurveyRun {
             config,
-            aggregate: parking_lot::Mutex::new(store.aggregate()),
+            aggregate: parking_lot::Mutex::new(aggregate),
             store: parking_lot::Mutex::new(store),
             dialing: AtomicBool::new(false),
             completed: AtomicU64::new(0),
@@ -526,7 +532,7 @@ impl PeerManager {
             if !store.retry_failed(addr, crate::time::now_secs()) {
                 return;
             }
-            store.aggregate()
+            store.aggregate_in(self.survey_countries(run.config.country_min_k))
         };
         *run.aggregate.lock() = aggregate;
     }
@@ -741,7 +747,7 @@ impl PeerManager {
         let aggregate = {
             let mut store = run.store.lock();
             store.insert(addr, record, now);
-            store.aggregate()
+            store.aggregate_in(self.survey_countries(run.config.country_min_k))
         };
         *run.aggregate.lock() = aggregate;
     }
@@ -864,6 +870,7 @@ impl PeerManager {
             return survey::survey_json(
                 &SurveyStore::default(),
                 verbose,
+                None,
                 &serde_json::json!({
                     "enabled": false,
                     "superseded_by_crawl": self.survey_superseded(),
@@ -889,7 +896,12 @@ impl PeerManager {
         if verbose {
             // Copied under the lock, serialized outside it.
             let store = run.store.lock().clone();
-            survey::survey_json(&store, true, &settings)
+            survey::survey_json(
+                &store,
+                true,
+                self.survey_countries(run.config.country_min_k),
+                &settings,
+            )
         } else {
             survey::aggregate_json(&run.aggregate.lock(), &settings)
         }
@@ -904,6 +916,12 @@ impl PeerManager {
             Some(run) => survey::user_agents_json(&run.store.lock(), count),
             None => survey::user_agents_json(&SurveyStore::default(), count),
         }
+    }
+
+    /// `-countryfile`'s map and the fold's minimum, for the survey's
+    /// per-country totals; `None` without a country file.
+    fn survey_countries(&self, min_k: u32) -> Option<(&crate::net::country::CountryMap, u32)> {
+        self.country_map.get().map(|map| (map.as_ref(), min_k))
     }
 
     /// The survey's counts for the metrics; `None` with the survey off.
@@ -929,6 +947,7 @@ impl PeerManager {
             mismatches: agg.mismatches,
             v2: agg.v2,
             probe_outcomes,
+            countries: agg.countries,
         })
     }
 
@@ -951,7 +970,7 @@ impl PeerManager {
         let aggregate = {
             let mut store = run.store.lock();
             store.insert(addr, record, now);
-            store.aggregate()
+            store.aggregate_in(self.survey_countries(run.config.country_min_k))
         };
         *run.aggregate.lock() = aggregate;
         true
