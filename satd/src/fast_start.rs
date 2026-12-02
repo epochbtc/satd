@@ -350,7 +350,7 @@ pub async fn load_when_ready(
             .map_err(|e| format!("opening snapshot {}: {e}", local_path.display()))?;
         let meta = SnapshotMetadata::deserialize(&mut f)
             .map_err(|e| format!("invalid snapshot header: {e}"))?;
-        assumeutxo::lookup_by_blockhash(chain_state.network, &meta.base_blockhash).ok_or_else(
+        assumeutxo::lookup_by_blockhash(chain_state.chain, &meta.base_blockhash).ok_or_else(
             || {
                 format!(
                     "snapshot base block {} is not a recognized AssumeUTXO anchor for this network",

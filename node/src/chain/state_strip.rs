@@ -25,10 +25,11 @@ use std::sync::atomic::Ordering;
 
 use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::hashes::{Hash, sha256};
-use bitcoin::{Block, BlockHash, Network};
+use bitcoin::{Block, BlockHash};
 use parking_lot::Mutex;
 
 use super::ChainState;
+use crate::chain::Chain;
 use crate::storage::blockindex::{BlockIndexEntry, BlockStatus};
 use crate::storage::flatfile::FlatFilePos;
 use crate::storage::opreturn_strip::{self, StoredBlock, StripRecord, StrippedOutput, StrippedTx};
@@ -185,7 +186,7 @@ impl ChainState {
     /// Ignored on every chain but regtest. Call before the RPC server
     /// starts.
     pub fn allow_test_strip(&self) {
-        if self.network == Network::Regtest {
+        if self.chain == Chain::Regtest {
             self.strip.test_rpc.store(true, Ordering::Release);
         }
     }
@@ -355,7 +356,7 @@ impl ChainState {
     /// Abort the process here when a regtest test asks to, through
     /// [`FAILPOINT_ENV`]. Ignored on every other chain.
     fn strip_failpoint(&self) {
-        if self.network == Network::Regtest
+        if self.chain == Chain::Regtest
             && std::env::var(FAILPOINT_ENV).is_ok_and(|v| v == FAILPOINT_AFTER_RECORD)
         {
             tracing::error!(
@@ -460,7 +461,7 @@ impl ChainState {
                     &block,
                     entry.height,
                 );
-                validation::block::check_block(&block, self.network, entry.height)
+                validation::block::check_block(&block, self.chain, entry.height)
                     .map_err(|e| corrupt(format!("the stored copy fails check_block: {e:?}")))?;
                 let Some((record, _filled)) = StripRecord::build(&bytes, &block, threshold)
                     .map_err(|e| corrupt(format!("strip record cannot be built: {e}")))?

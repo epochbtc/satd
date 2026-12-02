@@ -15,10 +15,11 @@ use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::pow::CompactTarget;
 use bitcoin::script::{Builder, PushBytesBuf};
 use bitcoin::{
-    Amount, Block, BlockHash, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-    TxMerkleNode, TxOut, Witness,
+    Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
+    TxOut, Witness,
 };
 
+use crate::chain::Chain;
 use crate::mining::template::{BlockTemplate, compute_witness_commitment};
 use crate::storage::blockindex::target_from_compact;
 
@@ -65,7 +66,7 @@ pub struct Work {
 
 impl Work {
     /// Build from a template. `prev_time` is the parent block's timestamp.
-    pub fn new(template: BlockTemplate, network: Network, prev_time: u32) -> Self {
+    pub fn new(template: BlockTemplate, chain: Chain, prev_time: u32) -> Self {
         let witness_commitment = compute_witness_commitment(&template.transactions);
         let fees = template.transactions.iter().map(|t| t.fee).sum();
         let txdata: Vec<Transaction> = template.transactions.into_iter().map(|t| t.tx).collect();
@@ -73,7 +74,11 @@ impl Work {
             .iter()
             .map(|tx| tx.compute_txid().to_raw_hash().to_byte_array())
             .collect();
-        let testnet = matches!(network, Network::Testnet | Network::Testnet4);
+        // Regtest mines at the minimum difficulty throughout.
+        let testnet = match chain {
+            Chain::Testnet3 | Chain::Testnet4 => true,
+            Chain::Main | Chain::Signet | Chain::Regtest => false,
+        };
         let min_difficulty_after = (testnet
             && !template
                 .height
@@ -363,7 +368,7 @@ pub(crate) mod tests {
                 .collect(),
             coinbase_value: 50 * 100_000_000 + 100 * n as u64,
         };
-        Arc::new(Work::new(template, Network::Regtest, 1_699_999_900))
+        Arc::new(Work::new(template, Chain::Regtest, 1_699_999_900))
     }
 
     fn payout() -> ScriptBuf {

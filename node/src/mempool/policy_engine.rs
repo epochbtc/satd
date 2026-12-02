@@ -20,13 +20,14 @@ use std::path::Path;
 
 use bitcoin::blockdata::script::Instruction;
 use bitcoin::hashes::{Hash, sha256};
-use bitcoin::{Network as BNetwork, Script, Transaction, TxIn, TxOut, Txid};
+use bitcoin::{Script, Transaction, TxIn, TxOut, Txid};
 
 use satd_policy::{
     CompiledRuleset, Ctx, InputView, Network, OutputView, ScriptType, Source, TxView, Verdict,
     parse_ruleset,
 };
 
+use crate::chain::Chain;
 use crate::mempool::policy;
 use crate::mempool::pool::{MempoolConfig, QuarantineScope, TxSource};
 
@@ -68,7 +69,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// once per evaluation; the fee floors come from [`MempoolConfig`].
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyCtx {
-    pub network: BNetwork,
+    pub chain: Chain,
     pub height: u32,
     pub mempool_bytes: usize,
 }
@@ -93,13 +94,13 @@ pub fn map_scope(s: satd_policy::ScopeSet) -> QuarantineScope {
     }
 }
 
-fn map_network(n: BNetwork) -> Network {
-    match n {
-        BNetwork::Bitcoin => Network::Mainnet,
-        BNetwork::Testnet => Network::Testnet,
-        BNetwork::Testnet4 => Network::Testnet4,
-        BNetwork::Signet => Network::Signet,
-        BNetwork::Regtest => Network::Regtest,
+fn map_network(chain: Chain) -> Network {
+    match chain {
+        Chain::Main => Network::Mainnet,
+        Chain::Testnet3 => Network::Testnet,
+        Chain::Testnet4 => Network::Testnet4,
+        Chain::Signet => Network::Signet,
+        Chain::Regtest => Network::Regtest,
     }
 }
 
@@ -395,7 +396,7 @@ fn with_view<R>(
     };
 
     let ctxv = Ctx {
-        network: map_network(ctx.network),
+        network: map_network(ctx.chain),
         height: ctx.height as i128,
         min_relay_fee: cfg.min_fee_rate as i128,
         dust_relay_fee: cfg.dust_relay_fee as i128,
@@ -557,7 +558,7 @@ mod tests {
         .unwrap();
         let cfg = MempoolConfig::default();
         let ctx = PolicyCtx {
-            network: BNetwork::Regtest,
+            chain: Chain::Regtest,
             height: 1,
             mempool_bytes: 0,
         };
@@ -631,7 +632,7 @@ mod tests {
         .unwrap();
         let cfg = MempoolConfig::default();
         let ctx = PolicyCtx {
-            network: BNetwork::Regtest,
+            chain: Chain::Regtest,
             height: 1,
             mempool_bytes: 0,
         };
@@ -676,7 +677,7 @@ mod tests {
             satd_policy::parse_ruleset("version 1\nquarantine rbf when tx.signals_rbf").unwrap();
         let cfg = MempoolConfig::default();
         let ctx = PolicyCtx {
-            network: BNetwork::Regtest,
+            chain: Chain::Regtest,
             height: 1,
             mempool_bytes: 0,
         };

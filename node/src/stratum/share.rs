@@ -185,6 +185,7 @@ fn u256_to_f64(a: &[u8; 32]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::storage::blockindex::target_from_compact;
     use bitcoin::pow::CompactTarget;
 
@@ -335,7 +336,7 @@ mod tests {
         };
         let work = std::sync::Arc::new(crate::stratum::template::Work::new(
             template,
-            bitcoin::Network::Testnet4,
+            Chain::Testnet4,
             parent,
         ));
         assert_eq!(work.min_difficulty_after, Some(parent + 1_200));

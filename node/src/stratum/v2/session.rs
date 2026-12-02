@@ -442,7 +442,7 @@ impl Session {
         let config = self.shared.config.clone();
         let payout = match resolve_payout(
             &req.user_identifier,
-            config.network,
+            config.chain.network(),
             config.fallback_address.as_ref(),
         ) {
             Ok(p) => p,
@@ -499,12 +499,12 @@ impl Session {
                 .await;
         };
         let mempool = self.shared.mempool.clone();
-        let network = self.shared.config.network;
+        let chain = self.shared.config.chain;
         let shared_jd = jd.clone();
         let checked = tokio::task::spawn_blocking(move || {
             let view =
                 jd::MempoolView::for_declaration(&mempool, &shared_jd.wtxids, &req.wtxid_list);
-            let subsidy = crate::chain::connect::block_subsidy(network, work.height);
+            let subsidy = crate::chain::connect::block_subsidy(chain, work.height);
             jd::check_declaration(&req, payout, &work, subsidy, &view)
         })
         .await;
@@ -690,7 +690,7 @@ impl Session {
             Some(code) => Err(code),
             None => resolve_payout(
                 user_identity,
-                config.network,
+                config.chain.network(),
                 config.fallback_address.as_ref(),
             )
             .map_err(|_| "unknown-user"),

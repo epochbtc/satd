@@ -283,6 +283,7 @@ pub fn disconnect_block(params: &DisconnectParams) -> Result<StoreBatch, Disconn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::chain::connect::{ConnectParams, block_subsidy, connect_block};
     use crate::storage::coinview::Coin;
     use crate::storage::db::InMemoryStore;
@@ -347,7 +348,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -399,7 +400,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -484,7 +485,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -568,7 +569,7 @@ mod tests {
                 flat_pos: default_pos(),
                 script_verifier: &NoopVerifier,
                 median_time_past: 0,
-                network: Network::Regtest,
+                chain: Chain::Regtest,
                 pre_verified_txs: None,
                 num_threads: 1,
                 precomputed_txids: None,
@@ -644,7 +645,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -700,7 +701,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -794,7 +795,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -927,7 +928,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -983,7 +984,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1064,7 +1065,7 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+                value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
                 script_pubkey: bitcoin::ScriptBuf::new(),
             }],
         };
@@ -1120,7 +1121,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1204,7 +1205,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1271,7 +1272,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1343,7 +1344,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1424,7 +1425,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1542,7 +1543,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1628,7 +1629,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1732,7 +1733,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1850,7 +1851,7 @@ mod tests {
             flat_pos: default_pos(),
             script_verifier: &NoopVerifier,
             median_time_past: 0,
-            network: Network::Regtest,
+            chain: Chain::Regtest,
             pre_verified_txs: None,
             num_threads: 1,
             precomputed_txids: None,
@@ -1924,7 +1925,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,

@@ -1,6 +1,7 @@
 //! The crawl's report: the aggregate over a constructed book, and the rows.
 
 use super::*;
+use crate::chain::Chain;
 use crate::net::crawlbook::{Attempt, SessionKind, SessionResult};
 use crate::net::fingerprint::Confidence;
 use crate::net::peer::PeerAddr;
@@ -85,9 +86,7 @@ fn core() -> Fingerprint {
 /// | IPv4 `f` | reached 3 h ago: not reachable | |
 /// | IPv4 `g` | never reached | |
 fn book() -> CrawlBook {
-    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(
-        bitcoin::Network::Bitcoin,
-    ));
+    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(Chain::Main));
     let p2p_v2 = (ServiceFlags::NETWORK | ServiceFlags::P2P_V2).to_u64();
     for (addr, services) in [
         (v4(1), p2p_v2),
@@ -247,9 +246,7 @@ fn the_aggregate_counts_the_book_exactly() {
 /// v2 attempt at all (the node advertised none) it is a class of its own.
 #[test]
 fn v1_only_means_v2_was_tried_and_failed() {
-    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(
-        bitcoin::Network::Bitcoin,
-    ));
+    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(Chain::Main));
     for a in [v4(1), v4(2)] {
         assert!(book.seed(a, 1, NOW - HOUR));
     }
@@ -527,9 +524,7 @@ fn judged(fingerprint: Fingerprint, verdict: Verdict, user_agent: &str) -> Sessi
 /// `closed-early`, the claim kept.
 #[test]
 fn a_claimed_family_is_never_counted_as_observed() {
-    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(
-        bitcoin::Network::Bitcoin,
-    ));
+    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(Chain::Main));
     for addr in [v4(1), v4(2), v4(3), v4(4), v4(5), v4(6)] {
         assert!(book.seed(addr, 1, NOW - HOUR));
     }
@@ -710,9 +705,7 @@ fn a_claimed_family_is_never_counted_as_observed() {
 /// window, and an address with no observation yet is listed as `null`.
 #[test]
 fn the_user_agents_are_those_of_the_unknown_addresses() {
-    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(
-        bitcoin::Network::Bitcoin,
-    ));
+    let mut book = CrawlBook::new(crate::net::crawlbook::BookParams::for_network(Chain::Main));
     for i in 1..=14 {
         assert!(book.seed(v4(i), 1, NOW - 4 * HOUR));
     }

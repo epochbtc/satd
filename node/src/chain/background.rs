@@ -26,9 +26,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bitcoin::consensus::serialize;
-use bitcoin::{Block, BlockHash, Network};
+use bitcoin::{Block, BlockHash};
 use parking_lot::RwLock;
 
+use crate::chain::Chain;
 use crate::chain::checkpoints::{self, Checkpoint};
 use crate::chain::connect;
 use crate::chain::state::ChainError;
@@ -124,7 +125,7 @@ pub struct BackgroundChainState {
     /// forwarded from the primary chainstate so `-checkpoints=0` disables
     /// it on the background re-validation path too.
     enforce_checkpoints: bool,
-    network: Network,
+    chain: Chain,
     /// Message start framing each block record this writes
     /// ([`crate::chain::state::ChainState::block_magic`]).
     block_magic: [u8; 4],
@@ -150,7 +151,7 @@ impl BackgroundChainState {
         script_verifier: Arc<dyn ScriptVerifier>,
         checkpoints: Vec<Checkpoint>,
         enforce_checkpoints: bool,
-        network: Network,
+        chain: Chain,
         block_magic: [u8; 4],
         num_threads: usize,
         bg_dir: PathBuf,
@@ -182,7 +183,7 @@ impl BackgroundChainState {
                     .unwrap_or(0);
                 (h, height)
             }
-            None => (bitcoin::constants::genesis_block(network).block_hash(), 0),
+            None => (chain.genesis_block().block_hash(), 0),
         };
 
         let split = Arc::new(SplitStore::new(
@@ -198,7 +199,7 @@ impl BackgroundChainState {
             script_verifier,
             checkpoints,
             enforce_checkpoints,
-            network,
+            chain,
             block_magic,
             num_threads,
             bg_dir,
@@ -297,16 +298,16 @@ impl BackgroundChainState {
         // Full context-free + contextual validation, mirroring
         // `ChainState::accept_block` (minus side-chain/reorg handling,
         // which cannot occur on this linear in-order replay).
-        validation::block::check_block(block, self.network, new_height)?;
-        validation::pow::check_proof_of_work_bounded(&block.header, self.network)?;
-        validation::pow::check_difficulty(&block.header, &parent, self.network, |h| {
+        validation::block::check_block(block, self.chain, new_height)?;
+        validation::pow::check_proof_of_work_bounded(&block.header, self.chain)?;
+        validation::pow::check_difficulty(&block.header, &parent, self.chain, |h| {
             store_ref.get_block_index(h)
         })?;
         // MTP walks the candidate's own parent pointers (see `check_timestamp`).
         validation::pow::check_timestamp(&block.header, &parent, |h| store_ref.get_block_index(h))?;
         // Mandatory block-version gate (Core: bad-version) — BIP34/66/65.
         // Deterministic, height-based; mirrors the live accept path.
-        connect::check_block_version(&block.header, new_height, self.network)?;
+        connect::check_block_version(&block.header, new_height, self.chain)?;
         if self.enforce_checkpoints
             && !checkpoints::check_against_checkpoints(new_height, &block_hash, &self.checkpoints)
         {
@@ -373,7 +374,7 @@ impl BackgroundChainState {
             flat_pos,
             script_verifier: &*self.script_verifier,
             median_time_past: mtp,
-            network: self.network,
+            chain: self.chain,
             pre_verified_txs: None,
             num_threads: self.num_threads,
             precomputed_txids: None,

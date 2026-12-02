@@ -464,6 +464,7 @@ mod reload_order_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::chain::state::{AssumeValid, ChainState};
     use crate::mempool::pool::Mempool;
     use crate::storage::db::InMemoryStore;
@@ -492,7 +493,7 @@ mod tests {
         ChainState::new(
             store,
             flat_files,
-            bitcoin::Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,

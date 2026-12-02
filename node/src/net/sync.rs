@@ -198,6 +198,7 @@ pub fn make_getdata_txs(txids: &[bitcoin::Txid]) -> NetworkMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::chain::state::AssumeValid;
     use crate::storage::db::InMemoryStore;
     use crate::storage::flatfile::FlatFileManager;
@@ -212,7 +213,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -248,7 +249,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -343,7 +344,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,

@@ -745,7 +745,7 @@ pub(crate) fn test_ctx() -> (Arc<Ctx>, tempfile::TempDir) {
         node::chain::state::ChainState::new(
             Box::new(node::storage::db::InMemoryStore::new()),
             flat_files,
-            Network::Regtest,
+            node::chain::Chain::Regtest,
             Box::new(node::validation::script::NoopVerifier),
             node::chain::state::AssumeValid::Disabled,
             450,
@@ -763,7 +763,6 @@ pub(crate) fn test_ctx() -> (Arc<Ctx>, tempfile::TempDir) {
         chain_state.clone(),
         mempool.clone(),
         fee_estimator.clone(),
-        Network::Regtest,
         shutdown_rx,
     );
     let ctx = Ctx {

@@ -13,7 +13,7 @@
 //! in seconds since 1970. A node at genesis read about 0.69, and a year of
 //! blocks moved the figure by under two points.
 
-use bitcoin::Network;
+use crate::chain::Chain;
 
 /// Core's `ChainTxData`: the cumulative transaction count at `time`, and the
 /// rate, in transactions per second, assumed after it.
@@ -34,39 +34,39 @@ const RECENT_WINDOW_SECS: i64 = 2 * 60 * 60;
 /// `src/kernel/chainparams.cpp` (`git show v32.1:src/kernel/chainparams.cpp`).
 /// Regtest's is unchanged since v31.1. A custom signet (`-signetchallenge`) has no
 /// data, as in Core, and so does not estimate from a snapshot.
-pub fn chain_tx_data(network: Network, custom_signet: bool) -> ChainTxData {
-    match network {
+pub fn chain_tx_data(chain: Chain, custom_signet: bool) -> ChainTxData {
+    match chain {
         // getchaintxstats 4096 00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3
-        Network::Bitcoin => ChainTxData {
+        Chain::Main => ChainTxData {
             time: 1788925573,
             tx_count: 1434982600,
             tx_rate: 7.851784479579372,
         },
         // getchaintxstats 4096 00000000b318a3703d14a844c55ef507f4c2fc8f8766e24271fd43c180c51637
-        Network::Testnet => ChainTxData {
+        Chain::Testnet3 => ChainTxData {
             time: 1788932318,
             tx_count: 536748780,
             tx_rate: 0.02306697351149596,
         },
         // getchaintxstats 4096 0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865
-        Network::Testnet4 => ChainTxData {
+        Chain::Testnet4 => ChainTxData {
             time: 1788932739,
             tx_count: 14825119,
             tx_rate: 0.1148250171344748,
         },
-        Network::Signet if custom_signet => ChainTxData {
+        Chain::Signet if custom_signet => ChainTxData {
             time: 0,
             tx_count: 0,
             tx_rate: 0.0,
         },
         // getchaintxstats 4096 00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923
-        Network::Signet => ChainTxData {
+        Chain::Signet => ChainTxData {
             time: 1788925860,
             tx_count: 32273793,
             tx_rate: 0.3977566114505673,
         },
         // Core: "Set a non-zero rate to make it testable".
-        _ => ChainTxData {
+        Chain::Regtest => ChainTxData {
             time: 0,
             tx_count: 0,
             tx_rate: 0.001,
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn an_unset_count_is_zero_as_in_core() {
-        let data = chain_tx_data(Network::Bitcoin, false);
+        let data = chain_tx_data(Chain::Main, false);
         let block = BlockPosition {
             height: 5,
             time: 1231006505,
@@ -149,7 +149,7 @@ mod tests {
     /// The defect this replaces: timestamp over clock read 0.688 at genesis.
     #[test]
     fn genesis_on_mainnet_is_nowhere_near_two_thirds() {
-        let data = chain_tx_data(Network::Bitcoin, false);
+        let data = chain_tx_data(Chain::Main, false);
         let p = guess_verification_progress(data, at(0, 1231006505, 1), 0, 1789000000);
         assert!(p < 1e-8, "{p}");
     }
@@ -158,7 +158,7 @@ mod tests {
     /// projected to now, as Core's `GuessVerificationProgress` does.
     #[test]
     fn a_block_below_the_snapshot_is_measured_against_the_projected_total() {
-        let data = chain_tx_data(Network::Bitcoin, false);
+        let data = chain_tx_data(Chain::Main, false);
         let now = 1789000000;
         let p = guess_verification_progress(data, at(0, 1231006505, 1), 0, now);
         let projected = 1434982600.0 + (now - 1788925573) as f64 * 7.851784479579372;
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_recent_tip_is_exactly_one_and_a_newer_header_drops_it() {
-        let data = chain_tx_data(Network::Regtest, false);
+        let data = chain_tx_data(Chain::Regtest, false);
         let tip = at(200, 1_700_000_000, 201);
         // Two hours after the tip: still "recent", positioned by height.
         assert_eq!(
@@ -185,11 +185,11 @@ mod tests {
     #[test]
     fn chain_tx_data_is_core_v32_1() {
         let pinned = [
-            (Network::Bitcoin, 1788925573, 1434982600, 7.851784479579372),
-            (Network::Testnet, 1788932318, 536748780, 0.02306697351149596),
-            (Network::Testnet4, 1788932739, 14825119, 0.1148250171344748),
-            (Network::Signet, 1788925860, 32273793, 0.3977566114505673),
-            (Network::Regtest, 0, 0, 0.001),
+            (Chain::Main, 1788925573, 1434982600, 7.851784479579372),
+            (Chain::Testnet3, 1788932318, 536748780, 0.02306697351149596),
+            (Chain::Testnet4, 1788932739, 14825119, 0.1148250171344748),
+            (Chain::Signet, 1788925860, 32273793, 0.3977566114505673),
+            (Chain::Regtest, 0, 0, 0.001),
         ];
         for (network, time, tx_count, tx_rate) in pinned {
             assert_eq!(
@@ -203,7 +203,7 @@ mod tests {
             );
         }
         assert_eq!(
-            chain_tx_data(Network::Signet, true),
+            chain_tx_data(Chain::Signet, true),
             ChainTxData {
                 time: 0,
                 tx_count: 0,
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn a_custom_signet_has_no_snapshot() {
-        assert_eq!(chain_tx_data(Network::Signet, true).tx_count, 0);
-        assert_ne!(chain_tx_data(Network::Signet, false).tx_count, 0);
+        assert_eq!(chain_tx_data(Chain::Signet, true).tx_count, 0);
+        assert_ne!(chain_tx_data(Chain::Signet, false).tx_count, 0);
     }
 }

@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::net::flow::InFlight;
+use bitcoin::Network;
 use std::sync::atomic::AtomicUsize;
 
 fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
@@ -21,7 +22,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
         ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -48,7 +49,6 @@ fn mk_pm_tor() -> (Arc<PeerManager>, tempfile::TempDir) {
         chain_state,
         mempool,
         fee_estimator,
-        Network::Regtest,
         shutdown_rx,
         0,
         125,
@@ -68,13 +68,7 @@ fn over(chain_state: Arc<ChainState>) -> Arc<PeerManager> {
     let mempool = Arc::new(Mempool::new(1_000_000, 0));
     let fee_estimator = Arc::new(FeeEstimator::new());
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    PeerManager::new(
-        chain_state,
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    )
+    PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx)
 }
 
 /// Out of IBD, so the automatic outbound target is 8 rather than 64: a
@@ -2785,7 +2779,6 @@ async fn addconnection_opens_a_block_relay_only_onion_and_it_is_anchored() {
         Arc::clone(&base.chain_state),
         Arc::new(Mempool::new(1_000_000, 0)),
         Arc::new(FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
         0,
         125,

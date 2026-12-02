@@ -502,7 +502,7 @@ impl PeerManager {
         let params = BookParams {
             liveness_secs: config.liveness_secs,
             max_age_secs: config.max_age_secs,
-            ..BookParams::for_network(self.chain_state.network)
+            ..BookParams::for_network(self.chain_state.chain)
         };
         let magic = self.chain_state.p2p_magic().to_bytes();
         let book = match &config.path {
@@ -550,7 +550,7 @@ impl PeerManager {
         let params = BookParams {
             liveness_secs: config.liveness_secs,
             max_age_secs: config.max_age_secs,
-            ..BookParams::for_network(self.chain_state.network)
+            ..BookParams::for_network(self.chain_state.chain)
         };
         let run = Self::new_crawl_run(config, user_agent, CrawlBook::new(params));
         if self.fingerprint.set(run).is_err() {
@@ -870,8 +870,8 @@ impl PeerManager {
         crawlsnapshot::ExportContext {
             now,
             latest_height: self.chain_state.tip_height(),
-            default_port: crate::net::peer::default_p2p_port(self.chain_state.network),
-            chain: self.chain_state.network.to_core_arg(),
+            default_port: crate::net::peer::default_p2p_port(self.chain_state.chain),
+            chain: self.chain_state.chain.chain_name(),
             countries: self.country_map.get().map(|map| crawlsnapshot::Countries {
                 map,
                 min_k: run.config.export_min_k,
@@ -961,7 +961,7 @@ impl PeerManager {
                 names.join(", ")
             )));
         }
-        let default_port = crate::net::peer::default_p2p_port(self.chain_state.network);
+        let default_port = crate::net::peer::default_p2p_port(self.chain_state.chain);
         let target = crawlcheck::parse_target(address, default_port)
             .map_err(CheckError::InvalidParameter)?;
         // The crawl's own dial rules: an address its book would admit, on a
@@ -1436,12 +1436,12 @@ impl PeerManager {
     /// put in the address book reaches the crawl through the sample.
     pub(super) async fn crawl_seed_round(self: &Arc<Self>) {
         let Some(run) = self.crawl.get() else { return };
-        let network = self.chain_state.network;
+        let chain = self.chain_state.chain;
         let mut seeds: Vec<(PeerAddr, u64)> =
             run.config.seeds.iter().map(|a| (a.clone(), 0)).collect();
         if run.config.fixed_seeds {
             seeds.extend(
-                crate::net::dns::fixed_seeds_for_network(network)
+                crate::net::dns::fixed_seeds_for_network(chain)
                     .into_iter()
                     .map(|a| (a, 0)),
             );
@@ -1449,7 +1449,7 @@ impl PeerManager {
         seeds.extend(self.crawl_addrman_sample(crawl::ADDRMAN_SAMPLE));
         if run.config.dns_seeds {
             let found = crate::net::dns::resolve_seeds_with(
-                network,
+                chain,
                 self.proxy.as_deref(),
                 &run.config.signet_seeds,
             )
@@ -1697,7 +1697,7 @@ impl PeerManager {
             deadline,
             crate::net::v2transport::initiator_handshake_observed(
                 &mut stream,
-                self.chain_state.network,
+                self.chain_state.network(),
                 0,
                 Some(&stats),
             ),

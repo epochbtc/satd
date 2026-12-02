@@ -1,4 +1,6 @@
-use bitcoin::{BlockHash, Network, Transaction, TxOut};
+use bitcoin::{BlockHash, Transaction, TxOut};
+
+use crate::chain::Chain;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, thiserror::Error)]
@@ -174,9 +176,9 @@ pub struct ActivationHeights {
 /// Signet, testnet4, and regtest activate everything from genesis (all of
 /// Core's buried heights there are <= 1, and the genesis block is never
 /// script-verified).
-pub fn activation_heights(network: Network) -> ActivationHeights {
-    let heights = match network {
-        Network::Bitcoin => ActivationHeights {
+pub fn activation_heights(chain: Chain) -> ActivationHeights {
+    let heights = match chain {
+        Chain::Main => ActivationHeights {
             bip34: 227_931,
             dersig: 363_725,
             cltv: 388_381,
@@ -186,7 +188,7 @@ pub fn activation_heights(network: Network) -> ActivationHeights {
         },
         // Testnet3. Taproot is reported from segwit's height (#724 tracks
         // the real activation height); it gates no script flag.
-        Network::Testnet => ActivationHeights {
+        Chain::Testnet3 => ActivationHeights {
             bip34: 21_111,
             dersig: 330_776,
             cltv: 581_885,
@@ -205,7 +207,7 @@ pub fn activation_heights(network: Network) -> ActivationHeights {
         // now gates a consensus rule (BIP 141 witness checks), not just script
         // flags, so the discrepancy is recorded rather than left to be
         // rediscovered.
-        _ => ActivationHeights {
+        Chain::Signet | Chain::Testnet4 | Chain::Regtest => ActivationHeights {
             // Height 1, not 0: the height-in-coinbase rule is meaningless
             // for genesis, and this preserves `bip34_activation_height`'s
             // long-standing value for these networks.
@@ -217,7 +219,7 @@ pub fn activation_heights(network: Network) -> ActivationHeights {
             taproot: 0,
         },
     };
-    if network == Network::Regtest
+    if chain == Chain::Regtest
         && let Some(overrides) = TEST_ACTIVATION_OVERRIDES.get()
     {
         return heights.with_overrides(overrides);
@@ -244,7 +246,7 @@ static TEST_ACTIVATION_OVERRIDES: std::sync::OnceLock<TestActivationOverrides> =
 /// before any validation runs, and only when the chain is regtest — the
 /// config layer rejects the option on every other network, and
 /// [`activation_heights`] only consults the overrides for
-/// [`Network::Regtest`]. Returns `Err` if overrides were already installed.
+/// [`Chain::Regtest`]. Returns `Err` if overrides were already installed.
 pub fn set_test_activation_overrides(o: TestActivationOverrides) -> Result<(), &'static str> {
     TEST_ACTIVATION_OVERRIDES
         .set(o)
@@ -293,22 +295,22 @@ const _: () = {
 /// Core's `script_flag_exceptions` (`kernel/chainparams.cpp`): the blocks
 /// that broke a rule before it activated, each with the P2SH, WITNESS and
 /// TAPROOT flags it is checked under instead of all three.
-const SCRIPT_FLAG_EXCEPTIONS: &[(Network, &str, u32)] = &[
+const SCRIPT_FLAG_EXCEPTIONS: &[(Chain, &str, u32)] = &[
     // Mainnet height 170,060: BIP 16 exception.
     (
-        Network::Bitcoin,
+        Chain::Main,
         "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22",
         0,
     ),
     // Mainnet height 692,261: taproot exception.
     (
-        Network::Bitcoin,
+        Chain::Main,
         "0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad",
         consensus::VERIFY_P2SH | consensus::VERIFY_WITNESS,
     ),
     // Testnet3 height 394: BIP 16 exception.
     (
-        Network::Testnet,
+        Chain::Testnet3,
         "00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105",
         0,
     ),
@@ -319,8 +321,8 @@ const SCRIPT_FLAG_EXCEPTIONS: &[(Network, &str, u32)] = &[
 /// block except those in [`SCRIPT_FLAG_EXCEPTIONS`]; DERSIG, CLTV, CSV and
 /// NULLDUMMY come on at their buried heights. Shared by both engines (flag
 /// bit values are identical, pinned above).
-pub fn block_script_flags(network: Network, height: u32, hash: &BlockHash) -> u32 {
-    static EXCEPTIONS: std::sync::LazyLock<Vec<(Network, BlockHash, u32)>> =
+pub fn block_script_flags(chain: Chain, height: u32, hash: &BlockHash) -> u32 {
+    static EXCEPTIONS: std::sync::LazyLock<Vec<(Chain, BlockHash, u32)>> =
         std::sync::LazyLock::new(|| {
             SCRIPT_FLAG_EXCEPTIONS
                 .iter()
@@ -329,15 +331,15 @@ pub fn block_script_flags(network: Network, height: u32, hash: &BlockHash) -> u3
         });
     let base = EXCEPTIONS
         .iter()
-        .find(|(net, h, _)| *net == network && h == hash)
+        .find(|(net, h, _)| *net == chain && h == hash)
         .map_or(ALWAYS_ON_FLAGS, |(_, _, flags)| *flags);
-    base | buried_flags(network, height)
+    base | buried_flags(chain, height)
 }
 
 /// [`block_script_flags`] for a block that is not mined yet: the mempool's,
 /// a template's. No exception can apply to it.
-pub fn script_verify_flags(network: Network, height: u32) -> u32 {
-    ALWAYS_ON_FLAGS | buried_flags(network, height)
+pub fn script_verify_flags(chain: Chain, height: u32) -> u32 {
+    ALWAYS_ON_FLAGS | buried_flags(chain, height)
 }
 
 /// The flags Core gives every block but its exceptions.
@@ -345,8 +347,8 @@ const ALWAYS_ON_FLAGS: u32 =
     consensus::VERIFY_P2SH | consensus::VERIFY_WITNESS | consensus::VERIFY_TAPROOT;
 
 /// The flags of the buried deployments active at `height`.
-fn buried_flags(network: Network, height: u32) -> u32 {
-    let h = activation_heights(network);
+fn buried_flags(chain: Chain, height: u32) -> u32 {
+    let h = activation_heights(chain);
     let mut flags = 0u32;
     if height >= h.dersig {
         flags |= consensus::VERIFY_DERSIG;
@@ -392,10 +394,10 @@ impl ScriptContext {
     }
 
     /// The script flags on `network`.
-    pub fn flags(&self, network: Network) -> u32 {
+    pub fn flags(&self, chain: Chain) -> u32 {
         match &self.block {
-            Some(hash) => block_script_flags(network, self.height, hash),
-            None => script_verify_flags(network, self.height),
+            Some(hash) => block_script_flags(chain, self.height, hash),
+            None => script_verify_flags(chain, self.height),
         }
     }
 }
@@ -507,12 +509,12 @@ fn count_inputs_verified(n: usize) {
 /// redid all of that for every input, so a transaction cost time quadratic in
 /// its input count (#874).
 pub struct ConsensusVerifier {
-    network: Network,
+    chain: Chain,
 }
 
 impl ConsensusVerifier {
-    pub fn new(network: Network) -> Self {
-        Self { network }
+    pub fn new(chain: Chain) -> Self {
+        Self { chain }
     }
 }
 
@@ -597,7 +599,7 @@ impl ScriptVerifier for ConsensusVerifier {
             });
         }
 
-        let flags = at.flags(self.network);
+        let flags = at.flags(self.chain);
         kernel_verify_transaction(tx, prev_outputs, flags)?;
         count_inputs_verified(tx.input.len());
         Ok(())
@@ -611,7 +613,7 @@ impl ScriptVerifier for ConsensusVerifier {
         err: ScriptError,
     ) -> ScriptError {
         let input = err.input();
-        let flags = at.flags(self.network);
+        let flags = at.flags(self.chain);
         match name_script_failure(tx, prev_outputs, flags, input) {
             Some(reason) => ScriptError::VerifyFailed { input, reason },
             None => err,
@@ -706,12 +708,12 @@ impl ScriptVerifier for NoopVerifier {
 
 /// Script verifier backed by the pure Rust `consensus` crate.
 pub struct RustVerifier {
-    network: Network,
+    chain: Chain,
 }
 
 impl RustVerifier {
-    pub fn new(network: Network) -> Self {
-        Self { network }
+    pub fn new(chain: Chain) -> Self {
+        Self { chain }
     }
 }
 
@@ -722,7 +724,7 @@ impl ScriptVerifier for RustVerifier {
         prev_outputs: &[TxOut],
         at: ScriptContext,
     ) -> Result<(), ScriptError> {
-        let flags = at.flags(self.network);
+        let flags = at.flags(self.chain);
 
         // Batch API: passes &Transaction so we don't re-deserialize per
         // input, and shares a single SighashCache across inputs (BIP143
@@ -1173,17 +1175,17 @@ mod tests {
         let ext = consensus::flags::VERIFY_MINIMALIF_BASE;
         assert_eq!(STANDARD_SCRIPT_VERIFY_FLAGS & ext, 0);
         for network in [
-            Network::Bitcoin,
-            Network::Testnet,
-            Network::Testnet4,
-            Network::Signet,
-            Network::Regtest,
+            Chain::Main,
+            Chain::Testnet3,
+            Chain::Testnet4,
+            Chain::Signet,
+            Chain::Regtest,
         ] {
             for height in [0, 1, 227_931, 481_824, 709_632, u32::MAX] {
                 assert_eq!(
                     script_verify_flags(network, height) & ext,
                     0,
-                    "{network} {height}"
+                    "{network:?} {height}"
                 );
             }
         }
@@ -1222,7 +1224,7 @@ mod tests {
             value: Amount::from_sat(5000),
             script_pubkey: op_true,
         };
-        let cpp = ConsensusVerifier::new(Network::Regtest);
+        let cpp = ConsensusVerifier::new(Chain::Regtest);
         assert!(
             cpp.verify_transaction(
                 &tx,
@@ -1297,8 +1299,8 @@ mod tests {
             3
         ];
         let engines: [(&str, Box<dyn ScriptVerifier>); 2] = [
-            ("cpp", Box::new(ConsensusVerifier::new(Network::Regtest))),
-            ("rust", Box::new(RustVerifier::new(Network::Regtest))),
+            ("cpp", Box::new(ConsensusVerifier::new(Chain::Regtest))),
+            ("rust", Box::new(RustVerifier::new(Chain::Regtest))),
         ];
         for (name, engine) in engines {
             let counter: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
@@ -1331,16 +1333,16 @@ mod tests {
     // not the default (Cpp) that would come from the trait's base impl.
     #[test]
     fn test_primary_engine_reports_correct_authority() {
-        let cpp = ConsensusVerifier::new(Network::Bitcoin);
-        let rust = RustVerifier::new(Network::Bitcoin);
+        let cpp = ConsensusVerifier::new(Chain::Main);
+        let rust = RustVerifier::new(Chain::Main);
         assert_eq!(cpp.primary_engine(), PrimaryEngine::Cpp);
         assert_eq!(rust.primary_engine(), PrimaryEngine::Rust);
         assert_eq!(NoopVerifier.primary_engine(), PrimaryEngine::Cpp);
 
         // rust-shadow layout: cpp authoritative, rust shadow -> Cpp
         let rust_shadow = ShadowVerifier::new(
-            Box::new(ConsensusVerifier::new(Network::Bitcoin)),
-            Box::new(RustVerifier::new(Network::Bitcoin)),
+            Box::new(ConsensusVerifier::new(Chain::Main)),
+            Box::new(RustVerifier::new(Chain::Main)),
             "cpp",
             "rust",
             16,
@@ -1350,8 +1352,8 @@ mod tests {
 
         // cpp-shadow layout: rust authoritative, cpp shadow -> Rust
         let cpp_shadow = ShadowVerifier::new(
-            Box::new(RustVerifier::new(Network::Bitcoin)),
-            Box::new(ConsensusVerifier::new(Network::Bitcoin)),
+            Box::new(RustVerifier::new(Chain::Main)),
+            Box::new(ConsensusVerifier::new(Chain::Main)),
             "rust",
             "cpp",
             16,
@@ -1390,8 +1392,8 @@ mod tests {
     /// agrees with the Rust engine on them.
     #[test]
     fn kernel_engine_accepts_mainnet_spends() {
-        let cpp = ConsensusVerifier::new(Network::Bitcoin);
-        let rust = RustVerifier::new(Network::Bitcoin);
+        let cpp = ConsensusVerifier::new(Chain::Main);
+        let rust = RustVerifier::new(Chain::Main);
         for (tx, prevs) in mainnet_spends() {
             let txid = tx.compute_txid();
             if let Err(e) = cpp.verify_transaction(&tx, &prevs, ScriptContext::unmined(974_146)) {
@@ -1411,7 +1413,7 @@ mod tests {
     /// per-transaction data.
     #[test]
     fn kernel_engine_reports_the_input_whose_amount_changed() {
-        let cpp = ConsensusVerifier::new(Network::Bitcoin);
+        let cpp = ConsensusVerifier::new(Chain::Main);
         for (tx, prevs) in mainnet_spends() {
             for k in 0..prevs.len() {
                 let first_broken = (0..prevs.len()).find(|&i| {
@@ -1446,7 +1448,7 @@ mod tests {
     // table proves nothing; these literals were checked against Core.
     #[test]
     fn test_activation_overrides_merge() {
-        let base = activation_heights(Network::Regtest);
+        let base = activation_heights(Chain::Regtest);
         // No overrides: identity.
         assert_eq!(
             base.with_overrides(&TestActivationOverrides::default()),
@@ -1482,7 +1484,7 @@ mod tests {
 
     #[test]
     fn activation_heights_match_core_chainparams() {
-        let main = activation_heights(Network::Bitcoin);
+        let main = activation_heights(Chain::Main);
         assert_eq!(main.bip34, 227_931);
         assert_eq!(main.dersig, 363_725);
         assert_eq!(main.cltv, 388_381);
@@ -1490,7 +1492,7 @@ mod tests {
         assert_eq!(main.segwit, 481_824);
         assert_eq!(main.taproot, 709_632);
 
-        let t3 = activation_heights(Network::Testnet);
+        let t3 = activation_heights(Chain::Testnet3);
         assert_eq!(t3.dersig, 330_776); // Core BIP66Height
         assert_eq!(t3.cltv, 581_885); // Core BIP65Height
         assert_eq!(t3.csv, 770_112); // Core CSVHeight
@@ -1498,7 +1500,7 @@ mod tests {
 
         // Core has `SegwitHeight = 1` for signet and testnet4 (0 for regtest);
         // see the note in `activation_heights` for why 0 is equivalent here.
-        for net in [Network::Signet, Network::Testnet4, Network::Regtest] {
+        for net in [Chain::Signet, Chain::Testnet4, Chain::Regtest] {
             assert_eq!(
                 activation_heights(net),
                 ActivationHeights {
@@ -1509,7 +1511,7 @@ mod tests {
                     segwit: 0,
                     taproot: 0
                 },
-                "{net}: every softfork must be active from genesis"
+                "{net:?}: every softfork must be active from genesis"
             );
         }
     }
@@ -1525,23 +1527,23 @@ mod tests {
             | consensus::VERIFY_CHECKSEQUENCEVERIFY
             | consensus::VERIFY_NULLDUMMY;
         // Mainnet before every buried deployment: the three alone.
-        assert_eq!(script_verify_flags(Network::Bitcoin, 0), always);
-        assert_eq!(script_verify_flags(Network::Bitcoin, 363_724), always);
+        assert_eq!(script_verify_flags(Chain::Main, 0), always);
+        assert_eq!(script_verify_flags(Chain::Main, 363_724), always);
         assert_eq!(
-            script_verify_flags(Network::Bitcoin, 363_725),
+            script_verify_flags(Chain::Main, 363_725),
             always | consensus::VERIFY_DERSIG
         );
         // NULLDUMMY comes on with segwit's block rules.
         assert_eq!(
-            script_verify_flags(Network::Bitcoin, 481_823) & consensus::VERIFY_NULLDUMMY,
+            script_verify_flags(Chain::Main, 481_823) & consensus::VERIFY_NULLDUMMY,
             0
         );
-        assert_eq!(script_verify_flags(Network::Bitcoin, 481_824), all);
-        assert_eq!(script_verify_flags(Network::Testnet, 0), always);
-        assert_eq!(script_verify_flags(Network::Testnet, 834_624), all);
-        for net in [Network::Signet, Network::Testnet4, Network::Regtest] {
-            assert_eq!(script_verify_flags(net, 0), all, "{net}");
-            assert_eq!(script_verify_flags(net, 1), all, "{net}");
+        assert_eq!(script_verify_flags(Chain::Main, 481_824), all);
+        assert_eq!(script_verify_flags(Chain::Testnet3, 0), always);
+        assert_eq!(script_verify_flags(Chain::Testnet3, 834_624), all);
+        for net in [Chain::Signet, Chain::Testnet4, Chain::Regtest] {
+            assert_eq!(script_verify_flags(net, 0), all, "{net:?}");
+            assert_eq!(script_verify_flags(net, 1), all, "{net:?}");
         }
     }
 
@@ -1558,31 +1560,22 @@ mod tests {
         let t3_bip16 = hash("00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105");
         let other = hash("00000000000000000000000000000000000000000000000000000000000000aa");
 
-        assert_eq!(block_script_flags(Network::Bitcoin, 170_060, &bip16), 0);
+        assert_eq!(block_script_flags(Chain::Main, 170_060, &bip16), 0);
+        assert_eq!(block_script_flags(Chain::Main, 170_060, &other), always);
         assert_eq!(
-            block_script_flags(Network::Bitcoin, 170_060, &other),
-            always
+            block_script_flags(Chain::Main, 692_261, &taproot),
+            script_verify_flags(Chain::Main, 692_261) & !consensus::VERIFY_TAPROOT
         );
         assert_eq!(
-            block_script_flags(Network::Bitcoin, 692_261, &taproot),
-            script_verify_flags(Network::Bitcoin, 692_261) & !consensus::VERIFY_TAPROOT
+            block_script_flags(Chain::Main, 692_261, &other),
+            script_verify_flags(Chain::Main, 692_261)
         );
-        assert_eq!(
-            block_script_flags(Network::Bitcoin, 692_261, &other),
-            script_verify_flags(Network::Bitcoin, 692_261)
-        );
-        assert_eq!(block_script_flags(Network::Testnet, 394, &t3_bip16), 0);
-        assert_eq!(block_script_flags(Network::Testnet, 394, &bip16), always);
-        assert_eq!(block_script_flags(Network::Bitcoin, 394, &t3_bip16), always);
+        assert_eq!(block_script_flags(Chain::Testnet3, 394, &t3_bip16), 0);
+        assert_eq!(block_script_flags(Chain::Testnet3, 394, &bip16), always);
+        assert_eq!(block_script_flags(Chain::Main, 394, &t3_bip16), always);
 
-        assert_eq!(
-            ScriptContext::block(170_060, bip16).flags(Network::Bitcoin),
-            0
-        );
-        assert_eq!(
-            ScriptContext::unmined(170_060).flags(Network::Bitcoin),
-            always
-        );
+        assert_eq!(ScriptContext::block(170_060, bip16).flags(Chain::Main), 0);
+        assert_eq!(ScriptContext::unmined(170_060).flags(Chain::Main), always);
     }
 
     /// Build a tx spending a P2WPKH prevout with an empty scriptSig and an
@@ -1630,26 +1623,26 @@ mod tests {
     #[test]
     fn unsigned_p2wpkh_spend_rejected_on_always_active_networks() {
         let (tx, prevs) = unsigned_p2wpkh_spend();
-        for net in [Network::Signet, Network::Testnet4, Network::Regtest] {
+        for net in [Chain::Signet, Chain::Testnet4, Chain::Regtest] {
             for height in [1, 308_124, 481_824] {
                 assert!(
                     ConsensusVerifier::new(net)
                         .verify_transaction(&tx, &prevs, ScriptContext::unmined(height))
                         .is_err(),
-                    "cpp engine accepted unsigned P2WPKH spend on {net} at {height}"
+                    "cpp engine accepted unsigned P2WPKH spend on {net:?} at {height}"
                 );
                 assert!(
                     RustVerifier::new(net)
                         .verify_transaction(&tx, &prevs, ScriptContext::unmined(height))
                         .is_err(),
-                    "rust engine accepted unsigned P2WPKH spend on {net} at {height}"
+                    "rust engine accepted unsigned P2WPKH spend on {net:?} at {height}"
                 );
             }
         }
         // Mainnet and testnet3 too, below their segwit heights: Core checks
         // WITNESS on every block, so a witness output was never spendable
         // without its witness (#1244). Only an exception block is spared.
-        for net in [Network::Bitcoin, Network::Testnet] {
+        for net in [Chain::Main, Chain::Testnet3] {
             for height in [1, 308_124, 481_824] {
                 for engine in [
                     &ConsensusVerifier::new(net) as &dyn ScriptVerifier,
@@ -1659,7 +1652,7 @@ mod tests {
                         engine
                             .verify_transaction(&tx, &prevs, ScriptContext::unmined(height))
                             .is_err(),
-                        "{net} at {height} accepted an unsigned P2WPKH spend"
+                        "{net:?} at {height} accepted an unsigned P2WPKH spend"
                     );
                 }
             }
@@ -1668,8 +1661,8 @@ mod tests {
             .parse()
             .unwrap();
         for engine in [
-            &ConsensusVerifier::new(Network::Bitcoin) as &dyn ScriptVerifier,
-            &RustVerifier::new(Network::Bitcoin),
+            &ConsensusVerifier::new(Chain::Main) as &dyn ScriptVerifier,
+            &RustVerifier::new(Chain::Main),
         ] {
             assert!(
                 engine

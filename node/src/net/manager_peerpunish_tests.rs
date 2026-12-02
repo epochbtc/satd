@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::net::flow::InFlight;
+use bitcoin::Network;
 
 fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
     use crate::chain::state::AssumeValid;
@@ -18,7 +19,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
         ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -32,13 +33,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
     let mempool = Arc::new(Mempool::new(1_000_000, 0));
     let fee_estimator = Arc::new(FeeEstimator::new());
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let pm = PeerManager::new(
-        chain_state,
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    );
+    let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
     (pm, dir)
 }
 
@@ -584,7 +579,7 @@ fn a_header_forking_below_the_last_checkpoint_bans_its_sender() {
         let mut cs = ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(crate::validation::script::NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -612,13 +607,7 @@ fn a_header_forking_below_the_last_checkpoint_bans_its_sender() {
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         (
-            PeerManager::new(
-                Arc::new(cs),
-                mempool,
-                fee_estimator,
-                Network::Regtest,
-                shutdown_rx,
-            ),
+            PeerManager::new(Arc::new(cs), mempool, fee_estimator, shutdown_rx),
             dir,
         )
     };

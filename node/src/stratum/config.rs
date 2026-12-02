@@ -8,11 +8,12 @@ use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, Network, ScriptBuf};
 
 use super::vardiff::VardiffConfig;
+use crate::chain::Chain;
 
 /// Everything the Stratum server needs from the node's configuration.
 #[derive(Debug, Clone)]
 pub struct StratumConfig {
-    pub network: Network,
+    pub chain: Chain,
     /// Plaintext Stratum V1 listener.
     pub bind: SocketAddr,
     /// TLS Stratum V1 listener.
@@ -56,11 +57,11 @@ pub struct V2Config {
 /// Mainnet's is sized for a small ASIC — a ~1 TH/s device finds a
 /// difficulty-10,000 share about every 35 seconds; vardiff adjusts from
 /// there. Signet has no entry because the server refuses to run on it.
-pub fn default_initial_difficulty(network: Network) -> u64 {
-    match network {
-        Network::Bitcoin => 10_000,
-        Network::Regtest => 1,
-        _ => 1_000,
+pub fn default_initial_difficulty(chain: Chain) -> u64 {
+    match chain {
+        Chain::Main => 10_000,
+        Chain::Regtest => 1,
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => 1_000,
     }
 }
 
@@ -70,8 +71,11 @@ pub fn default_initial_difficulty(network: Network) -> u64 {
 /// every block found on it is a stale block. Regtest is exempt, because a
 /// fresh regtest chain's genesis is from 2011 and it would never leave IBD
 /// otherwise — the same exception `generatetoaddress` makes.
-pub fn should_issue_work(network: Network, initial_block_download: bool) -> bool {
-    network == Network::Regtest || !initial_block_download
+pub fn should_issue_work(chain: Chain, initial_block_download: bool) -> bool {
+    match chain {
+        Chain::Regtest => true,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => !initial_block_download,
+    }
 }
 
 /// A miner's resolved payout.
@@ -191,11 +195,11 @@ mod tests {
 
     #[test]
     fn work_is_withheld_during_ibd_except_regtest() {
-        assert!(should_issue_work(Network::Regtest, true));
-        assert!(should_issue_work(Network::Regtest, false));
-        for net in [Network::Bitcoin, Network::Testnet, Network::Testnet4] {
-            assert!(!should_issue_work(net, true), "{net}");
-            assert!(should_issue_work(net, false), "{net}");
+        assert!(should_issue_work(Chain::Regtest, true));
+        assert!(should_issue_work(Chain::Regtest, false));
+        for net in [Chain::Main, Chain::Testnet3, Chain::Testnet4] {
+            assert!(!should_issue_work(net, true), "{net:?}");
+            assert!(should_issue_work(net, false), "{net:?}");
         }
     }
 }

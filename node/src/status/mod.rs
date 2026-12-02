@@ -32,10 +32,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bitcoin::{BlockHash, Network};
+use bitcoin::BlockHash;
 use parking_lot::Mutex;
 use serde::Serialize;
 
+use crate::chain::Chain;
 use crate::metrics::{MetricsContext, NotReady};
 use crate::storage::Store as _;
 use indexes::{IndexReport, IndexState, classify};
@@ -380,13 +381,13 @@ impl Rates {
 }
 
 /// The network as the status page names it.
-pub fn network_label(n: Network) -> &'static str {
-    match n {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet3",
-        Network::Testnet4 => "testnet4",
-        Network::Signet => "signet",
-        _ => "regtest",
+pub fn network_label(chain: Chain) -> &'static str {
+    match chain {
+        Chain::Main => "mainnet",
+        Chain::Testnet3 => "testnet3",
+        Chain::Testnet4 => "testnet4",
+        Chain::Signet => "signet",
+        Chain::Regtest => "regtest",
     }
 }
 
@@ -411,7 +412,7 @@ fn build_at(ctx: &MetricsContext, sources: &StatusSources, now: u64) -> StatusSn
         .map(|e| e.header.time)
         .unwrap_or(tip_time)
         .max(tip_time);
-    let mainnet = ctx.network == Network::Bitcoin;
+    let mainnet = ctx.chain == Chain::Main;
 
     let readyz = crate::metrics::readiness(cs.warnings(), tip_height, cs.headers_tip_height());
     let headers_stale = crate::chain::state::ChainState::time_is_stale_at(header_time, now);
@@ -491,7 +492,7 @@ fn build_at(ctx: &MetricsContext, sources: &StatusSources, now: u64) -> StatusSn
 
     StatusSnapshot {
         version: ctx.version,
-        network: network_label(ctx.network),
+        network: network_label(ctx.chain),
         uptime_secs: ctx.start_time.elapsed().as_secs(),
         phase,
         ready: readyz.is_ok(),
@@ -593,7 +594,7 @@ fn index_states(ctx: &MetricsContext, sources: &StatusSources) -> Vec<NamedIndex
         sources.sp_backfill.as_deref(),
         ctx.sp_enabled,
         store.silent_payment_index_complete(),
-        crate::index::silent_payments::walk_start(ctx.network),
+        crate::index::silent_payments::walk_start(ctx.chain),
     );
     if sp.enabled || matches!(sp.state.as_str(), "running" | "paused" | "failed") {
         out.push(NamedIndex {
@@ -689,10 +690,8 @@ fn latest_block(
         time: block.header.time,
         transactions: block.txdata.len(),
         weight: block.weight().to_wu(),
-        fees_sat: claimed.saturating_sub(crate::chain::connect::block_subsidy(
-            ctx.network,
-            tip_height,
-        )),
+        fees_sat: claimed
+            .saturating_sub(crate::chain::connect::block_subsidy(ctx.chain, tip_height)),
     };
     *cached = Some(fresh.clone());
     Some(fresh)

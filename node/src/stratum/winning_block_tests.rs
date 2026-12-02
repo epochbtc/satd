@@ -21,6 +21,7 @@ use bitcoin::{
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+use crate::chain::Chain;
 use crate::chain::state::{AssumeValid, ChainState};
 use crate::mempool::pool::Mempool;
 use crate::mining::template::{COINBASE_WEIGHT_RESERVE, TemplateTx, create_template};
@@ -124,8 +125,8 @@ fn chain() -> (ChainState, Mempool, tempfile::TempDir) {
     let chain = ChainState::new(
         Box::new(InMemoryStore::new()),
         FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-        Network::Regtest,
-        Box::new(RustVerifier::new(Network::Regtest)),
+        Chain::Regtest,
+        Box::new(RustVerifier::new(Chain::Regtest)),
         AssumeValid::Disabled,
         450,
         4,
@@ -239,7 +240,7 @@ fn check_found(
     let paid: u64 = coinbase.output.iter().map(|o| o.value.to_sat()).sum();
     assert_eq!(
         paid,
-        crate::chain::connect::block_subsidy(Network::Regtest, height) + job.work.fees,
+        crate::chain::connect::block_subsidy(Chain::Regtest, height) + job.work.fees,
         "{what}: coinbase value is the subsidy plus the fees"
     );
     assert!(
@@ -252,7 +253,7 @@ fn check_found(
         block.check_witness_commitment(),
         "{what}: witness commitment"
     );
-    crate::validation::block::check_block(block, Network::Regtest, height)
+    crate::validation::block::check_block(block, Chain::Regtest, height)
         .unwrap_or_else(|e| panic!("{what}: check_block: {e}"));
 }
 
@@ -292,7 +293,7 @@ fn a_found_block_connects_at_every_bip34_encoding_boundary_for_every_payout() {
             spendable.push_back((
                 tip,
                 OutPoint::new(block.txdata[0].compute_txid(), 0),
-                crate::chain::connect::block_subsidy(Network::Regtest, tip),
+                crate::chain::connect::block_subsidy(Chain::Regtest, tip),
             ));
         }
         assert_eq!(chain.tip_height() + 1, height);
@@ -327,7 +328,7 @@ fn a_found_block_connects_at_every_bip34_encoding_boundary_for_every_payout() {
             }
         }
         let prev_time = chain.get_block(&chain.tip_hash()).unwrap().header.time;
-        let work = Arc::new(Work::new(template, Network::Regtest, prev_time));
+        let work = Arc::new(Work::new(template, Chain::Regtest, prev_time));
 
         let mut to_submit = None;
         for (i, (kind, payout)) in payouts.iter().enumerate() {
@@ -416,9 +417,9 @@ fn a_found_blocks_coinbase_commits_to_heights_no_test_chain_reaches() {
             cur_time: 1_700_000_000,
             min_time: 1_699_999_000,
             transactions: Vec::new(),
-            coinbase_value: crate::chain::connect::block_subsidy(Network::Regtest, height),
+            coinbase_value: crate::chain::connect::block_subsidy(Chain::Regtest, height),
         };
-        let work = Arc::new(Work::new(template, Network::Regtest, 1_699_999_900));
+        let work = Arc::new(Work::new(template, Chain::Regtest, 1_699_999_900));
         for (i, (kind, payout)) in payouts.iter().enumerate() {
             let extranonce_len = [8, 12, 16, 32][i % 4];
             let job =
@@ -486,7 +487,7 @@ fn a_reconstructed_block_is_the_block_the_miners_parts_describe() {
             coinbase_value: 5_000_000_000 + 500 * n_txs,
             transactions,
         };
-        let work = Arc::new(Work::new(template, Network::Regtest, 1_699_999_900));
+        let work = Arc::new(Work::new(template, Chain::Regtest, 1_699_999_900));
         let (_, payout) = &payouts[round % payouts.len()];
         let extranonce_len = rng.gen_range(1..=32);
         let job = ActiveTemplate::build(work.clone(), 1, payout.clone(), extranonce_len).unwrap();

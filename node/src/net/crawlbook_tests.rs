@@ -1,6 +1,7 @@
 //! `CrawlBook`: admission, timers, the snapshot, the bound and the file.
 
 use super::*;
+use crate::chain::Chain;
 use crate::net::fingerprint::{AddrKind, Confidence, Family};
 use crate::net::v2transport::V2Greeting;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -856,7 +857,7 @@ fn full_book() -> CrawlBook {
 #[test]
 fn v2_first_follows_the_advertised_then_the_version_services() {
     let v2 = (ServiceFlags::NETWORK | ServiceFlags::P2P_V2).to_u64();
-    let mut book = CrawlBook::new(BookParams::for_network(bitcoin::Network::Bitcoin));
+    let mut book = CrawlBook::new(BookParams::for_network(Chain::Main));
     let a = v4(1);
     let key = CrawlAddr::Peer(a.clone());
     assert!(book.seed(a.clone(), 0, NOW));
@@ -1948,26 +1949,26 @@ fn two_sessions_in_one_second_have_different_tokens() {
 /// [`BookParams::default`] does.
 #[test]
 fn local_addresses_are_admitted_on_regtest_only() {
-    use bitcoin::Network as Net;
+    use crate::chain::Chain;
     let local = ["127.0.0.1", "10.0.0.1", "192.168.1.1", "::1"];
     let answer: Vec<AddrV2Message> = local.iter().map(|ip| ip_entry(ip, 18444)).collect();
-    for network in [Net::Bitcoin, Net::Testnet4, Net::Signet] {
+    for network in [Chain::Main, Chain::Testnet4, Chain::Signet] {
         let params = BookParams::for_network(network);
-        assert!(!params.allow_local, "{network}");
+        assert!(!params.allow_local, "{network:?}");
         let mut book = CrawlBook::new(params);
         let r = book.admit(&source(1), &answer, NOW);
         assert_eq!(
             (r.admitted, r.not_public),
             (0, local.len()),
-            "{network}: {r:?}"
+            "{network:?}: {r:?}"
         );
         assert!(
             !book.seed(PeerAddr::Socket("127.0.0.1:18444".parse().unwrap()), 0, NOW),
-            "{network}"
+            "{network:?}"
         );
-        assert!(book.is_empty(), "{network}");
+        assert!(book.is_empty(), "{network:?}");
     }
-    let mut book = CrawlBook::new(BookParams::for_network(Net::Regtest));
+    let mut book = CrawlBook::new(BookParams::for_network(Chain::Regtest));
     let r = book.admit(&source(1), &answer, NOW);
     assert_eq!(r.admitted, local.len(), "{r:?}");
     assert!(book.seed(PeerAddr::Socket("127.0.0.2:18444".parse().unwrap()), 0, NOW));

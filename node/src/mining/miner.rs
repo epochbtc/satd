@@ -67,7 +67,7 @@ fn address_to_script(chain_state: &ChainState, address: &str) -> Result<ScriptBu
         .map_err(|e| MineError::BadAddress(format!("{}", e)))?;
 
     let addr = addr
-        .require_network(chain_state.network)
+        .require_network(chain_state.network())
         .map_err(|e| MineError::BadAddress(format!("{}", e)))?;
 
     Ok(addr.script_pubkey())
@@ -130,7 +130,7 @@ pub fn build_block_to_script_within(
     let (other_txs, coinbase_value) = match txs {
         Some(explicit) => (
             explicit,
-            crate::chain::connect::block_subsidy(chain_state.network, template.height),
+            crate::chain::connect::block_subsidy(chain_state.chain, template.height),
         ),
         None => (
             template.transactions.iter().map(|t| t.tx.clone()).collect(),
@@ -210,7 +210,7 @@ pub fn mine_block_only(
 ) -> Result<Block, MineError> {
     let template = create_template(chain_state, mempool);
 
-    let coinbase_script = resolve_output_descriptor(output, chain_state.network)?;
+    let coinbase_script = resolve_output_descriptor(output, chain_state.network())?;
 
     let other_txs: Vec<Transaction> = template.transactions.iter().map(|t| t.tx.clone()).collect();
     let mut block = unsolved_block(
@@ -268,7 +268,7 @@ pub fn build_solved_block(
     // generateblock uses ONLY the explicit transaction list (no mempool).
     // Coinbase value = subsidy + fees of the explicit transactions.
     let coinbase_value = {
-        let subsidy = crate::chain::connect::block_subsidy(chain_state.network, template.height);
+        let subsidy = crate::chain::connect::block_subsidy(chain_state.chain, template.height);
         if explicit_txs.is_empty() {
             subsidy
         } else {
@@ -483,7 +483,7 @@ fn check_before_solving(
 }
 
 fn needs_witness_commitment(chain_state: &ChainState, height: u32, txs: &[Transaction]) -> bool {
-    crate::validation::block::segwit_active_at(chain_state.network, height)
+    crate::validation::block::segwit_active_at(chain_state.chain, height)
         || txs
             .iter()
             .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()))
@@ -601,6 +601,7 @@ mod tests {
     use super::*;
     use bitcoin::Network;
 
+    use crate::chain::Chain;
     use crate::chain::state::BlockAcceptance;
     use crate::mempool::pool::QuarantineScope;
 
@@ -652,7 +653,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -711,7 +712,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -759,7 +760,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -794,7 +795,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -827,7 +828,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -864,7 +865,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,

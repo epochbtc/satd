@@ -28,8 +28,8 @@ pub mod stats;
 /// (834_624). Signet, testnet4 and regtest have taproot from genesis, so
 /// the offset is 1 there and the distinction is invisible — which is why
 /// it went unnoticed, every test having used a genesis-activation shape.
-pub fn walk_start(network: bitcoin::Network) -> u32 {
-    crate::validation::script::activation_heights(network)
+pub fn walk_start(chain: crate::chain::Chain) -> u32 {
+    crate::validation::script::activation_heights(chain)
         .taproot
         .max(1)
 }
@@ -48,7 +48,7 @@ pub use node_sp_index::{
 
 #[cfg(test)]
 mod walk_start_tests {
-    use bitcoin::Network;
+    use crate::chain::Chain;
 
     /// Pin the walk origin per network against Core's taproot activation
     /// heights. Every other test in this module passes `walk_start` in as an
@@ -56,14 +56,14 @@ mod walk_start_tests {
     /// load-bearing `.max(1)` — could be changed with the suite still green.
     #[test]
     fn walk_start_matches_taproot_activation() {
-        assert_eq!(super::walk_start(Network::Bitcoin), 709_632);
-        assert_eq!(super::walk_start(Network::Testnet), 834_624);
+        assert_eq!(super::walk_start(Chain::Main), 709_632);
+        assert_eq!(super::walk_start(Chain::Testnet3), 834_624);
         // Taproot is active from genesis here, but genesis itself never
         // carries a row: `ChainState::new` connects it, and both the emit
         // gate and the backfill floor start at 1. Deleting the `.max(1)`
         // must fail this.
-        for net in [Network::Signet, Network::Testnet4, Network::Regtest] {
-            assert_eq!(super::walk_start(net), 1, "{net}");
+        for net in [Chain::Signet, Chain::Testnet4, Chain::Regtest] {
+            assert_eq!(super::walk_start(net), 1, "{net:?}");
         }
     }
 }

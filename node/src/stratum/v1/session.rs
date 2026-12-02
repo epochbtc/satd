@@ -348,26 +348,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     ) -> Result<(), Close> {
         let username = req.params.first().and_then(Value::as_str).unwrap_or("");
         let config = &self.shared.config;
-        let payout =
-            match resolve_payout(username, config.network, config.fallback_address.as_ref()) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "node::stratum",
-                        peer = %self.peer,
-                        username,
-                        "Stratum authorize refused: {e}"
-                    );
-                    let detail = format!("{}: {e}", StratumError::Unauthorized.message());
-                    return self
-                        .write(error_response(
-                            &req.id,
-                            StratumError::Unauthorized,
-                            Some(&detail),
-                        ))
-                        .await;
-                }
-            };
+        let payout = match resolve_payout(
+            username,
+            config.chain.network(),
+            config.fallback_address.as_ref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    target: "node::stratum",
+                    peer = %self.peer,
+                    username,
+                    "Stratum authorize refused: {e}"
+                );
+                let detail = format!("{}: {e}", StratumError::Unauthorized.message());
+                return self
+                    .write(error_response(
+                        &req.id,
+                        StratumError::Unauthorized,
+                        Some(&detail),
+                    ))
+                    .await;
+            }
+        };
         tracing::info!(
             target: "node::stratum",
             peer = %self.peer,
@@ -776,7 +779,7 @@ pub(crate) mod tests {
 
     pub(crate) fn config() -> StratumConfig {
         StratumConfig {
-            network: bitcoin::Network::Regtest,
+            chain: crate::chain::Chain::Regtest,
             bind: "127.0.0.1:0".parse().unwrap(),
             tls_bind: None,
             tls_cert: None,

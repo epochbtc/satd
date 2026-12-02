@@ -17,6 +17,7 @@ use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_network::VersionMessage;
 use bitcoin::p2p::{Address, Magic, ServiceFlags};
 use common::{TestNode, find_available_port, test_timeout};
+use node::chain::Chain;
 use node::net::crawlbook::{BookParams, CRAWL_FILE, CrawlAddr, CrawlBook, GetaddrResult};
 use node::net::peer::PeerAddr;
 use serde_json::json;
@@ -241,7 +242,7 @@ fn read_book(node: &TestNode) -> CrawlBook {
         &path,
         Magic::REGTEST.to_bytes(),
         now,
-        BookParams::for_network(bitcoin::Network::Regtest),
+        BookParams::for_network(Chain::Regtest),
     )
     .unwrap()
 }

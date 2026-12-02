@@ -12,8 +12,8 @@ use crate::chain::state::ChainState;
 struct View<'a>(&'a ChainState);
 
 impl ChainView for View<'_> {
-    fn network(&self) -> bitcoin::Network {
-        self.0.network
+    fn chain(&self) -> crate::chain::Chain {
+        self.0.chain
     }
 
     fn tip_height(&self) -> u32 {

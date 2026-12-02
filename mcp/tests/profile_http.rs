@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bitcoin::Network;
+use node::chain::Chain;
 use node::chain::state::{AssumeValid, ChainState};
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -31,7 +32,7 @@ fn make_ctx(dir: &std::path::Path) -> McpContext {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -49,7 +50,6 @@ fn make_ctx(dir: &std::path::Path) -> McpContext {
         chain_state.clone(),
         mempool.clone(),
         fee_estimator.clone(),
-        Network::Regtest,
         shutdown_rx,
     );
     McpContext {

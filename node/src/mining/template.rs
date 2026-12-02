@@ -278,7 +278,7 @@ fn assemble_template(
     let tip_hash = chain_state.tip_hash();
     let tip_entry = chain_state.get_block_index(&tip_hash).unwrap();
     let height = tip_entry.height + 1;
-    let subsidy = crate::chain::connect::block_subsidy(chain_state.network, height);
+    let subsidy = crate::chain::connect::block_subsidy(chain_state.chain, height);
 
     // The (height, MTP) this block will be validated under — the MTP
     // context of `height` is the 11 blocks strictly below it, i.e. the
@@ -329,7 +329,7 @@ fn assemble_template(
         template_mtp,
         height,
         tip_entry.header.time,
-        crate::validation::pow::difficulty_adjustment_interval(chain_state.network),
+        crate::validation::pow::difficulty_adjustment_interval(chain_state.chain),
     );
     let cur_time = std::cmp::max(now, min_time);
 
@@ -343,19 +343,18 @@ fn assemble_template(
     // A failure means an ancestor the node should hold is missing. Reusing
     // the tip's bits keeps the template well-formed; the block it yields is
     // judged by `accept_block`, which fails closed on the same missing entry.
-    let bits =
-        crate::validation::pow::next_bits(chain_state.network, &tip_entry, cur_time, |hash| {
-            chain_state.get_block_index(hash)
-        })
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                target: "mining::template",
-                height,
-                error = %e,
-                "cannot compute the difficulty for the next block; using the tip's bits"
-            );
-            tip_entry.header.bits
-        });
+    let bits = crate::validation::pow::next_bits(chain_state.chain, &tip_entry, cur_time, |hash| {
+        chain_state.get_block_index(hash)
+    })
+    .unwrap_or_else(|e| {
+        tracing::warn!(
+            target: "mining::template",
+            height,
+            error = %e,
+            "cannot compute the difficulty for the next block; using the tip's bits"
+        );
+        tip_entry.header.bits
+    });
 
     // Core sets these at the end of `CreateNewBlock`; `getmininginfo`
 
@@ -859,6 +858,7 @@ fn select_transactions(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::chain::state::AssumeValid;
     use crate::storage::db::InMemoryStore;
     use crate::storage::flatfile::FlatFileManager;
@@ -917,13 +917,13 @@ pub(crate) mod tests {
         };
         let mut header = parent_header;
         header.time = minimum_time(mtp, 2016, parent_time, 2016);
-        let res = check_difficulty(&header, &parent, Network::Testnet4, |_| None);
+        let res = check_difficulty(&header, &parent, Chain::Testnet4, |_| None);
         assert!(
             !matches!(res, Err(ValidationError::TimewarpAttack)),
             "got {res:?}"
         );
         header.time = mtp + 1;
-        let res = check_difficulty(&header, &parent, Network::Testnet4, |_| None);
+        let res = check_difficulty(&header, &parent, Chain::Testnet4, |_| None);
         assert!(
             matches!(res, Err(ValidationError::TimewarpAttack)),
             "got {res:?}"
@@ -938,7 +938,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -973,7 +973,7 @@ pub(crate) mod tests {
         let tx = tx_spending(confirmed_prev(0xB2), 50_000, 0x42, 0xffff_ffff, 0);
         mp.insert_tx_weighted_for_test(tx, 100, 400, QuarantineScope::acting());
 
-        let subsidy = crate::chain::connect::block_subsidy(cs.network, cs.tip_height() + 1);
+        let subsidy = crate::chain::connect::block_subsidy(cs.chain, cs.tip_height() + 1);
         let script = bitcoin::ScriptBuf::new();
 
         // The mempool has a fee-paying transaction, so the ordinary template
@@ -1045,7 +1045,7 @@ pub(crate) mod tests {
         assert_eq!(fallback.bits, full.bits);
         assert_eq!(
             fallback.coinbase_value,
-            crate::chain::connect::block_subsidy(cs.network, fallback.height),
+            crate::chain::connect::block_subsidy(cs.chain, fallback.height),
             "no fees, so the coinbase is exactly the subsidy -- a miner that \
              pays itself more than this produces an invalid block",
         );
@@ -1095,7 +1095,7 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             verifier,
             AssumeValid::Disabled,
             450,
@@ -1151,7 +1151,7 @@ pub(crate) mod tests {
 
         let template = create_template(&cs, &mp);
         let expected_subsidy =
-            crate::chain::connect::block_subsidy(Network::Regtest, template.height);
+            crate::chain::connect::block_subsidy(Chain::Regtest, template.height);
         // With empty mempool, coinbase_value should equal the subsidy alone
         assert_eq!(template.coinbase_value, expected_subsidy);
         assert_eq!(template.coinbase_value, 50 * 100_000_000);
@@ -1861,7 +1861,7 @@ pub(crate) mod tests {
             assert!(txs.contains(t), "filler {t} left out");
         }
         assert_eq!(
-            template.coinbase_value - crate::chain::connect::block_subsidy(Network::Regtest, 1),
+            template.coinbase_value - crate::chain::connect::block_subsidy(Chain::Regtest, 1),
             4 * 9_980_000
         );
 
@@ -1945,7 +1945,7 @@ pub(crate) mod tests {
         let control = put(&mp, confirmed_prev(0xE1), 0xE4, 5_000, 400, 0);
         mp.prioritise_transaction(&parent, -100_000).unwrap();
 
-        let subsidy = crate::chain::connect::block_subsidy(Network::Regtest, 1);
+        let subsidy = crate::chain::connect::block_subsidy(Chain::Regtest, 1);
         for floor in [DEFAULT_BLOCK_MIN_TX_FEE, 0] {
             let template = create_template_with_floor(&cs, &mp, floor);
             let txs = mined(&template);
@@ -1992,7 +1992,7 @@ pub(crate) mod tests {
         assert_eq!(txs, vec![parent, child, control]);
         let fees: Vec<u64> = template.transactions.iter().map(|t| t.fee).collect();
         assert_eq!(fees, vec![1_000, 200_000, 5_000]);
-        let subsidy = crate::chain::connect::block_subsidy(Network::Regtest, 1);
+        let subsidy = crate::chain::connect::block_subsidy(Chain::Regtest, 1);
         assert_eq!(template.coinbase_value, subsidy + 1_000 + 200_000 + 5_000);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2287,7 +2287,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             template.coinbase_value,
-            crate::chain::connect::block_subsidy(Network::Regtest, 1)
+            crate::chain::connect::block_subsidy(Chain::Regtest, 1)
         );
         assert_eq!(
             select_with_cap(&cs, &mp, cap).total_weight,

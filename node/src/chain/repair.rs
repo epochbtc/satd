@@ -34,7 +34,9 @@
 
 use std::collections::HashSet;
 
-use bitcoin::{Block, BlockHash, Network, OutPoint, Txid};
+use bitcoin::{Block, BlockHash, OutPoint, Txid};
+
+use crate::chain::Chain;
 
 use crate::chain::connect::{self, ConnectError, ConnectParams};
 use crate::index::address::AddressIndexConfig;
@@ -105,7 +107,7 @@ pub fn repair_lost_connect_delta(
     store: &dyn Store,
     block: &Block,
     script_verifier: &dyn ScriptVerifier,
-    network: Network,
+    chain: Chain,
     num_threads: usize,
     address_index: &AddressIndexConfig,
     apply: bool,
@@ -282,7 +284,7 @@ pub fn repair_lost_connect_delta(
         flat_pos,
         script_verifier,
         median_time_past,
-        network,
+        chain,
         pre_verified_txs: None,
         num_threads,
         precomputed_txids: None,
@@ -455,7 +457,7 @@ mod tests {
             .push_opcode(bitcoin::opcodes::OP_FALSE)
             .into_script();
         let mut output = vec![TxOut {
-            value: Amount::from_sat(block_subsidy(Network::Regtest, height)),
+            value: Amount::from_sat(block_subsidy(Chain::Regtest, height)),
             script_pubkey: bitcoin::ScriptBuf::new(),
         }];
         for _ in 0..extra_outputs {
@@ -655,7 +657,7 @@ mod tests {
             &store,
             &block1,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             false,
@@ -687,7 +689,7 @@ mod tests {
             &store,
             &block1,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             true,
@@ -747,7 +749,7 @@ mod tests {
             &store,
             &block1,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             true,
@@ -793,7 +795,7 @@ mod tests {
                 &store,
                 &block1,
                 &NoopVerifier,
-                Network::Regtest,
+                Chain::Regtest,
                 1,
                 &AddressIndexConfig::default(),
                 apply,
@@ -831,7 +833,7 @@ mod tests {
                 &store,
                 &block1,
                 &NoopVerifier,
-                Network::Regtest,
+                Chain::Regtest,
                 1,
                 &AddressIndexConfig::default(),
                 apply,
@@ -956,7 +958,7 @@ mod tests {
             &store,
             &block12,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             true,
@@ -976,7 +978,7 @@ mod tests {
             &store,
             &block1,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             true,
@@ -988,7 +990,7 @@ mod tests {
             &store,
             &block1,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             true,
@@ -1014,7 +1016,7 @@ mod tests {
             &store,
             &block1,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             false,
@@ -1045,7 +1047,7 @@ mod tests {
             &store,
             &block1,
             &NoopVerifier,
-            Network::Regtest,
+            Chain::Regtest,
             1,
             &AddressIndexConfig::default(),
             false,

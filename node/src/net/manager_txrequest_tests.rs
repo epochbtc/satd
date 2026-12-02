@@ -61,7 +61,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -76,13 +76,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
     let fee_estimator = Arc::new(FeeEstimator::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     std::mem::forget(shutdown_tx);
-    let pm = PeerManager::new(
-        chain_state,
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    );
+    let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
     let tip = pm.chain_state.tip_hash();
     let block =
         crate::chain::state::tests::build_test_block(tip, 1, crate::time::now_secs() as u32);
@@ -626,7 +620,6 @@ fn a_witness_stripped_reply_leaves_the_other_announcers_of_the_txid() {
         Arc::new(cs),
         Arc::new(mp),
         Arc::new(FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
     );
     let tip = pm.chain_state.tip_hash();

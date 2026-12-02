@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::validation::pow::check_proof_of_work;
+use bitcoin::Network;
 
 const KEYS: (u64, u64) = (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
 
@@ -61,8 +62,8 @@ fn work_at(n: usize) -> [u8; 32] {
 fn state(min_work: [u8; 32]) -> HeadersSyncState {
     HeadersSyncState::with_salt(
         1,
-        Network::Regtest,
-        HeadersSyncParams::for_network(Network::Regtest),
+        Chain::Regtest,
+        HeadersSyncParams::for_network(Chain::Regtest),
         chain_start(),
         min_work,
         1_700_000_000,
@@ -90,11 +91,11 @@ fn params_follow_cores_chainparams() {
         let p = HeadersSyncParams::for_network(n);
         (p.commitment_period, p.redownload_buffer_size)
     };
-    assert_eq!(p(Network::Bitcoin), (649, 15400));
-    assert_eq!(p(Network::Testnet), (682, 14613));
-    assert_eq!(p(Network::Testnet4), (616, 16199));
-    assert_eq!(p(Network::Signet), (629, 15885));
-    assert_eq!(p(Network::Regtest), (275, 7017));
+    assert_eq!(p(Chain::Main), (649, 15400));
+    assert_eq!(p(Chain::Testnet3), (682, 14613));
+    assert_eq!(p(Chain::Testnet4), (616, 16199));
+    assert_eq!(p(Chain::Signet), (629, 15885));
+    assert_eq!(p(Chain::Regtest), (275, 7017));
 }
 
 /// A chain that never reaches the threshold releases nothing, asks for more
@@ -214,8 +215,8 @@ fn a_chain_longer_than_possible_is_given_up() {
     let now = u64::from(start.median_time_past) + 1;
     let mut sync = HeadersSyncState::with_salt(
         1,
-        Network::Regtest,
-        HeadersSyncParams::for_network(Network::Regtest),
+        Chain::Regtest,
+        HeadersSyncParams::for_network(Chain::Regtest),
         start,
         work_at(1_000_000),
         now,
@@ -236,10 +237,10 @@ fn a_chain_longer_than_possible_is_given_up() {
 fn a_clock_far_behind_the_chain_start_is_an_error() {
     let start = chain_start();
     let mtp = u64::from(start.median_time_past);
-    let params = HeadersSyncParams::for_network(Network::Regtest);
+    let params = HeadersSyncParams::for_network(Chain::Regtest);
     let err = HeadersSyncState::new(
         1,
-        Network::Regtest,
+        Chain::Regtest,
         params,
         start.clone(),
         [0; 32],
@@ -251,5 +252,5 @@ fn a_clock_far_behind_the_chain_start_is_an_error() {
             .starts_with("System clock is more than 120 minutes behind chain start MTP"),
         "{err}"
     );
-    assert!(HeadersSyncState::new(1, Network::Regtest, params, start, [0; 32], mtp - 7200).is_ok());
+    assert!(HeadersSyncState::new(1, Chain::Regtest, params, start, [0; 32], mtp - 7200).is_ok());
 }

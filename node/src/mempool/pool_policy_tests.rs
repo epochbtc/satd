@@ -5,6 +5,7 @@
 //! relayed and mined spends of soft-fork upgrade hooks.
 
 use super::*;
+use crate::chain::Chain;
 use crate::mining::template::tests::make_funded_template_env_with;
 use crate::storage::coinview::Coin;
 use crate::validation::script::{NoopVerifier, RustVerifier, ScriptContext};
@@ -57,7 +58,7 @@ fn spend(prevs: &[OutPoint], witness: &[&[u8]]) -> Transaction {
 }
 
 fn rust() -> RustVerifier {
-    RustVerifier::new(bitcoin::Network::Regtest)
+    RustVerifier::new(Chain::Regtest)
 }
 
 /// `OP_NOP4 OP_1`: valid by consensus; a NOP Core keeps for a soft fork.

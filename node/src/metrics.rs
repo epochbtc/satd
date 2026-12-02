@@ -27,11 +27,11 @@
 //! once emitted, metric names and label dimensions should not change in
 //! incompatible ways.
 
-use bitcoin::Network;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
 use crate::mempool::pool::Mempool;
 use crate::net::manager::PeerManager;
@@ -49,7 +49,7 @@ pub struct MetricsContext {
     pub chain_state: Arc<ChainState>,
     pub mempool: Arc<Mempool>,
     pub peer_manager: Arc<PeerManager>,
-    pub network: Network,
+    pub chain: Chain,
     pub start_time: Instant,
     pub version: &'static str,
     /// Subscription registry handle for active-subscribers gauge.
@@ -106,7 +106,7 @@ impl MetricsContext {
         let net_bytes_recv = net_totals.bytes_recv();
         let ping_timeouts = net_totals.ping_timeouts();
         let uptime_secs = self.start_time.elapsed().as_secs();
-        let network_str = network_label(self.network);
+        let network_str = network_label(self.chain);
         let (rss_bytes, vm_bytes) = process_memory().unwrap_or((0, 0));
 
         // Gauges: current chain state.
@@ -553,7 +553,7 @@ impl MetricsContext {
         let sp_complete = self.chain_state.store_ref().silent_payment_index_complete();
         let sp_cursor = self.chain_state.store_ref().read_sp_backfill_cursor();
         let sp_backfill_ratio =
-            sp_cursor.progress_ratio(crate::index::silent_payments::walk_start(self.network));
+            sp_cursor.progress_ratio(crate::index::silent_payments::walk_start(self.chain));
         let _ = writeln!(
             out,
             "# HELP satd_spindex_backfill_progress_ratio Fraction of the silent-payment-index deferred backfill completed, over the walked span [taproot activation, snapshot]. 1.0 means a deferred backfill ran to completion; 0.0 means no backfill progress and does NOT imply the index is incomplete (an index built inline from genesis needs no backfill and stays at 0.0) - read satd_spindex_synced and satd_spindex_backfill_state to tell those apart; do not alert on this gauge alone."
@@ -1824,13 +1824,13 @@ fn escape_label(v: &str) -> String {
     s
 }
 
-fn network_label(n: Network) -> &'static str {
-    match n {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet",
-        Network::Testnet4 => "testnet4",
-        Network::Signet => "signet",
-        Network::Regtest => "regtest",
+fn network_label(chain: Chain) -> &'static str {
+    match chain {
+        Chain::Main => "mainnet",
+        Chain::Testnet3 => "testnet",
+        Chain::Testnet4 => "testnet4",
+        Chain::Signet => "signet",
+        Chain::Regtest => "regtest",
     }
 }
 
@@ -1892,7 +1892,7 @@ impl Answerer {
 pub struct StartupStatus {
     pub progress: Arc<crate::startup_progress::StartupProgress>,
     pub version: &'static str,
-    pub network: Network,
+    pub chain: Chain,
     /// `statuspage=1`. Without it `/status`, `/status.json` and `/status.js`
     /// are this listener's 404, as they are the running node's.
     pub status_page: bool,
@@ -2279,7 +2279,7 @@ fn startup_response(status: &StartupStatus, path: &str) -> hyper::Response<Strin
     match path {
         "/metrics" => prometheus_response(render_startup_prometheus(status, &snap)),
         "/status" | "/status.json" | "/status.js" if status.status_page => {
-            let network = crate::status::network_label(status.network);
+            let network = crate::status::network_label(status.chain);
             match path {
                 "/status.js" => page_response(
                     "text/javascript; charset=utf-8",
@@ -2328,7 +2328,7 @@ fn render_startup_prometheus(
         "gauge",
         &[
             ("version", status.version),
-            ("network", network_label(status.network)),
+            ("network", network_label(status.chain)),
         ],
         1,
     );
@@ -2834,10 +2834,10 @@ mod tests {
 
     #[test]
     fn network_label_covers_all_mainline_networks() {
-        assert_eq!(network_label(Network::Bitcoin), "mainnet");
-        assert_eq!(network_label(Network::Testnet), "testnet");
-        assert_eq!(network_label(Network::Signet), "signet");
-        assert_eq!(network_label(Network::Regtest), "regtest");
+        assert_eq!(network_label(Chain::Main), "mainnet");
+        assert_eq!(network_label(Chain::Testnet3), "testnet");
+        assert_eq!(network_label(Chain::Signet), "signet");
+        assert_eq!(network_label(Chain::Regtest), "regtest");
     }
 
     #[test]
@@ -3256,7 +3256,7 @@ mod tests {
         Arc::new(StartupStatus {
             progress,
             version: "0.6.0-pre",
-            network: Network::Bitcoin,
+            chain: Chain::Main,
             status_page,
         })
     }

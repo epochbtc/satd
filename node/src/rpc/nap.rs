@@ -339,7 +339,7 @@ pub fn create(
         "psbt": base64::engine::general_purpose::STANDARD.encode(draft.psbt.serialize()),
         "warnings": draft.warnings,
     });
-    if let Ok(address) = bitcoin::Address::from_script(&draft.coin.script_pubkey, chain.network) {
+    if let Ok(address) = bitcoin::Address::from_script(&draft.coin.script_pubkey, chain.network()) {
         out["address"] = json!(address.to_string());
     }
     annotate_units(&mut out, unit);

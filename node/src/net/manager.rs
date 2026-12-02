@@ -1,4 +1,3 @@
-use bitcoin::Network;
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
@@ -16,6 +15,7 @@ use tokio::sync::mpsc;
 
 use base64::Engine;
 
+use crate::chain::Chain;
 use crate::chain::connect_phase::ConnectPhase;
 use crate::chain::state::ChainState;
 use crate::mempool::fee::FeeEstimator;
@@ -1974,7 +1974,6 @@ impl PeerManager {
         chain_state: Arc<ChainState>,
         mempool: Arc<Mempool>,
         fee_estimator: Arc<FeeEstimator>,
-        network: Network,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Arc<Self> {
         let workers = std::thread::available_parallelism()
@@ -1984,7 +1983,6 @@ impl PeerManager {
             chain_state,
             mempool,
             fee_estimator,
-            network,
             shutdown,
             0,
             DEFAULT_MAX_PEER_CONNECTIONS,
@@ -2003,7 +2001,6 @@ impl PeerManager {
         chain_state: Arc<ChainState>,
         mempool: Arc<Mempool>,
         fee_estimator: Arc<FeeEstimator>,
-        network: Network,
         shutdown: tokio::sync::watch::Receiver<bool>,
         prune_target_mb: u64,
     ) -> Arc<Self> {
@@ -2014,7 +2011,6 @@ impl PeerManager {
             chain_state,
             mempool,
             fee_estimator,
-            network,
             shutdown,
             prune_target_mb,
             DEFAULT_MAX_PEER_CONNECTIONS,
@@ -2039,7 +2035,6 @@ impl PeerManager {
         chain_state: Arc<ChainState>,
         mempool: Arc<Mempool>,
         fee_estimator: Arc<FeeEstimator>,
-        network: Network,
         shutdown: tokio::sync::watch::Receiver<bool>,
         prune_target_mb: u64,
         max_connections: usize,
@@ -2052,6 +2047,12 @@ impl PeerManager {
         ibd_l0_pause_at: u32,
         stop_at_height: Option<(u32, tokio::sync::watch::Sender<bool>)>,
     ) -> Arc<Self> {
+        // Core's rule off regtest: routable addresses only. Regtest keeps
+        // private ones, which lab networks run on.
+        let admit_private = match chain_state.chain {
+            Chain::Regtest => true,
+            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => false,
+        };
         let (event_tx, event_rx) = mpsc::channel(4096);
         let (block_tx, block_rx) = mpsc::unbounded_channel();
         let connect_signal = Arc::new((parking_lot::Mutex::new(false), Condvar::new()));
@@ -2166,11 +2167,9 @@ impl PeerManager {
             discover: std::sync::atomic::AtomicBool::new(false),
             discovered: RwLock::new(std::collections::VecDeque::new()),
             whitelist: RwLock::new(Vec::new()),
-            // Core's rule off regtest: routable addresses only. Regtest keeps
-            // private ones, which lab networks run on.
             addrman: RwLock::new({
                 let mut book = crate::net::addrman::AddrMan::new();
-                book.set_admit_private(network == Network::Regtest);
+                book.set_admit_private(admit_private);
                 book
             }),
             nap: RwLock::new(None),
@@ -2299,6 +2298,7 @@ impl PeerManager {
         let eta_secs = mgr.ibd_eta_secs.clone();
         let orph = mgr.orphanage.clone();
         let cs_for_block = cs.clone();
+        let chain_for_block = cs.chain;
         let pm_for_block = Arc::downgrade(&mgr);
         let block_processor = std::thread::Builder::new()
             .name("block-processor".into())
@@ -2314,7 +2314,7 @@ impl PeerManager {
                     prefetch_workers,
                     max_ahead,
                     ibd_l0_pause_at,
-                    network,
+                    chain_for_block,
                     eta_secs,
                     orph,
                     pm_for_block,
@@ -3644,7 +3644,7 @@ impl PeerManager {
     /// target that can never resolve here (malformed, `-dns=0`, `-proxy`)
     /// is refused. Returns the addresses to dial.
     pub fn register_config_addnodes(&self, targets: &[String]) -> Vec<PeerAddr> {
-        let default_port = default_p2p_port(self.chain_state.network);
+        let default_port = default_p2p_port(self.chain_state.chain);
         let mut dial = Vec::new();
         for target in targets {
             match self.classify_target(target, default_port) {
@@ -3673,7 +3673,7 @@ impl PeerManager {
     /// is refused. Never listed by `getaddednodeinfo`.
     pub async fn register_connect_target(&self, target: &str) -> Option<PeerAddr> {
         use crate::net::dns::PeerTargetError;
-        let default_port = default_p2p_port(self.chain_state.network);
+        let default_port = default_p2p_port(self.chain_state.chain);
         match self.resolve_target_classified(target, default_port).await {
             Ok(addr) => {
                 self.add_peer_addr(addr.clone());
@@ -3706,7 +3706,7 @@ impl PeerManager {
     }
 
     fn add_manual_target(&self, target: &str, addr: Option<PeerAddr>, listed: bool) -> bool {
-        let default_port = default_p2p_port(self.chain_state.network);
+        let default_port = default_p2p_port(self.chain_state.chain);
         let mut entries = self.addnode_entries.write();
         // Core's `CConnman::AddNode`: the same string, or two spellings of
         // the same numeric address, are one entry. Names are never looked
@@ -3804,7 +3804,7 @@ impl PeerManager {
             return;
         }
         let now = Instant::now();
-        let default_port = default_p2p_port(self.chain_state.network);
+        let default_port = default_p2p_port(self.chain_state.chain);
         let due: Vec<(String, bool, Option<PeerAddr>)> = self
             .addnode_entries
             .read()
@@ -6172,9 +6172,9 @@ impl PeerManager {
         let chain = self.chain_state.clone();
         tokio::task::spawn_blocking(move || {
             let params =
-                crate::validation::versionbits::UnknownBitsParams::for_network(chain.network);
+                crate::validation::versionbits::UnknownBitsParams::for_network(chain.chain);
             let known =
-                crate::validation::versionbits::testdummy_deployment_configured(chain.network);
+                crate::validation::versionbits::testdummy_deployment_configured(chain.chain);
             let bits = state.monitor.check(&*chain, &tip, params, &known);
             let mut reported = state.reported.lock();
             for &(bit, active) in &bits {
@@ -10363,10 +10363,10 @@ impl PeerManager {
     /// (`HasValidProofOfWork`), and build on the one before it
     /// (`CheckHeadersAreContinuous`).
     fn headers_pow_failure(&self, headers: &[bitcoin::block::Header]) -> Option<&'static str> {
-        let network = self.chain_state.network;
+        let chain = self.chain_state.chain;
         if headers
             .iter()
-            .any(|h| crate::validation::pow::check_proof_of_work_bounded(h, network).is_err())
+            .any(|h| crate::validation::pow::check_proof_of_work_bounded(h, chain).is_err())
         {
             return Some("header with invalid proof of work");
         }
@@ -10574,10 +10574,10 @@ impl PeerManager {
                 .chain_state
                 .headers_sync_chain_start(&headers[0].prev_blockhash);
             if let Some(start) = start {
-                let network = self.chain_state.network;
-                let params = crate::net::headerssync::HeadersSyncParams::for_network(network);
+                let chain = self.chain_state.chain;
+                let params = crate::net::headerssync::HeadersSyncParams::for_network(chain);
                 match crate::net::headerssync::HeadersSyncState::new(
-                    id, network, params, start, threshold, now,
+                    id, chain, params, start, threshold, now,
                 ) {
                     Ok(sync) => {
                         self.headers_syncs.lock().insert(id, sync);
@@ -11055,7 +11055,7 @@ impl PeerManager {
             return false;
         };
         let segwit_active =
-            crate::validation::block::segwit_active_at(self.chain_state.network, parent.height + 1);
+            crate::validation::block::segwit_active_at(self.chain_state.chain, parent.height + 1);
         if crate::validation::block::is_block_mutated(block, segwit_active) {
             tracing::warn!(hash = %block.block_hash(), id, "Rejecting mutated block");
             self.add_ban_score(id, 100, "mutated-block");
@@ -11376,7 +11376,7 @@ impl PeerManager {
         // ingress rather than at the ones that happen to matter today.
         if crate::validation::pow::check_proof_of_work_bounded(
             &block.header,
-            self.chain_state.network,
+            self.chain_state.chain,
         )
         .is_ok()
             && let Some(parent) = self
@@ -12237,7 +12237,7 @@ impl PeerManager {
         const RESERVE: u64 = 1 << 30;
         const RECHECK: Duration = Duration::from_secs(60);
         let cs = &self.chain_state;
-        let test_free = (cs.network == bitcoin::Network::Regtest)
+        let test_free = (cs.chain == Chain::Regtest)
             .then(|| std::env::var_os(RESTORE_TEST_FREE_SPACE_ENV))
             .flatten()
             .map(|path| {
@@ -12802,7 +12802,7 @@ impl PeerManager {
         prefetch_workers: usize,
         max_ahead: u32,
         ibd_l0_pause_at: u32,
-        network: Network,
+        chain: Chain,
         ibd_eta_secs: Arc<AtomicU64>,
         orphanage: Arc<TxOrphanage>,
         peer_manager: std::sync::Weak<PeerManager>,
@@ -12833,7 +12833,7 @@ impl PeerManager {
                 &mut last_prune_height,
                 max_ahead,
                 ibd_l0_pause_at,
-                network,
+                chain,
                 &ibd_eta_secs,
                 &peer_manager,
                 &shutdown,
@@ -12874,7 +12874,7 @@ impl PeerManager {
                     &mut last_prune_height,
                     max_ahead,
                     ibd_l0_pause_at,
-                    network,
+                    chain,
                     &ibd_eta_secs,
                     &peer_manager,
                     &shutdown,
@@ -12918,7 +12918,7 @@ impl PeerManager {
                         sender,
                         block,
                         requested,
-                        network,
+                        chain,
                         &peer_manager,
                     );
                     continue;
@@ -13079,7 +13079,7 @@ impl PeerManager {
                             sender,
                             block,
                             requested,
-                            network,
+                            chain,
                             &peer_manager,
                         );
                     }
@@ -13144,11 +13144,11 @@ impl PeerManager {
         sender: PeerId,
         block: bitcoin::Block,
         requested: bool,
-        network: Network,
+        chain: Chain,
         peer_manager: &std::sync::Weak<PeerManager>,
     ) {
         let hash = block.block_hash();
-        if requested && orphan_blocks.insert(sender, block, network, Instant::now()) {
+        if requested && orphan_blocks.insert(sender, block, chain, Instant::now()) {
             tracing::debug!(
                 %hash,
                 peer = sender,
@@ -13322,7 +13322,7 @@ impl PeerManager {
         last_prune_height: &mut u32,
         max_ahead: u32,
         ibd_l0_pause_at: u32,
-        network: Network,
+        chain: Chain,
         ibd_eta_secs: &Arc<AtomicU64>,
         peer_manager: &std::sync::Weak<PeerManager>,
         shutdown: &tokio::sync::watch::Receiver<bool>,
@@ -13334,7 +13334,7 @@ impl PeerManager {
 
         // Weight-aware ETA estimator
         let target = ibd.read().as_ref().map(|s| s.target_height()).unwrap_or(0);
-        let is_mainnet = network == Network::Bitcoin;
+        let is_mainnet = chain == Chain::Main;
         let mut eta_estimator =
             crate::ibd_eta::IbdEtaEstimator::new(chain_state.tip_height(), target, is_mainnet);
 
@@ -13357,7 +13357,7 @@ impl PeerManager {
             128, // lookahead blocks
             assumevalid_active,
             primary_engine,
-            network,
+            chain,
         );
 
         // Enter BulkLoad mode via an RAII guard: subsequent RocksDB writes
@@ -16041,7 +16041,7 @@ impl PeerManager {
     /// mutation check. `None` when the parent is unknown.
     fn segwit_active_after(&self, prev: &bitcoin::BlockHash) -> Option<bool> {
         self.chain_state.get_block_index(prev).map(|parent| {
-            crate::validation::block::segwit_active_at(self.chain_state.network, parent.height + 1)
+            crate::validation::block::segwit_active_at(self.chain_state.chain, parent.height + 1)
         })
     }
 
@@ -16102,7 +16102,7 @@ impl PeerManager {
         {
             return;
         }
-        if !crate::validation::block::segwit_active_at(self.chain_state.network, height) {
+        if !crate::validation::block::segwit_active_at(self.chain_state.chain, height) {
             return;
         }
         let hash = block.block_hash();
@@ -17817,7 +17817,7 @@ impl PeerManager {
             return Err("v1 peer with the wrong network magic".to_string());
         }
 
-        let network = self.chain_state.network;
+        let network = self.chain_state.network();
         let (cipher, leftover) = tokio::time::timeout_at(
             deadline,
             crate::net::v2transport::responder_handshake(
@@ -17968,7 +17968,7 @@ impl PeerManager {
             return Ok((Connection::with_magic(stream, magic), id));
         }
 
-        let network = self.chain_state.network;
+        let network = self.chain_state.network();
         let timeout = Duration::from_millis(self.connect_timeout_ms.load(Ordering::Relaxed));
         let v2 = tokio::time::timeout(
             timeout,
@@ -19580,6 +19580,7 @@ fn log_tx_inv(ibd: bool, label: Option<&str>, have: bool, peer: PeerId) {
 mod tests {
     use super::*;
     use crate::net::peer::{Direction, PeerInfo, PeerState};
+    use bitcoin::Network;
 
     /// Drive the pacer through `secs` of a queue that is full after every
     /// drain, each drain taking `drain`. Returns when maintenance started.
@@ -20142,7 +20143,7 @@ mod tests {
             ChainState::new(
                 Box::new(InMemoryStore::new()),
                 flat_files,
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -20158,7 +20159,6 @@ mod tests {
             chain_state,
             Arc::new(Mempool::new(1_000_000, 0)),
             Arc::new(FeeEstimator::new()),
-            Network::Regtest,
             shutdown_rx,
         );
         let addr: SocketAddr = "10.0.0.1:8333".parse().unwrap();
@@ -20198,7 +20198,7 @@ mod tests {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -20212,13 +20212,7 @@ mod tests {
         let mempool = Arc::new(Mempool::new(1_000_000, 0));
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let pm = PeerManager::new(
-            chain_state,
-            mempool,
-            fee_estimator,
-            Network::Regtest,
-            shutdown_rx,
-        );
+        let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
 
         let addr: SocketAddr = "10.0.0.1:8333".parse().unwrap();
         // The tx pays a fee rate of 0: only a peer whose fee_filter is also
@@ -20283,7 +20277,7 @@ mod tests {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -20297,13 +20291,7 @@ mod tests {
         let mempool = Arc::new(Mempool::new(1_000_000, 0));
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let pm = PeerManager::new(
-            chain_state,
-            mempool,
-            fee_estimator,
-            Network::Regtest,
-            shutdown_rx,
-        );
+        let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
         assert!(
             pm.ibd.read().is_none(),
             "test assumes IBD inactive (normal mode)"
@@ -20396,7 +20384,7 @@ mod tests {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -20410,13 +20398,7 @@ mod tests {
         let mempool = Arc::new(Mempool::new(1_000_000, 0));
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let pm = PeerManager::new(
-            chain_state,
-            mempool.clone(),
-            fee_estimator,
-            Network::Regtest,
-            shutdown_rx,
-        );
+        let pm = PeerManager::new(chain_state, mempool.clone(), fee_estimator, shutdown_rx);
 
         // fee_rate 0 entries; the peer's fee_filter is 0 so the only thing that
         // can suppress an INV is the relay scope.
@@ -20767,7 +20749,7 @@ mod tests {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -20790,7 +20772,6 @@ mod tests {
             chain_state,
             mempool,
             fee_estimator,
-            Network::Regtest,
             shutdown_rx,
             0,
             125,
@@ -21379,13 +21360,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         // Leak the sender so the channel stays open for the manager's life.
         std::mem::forget(shutdown_tx);
-        PeerManager::new(
-            chain_state,
-            mempool,
-            fee_estimator,
-            Network::Regtest,
-            shutdown_rx,
-        )
+        PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx)
     }
 
     /// Issue #582, stored-tail half: a connector that tears down leaving
@@ -21475,13 +21450,7 @@ mod tests {
         let mempool = Arc::new(Mempool::new(1_000_000, 0));
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(shutdown);
-        let pm = PeerManager::new(
-            chain_state,
-            mempool,
-            fee_estimator,
-            Network::Regtest,
-            shutdown_rx,
-        );
+        let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
         (pm, shutdown_tx)
     }
 
@@ -21572,7 +21541,6 @@ mod tests {
             chain_state.clone(),
             Arc::new(Mempool::new(1_000_000, 0)),
             Arc::new(FeeEstimator::new()),
-            Network::Regtest,
             shutdown_rx,
             0,
             125,
@@ -21632,7 +21600,6 @@ mod tests {
             chain_state.clone(),
             Arc::new(Mempool::new(1_000_000, 0)),
             Arc::new(FeeEstimator::new()),
-            Network::Regtest,
             shutdown_rx,
             0,
             125,
@@ -22627,7 +22594,7 @@ mod tests {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -22641,13 +22608,7 @@ mod tests {
         let mempool = Arc::new(Mempool::new(1_000_000, 0));
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let pm = PeerManager::new(
-            chain_state,
-            mempool,
-            fee_estimator,
-            Network::Regtest,
-            shutdown_rx,
-        );
+        let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
 
         let addr: SocketAddr = "10.0.0.1:8333".parse().unwrap();
         let (h1, mut rx1) = mk_handle_rx(1, addr, PeerState::Connected, 0);
@@ -22806,7 +22767,7 @@ mod tests {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Regtest,
+                Chain::Regtest,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
@@ -22819,13 +22780,7 @@ mod tests {
         );
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let pm = PeerManager::new(
-            chain_state,
-            mempool,
-            fee_estimator,
-            Network::Regtest,
-            shutdown_rx,
-        );
+        let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
         (pm, dir)
     }
 
@@ -25264,7 +25219,7 @@ mod tests {
         let cs = ChainState::new(
             Box::new(InMemoryStore::new()),
             FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
-            Network::Bitcoin,
+            Chain::Main,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,

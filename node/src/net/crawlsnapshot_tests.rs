@@ -3,6 +3,7 @@
 //! retention under an injected clock.
 
 use super::*;
+use crate::chain::Chain;
 use crate::net::crawlbook::{
     Attempt, BookParams, GetaddrResult, Observation, SessionKind, SessionResult,
 };
@@ -80,7 +81,7 @@ fn observation(asn: Option<u32>) -> Observation {
 ///
 /// and an I2P and a CJDNS address learned from an answer.
 fn book() -> CrawlBook {
-    let mut book = CrawlBook::new(BookParams::for_network(bitcoin::Network::Bitcoin));
+    let mut book = CrawlBook::new(BookParams::for_network(Chain::Main));
     let reached = [
         (v4(1, 8333), Some(64496)),
         (v4(2, 8333), Some(64496)),
@@ -345,7 +346,7 @@ fn the_export_is_bitnodes_shaped() {
 /// family: `confidence` says `claimed`, `claimed` names the family.
 #[test]
 fn a_claimed_family_is_exported_as_no_family() {
-    let mut book = CrawlBook::new(BookParams::for_network(bitcoin::Network::Bitcoin));
+    let mut book = CrawlBook::new(BookParams::for_network(Chain::Main));
     assert!(book.seed(v4(1, 8333), ServiceFlags::NETWORK.to_u64(), NOW - HOUR));
     let mut o = observation(None);
     o.fingerprint = Fingerprint::Known(Family::Core, Confidence::Claimed);
@@ -371,7 +372,7 @@ fn a_claimed_family_is_exported_as_no_family() {
 /// its `version`'s fields. Keyed, neither carries its address.
 #[test]
 fn fake_and_closed_early_nodes_are_exported_apart() {
-    let mut book = CrawlBook::new(BookParams::for_network(bitcoin::Network::Bitcoin));
+    let mut book = CrawlBook::new(BookParams::for_network(Chain::Main));
     let (fake_at, early_at) = (v4(1, 8333), v4(2, 8333));
     for a in [&fake_at, &early_at] {
         assert!(book.seed(a.clone(), ServiceFlags::NETWORK.to_u64(), NOW - HOUR));

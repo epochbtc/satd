@@ -972,6 +972,7 @@ mod rpc_json_tests {
 #[cfg(test)]
 mod default_port_tests {
     use super::*;
+    use crate::chain::Chain;
 
     /// `-connect`/`-addnode` entries with no port take the *network's* port.
     /// This is the whole of change #1 in #690: reverting the call sites to a
@@ -979,19 +980,19 @@ mod default_port_tests {
     #[test]
     fn a_portless_entry_takes_the_networks_default() {
         for (network, port) in [
-            (bitcoin::Network::Bitcoin, 8333u16),
-            (bitcoin::Network::Testnet, 18333),
-            (bitcoin::Network::Testnet4, 48333),
-            (bitcoin::Network::Signet, 38333),
-            (bitcoin::Network::Regtest, 18444),
+            (Chain::Main, 8333u16),
+            (Chain::Testnet3, 18333),
+            (Chain::Testnet4, 48333),
+            (Chain::Signet, 38333),
+            (Chain::Regtest, 18444),
         ] {
-            assert_eq!(default_p2p_port(network), port, "{network}");
+            assert_eq!(default_p2p_port(network), port, "{network:?}");
             let addr = PeerAddr::parse_with_default_port("1.2.3.4", port)
-                .unwrap_or_else(|e| panic!("{network}: {e}"));
-            assert_eq!(addr.to_string(), format!("1.2.3.4:{port}"), "{network}");
+                .unwrap_or_else(|e| panic!("{network:?}: {e}"));
+            assert_eq!(addr.to_string(), format!("1.2.3.4:{port}"), "{network:?}");
             // An explicit port always wins over the network default.
             let addr = PeerAddr::parse_with_default_port("1.2.3.4:1234", port).unwrap();
-            assert_eq!(addr.to_string(), "1.2.3.4:1234", "{network}");
+            assert_eq!(addr.to_string(), "1.2.3.4:1234", "{network:?}");
         }
     }
 
@@ -1057,12 +1058,6 @@ mod onion_addr_tests {
 }
 
 /// Default P2P port for each network, matching Bitcoin Core's chainparams.
-pub fn default_p2p_port(network: bitcoin::Network) -> u16 {
-    match network {
-        bitcoin::Network::Bitcoin => 8333,
-        bitcoin::Network::Testnet => 18333,
-        bitcoin::Network::Testnet4 => 48333,
-        bitcoin::Network::Signet => 38333,
-        bitcoin::Network::Regtest => 18444,
-    }
+pub fn default_p2p_port(chain: crate::chain::Chain) -> u16 {
+    chain.default_p2p_port()
 }

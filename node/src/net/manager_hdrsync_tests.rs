@@ -4,6 +4,7 @@
 //! GetLocator(pindexLast))`), whether or not the batch held new headers.
 
 use super::*;
+use bitcoin::Network;
 
 fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
     use crate::chain::state::AssumeValid;
@@ -17,7 +18,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -31,13 +32,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
     let mempool = Arc::new(Mempool::new(1_000_000, 0));
     let fee_estimator = Arc::new(FeeEstimator::new());
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let pm = PeerManager::new(
-        chain_state,
-        mempool,
-        fee_estimator,
-        Network::Regtest,
-        shutdown_rx,
-    );
+    let pm = PeerManager::new(chain_state, mempool, fee_estimator, shutdown_rx);
     (pm, dir)
 }
 
@@ -961,7 +956,7 @@ const ANNOUNCEMENTS: [(&str, Announce); 4] = [
                 txdata: Vec::new(),
             },
             false,
-            Network::Regtest,
+            Chain::Regtest,
             &Arc::downgrade(pm),
         )
     }),

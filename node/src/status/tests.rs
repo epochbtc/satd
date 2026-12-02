@@ -3,6 +3,7 @@ use crate::chain::state::tests::{build_test_block, make_chain_state};
 use crate::mempool::fee::FeeEstimator;
 use crate::mempool::pool::Mempool;
 use crate::net::manager::PeerManager;
+use bitcoin::Network;
 
 /// Every combination of the phase inputs, against `/readyz`: the page never
 /// reports `Ready`, or any at-the-tip phase, while `/readyz` is 503, and it
@@ -129,14 +130,13 @@ fn fixture(n: u32) -> Fixture {
         cs.clone(),
         mempool.clone(),
         fee_estimator.clone(),
-        Network::Regtest,
         shutdown_rx,
     );
     let ctx = MetricsContext {
         chain_state: cs,
         mempool,
         peer_manager: pm,
-        network: Network::Regtest,
+        chain: Chain::Regtest,
         start_time: Instant::now(),
         version: "test",
         addr_subs: None,

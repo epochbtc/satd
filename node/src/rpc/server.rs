@@ -1,3 +1,4 @@
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
 use crate::http_serve::serve_http_connection;
 use crate::index::address::{AddressIndex, BackfillCommand, BackfillHandle};
@@ -651,15 +652,16 @@ fn net_datadir_from(ctx: &RpcContext) -> Option<std::path::PathBuf> {
         .get("datadir")
         .and_then(|v| v.as_str())
         .map(std::path::PathBuf::from)?;
-    Some(match ctx.chain_state.network {
-        bitcoin::Network::Bitcoin => base,
-        bitcoin::Network::Testnet => base.join("testnet3"),
-        bitcoin::Network::Testnet4 => base.join("testnet4"),
+    let chain = ctx.chain_state.chain;
+    Some(match chain {
+        Chain::Main => base,
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Regtest => {
+            base.join(chain.datadir_name().expect("not mainnet"))
+        }
         // A custom signet's own directory (#1271), as satd's config names it.
-        bitcoin::Network::Signet => base.join(crate::validation::signet::signet_data_dir(
+        Chain::Signet => base.join(crate::validation::signet::signet_data_dir(
             ctx.chain_state.signet_challenge(),
         )),
-        bitcoin::Network::Regtest => base.join("regtest"),
     })
 }
 
@@ -1547,7 +1549,7 @@ pub async fn start(
             ErrorObjectOwned::owned(-1, "Missing required argument address", None::<()>)
         })?;
         args.check()?;
-        address::get_address_balance(&ctx.address_index, &v, ctx.chain_state.network)
+        address::get_address_balance(&ctx.address_index, &v, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -1557,7 +1559,7 @@ pub async fn start(
             ErrorObjectOwned::owned(-1, "Missing required argument address", None::<()>)
         })?;
         args.check()?;
-        address::get_address_history(&ctx.address_index, &v, ctx.chain_state.network)
+        address::get_address_history(&ctx.address_index, &v, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -1567,7 +1569,7 @@ pub async fn start(
             ErrorObjectOwned::owned(-1, "Missing required argument address", None::<()>)
         })?;
         args.check()?;
-        address::get_address_utxos(&ctx.address_index, &v, ctx.chain_state.network)
+        address::get_address_utxos(&ctx.address_index, &v, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -1798,8 +1800,11 @@ pub async fn start(
         // address parser; otherwise a descriptor failure was reported as a
         // base58 error for something that was never an address.
         let coinbase_script = if output.contains('(') {
-            crate::rpc::descriptor::descriptor_to_coinbase_script(&output, ctx.chain_state.network)
-                .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?
+            crate::rpc::descriptor::descriptor_to_coinbase_script(
+                &output,
+                ctx.chain_state.network(),
+            )
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?
         } else {
             let addr: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
                 output.parse().map_err(|e| {
@@ -1809,7 +1814,7 @@ pub async fn start(
                         None::<()>,
                     )
                 })?;
-            addr.require_network(ctx.chain_state.network)
+            addr.require_network(ctx.chain_state.network())
                 .map_err(|e| {
                     ErrorObjectOwned::owned(
                         -5,
@@ -1948,7 +1953,7 @@ pub async fn start(
             return Err(ErrorObjectOwned::owned(-8, "Invalid mode", None::<()>));
         }
         mining::template_gate(
-            ctx.chain_state.network,
+            ctx.chain_state.chain,
             ctx.peer_manager.connection_count(),
             ctx.chain_state.is_initial_block_download(),
         )
@@ -2173,7 +2178,7 @@ pub async fn start(
         let hex_tx: String = args.required("hexstring")?;
         let iswitness: Option<bool> = args.optional("iswitness")?;
         args.check()?;
-        rawtx::decode_raw_transaction(&hex_tx, iswitness, ctx.chain_state.network)
+        rawtx::decode_raw_transaction(&hex_tx, iswitness, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -2296,7 +2301,7 @@ pub async fn start(
             locktime_val,
             replaceable_val,
             version_val,
-            ctx.chain_state.network,
+            ctx.chain_state.network(),
         )
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
@@ -2313,7 +2318,7 @@ pub async fn start(
         let mut args = Args::new(&params);
         let hex_script: String = args.required("hexstring")?;
         args.check()?;
-        rawtx::decode_script(&hex_script, ctx.chain_state.network)
+        rawtx::decode_script(&hex_script, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -2629,7 +2634,7 @@ pub async fn start(
             &inputs,
             &outputs,
             locktime,
-            ctx.chain_state.network,
+            ctx.chain_state.network(),
             psbt_version,
             Some(&ctx.chain_state),
         )
@@ -3426,7 +3431,7 @@ pub async fn start(
                 // that can never resolve here (malformed, `-dns=0`,
                 // `-proxy`) is an error.
                 let resolved = match ctx.peer_manager
-                    .resolve_target_classified(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.network))
+                    .resolve_target_classified(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.chain))
                     .await
                 {
                     Ok(addr) => Some(addr),
@@ -3465,7 +3470,7 @@ pub async fn start(
                 // Core's, it is outside the outbound limits, and a peer
                 // already connected answers null.
                 let addr = ctx.peer_manager
-                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.network))
+                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.chain))
                     .await
                     .map_err(|e| ErrorObjectOwned::owned(-1, e, None::<()>))?;
                 ctx.peer_manager
@@ -3479,7 +3484,7 @@ pub async fn start(
                 // added node that has not resolved -- then by resolved
                 // address, the form satd has always accepted.
                 let addr = ctx.peer_manager
-                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.network))
+                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.chain))
                     .await
                     .ok();
                 // -24 = RPC_CLIENT_NODE_NOT_ADDED in Core.
@@ -3735,7 +3740,7 @@ pub async fn start(
     }
 
     module.register_async_method("addconnection", |params, ctx, _extensions| async move {
-        if ctx.chain_state.network != bitcoin::Network::Regtest {
+        if ctx.chain_state.chain != Chain::Regtest {
             // Core throws a bare `std::runtime_error` here, which its
             // dispatcher reports as RPC_MISC_ERROR (-1).
             return Err(ErrorObjectOwned::owned(
@@ -3785,7 +3790,7 @@ pub async fn start(
         ctx.peer_manager
             .add_connection(
                 &address,
-                crate::net::peer::default_p2p_port(ctx.chain_state.network),
+                crate::net::peer::default_p2p_port(ctx.chain_state.chain),
                 conn_type,
                 v2transport,
             )
@@ -4224,7 +4229,7 @@ pub async fn start(
     // it. The cookie/rpcauth operator has every capability, which is what lets
     // the test harness drive it.
     module.register_method("setmocktime", |params, ctx, _extensions| {
-        if !crate::time::clock_is_mockable(ctx.chain_state.network) {
+        if !crate::time::clock_is_mockable(ctx.chain_state.chain) {
             // -1 (RPC_MISC_ERROR), not -8: Core throws a bare
             // `std::runtime_error` here, which its dispatcher converts to
             // RPC_MISC_ERROR. Only the range check below is
@@ -4739,7 +4744,7 @@ pub async fn start(
             }
         })?;
         args.check()?;
-        Ok::<_, ErrorObjectOwned>(util::validate_address(&address, ctx.chain_state.network))
+        Ok::<_, ErrorObjectOwned>(util::validate_address(&address, ctx.chain_state.network()))
     })?;
 
     module.register_method("getdescriptorinfo", |params, _ctx, _extensions| {
@@ -4775,7 +4780,7 @@ pub async fn start(
         crate::rpc::descriptor::derive_addresses(
             &descriptor,
             range.as_ref(),
-            ctx.chain_state.network,
+            ctx.chain_state.network(),
         )
         .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
@@ -4805,7 +4810,7 @@ pub async fn start(
         let message: String = args.required("message").map_err(help)?;
         args.check()?;
         let err = |code: i32, msg: &str| Err(ErrorObjectOwned::owned(code, msg.to_string(), None::<()>));
-        match message_verify(&address, &signature, &message, ctx.chain_state.network) {
+        match message_verify(&address, &signature, &message, ctx.chain_state.network()) {
             R::InvalidAddress => err(-5, "Invalid address"),
             R::AddressNoKey => err(-3, "Address does not refer to key"),
             R::MalformedSignature => err(-3, "Malformed base64 encoding"),
@@ -4824,7 +4829,7 @@ pub async fn start(
             &address,
             &signature,
             &message,
-            ctx.chain_state.network,
+            ctx.chain_state.network(),
         )
         .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
@@ -4962,7 +4967,7 @@ pub async fn start(
         let privkey: String = args.required("privkey").map_err(help)?;
         let message: String = args.required("message").map_err(help)?;
         args.check()?;
-        let Some(key) = decode_secret(&privkey, ctx.chain_state.network) else {
+        let Some(key) = decode_secret(&privkey, ctx.chain_state.network()) else {
             return Err(ErrorObjectOwned::owned(
                 -5,
                 "Invalid private key",

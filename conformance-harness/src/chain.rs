@@ -28,7 +28,8 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use bitcoin::consensus::deserialize;
-use bitcoin::{Block, BlockHash, Network};
+use bitcoin::{Block, BlockHash};
+use node::chain::Chain as NodeChain;
 use node::chain::state::{AssumeValid, ChainError, ChainState};
 use node::net::orphan_blocks::OrphanBlocks;
 use node::storage::blockindex::BlockStatus;
@@ -153,12 +154,12 @@ pub fn dispatch(chain: &mut Option<Chain>, op: &str, req: &Fields) -> Result<Fie
 }
 
 fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
-    let network = match req.get("network").and_then(Value::as_str) {
-        Some("main") => Network::Bitcoin,
-        Some("testnet3") => Network::Testnet,
-        Some("testnet4") => Network::Testnet4,
-        Some("signet") => Network::Signet,
-        Some("regtest") => Network::Regtest,
+    let chain = match req.get("network").and_then(Value::as_str) {
+        Some("main") => NodeChain::Main,
+        Some("testnet3") => NodeChain::Testnet3,
+        Some("testnet4") => NodeChain::Testnet4,
+        Some("signet") => NodeChain::Signet,
+        Some("regtest") => NodeChain::Regtest,
         _ => {
             return Err(bad_request(
                 "network must be main, testnet3, testnet4, signet or regtest",
@@ -175,7 +176,7 @@ fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
     for (key, value) in options {
         match key.as_str() {
             "testactivationheight" => {
-                if network != Network::Regtest {
+                if chain != NodeChain::Regtest {
                     return Err(bad_request("testactivationheight is regtest-only"));
                 }
                 let overrides = activation_overrides(value)?;
@@ -187,7 +188,7 @@ fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
                     .ok_or_else(|| bad_request("test must be an array"))?;
                 for name in names {
                     match name.as_str() {
-                        Some("bip94") if network == Network::Regtest => {
+                        Some("bip94") if chain == NodeChain::Regtest => {
                             node::validation::pow::set_regtest_bip94().map_err(internal)?;
                         }
                         Some("bip94") => return Err(bad_request("test is regtest-only")),
@@ -204,7 +205,7 @@ fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
                 }
             }
             "signetchallenge" => {
-                if network != Network::Signet {
+                if chain != NodeChain::Signet {
                     return Err(bad_request("signetchallenge is signet-only"));
                 }
                 signet_challenge = Some(field_hex(options, "signetchallenge")?);
@@ -226,8 +227,8 @@ fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
     let cs = ChainState::new_with_signet_challenge(
         Box::new(store),
         flat_files,
-        network,
-        Box::new(script::RustVerifier::new(network)),
+        chain,
+        Box::new(script::RustVerifier::new(chain)),
         AssumeValid::Disabled,
         16,
         2,
@@ -374,21 +375,21 @@ impl Chain {
 
     fn deliver_block(&mut self, block: Block, p2p: bool, requested: bool) -> Result<Outcome, Fail> {
         let hash = block.block_hash();
-        let network = self.cs.network;
+        let chain = self.cs.chain;
         if p2p {
             // `PeerManager::reject_if_mutated`, then the block processor's
             // unknown-parent branch (`hold_for_parent`).
             match self.cs.get_block_index(&block.header.prev_blockhash) {
                 Some(parent) => {
                     let segwit =
-                        node::validation::block::segwit_active_at(network, parent.height + 1);
+                        node::validation::block::segwit_active_at(chain, parent.height + 1);
                     if node::validation::block::is_block_mutated(&block, segwit) {
                         return Ok(Outcome::Mutated("mutated-block".into()));
                     }
                 }
                 None => {
                     if requested {
-                        self.orphans.insert(0, block, network, Instant::now());
+                        self.orphans.insert(0, block, chain, Instant::now());
                     }
                     return Ok(Outcome::Orphan);
                 }

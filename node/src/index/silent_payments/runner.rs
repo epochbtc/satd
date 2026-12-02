@@ -107,7 +107,7 @@ impl BackfillRunner {
     /// module-level definition so the runner's walk floor and the origin
     /// progress is measured from can never drift apart.
     fn walk_start(&self) -> u32 {
-        super::walk_start(self.chain.network)
+        super::walk_start(self.chain.chain)
     }
 
     /// Current progress over the walked span, as the ETA's rate meter
@@ -256,7 +256,7 @@ impl BackfillRunner {
         if cur.snapshot_height == 0 {
             return Ok(());
         }
-        let walk_start = super::walk_start(chain.network);
+        let walk_start = super::walk_start(chain.chain);
         let old_anchor = BlockHash::from_byte_array(cur.snapshot_tip_hash);
         let mut old_hashes = vec![BlockHash::all_zeros(); (cur.snapshot_height + 1) as usize];
         {

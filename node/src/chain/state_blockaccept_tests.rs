@@ -160,7 +160,7 @@ fn a_check_block_failure_is_not_marked_on_a_known_header() {
     let (cs, dir) = make_chain_state();
     let chain = connect_chain(&cs, 3);
     let tip = chain[2].block_hash();
-    let subsidy = crate::chain::connect::block_subsidy(Network::Regtest, 4);
+    let subsidy = crate::chain::connect::block_subsidy(Chain::Regtest, 4);
 
     // `bad-cb-missing`, in the shape Core's `IsBlockMutated` singles out: no
     // coinbase and one 64-byte transaction, which a header for a two-
@@ -259,7 +259,7 @@ fn an_overweight_block_is_still_marked_invalid() {
         vec![0x54, 0x04],
         vec![
             pay(
-                crate::chain::connect::block_subsidy(Network::Regtest, 4),
+                crate::chain::connect::block_subsidy(Chain::Regtest, 4),
                 vec![],
             ),
             pay(0, commitment_script),

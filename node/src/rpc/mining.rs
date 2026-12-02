@@ -49,7 +49,7 @@ pub fn submit_block(
     // Core runs `UpdateUncommittedBlockStructures` whenever the parent is in
     // the block index, before the block is processed.
     if let Some(parent) = chain_state.get_block_index(&block.header.prev_blockhash) {
-        fill_witness_reserved_value(&mut block, chain_state.network, parent.height + 1);
+        fill_witness_reserved_value(&mut block, chain_state.chain, parent.height + 1);
     }
 
     // Check PoW before looking up the parent, matching Core's
@@ -98,9 +98,13 @@ pub fn submit_block(
 ///
 /// Nothing in the block hash covers the coinbase witness, so this changes
 /// neither the header nor the merkle root.
-fn fill_witness_reserved_value(block: &mut bitcoin::Block, network: bitcoin::Network, height: u32) {
+fn fill_witness_reserved_value(
+    block: &mut bitcoin::Block,
+    chain: crate::chain::Chain,
+    height: u32,
+) {
     use crate::validation::block::{has_witness_commitment_output, segwit_active_at};
-    if !has_witness_commitment_output(block) || !segwit_active_at(network, height) {
+    if !has_witness_commitment_output(block) || !segwit_active_at(chain, height) {
         return;
     }
     let Some(coinbase) = block.txdata.first_mut() else {
@@ -217,7 +221,7 @@ pub fn generate_to_descriptor(
     // key-based descriptor Core accepts, under the wrong code, in a message
     // about a different RPC.
     let script =
-        crate::rpc::descriptor::descriptor_to_coinbase_script(descriptor, chain_state.network)?;
+        crate::rpc::descriptor::descriptor_to_coinbase_script(descriptor, chain_state.network())?;
 
     let hashes = crate::mining::miner::mine_blocks_to_script_until(
         chain_state,
@@ -261,12 +265,14 @@ pub fn generate_block(
 /// cannot know is current. Test chains skip both (`IsTestChain`), which keeps
 /// a lone regtest or signet miner working.
 pub fn template_gate(
-    network: bitcoin::Network,
+    chain: crate::chain::Chain,
     connections: usize,
     initial_block_download: bool,
 ) -> Result<(), (i32, String)> {
-    if network != bitcoin::Network::Bitcoin {
-        return Ok(());
+    use crate::chain::Chain;
+    match chain {
+        Chain::Main => {}
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => return Ok(()),
     }
     if connections == 0 {
         return Err((-9, "satd is not connected!".to_string()));
@@ -306,7 +312,7 @@ pub fn get_block_template(
         .template_validity()
         .queue_full_check_for_gbt(&template);
     let pre_segwit =
-        !crate::validation::block::segwit_active_at(chain_state.network, template.height);
+        !crate::validation::block::segwit_active_at(chain_state.chain, template.height);
     let scale = crate::validation::block::WITNESS_SCALE_FACTOR as u64;
 
     // Core's `setTxIndex`: each transaction's place in the block, the
@@ -407,7 +413,7 @@ fn next_block_info(
 ) -> Value {
     let now = u32::try_from(crate::time::now_secs()).unwrap_or(u32::MAX);
     let time = now.max(crate::rpc::blockchain::block_median_time(chain_state, tip) + 1);
-    let bits = crate::validation::pow::next_bits(chain_state.network, tip, time, |hash| {
+    let bits = crate::validation::pow::next_bits(chain_state.chain, tip, time, |hash| {
         chain_state.get_block_index(hash)
     })
     .unwrap_or(tip.header.bits);
@@ -430,13 +436,7 @@ pub fn get_mining_info(chain_state: &ChainState, mempool: &Mempool) -> Value {
         .unwrap_or(0.0);
     let hashps = get_network_hash_ps(chain_state, 120, -1).unwrap_or(0.0);
 
-    let chain = match chain_state.network {
-        bitcoin::Network::Regtest => "regtest",
-        bitcoin::Network::Testnet => "test",
-        bitcoin::Network::Testnet4 => "testnet4",
-        bitcoin::Network::Signet => "signet",
-        bitcoin::Network::Bitcoin => "main",
-    };
+    let chain = chain_state.chain.chain_name();
 
     let pooledtx = mempool.info().size;
 
@@ -534,7 +534,7 @@ pub fn get_network_hash_ps(
     }
 
     let mut lookup = if nblocks == -1 {
-        i64::from(pb.height % difficulty_adjustment_interval(chain_state.network) + 1)
+        i64::from(pb.height % difficulty_adjustment_interval(chain_state.chain) + 1)
     } else {
         nblocks
     };

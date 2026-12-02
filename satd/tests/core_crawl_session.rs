@@ -37,6 +37,7 @@ use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_network::VersionMessage;
 use bitcoin::p2p::{Address, Magic, ServiceFlags};
 use common::{TestNode, test_timeout};
+use node::chain::Chain;
 use node::net::crawlbook::{
     BookParams, CRAWL_FILE, ChainCheck, CrawlAddr, CrawlBook, GetaddrResult,
 };
@@ -271,7 +272,7 @@ fn the_crawl_session_is_handled_by_core_without_punishment() {
         &node.datadir.join("regtest").join(CRAWL_FILE),
         bitcoin::p2p::Magic::REGTEST.to_bytes(),
         now,
-        BookParams::for_network(bitcoin::Network::Regtest),
+        BookParams::for_network(Chain::Regtest),
     )
     .unwrap();
     let core = node::net::peer::PeerAddr::Socket(([127, 0, 0, 1], core_port).into());

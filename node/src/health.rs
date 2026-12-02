@@ -119,6 +119,7 @@ pub struct AlertThresholds {
 
 /// Default raise thresholds, mirrored by the `alert*` config-key defaults.
 pub mod defaults {
+    use crate::chain::Chain;
     /// One hour without a connected block. Not gated on IBD — see
     /// `check_tip_stall_values`, which explains why at length. At mainnet's 10-minute
     /// target roughly 0.25 % of blocks take longer than an hour by chance, so
@@ -144,10 +145,10 @@ pub mod defaults {
     /// network that goes an hour without a block is worth reporting even though
     /// its hashrate is thin — unlike a reorg a few blocks deep, a stall there is
     /// not an ordinary property of the network.
-    pub fn tip_stall_for(network: bitcoin::Network) -> u64 {
-        match network {
-            bitcoin::Network::Regtest => 0,
-            _ => TIP_STALL_SECS,
+    pub fn tip_stall_for(chain: Chain) -> u64 {
+        match chain {
+            Chain::Regtest => 0,
+            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => TIP_STALL_SECS,
         }
     }
     /// 10 GiB. Enough headroom to notice before a mainnet node wedges mid-block
@@ -182,11 +183,16 @@ pub mod defaults {
     /// follows the count the operator declared. Capping rather than disabling
     /// keeps the alert working for what it is actually good for here: a
     /// `-connect=` node that had all its configured peers and then lost one.
-    pub fn peer_floor_for(network: bitcoin::Network, connect_peers: usize) -> u64 {
-        match network {
-            bitcoin::Network::Regtest => 0,
-            _ if connect_peers > 0 => PEER_FLOOR.min(connect_peers as u64),
-            _ => PEER_FLOOR,
+    pub fn peer_floor_for(chain: Chain, connect_peers: usize) -> u64 {
+        match chain {
+            Chain::Regtest => 0,
+            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => {
+                if connect_peers > 0 {
+                    PEER_FLOOR.min(connect_peers as u64)
+                } else {
+                    PEER_FLOOR
+                }
+            }
         }
     }
     /// Blocks rolled back, on a chain where a reorg this deep is an incident.
@@ -220,15 +226,15 @@ pub mod defaults {
     /// constantly — `invalidateblock` and competing-chain tests are the point —
     /// so any threshold would fire on the suite doing its job.
     ///
-    /// An unrecognized future network takes the test-network value: new
-    /// networks are overwhelmingly test networks, and the failure mode of
-    /// guessing that way (an alert that fires slightly less often than it
-    /// could) is the milder one.
-    pub fn reorg_depth_for(network: bitcoin::Network) -> u64 {
-        match network {
-            bitcoin::Network::Bitcoin => REORG_DEPTH,
-            bitcoin::Network::Regtest => 0,
-            _ => REORG_DEPTH_TEST_NETWORK,
+    /// A new chain has to be placed here explicitly; new chains are
+    /// overwhelmingly test networks, and the failure mode of erring that way
+    /// (an alert that fires slightly less often than it could) is the milder
+    /// one.
+    pub fn reorg_depth_for(chain: Chain) -> u64 {
+        match chain {
+            Chain::Main => REORG_DEPTH,
+            Chain::Regtest => 0,
+            Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => REORG_DEPTH_TEST_NETWORK,
         }
     }
 }
@@ -1576,6 +1582,7 @@ fn report_reorgs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::events::{EdgeIdentity, NodeEventBody};
     use bitcoin::hashes::Hash as _;
 
@@ -1623,62 +1630,60 @@ mod tests {
     /// `getwarnings` and the TUI modal.
     #[test]
     fn tip_stall_default_is_disabled_only_on_regtest() {
-        use bitcoin::Network;
-        assert_eq!(defaults::tip_stall_for(Network::Regtest), 0);
+        assert_eq!(defaults::tip_stall_for(Chain::Regtest), 0);
         // A stall is not an ordinary property of a thin-hashrate chain the way
         // a shallow reorg is, so unlike `reorg_depth_for` the test networks are
         // not relaxed — they are simply expected to make blocks.
         assert_eq!(
-            defaults::tip_stall_for(Network::Bitcoin),
+            defaults::tip_stall_for(Chain::Main),
             defaults::TIP_STALL_SECS
         );
         assert_eq!(
-            defaults::tip_stall_for(Network::Signet),
+            defaults::tip_stall_for(Chain::Signet),
             defaults::TIP_STALL_SECS
         );
         assert_eq!(
-            defaults::tip_stall_for(Network::Testnet4),
+            defaults::tip_stall_for(Chain::Testnet4),
             defaults::TIP_STALL_SECS
         );
     }
 
     #[test]
     fn peer_floor_default_is_disabled_only_on_regtest() {
-        use bitcoin::Network;
         // A regtest node normally has no peers at all, so defaulting the floor
         // to 3 raises a critical warning 90s into every run that can never
         // clear.
-        assert_eq!(defaults::peer_floor_for(Network::Regtest, 0), 0);
+        assert_eq!(defaults::peer_floor_for(Chain::Regtest, 0), 0);
         // Signet is a public network with real peers. A peer-starved signet
         // node is broken in exactly the way this alert reports, and defaulting
         // it off would make the detector's silence indistinguishable from
         // health.
         assert_eq!(
-            defaults::peer_floor_for(Network::Signet, 0),
+            defaults::peer_floor_for(Chain::Signet, 0),
             defaults::PEER_FLOOR
         );
         assert_eq!(
-            defaults::peer_floor_for(Network::Bitcoin, 0),
+            defaults::peer_floor_for(Chain::Main, 0),
             defaults::PEER_FLOOR
         );
         assert_eq!(
-            defaults::peer_floor_for(Network::Testnet4, 0),
+            defaults::peer_floor_for(Chain::Testnet4, 0),
             defaults::PEER_FLOOR
         );
 
         // `-connect=` is the same trap as regtest: it suppresses DNS and fixed
         // seeds, so the node can never hold more peers than were named and a
         // stock floor of 3 would stand in `getblockchaininfo.warnings` forever.
-        assert_eq!(defaults::peer_floor_for(Network::Bitcoin, 1), 1);
-        assert_eq!(defaults::peer_floor_for(Network::Signet, 2), 2);
+        assert_eq!(defaults::peer_floor_for(Chain::Main, 1), 1);
+        assert_eq!(defaults::peer_floor_for(Chain::Signet, 2), 2);
         // Capped, not mirrored — past the stock floor the ordinary threshold
         // governs, so a node wired to eight peers is not held to needing eight.
         assert_eq!(
-            defaults::peer_floor_for(Network::Bitcoin, 8),
+            defaults::peer_floor_for(Chain::Main, 8),
             defaults::PEER_FLOOR
         );
         // Regtest stays off; the network already answered this.
-        assert_eq!(defaults::peer_floor_for(Network::Regtest, 1), 0);
+        assert_eq!(defaults::peer_floor_for(Chain::Regtest, 1), 0);
     }
 
     /// Depth 3 is an incident on mainnet and an ordinary Tuesday on a test
@@ -1686,14 +1691,13 @@ mod tests {
     /// the alert, which costs them the mainnet one too.
     #[test]
     fn reorg_depth_default_is_network_conditional() {
-        use bitcoin::Network;
         // Mainnet: a 3-block reorg costs real hashrate and invalidates
         // transactions merchants have started treating as settled.
-        assert_eq!(defaults::reorg_depth_for(Network::Bitcoin), 3);
+        assert_eq!(defaults::reorg_depth_for(Chain::Main), 3);
         // Test networks: reorgs a few blocks deep are the network working as
         // designed. Raised, not disabled — past 6 confirmations a wallet has
         // been told something false, and that is worth reporting anywhere.
-        for n in [Network::Signet, Network::Testnet, Network::Testnet4] {
+        for n in [Chain::Signet, Chain::Testnet3, Chain::Testnet4] {
             assert_eq!(
                 defaults::reorg_depth_for(n),
                 defaults::REORG_DEPTH_TEST_NETWORK,
@@ -1705,7 +1709,7 @@ mod tests {
             );
         }
         // Regtest reorgs on purpose, constantly, as the test suite's whole job.
-        assert_eq!(defaults::reorg_depth_for(Network::Regtest), 0);
+        assert_eq!(defaults::reorg_depth_for(Chain::Regtest), 0);
     }
 
     #[test]

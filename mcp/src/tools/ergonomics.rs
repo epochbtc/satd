@@ -39,7 +39,7 @@ pub fn get_metrics_snapshot(ctx: &McpContext) -> String {
         chain_state: ctx.chain_state.clone(),
         mempool: ctx.mempool.clone(),
         peer_manager: ctx.peer_manager.clone(),
-        network: ctx.network,
+        chain: ctx.chain_state.chain,
         start_time: ctx.start_time,
         version: env!("CARGO_PKG_VERSION"),
         // Mirror the HTTP `/metrics` path: report the node's real
@@ -81,7 +81,7 @@ pub fn get_readiness(ctx: &McpContext) -> String {
         chain_state: ctx.chain_state.clone(),
         mempool: ctx.mempool.clone(),
         peer_manager: ctx.peer_manager.clone(),
-        network: ctx.network,
+        chain: ctx.chain_state.chain,
         start_time: ctx.start_time,
         version: env!("CARGO_PKG_VERSION"),
         addr_subs: None,

@@ -3,6 +3,7 @@
 use super::*;
 use crate::chain::state::tests::{build_test_block, build_test_block_spending, make_chain_state};
 use crate::storage::blockindex::BlockStatus;
+use bitcoin::Network;
 use bitcoin::OutPoint;
 use bitcoin::hashes::Hash;
 
@@ -36,7 +37,7 @@ fn run_connector(
                 &mut last_prune,
                 64,
                 0,
-                Network::Regtest,
+                Chain::Regtest,
                 &eta,
                 &peer_manager,
                 &shutdown_rx,

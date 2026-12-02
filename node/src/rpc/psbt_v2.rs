@@ -309,7 +309,7 @@ pub fn fee(view: &V2View<'_>) -> Option<Amount> {
 /// `"verified": false` so that a client can tell "not checked" from "checked
 /// and fine". The two must never look the same.
 pub fn analyze(raw: &RawPsbt, chain_state: Option<&ChainState>) -> Result<Value, RpcError> {
-    let network = chain_state.map(|c| c.network);
+    let network = chain_state.map(|c| c.network());
     let view = V2View::new(raw).map_err(bad)?;
 
     let mut inputs = Vec::with_capacity(raw.inputs.len());

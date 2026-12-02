@@ -20,6 +20,7 @@ use bitcoin::{Block, Network};
 use node_filter_index::cursor::BackfillState;
 use node_filter_index::{FILTER_TYPE_BASIC, FilterIndexConfig, FilterKey};
 
+use crate::chain::Chain;
 use crate::chain::state::tests::build_test_block;
 use crate::chain::state::{AssumeValid, ChainState};
 use crate::index::filter::backfill::BackfillHandle;
@@ -44,7 +45,7 @@ fn chain(dir: &std::path::Path) -> ChainState {
     ChainState::new(
         Box::new(InMemoryStore::new()),
         FlatFileManager::new(&dir.join("blocks")).unwrap(),
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(NoopVerifier),
         AssumeValid::Disabled,
         16,

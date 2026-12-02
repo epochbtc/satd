@@ -184,12 +184,12 @@ fn dial_added_seednodes(old: &Config, new: &Config, h: &ReloadHandles) {
         return;
     }
     let pm = h.peer_manager.clone();
-    let network = new.network;
+    let chain = new.chain;
     let proxy = new.proxy.clone();
     // As at startup: under -proxy a host name is opened by name, as an
     // `addr-fetch` the proxy resolves, and none under -connect.
     if proxy.is_some() {
-        for (host, port) in node::net::dns::operator_seed_names(&added, network) {
+        for (host, port) in node::net::dns::operator_seed_names(&added, chain) {
             if new.automatic_outbound {
                 pm.add_addr_fetch(host, port);
             } else {
@@ -202,7 +202,7 @@ fn dial_added_seednodes(old: &Config, new: &Config, h: &ReloadHandles) {
     }
     tokio::spawn(async move {
         let seed_addrs =
-            node::net::dns::resolve_operator_seeds(&added, network, proxy.as_deref()).await;
+            node::net::dns::resolve_operator_seeds(&added, chain, proxy.as_deref()).await;
         for addr in seed_addrs {
             pm.add_peer_addr(addr.clone());
             let pm = pm.clone();
@@ -665,8 +665,19 @@ fn field_specs() -> Vec<FieldSpec> {
     }
 
     vec![
-        // ---- Network / chain (one spec diffing `network`; aliases load-only) ----
-        restart!("chain", network),
+        // ---- Network / chain (one spec diffing the chain; aliases load-only) ----
+        // Reported under rust-bitcoin's network names, as before the chain
+        // had a type of its own.
+        FieldSpec {
+            key: "chain",
+            diff: |old, new| {
+                let o = format!("{:?}", old.chain.network());
+                let n = format!("{:?}", new.chain.network());
+                if o != n { Some((o, n)) } else { None }
+            },
+            apply: None,
+            sensitive: false,
+        },
         // ---- Filesystem ----
         restart!("datadir", datadir),
         restart!("blocksdir", blocksdir),

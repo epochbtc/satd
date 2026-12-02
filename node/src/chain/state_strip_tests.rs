@@ -1,6 +1,7 @@
 //! `ChainState::strip_block`: what it strips, what it refuses, and what it
 //! does when the block moves under it.
 
+use bitcoin::Network;
 use std::os::unix::fs::FileExt;
 
 use bitcoin::blockdata::locktime::absolute::LockTime;
@@ -694,7 +695,7 @@ fn the_test_rpc_is_allowed_only_on_regtest() {
     let cs = ChainState::new(
         Box::new(crate::storage::db::InMemoryStore::new()),
         crate::storage::flatfile::FlatFileManager::new(&tmp.path().join("blocks")).unwrap(),
-        Network::Signet,
+        Chain::Signet,
         Box::new(crate::validation::script::NoopVerifier),
         crate::chain::state::AssumeValid::Disabled,
         450,
@@ -880,7 +881,7 @@ fn make_xor_chain_state() -> (ChainState, std::path::PathBuf) {
     let cs = ChainState::new(
         Box::new(crate::storage::db::InMemoryStore::new()),
         flat_files,
-        Network::Regtest,
+        Chain::Regtest,
         Box::new(crate::validation::script::NoopVerifier),
         crate::chain::state::AssumeValid::Disabled,
         450,
@@ -1036,7 +1037,7 @@ fn prefetch(
         height,
         false,
         cs.primary_engine(),
-        Network::Regtest,
+        Chain::Regtest,
         &std::sync::atomic::AtomicBool::new(false),
     )
 }
@@ -1233,7 +1234,7 @@ fn a_reindex_does_not_index_side_blocks_it_cannot_vouch_for() {
 
     let mut no_work = side.header;
     no_work.bits = bitcoin::CompactTarget::from_consensus(0x1d00ffff);
-    assert!(validation::pow::check_proof_of_work_bounded(&no_work, Network::Regtest).is_err());
+    assert!(validation::pow::check_proof_of_work_bounded(&no_work, Chain::Regtest).is_err());
     let cases = [
         ("fails proof of work", no_work, elsewhere),
         (

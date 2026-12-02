@@ -377,7 +377,7 @@ pub fn decode_psbt(
     psbt_b64: &str,
     chain_state: Option<&ChainState>,
 ) -> Result<Value, (i32, String)> {
-    decode_psbt_for(psbt_b64, chain_state.map(|c| c.network))
+    decode_psbt_for(psbt_b64, chain_state.map(|c| c.network()))
 }
 
 /// [`decode_psbt`] for a network. Without one, scripts are spelled for
