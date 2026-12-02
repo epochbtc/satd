@@ -20793,6 +20793,199 @@ fn test_bip94_refuses_a_timewarp_block_on_regtest_only_when_asked() {
     );
 }
 
+/// satd's `-test=bip54` gives regtest BIP 54, testnet5's consensus cleanup,
+/// end to end through `submitblock`: the coinbase lock time and sequence
+/// (rule 5), a 64-byte transaction (rule 4), the per-transaction legacy
+/// sigop limit (rule 3), and the timestamps at the edges of regtest's
+/// 144-block periods (rules 1 and 2). A node started without the option
+/// accepts what BIP 54 refuses. `-test=bip54` is refused off regtest.
+#[test]
+fn test_bip54_enforces_the_consensus_cleanup_on_regtest_only_when_asked() {
+    use bitcoin::hashes::Hash as _;
+
+    // Re-grind a block after its transactions changed.
+    fn regrind(mut block: bitcoin::Block) -> bitcoin::Block {
+        block.header.merkle_root = block.compute_merkle_root().expect("non-empty block");
+        for nonce in 0u32..u32::MAX {
+            block.header.nonce = nonce;
+            if block.block_hash().as_raw_hash().as_byte_array()[31] < 0x7f {
+                return block;
+            }
+        }
+        panic!("could not grind a regtest block header");
+    }
+    // `build_regtest_block` with BIP 54's coinbase: locked to the height
+    // before, with a sequence that leaves the lock on.
+    fn bip54_block(
+        prev: bitcoin::BlockHash,
+        height: u32,
+        time: u32,
+        extra: Vec<bitcoin::Transaction>,
+    ) -> bitcoin::Block {
+        let mut block = build_regtest_block(prev, height, time, extra);
+        block.txdata[0].lock_time = bitcoin::absolute::LockTime::from_consensus(height - 1);
+        block.txdata[0].input[0].sequence = bitcoin::Sequence(0xffff_fffe);
+        regrind(block)
+    }
+    // A spend of block `h`'s coinbase output (an empty script, so `OP_1`
+    // in the scriptSig satisfies it) with `script_sig` and an output of
+    // `spk_len` bytes.
+    fn spend(
+        cb: &bitcoin::Block,
+        script_sig: bitcoin::ScriptBuf,
+        spk_len: usize,
+    ) -> bitcoin::Transaction {
+        bitcoin::Transaction {
+            version: bitcoin::transaction::Version(1),
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: cb.txdata[0].compute_txid(),
+                    vout: 0,
+                },
+                script_sig,
+                sequence: bitcoin::Sequence::MAX,
+                witness: bitcoin::Witness::new(),
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1_000),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51; spk_len]),
+            }],
+        }
+    }
+    // `OP_0 OP_IF OP_CHECKMULTISIG×125 OP_CHECKSIG×n OP_ENDIF OP_1`: runs
+    // no signature check, and stays under the 201-opcode limit, but BIP 54
+    // counts 20 for each CHECKMULTISIG (no `OP_n` before it) and 1 for each
+    // CHECKSIG: 2,500 + n.
+    fn unexecuted_sigops(extra_checksigs: usize) -> bitcoin::ScriptBuf {
+        let mut s = vec![0x00, 0x63];
+        s.extend(std::iter::repeat_n(0xae, 125));
+        s.extend(std::iter::repeat_n(0xac, extra_checksigs));
+        s.extend([0x68, 0x51]);
+        bitcoin::ScriptBuf::from_bytes(s)
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let base = now - 30_000;
+
+    let node = TestNode::start(&["-test=bip54"]);
+    let plain = TestNode::start(&[]);
+    let submit = |node: &TestNode, block: &bitcoin::Block| -> serde_json::Value {
+        let hex = hex::encode(bitcoin::consensus::serialize(block));
+        let res = node
+            .rpc_call_with_params("submitblock", vec![serde_json::json!(hex)])
+            .unwrap();
+        assert!(res["error"].is_null(), "{res}");
+        res["result"].clone()
+    };
+    let accepted = serde_json::Value::Null;
+    let genesis: bitcoin::BlockHash = node
+        .rpc_call_with_params("getblockhash", vec![serde_json::json!(0)])
+        .unwrap()["result"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Rule 5 at block 1: lock time 0 is right, a final sequence is not.
+    let pre_bip54 = build_regtest_block(genesis, 1, base, vec![]);
+    assert_eq!(
+        submit(&node, &pre_bip54),
+        serde_json::json!("bad-cb-sequence")
+    );
+    assert_eq!(submit(&plain, &pre_bip54), accepted);
+    let mut chain = vec![bip54_block(genesis, 1, base, vec![])];
+    assert_eq!(submit(&node, &chain[0]), accepted);
+
+    // Block 2 with lock time 0 instead of 1.
+    let mut wrong = build_regtest_block(chain[0].block_hash(), 2, base + 1, vec![]);
+    wrong.txdata[0].input[0].sequence = bitcoin::Sequence(0xffff_fffe);
+    let wrong = regrind(wrong);
+    assert_eq!(submit(&node, &wrong), serde_json::json!("bad-cb-locktime"));
+
+    // Up to 142, so block 1's coinbase matures.
+    for height in 2..=142u32 {
+        let block = bip54_block(
+            chain.last().unwrap().block_hash(),
+            height,
+            base + height,
+            vec![],
+        );
+        assert_eq!(submit(&node, &block), accepted, "{height}");
+        chain.push(block);
+    }
+    let tip = |chain: &Vec<bitcoin::Block>| chain.last().unwrap().block_hash();
+
+    // Rule 4: a 64-byte spend (a one-byte scriptSig and a three-byte
+    // output) is refused.
+    let op_true = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    let small = spend(&chain[0], op_true.clone(), 3);
+    assert_eq!(small.base_size(), 64);
+    let block = bip54_block(tip(&chain), 143, now - 100, vec![small]);
+    assert_eq!(submit(&node, &block), serde_json::json!("bad-txns-size"));
+
+    // Rule 3: 2,501 legacy sigops in a scriptSig are refused, 2,500 pass. Block 143 ends the period: stamp it well ahead of the
+    // rest, so it is not before genesis either.
+    let heavy = spend(&chain[0], unexecuted_sigops(1), 4);
+    let block = bip54_block(tip(&chain), 143, now - 100, vec![heavy]);
+    assert_eq!(
+        submit(&node, &block),
+        serde_json::json!("bad-txns-legacy-sigops")
+    );
+    let heavy = spend(&chain[0], unexecuted_sigops(0), 4);
+    let block = bip54_block(tip(&chain), 143, now - 100, vec![heavy]);
+    assert_eq!(submit(&node, &block), accepted);
+    chain.push(block);
+
+    // Rule 1 at 144, the first block of regtest's second period: two hours
+    // before its parent passes, a second more is refused.
+    let block = bip54_block(tip(&chain), 144, now - 100 - 7_201, vec![]);
+    assert_eq!(
+        submit(&node, &block),
+        serde_json::json!("time-timewarp-attack")
+    );
+    let block = bip54_block(tip(&chain), 144, now - 100 - 7_200, vec![]);
+    assert_eq!(submit(&node, &block), accepted);
+    let first_time = block.header.time;
+    chain.push(block);
+
+    // Rule 2 at 287, the last block of that period: not before block 144.
+    // The blocks between keep the median time past low.
+    for height in 145..=286u32 {
+        let block = bip54_block(tip(&chain), height, base + 200 + height, vec![]);
+        assert_eq!(submit(&node, &block), accepted, "{height}");
+        chain.push(block);
+    }
+    let block = bip54_block(tip(&chain), 287, first_time - 1, vec![]);
+    assert_eq!(
+        submit(&node, &block),
+        serde_json::json!("time-negative-interval")
+    );
+    let block = bip54_block(tip(&chain), 287, first_time, vec![]);
+    assert_eq!(submit(&node, &block), accepted);
+
+    let count = node.rpc_call("getblockcount").unwrap();
+    assert_eq!(count["result"], serde_json::json!(287), "{count}");
+    drop(plain);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_satd"))
+        .args(["--signet", "-test=bip54"])
+        .output()
+        .expect("spawn satd");
+    assert!(
+        !out.status.success(),
+        "satd should refuse -test off regtest"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("-test=<option> can only be used with regtest"),
+        "{err}"
+    );
+}
+
 /// Core's `-vbparams=deployment:start:end[:min_activation_height]` moves the
 /// BIP 9 window. satd had no such option, so a test framework that sets one
 /// got a node whose reported deployment did not match what it asked for.

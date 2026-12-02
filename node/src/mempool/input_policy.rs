@@ -7,13 +7,14 @@
 
 use bitcoin::{Script, Transaction, TxOut};
 
-use crate::validation::sigops::{p2sh_sigop_count, script_sigop_count};
+use crate::validation::sigops::{script_sigop_count, within_bip54_sigop_limit};
 
 /// Core's `MAX_P2SH_SIGOPS`: signature checks a P2SH redeem script may hold.
 pub const MAX_P2SH_SIGOPS: u64 = 15;
 /// Core's `MAX_TX_LEGACY_SIGOPS` (BIP 54): non-witness signature checks
-/// across a transaction's inputs, counted in the spent outputs too.
-pub const MAX_TX_LEGACY_SIGOPS: u64 = 2_500;
+/// across a transaction's inputs, counted in the spent outputs too. The
+/// consensus constant, which policy applies on every network.
+pub const MAX_TX_LEGACY_SIGOPS: u64 = crate::validation::sigops::MAX_TX_BIP54_SIGOPS;
 /// Core's `MAX_STANDARD_TX_SIGOPS_COST`: a fifth of the block's sigop budget.
 pub const MAX_STANDARD_TX_SIGOPS_COST: u64 = 16_000;
 /// Core's `MAX_STANDARD_P2WSH_STACK_ITEMS`.
@@ -216,21 +217,6 @@ fn script_sig_stack(script_sig: &Script) -> Result<Vec<Vec<u8>>, consensus::erro
     Ok(stack)
 }
 
-/// BIP 54's limit as Core's `CheckSigopsBIP54` applies it: the accurate
-/// count of each input's scriptSig and of the output it spends (with the
-/// redeem script, for P2SH), summed over the inputs.
-fn within_legacy_sigop_limit(tx: &Transaction, prevouts: &[TxOut]) -> bool {
-    let mut sigops = 0u64;
-    for (input, prev) in tx.input.iter().zip(prevouts) {
-        sigops += script_sigop_count(&input.script_sig, true);
-        sigops += p2sh_sigop_count(&prev.script_pubkey, &input.script_sig);
-        if sigops > MAX_TX_LEGACY_SIGOPS {
-            return false;
-        }
-    }
-    true
-}
-
 /// Core's `ValidateInputsStandardness`. `Err` carries Core's debug message
 /// for the `bad-txns-nonstandard-inputs` rejection. `prevouts` are the
 /// outputs `tx` spends, in input order.
@@ -238,7 +224,9 @@ pub fn validate_inputs_standardness(tx: &Transaction, prevouts: &[TxOut]) -> Res
     if tx.is_coinbase() {
         return Ok(());
     }
-    if !within_legacy_sigop_limit(tx, prevouts) {
+    // BIP 54's limit, counted by the consensus code that enforces it where
+    // BIP 54 is active (Core's `CheckSigopsBIP54`); policy everywhere.
+    if !within_bip54_sigop_limit(tx, prevouts.iter().map(|p| p.script_pubkey.as_script())) {
         return Err("non-witness sigops exceed bip54 limit".to_string());
     }
     for (i, (input, prev)) in tx.input.iter().zip(prevouts).enumerate() {

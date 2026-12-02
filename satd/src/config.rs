@@ -679,6 +679,11 @@ pub struct Config {
     /// on regtest, as testnet4 does. `main` installs it into the validation
     /// layer before any block is validated.
     pub regtest_bip94: bool,
+    /// satd's `-test=bip54` (regtest only): enforce BIP 54, the consensus
+    /// cleanup, on regtest, as testnet5 does. Core #35793 makes it always
+    /// active on regtest; satd keeps it behind this switch until Core
+    /// releases it. `main` installs it as it does `regtest_bip94`.
+    pub regtest_bip54: bool,
     /// `-mocktime=N`: set the mock clock at startup (regtest only).
     pub mocktime: Option<u64>,
     // Mempool policy
@@ -3144,23 +3149,26 @@ impl Config {
 
         // `-test=<option>` (Core-compatible, regtest only). Core refuses to
         // start when it is given on another chain, and warns about a name
-        // it does not know. satd has `bip94` only: Core's other options
-        // (`addrman`, `reindex_after_failure_noninteractive_yes`) are refused
-        // by name, since accepting and ignoring them would run the node
-        // differently from what the caller asked for.
-        let regtest_bip94 = {
+        // it does not know. satd has `bip94`, and `bip54` of its own (Core
+        // #35793 has BIP 54 always on for regtest instead): Core's other
+        // options (`addrman`, `reindex_after_failure_noninteractive_yes`) are
+        // refused by name, since accepting and ignoring them would run the
+        // node differently from what the caller asked for.
+        let (regtest_bip94, regtest_bip54) = {
             let mut values: Vec<String> = cli.test.clone();
             values.extend(file_get_all("test"));
             if !values.is_empty() && chain != Chain::Regtest {
                 return Err("-test=<option> can only be used with regtest".to_string());
             }
             let mut bip94 = false;
+            let mut bip54 = false;
             for v in &values {
                 match v.as_str() {
                     "bip94" => bip94 = true,
+                    "bip54" => bip54 = true,
                     "addrman" | "reindex_after_failure_noninteractive_yes" => {
                         return Err(format!(
-                            "satd does not support -test={v}; it supports -test=bip94 only."
+                            "satd does not support -test={v}; it supports -test=bip94 and -test=bip54 only."
                         ));
                     }
                     _ => eprintln!(
@@ -3168,7 +3176,7 @@ impl Config {
                     ),
                 }
             }
-            bip94
+            (bip94, bip54)
         };
 
         // `-vbparams=deployment:start:end[:min_activation_height]`
@@ -4510,6 +4518,7 @@ impl Config {
             test_activation_overrides,
             vbparams_testdummy,
             regtest_bip94,
+            regtest_bip54,
             mocktime,
             mempoolfullrbf,
             maxmempool,
@@ -6014,7 +6023,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "OPTION",
-        help = "Regtest only: pass a test-only option (repeatable). satd supports bip94 (enforce BIP94 consensus rules); matches Core's -test"
+        help = "Regtest only: pass a test-only option (repeatable). satd supports bip94 (enforce BIP94 consensus rules) and bip54 (enforce BIP54 consensus rules); matches Core's -test"
     )]
     pub test: Vec<String>,
 

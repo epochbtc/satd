@@ -37,6 +37,10 @@ const TESTNET_ALLOW_MIN_DIFF_AFTER: u32 = 20 * 60;
 /// first block of a retarget period may not have a timestamp more than this
 /// many seconds before its parent.
 pub const MAX_TIMEWARP: u32 = 600;
+/// BIP 54's timewarp bound (Core's `MAX_TIMEWARP_BIP54`): where BIP 54 is
+/// enforced and BIP 94 is not, the first block of a retarget period may not
+/// have a timestamp more than this many seconds before its parent.
+pub const MAX_TIMEWARP_BIP54: u32 = 2 * 60 * 60;
 /// Bitcoin Core's `MAX_FUTURE_BLOCK_TIME` (2 hours): a block whose timestamp
 /// is more than this far ahead of the node's current time is rejected.
 pub const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
@@ -63,6 +67,37 @@ pub fn enforces_bip94(chain: Chain) -> bool {
         Chain::Regtest => REGTEST_BIP94.get().is_some(),
         Chain::Main | Chain::Testnet3 | Chain::Testnet5 | Chain::Signet => false,
     }
+}
+
+static REGTEST_BIP54: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Enforce BIP 54 on regtest, satd's `-test=bip54`. Called once at daemon
+/// startup, before any validation runs, and only when the chain is regtest,
+/// as [`set_regtest_bip94`]. Returns `Err` if it was already set.
+pub fn set_regtest_bip54() -> Result<(), &'static str> {
+    REGTEST_BIP54
+        .set(())
+        .map_err(|_| "regtest BIP 54 already set")
+}
+
+/// Whether `chain` enforces BIP 54 (the consensus cleanup): testnet5 from
+/// block 1 (BIP 95), regtest under `-test=bip54`. No other chain has it;
+/// BIP 54 has no deployment on mainnet. Core #35793 makes it always active
+/// on regtest; satd keeps it behind the switch until Core releases it.
+pub fn enforces_bip54(chain: Chain) -> bool {
+    match chain {
+        Chain::Testnet5 => true,
+        Chain::Regtest => REGTEST_BIP54.get().is_some(),
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => false,
+    }
+}
+
+/// Whether BIP 54's block rules apply to a block at `height` on `chain`:
+/// every block above genesis where [`enforces_bip54`] holds (Core's
+/// `DeploymentActiveAfter(pindexPrev, DEPLOYMENT_CONSENSUSCLEANUP)`; the
+/// genesis block is never validated).
+pub fn bip54_active_at(chain: Chain, height: u32) -> bool {
+    height > 0 && enforces_bip54(chain)
 }
 
 /// Check that the block header hash meets the proof-of-work target.
@@ -159,42 +194,124 @@ pub fn check_difficulty<G>(
 where
     G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
 {
-    check_difficulty_with(header, prev, chain, enforces_bip94(chain), get_by_hash)
+    check_difficulty_with(
+        header,
+        prev,
+        chain,
+        enforces_bip94(chain),
+        enforces_bip54(chain),
+        get_by_hash,
+    )
 }
 
-/// [`check_difficulty`] with BIP 94 enforcement given, so tests can cover
-/// regtest under `-test=bip94` without installing the process-wide option.
-fn check_difficulty_with<G>(
+/// [`check_difficulty`] with BIP 94 and BIP 54 enforcement given, so tests
+/// can cover regtest under `-test=bip94` or `-test=bip54`, and BIP 54 on
+/// mainnet data (its test vectors), without installing a process-wide
+/// option.
+pub(crate) fn check_difficulty_with<G>(
     header: &Header,
     prev: &BlockIndexEntry,
     chain: Chain,
     bip94: bool,
+    bip54: bool,
     get_by_hash: G,
 ) -> Result<(), ValidationError>
 where
     G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
 {
-    let height = prev.height + 1;
-
     // Signet retargets as mainnet does, against its own proof-of-work
     // limit, with no minimum-difficulty exception. Core checks it like
     // every chain, and so does satd (#838), on top of the block signature.
-    // BIP 94 (testnet4, and regtest under `-test=bip94`) adds the timewarp
-    // guard: the first block of each retarget period must not be
-    // timestamped more than MAX_TIMEWARP before its parent. The seeding
-    // change lives in `next_bits`, and only testnet4 retargets.
-    if bip94
-        && height.is_multiple_of(difficulty_adjustment_interval(chain))
-        && header.time < prev.header.time.saturating_sub(MAX_TIMEWARP)
-    {
-        return Err(ValidationError::TimewarpAttack);
-    }
+    // BIP 94 and BIP 54 add bounds on the timestamps at the edges of a
+    // retarget period; see `check_period_times`. BIP 94's seeding change
+    // lives in `next_bits`, and only testnet4 retargets that way.
+    check_period_times(header, prev, chain, bip94, bip54, &get_by_hash)?;
 
     let expected = next_bits(chain, prev, header.time, get_by_hash)?;
     if header.bits != expected {
         return Err(ValidationError::BadDifficulty);
     }
     Ok(())
+}
+
+/// The timestamp rules at the edges of a retarget period, from Core's
+/// `ContextualCheckBlockHeader` (#35793), for a header building on `prev`:
+///
+/// - The first block of a period (height a multiple of
+///   [`difficulty_adjustment_interval`]) may not be timestamped more than a
+///   bound before its parent: [`MAX_TIMEWARP`] under BIP 94 (testnet4,
+///   regtest under `-test=bip94`), else [`MAX_TIMEWARP_BIP54`] under BIP 54
+///   (`time-timewarp-attack`). BIP 94's bound is the tighter one and wins
+///   when both are on, as in Core.
+/// - Under BIP 54, the last block of a period may not be timestamped before
+///   the period's first block (`time-negative-interval`, the Murch-Zawy
+///   fix). The first block is the header's ancestor at
+///   `height - interval + 1`, reached through parent links (Core's
+///   `pindexPrev->GetAncestor`), so a header on any branch is judged against
+///   its own branch. A missing link fails closed (`bad-diffbits`), as
+///   [`period_first`] does.
+///
+/// Every header path reaches this through [`check_difficulty`].
+fn check_period_times<G>(
+    header: &Header,
+    prev: &BlockIndexEntry,
+    chain: Chain,
+    bip94: bool,
+    bip54: bool,
+    get_by_hash: &G,
+) -> Result<(), ValidationError>
+where
+    G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
+{
+    let height = prev.height + 1;
+    let interval = difficulty_adjustment_interval(chain);
+    if height.is_multiple_of(interval) {
+        let max_timewarp = if bip94 {
+            Some(MAX_TIMEWARP)
+        } else if bip54 {
+            Some(MAX_TIMEWARP_BIP54)
+        } else {
+            None
+        };
+        if let Some(max) = max_timewarp
+            && header.time < prev.header.time.saturating_sub(max)
+        {
+            return Err(ValidationError::TimewarpAttack);
+        }
+    }
+    if bip54 && height % interval == interval - 1 {
+        let first = ancestor_at(prev, height + 1 - interval, get_by_hash)?;
+        if header.time < first.header.time {
+            return Err(ValidationError::NegativeInterval);
+        }
+    }
+    Ok(())
+}
+
+/// `prev`'s ancestor at `height` (at most `prev.height`), reached through
+/// parent links. Fails closed (`BadDifficulty`) if a link is missing or
+/// inconsistent.
+fn ancestor_at<G>(
+    prev: &BlockIndexEntry,
+    height: u32,
+    get_by_hash: &G,
+) -> Result<BlockIndexEntry, ValidationError>
+where
+    G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
+{
+    if height > prev.height {
+        return Err(ValidationError::BadDifficulty);
+    }
+    let mut current = prev.clone();
+    while current.height > height {
+        let parent =
+            get_by_hash(&current.header.prev_blockhash).ok_or(ValidationError::BadDifficulty)?;
+        if parent.height + 1 != current.height {
+            return Err(ValidationError::BadDifficulty);
+        }
+        current = parent;
+    }
+    Ok(current)
 }
 
 /// The `nBits` a block building on `prev` with timestamp `header_time` must
@@ -390,16 +507,7 @@ where
     let first_height = (prev.height + 1)
         .checked_sub(RETARGET_INTERVAL)
         .ok_or(ValidationError::BadDifficulty)?;
-    let mut current = prev.clone();
-    while current.height > first_height {
-        let parent =
-            get_by_hash(&current.header.prev_blockhash).ok_or(ValidationError::BadDifficulty)?;
-        if parent.height + 1 != current.height {
-            return Err(ValidationError::BadDifficulty);
-        }
-        current = parent;
-    }
-    Ok(current)
+    ancestor_at(prev, first_height, get_by_hash)
 }
 
 /// Compute new target bits after retarget.
@@ -775,12 +883,12 @@ mod tests {
 
         let mut new_header = genesis.header;
         new_header.time = prev_header.time - 601;
-        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, true, |_| None);
+        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, true, false, |_| None);
         assert!(
             matches!(res, Err(ValidationError::TimewarpAttack)),
             "got {res:?}"
         );
-        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, false, |_| None);
+        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, false, false, |_| None);
         assert!(
             res.is_ok(),
             "regtest without -test=bip94 has no timewarp guard: {res:?}"
@@ -790,7 +898,8 @@ mod tests {
         for mid_height in [144, 2014] {
             let mut mid = prev.clone();
             mid.height = mid_height;
-            let res = check_difficulty_with(&new_header, &mid, Chain::Regtest, true, |_| None);
+            let res =
+                check_difficulty_with(&new_header, &mid, Chain::Regtest, true, false, |_| None);
             assert!(
                 res.is_ok(),
                 "height {} is not a period start: {res:?}",
@@ -800,13 +909,13 @@ mod tests {
         // 2016 = 14 x 144 starts a period on regtest too.
         let mut late = prev.clone();
         late.height = 2015;
-        let res = check_difficulty_with(&new_header, &late, Chain::Regtest, true, |_| None);
+        let res = check_difficulty_with(&new_header, &late, Chain::Regtest, true, false, |_| None);
         assert!(
             matches!(res, Err(ValidationError::TimewarpAttack)),
             "got {res:?}"
         );
         new_header.time = prev_header.time - 600;
-        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, true, |_| None);
+        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, true, false, |_| None);
         assert!(res.is_ok(), "600s before the parent passes: {res:?}");
     }
 
@@ -1071,6 +1180,212 @@ mod tests {
             TESTNET5_POWLIMIT_BITS,
             0x1a03_ffff
         ));
+    }
+
+    /// BIP 54 rule 1 on testnet5: the first block of a period (2016, 4032)
+    /// may be up to two hours before its parent, not one second more
+    /// (`time-timewarp-attack`). Other heights are not bound by it, and
+    /// mainnet, testnet3 and signet are not bound at all.
+    #[test]
+    fn bip54_timewarp_bound_is_two_hours_on_testnet5() {
+        let t = 1_800_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        for boundary in [2016u32, 4032] {
+            let mut first_header = genesis.header;
+            first_header.time = t - TARGET_TIMESPAN;
+            let first = entry(first_header, boundary - 2016);
+            let mut prev_header = genesis.header;
+            prev_header.time = t;
+            let (prev, by_hash) = link_period(&first, &entry(prev_header, boundary - 1));
+            let get = |h: &BlockHash| by_hash.get(h).cloned();
+            let at = |chain: Chain, offset: u32| {
+                let mut header = genesis.header;
+                header.time = t - offset;
+                header.bits = next_bits(chain, &prev, header.time, get).unwrap();
+                check_difficulty(&header, &prev, chain, get)
+            };
+            assert!(
+                at(Chain::Testnet5, MAX_TIMEWARP_BIP54).is_ok(),
+                "{boundary}"
+            );
+            assert!(
+                matches!(
+                    at(Chain::Testnet5, MAX_TIMEWARP_BIP54 + 1),
+                    Err(ValidationError::TimewarpAttack)
+                ),
+                "{boundary}"
+            );
+            for chain in [Chain::Main, Chain::Testnet3, Chain::Signet] {
+                let res = check_difficulty_with(
+                    &{
+                        let mut h = genesis.header;
+                        h.time = t - MAX_TIMEWARP_BIP54 - 1;
+                        h.bits = next_bits(chain, &prev, h.time, get).unwrap();
+                        h
+                    },
+                    &prev,
+                    chain,
+                    enforces_bip94(chain),
+                    false,
+                    get,
+                );
+                assert!(res.is_ok(), "{chain:?} {boundary}: {res:?}");
+            }
+        }
+        // One block past the boundary: no bound.
+        let mut prev_header = genesis.header;
+        prev_header.time = t;
+        let prev = entry(prev_header, 2016);
+        let mut header = genesis.header;
+        header.time = t - 10 * MAX_TIMEWARP_BIP54;
+        header.bits = prev_header.bits;
+        assert!(check_difficulty(&header, &prev, Chain::Testnet5, |_| None).is_ok());
+    }
+
+    /// BIP 54 rule 2 on testnet5: the last block of a period (2015, 4031)
+    /// may not be timestamped before the period's first block (genesis for
+    /// the first period), found through its own parent links
+    /// (`time-negative-interval`). The same time is allowed, and the
+    /// block before the last is not bound.
+    #[test]
+    fn bip54_last_block_of_a_period_not_before_its_first_on_testnet5() {
+        let t = 1_800_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        for last in [2015u32, 4031] {
+            let mut first_header = genesis.header;
+            first_header.time = t;
+            let first = entry(first_header, last - 2015);
+            let mut prev_header = genesis.header;
+            prev_header.time = t + 5_000;
+            let (prev, by_hash) = link_period(&first, &entry(prev_header, last - 1));
+            let get = |h: &BlockHash| by_hash.get(h).cloned();
+            let at = |chain: Chain, time: u32| {
+                let mut header = genesis.header;
+                header.time = time;
+                check_difficulty(&header, &prev, chain, get)
+            };
+            assert!(at(Chain::Testnet5, t).is_ok(), "{last}");
+            assert!(
+                matches!(
+                    at(Chain::Testnet5, t - 1),
+                    Err(ValidationError::NegativeInterval)
+                ),
+                "{last}"
+            );
+            for chain in [Chain::Main, Chain::Testnet3, Chain::Testnet4, Chain::Signet] {
+                let mut header = genesis.header;
+                header.time = t - 1;
+                header.bits = prev.header.bits;
+                let res =
+                    check_difficulty_with(&header, &prev, chain, enforces_bip94(chain), false, get);
+                assert!(
+                    !matches!(res, Err(ValidationError::NegativeInterval)),
+                    "{chain:?} {last}: {res:?}"
+                );
+            }
+            // A missing ancestor fails closed.
+            assert!(matches!(
+                check_difficulty(
+                    &{
+                        let mut h = genesis.header;
+                        h.time = t;
+                        h
+                    },
+                    &prev,
+                    Chain::Testnet5,
+                    |_| None
+                ),
+                Err(ValidationError::BadDifficulty)
+            ));
+        }
+        // The block before the last of the period is not bound.
+        let mut first_header = genesis.header;
+        first_header.time = t;
+        let first = entry(first_header, 0);
+        let mut prev_header = genesis.header;
+        prev_header.time = t + 5_000;
+        let (prev, by_hash) = link_period(&first, &entry(prev_header, 2013));
+        let mut header = genesis.header;
+        header.time = t - 1;
+        assert!(
+            check_difficulty(&header, &prev, Chain::Testnet5, |h| by_hash.get(h).cloned()).is_ok()
+        );
+    }
+
+    /// Rule 2 judges a block against the first block of its own branch, not
+    /// whichever block another branch has at that height.
+    #[test]
+    fn bip54_negative_interval_follows_the_branch() {
+        let t = 1_800_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        let mut first_a = genesis.header;
+        first_a.time = t;
+        let mut first_b = genesis.header;
+        first_b.time = t + 1_000;
+        first_b.nonce = 7;
+        let mut prev_header = genesis.header;
+        prev_header.time = t + 5_000;
+        let mut by_hash = std::collections::HashMap::new();
+        let mut tips = Vec::new();
+        for first in [first_a, first_b] {
+            let (prev, map) = link_period(&entry(first, 2016), &entry(prev_header, 4030));
+            by_hash.extend(map);
+            tips.push(prev);
+        }
+        let get = |h: &BlockHash| by_hash.get(h).cloned();
+        let mut header = genesis.header;
+        header.time = t + 500;
+        assert!(check_difficulty(&header, &tips[0], Chain::Testnet5, get).is_ok());
+        assert!(matches!(
+            check_difficulty(&header, &tips[1], Chain::Testnet5, get),
+            Err(ValidationError::NegativeInterval)
+        ));
+    }
+
+    /// Regtest under `-test=bip54` counts periods in its own 144 blocks.
+    /// BIP 94's 600 s bound is the tighter one and wins when both are on,
+    /// as in Core; rule 2 applies under BIP 54 whatever BIP 94 says.
+    #[test]
+    fn regtest_bip54_uses_regtest_periods_and_yields_the_timewarp_bound_to_bip94() {
+        let genesis = Chain::Regtest.genesis_block();
+        let t = 1_800_000_000u32;
+        let mut prev_header = genesis.header;
+        prev_header.time = t;
+        let prev = entry(prev_header, 143);
+        let at = |offset: u32, bip94: bool, bip54: bool| {
+            let mut header = genesis.header;
+            header.time = t - offset;
+            check_difficulty_with(&header, &prev, Chain::Regtest, bip94, bip54, |_| None)
+        };
+        let timewarp =
+            |r: Result<(), ValidationError>| matches!(r, Err(ValidationError::TimewarpAttack));
+        assert!(at(601, false, true).is_ok());
+        assert!(at(MAX_TIMEWARP_BIP54, false, true).is_ok());
+        assert!(timewarp(at(MAX_TIMEWARP_BIP54 + 1, false, true)));
+        assert!(timewarp(at(601, true, true)));
+        assert!(timewarp(at(601, true, false)));
+        assert!(at(MAX_TIMEWARP_BIP54 + 1, false, false).is_ok());
+
+        // Height 143 ends regtest's first period, whose first block is
+        // genesis.
+        let mut first_header = genesis.header;
+        first_header.time = t;
+        let (prev, by_hash) = link_period(&entry(first_header, 0), &entry(prev_header, 142));
+        let get = |h: &BlockHash| by_hash.get(h).cloned();
+        let mut header = genesis.header;
+        header.time = t - 1;
+        for (bip94, bip54, negative) in [
+            (false, true, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let res = check_difficulty_with(&header, &prev, Chain::Regtest, bip94, bip54, get);
+            assert_eq!(
+                matches!(res, Err(ValidationError::NegativeInterval)),
+                negative,
+                "bip94 {bip94} bip54 {bip54}: {res:?}"
+            );
+        }
     }
 
     #[test]
