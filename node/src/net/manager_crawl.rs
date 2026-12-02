@@ -1332,15 +1332,17 @@ impl PeerManager {
         if budget == 0 || !sched.has_room() {
             return;
         }
-        // Each kind of network gets its own share of the list, as large as
-        // its room allows, so the addresses of a kind with no session free
-        // (onions behind the lower Tor limit, most often) cannot fill it
-        // ahead of those the other kind could start. The slack over the
-        // room covers addresses refused for their network group.
+        // Each kind of network with a session free gets its own share of
+        // the list, so the addresses of a kind with none free (onions behind
+        // the lower Tor limit, most often) cannot fill it ahead of those the
+        // other kind could start. Each share is as long as the one list was,
+        // not sized to the kind's room: addresses refused for their network
+        // group stay due and first in line, and a shorter share would let a
+        // run of them hold up the rest of the kind.
         let (clear_room, tor_room) = sched.room();
         let share = |room: usize| match room {
             0 => 0,
-            room => room.min(budget) * 4 + 16,
+            _ => budget * 4 + 16,
         };
         let candidates =
             run.book

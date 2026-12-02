@@ -938,6 +938,44 @@ async fn onions_waiting_on_tor_do_not_hold_up_clearnet() {
     sessions.abort_all();
 }
 
+/// A run of clearnet addresses refused for their network group, longer than
+/// the room-sized share the tick once took, does not hold up the clearnet
+/// address behind it: each kind's share is as long as the one list was.
+/// Perturbation: size the share `room.min(budget) * 4 + 16` and nothing
+/// starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_netgroup_does_not_hold_up_the_rest_of_clearnet() {
+    let (pm, _dir, _shutdown) = mk_pm_live(None);
+    let run = enable(
+        &pm,
+        CrawlConfig {
+            limits: Limits::new(3, 8, 10),
+            ..config()
+        },
+    );
+    let now = crate::time::now_secs();
+    let now_ms = run.now_ms();
+    for i in 0..2 {
+        let open = PeerAddr::Socket(SocketAddr::from(([127, 0, 250, i], 8333)));
+        assert_eq!(run.scheduler.lock().try_start(&open, now_ms), Ok(()));
+    }
+    assert_eq!(run.scheduler.lock().room().0, 1);
+    for i in 0..30 {
+        let refused = PeerAddr::Socket(SocketAddr::from(([127, 0, i, 1], 8333)));
+        assert!(run.book.lock().seed(refused, 0, now - 100));
+    }
+    let (target, log) = scripted(&loopback(1, 0), silent()).await;
+    assert!(run.book.lock().seed(target.clone(), 0, now));
+    let mut sessions = tokio::task::JoinSet::new();
+    pm.crawl_tick(&mut sessions);
+    assert_eq!(run.scheduler.lock().open(), (3, 0));
+    assert!(
+        until(5, || log.lock().len() == 1).await,
+        "the target is dialled"
+    );
+    sessions.abort_all();
+}
+
 /// One session per target: a second tick while the first session is open
 /// dials nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
