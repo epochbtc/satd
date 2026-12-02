@@ -173,9 +173,9 @@ pub struct ActivationHeights {
 /// Softfork activation heights for `network`, mirroring Bitcoin Core's
 /// buried-deployment heights (`chainparams.cpp`).
 ///
-/// Signet, testnet4, and regtest activate everything from genesis (all of
-/// Core's buried heights there are <= 1, and the genesis block is never
-/// script-verified).
+/// Signet, testnet4, testnet5 and regtest activate everything from genesis
+/// (all of Core's buried heights there are <= 1, and the genesis block is
+/// never script-verified).
 pub fn activation_heights(chain: Chain) -> ActivationHeights {
     let heights = match chain {
         Chain::Main => ActivationHeights {
@@ -196,9 +196,10 @@ pub fn activation_heights(chain: Chain) -> ActivationHeights {
             segwit: 834_624,
             taproot: 834_624,
         },
-        // Signet, Testnet4, Regtest: always active.
+        // Signet, Testnet4, Testnet5, Regtest: always active.
         //
-        // Core's chainparams say `SegwitHeight = 1` for signet and testnet4
+        // Core's chainparams say `SegwitHeight = 1` for signet, testnet4 and
+        // testnet5
         // (regtest is 0), not 0. The difference is only the genesis block, and
         // it changes no verdict: genesis carries no witness data and no
         // commitment output, so `check_witness_rules` routes it to the
@@ -207,7 +208,7 @@ pub fn activation_heights(chain: Chain) -> ActivationHeights {
         // now gates a consensus rule (BIP 141 witness checks), not just script
         // flags, so the discrepancy is recorded rather than left to be
         // rediscovered.
-        Chain::Signet | Chain::Testnet4 | Chain::Regtest => ActivationHeights {
+        Chain::Signet | Chain::Testnet4 | Chain::Testnet5 | Chain::Regtest => ActivationHeights {
             // Height 1, not 0: the height-in-coinbase rule is meaningless
             // for genesis, and this preserves `bip34_activation_height`'s
             // long-standing value for these networks.

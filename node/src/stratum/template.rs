@@ -74,10 +74,11 @@ impl Work {
             .iter()
             .map(|tx| tx.compute_txid().to_raw_hash().to_byte_array())
             .collect();
-        // Regtest mines at the minimum difficulty throughout.
+        // Regtest mines at the minimum difficulty throughout; testnet5 has
+        // no minimum-difficulty exception (BIP 95).
         let testnet = match chain {
             Chain::Testnet3 | Chain::Testnet4 => true,
-            Chain::Main | Chain::Signet | Chain::Regtest => false,
+            Chain::Main | Chain::Testnet5 | Chain::Signet | Chain::Regtest => false,
         };
         let min_difficulty_after = (testnet
             && !template

@@ -470,9 +470,9 @@ struct FieldSpec {
 ///   "reload" since they govern the reload input itself.
 /// - `profile` — a meta-key resolved into other fields at load; a profile
 ///   change is still caught field-by-field by the individual specs.
-/// - `regtest`/`testnet`/`testnet4`/`signet` — network-selection aliases; a
-///   resulting network change is reported by the `chain` spec (which diffs
-///   `network`).
+/// - `regtest`/`testnet`/`testnet4`/`testnet5`/`signet` — network-selection
+///   aliases; a resulting network change is reported by the `chain` spec
+///   (which diffs `network`).
 /// - `par` — script-verification thread count; no `Config` field.
 ///
 /// Referenced by the coverage test; `#[allow(dead_code)]` because release
@@ -488,6 +488,7 @@ const LOAD_ONLY_KEYS: &[&str] = &[
     "regtest",
     "testnet",
     "testnet4",
+    "testnet5",
     "signet",
     "par",
 ];

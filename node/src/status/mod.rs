@@ -386,6 +386,7 @@ pub fn network_label(chain: Chain) -> &'static str {
         Chain::Main => "mainnet",
         Chain::Testnet3 => "testnet3",
         Chain::Testnet4 => "testnet4",
+        Chain::Testnet5 => "testnet5",
         Chain::Signet => "signet",
         Chain::Regtest => "regtest",
     }

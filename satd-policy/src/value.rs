@@ -32,6 +32,8 @@ pub enum Network {
     Testnet4,
     Signet,
     Regtest,
+    /// Testnet5 (BIP 95). Last, so the other networks keep their codes.
+    Testnet5,
 }
 
 /// How a transaction reached the node (`tx.source`).
@@ -98,6 +100,7 @@ impl EnumVal {
                 c if c == Network::Mainnet as u8 => "mainnet",
                 c if c == Network::Testnet as u8 => "testnet",
                 c if c == Network::Testnet4 as u8 => "testnet4",
+                c if c == Network::Testnet5 as u8 => "testnet5",
                 c if c == Network::Signet as u8 => "signet",
                 _ => "regtest",
             },
@@ -175,6 +178,7 @@ pub fn enum_literal(name: &str) -> Option<EnumVal> {
         "mainnet" => Network::Mainnet.into(),
         "testnet" => Network::Testnet.into(),
         "testnet4" => Network::Testnet4.into(),
+        "testnet5" => Network::Testnet5.into(),
         "signet" => Network::Signet.into(),
         "regtest" => Network::Regtest.into(),
         // Source

@@ -158,11 +158,12 @@ fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
         Some("main") => NodeChain::Main,
         Some("testnet3") => NodeChain::Testnet3,
         Some("testnet4") => NodeChain::Testnet4,
+        Some("testnet5") => NodeChain::Testnet5,
         Some("signet") => NodeChain::Signet,
         Some("regtest") => NodeChain::Regtest,
         _ => {
             return Err(bad_request(
-                "network must be main, testnet3, testnet4, signet or regtest",
+                "network must be main, testnet3, testnet4, testnet5, signet or regtest",
             ));
         }
     };

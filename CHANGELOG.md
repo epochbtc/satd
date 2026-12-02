@@ -17,6 +17,7 @@ written up in full in the in-development
 It includes every fix shipped in 0.7.1:
 
 - Consensus: `-consensus` defaults to `cpp-shadow`, the Rust engine deciding and Core's interpreter checking it; `rust-shadow` keeps the old order.
+- Network: testnet5 (BIP 95): `-testnet5`, `-chain=testnet5` or `testnet5=1`; data in `testnet5/`, ports 18353 (P2P) and 18352 (RPC); no seeds yet, so give it `-connect` or `-addnode`. BIP 54 follows in a later change.
 - Consensus: `-test=bip94` enforces BIP 94's timewarp rule on regtest, as in Core (#1245).
 - Consensus: P2SH, WITNESS and TAPROOT are on for every block except Core's three exception blocks, as in Core, instead of from activation heights; main-chain verdicts are unchanged (#1244, #724).
 - Consensus: the Rust engine reports a tapscript push past the script's end as `BAD_OPCODE`, as Core does; verdicts are unchanged.
@@ -25,6 +26,7 @@ It includes every fix shipped in 0.7.1:
 - MCP: `get_crawl_info` and `get_peer_survey` (aggregate only), in the `mcp:read` profile; `get_peer_behavior`, `mcp:*` only.
 - MCP: new `mcp:read` capability, a read-only tool profile for tokens handed to others; withheld tools are invisible to the token. `mcp:*` is unchanged and implies it.
 - Dependencies: `rmcp` 3.9.0 (RUSTSEC-2026-0457, -0462; client features satd does not build); MCP requests are capped at 4 MiB.
+- Dependencies: `bip324` 0.11.1: the BIP 324 handshake takes the chain's own message start (testnet5, custom signets) and no longer sends a key encoding that identifies the library.
 - Dependencies: `url` 2.5.9 (RUSTSEC-2026-0592) and `cookie` 0.18.3 (RUSTSEC-2026-0594, test-only); neither affects satd.
 - RPC: any request `Content-Type` is read as JSON, as in Core (#824).
 - RPC: `invalidateblock`, `reconsiderblock` and `preciousblock` go on to the next-best valid chain, as in Core (#1261).

@@ -18,6 +18,10 @@ const TESTNET_POWLIMIT_BITS: u32 = 0x1d00ffff;
 /// [`check_proof_of_work_bounded`] read it, and signet `nBits` is checked
 /// against the retarget schedule like every chain's, as in Core.
 const SIGNET_POWLIMIT_BITS: u32 = 0x1e0377ae;
+/// Testnet5 minimum difficulty target (BIP 95: the genesis block's bits,
+/// about a million times testnet4's minimum difficulty). Exact: Core's
+/// `powLimit` is `0000000000000fffff00…00`.
+const TESTNET5_POWLIMIT_BITS: u32 = 0x1a0fffff;
 /// Bitcoin's difficulty adjustment interval, in blocks (Core's
 /// `Consensus::Params::DifficultyAdjustmentInterval()`) on every network but
 /// regtest; see [`difficulty_adjustment_interval`].
@@ -57,7 +61,7 @@ pub fn enforces_bip94(chain: Chain) -> bool {
     match chain {
         Chain::Testnet4 => true,
         Chain::Regtest => REGTEST_BIP94.get().is_some(),
-        Chain::Main | Chain::Testnet3 | Chain::Signet => false,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet5 | Chain::Signet => false,
     }
 }
 
@@ -78,6 +82,7 @@ pub fn pow_limit_bits(chain: Chain) -> u32 {
         Chain::Regtest => REGTEST_POWLIMIT_BITS,
         Chain::Signet => SIGNET_POWLIMIT_BITS,
         Chain::Testnet3 | Chain::Testnet4 => TESTNET_POWLIMIT_BITS,
+        Chain::Testnet5 => TESTNET5_POWLIMIT_BITS,
         Chain::Main => MAINNET_POWLIMIT_BITS,
     }
 }
@@ -136,7 +141,9 @@ pub fn check_proof_of_work_bounded(header: &Header, chain: Chain) -> Result<(), 
 pub fn difficulty_adjustment_interval(chain: Chain) -> u32 {
     match chain {
         Chain::Regtest => REGTEST_RETARGET_INTERVAL,
-        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => RETARGET_INTERVAL,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
+            RETARGET_INTERVAL
+        }
     }
 }
 
@@ -202,8 +209,8 @@ where
 /// `pindexLast->GetAncestor()` and `pprev` walk do, so a block on any branch
 /// is judged against its own ancestors.
 ///
-/// Signet retargets with the mainnet rules against its own proof-of-work
-/// limit.
+/// Signet and testnet5 retarget with the mainnet rules against their own
+/// proof-of-work limits.
 pub fn next_bits<G>(
     chain: Chain,
     prev: &BlockIndexEntry,
@@ -227,6 +234,9 @@ where
             calculate_next_bits_testnet(height, header_time, prev, &get_by_hash, true)?
         }
         Chain::Signet => calculate_next_bits(height, prev, &get_by_hash, SIGNET_POWLIMIT_BITS)?,
+        // BIP 95: mainnet's retarget, with no minimum-difficulty exception
+        // and no BIP 94 seed.
+        Chain::Testnet5 => calculate_next_bits(height, prev, &get_by_hash, TESTNET5_POWLIMIT_BITS)?,
         Chain::Main => calculate_next_bits(height, prev, &get_by_hash, MAINNET_POWLIMIT_BITS)?,
     };
     Ok(CompactTarget::from_consensus(bits))
@@ -502,7 +512,7 @@ pub fn check_future_timestamp(header: &Header, now: u64) -> Result<(), Validatio
 pub fn allows_min_difficulty_blocks(chain: Chain) -> bool {
     match chain {
         Chain::Testnet3 | Chain::Testnet4 | Chain::Regtest => true,
-        Chain::Main | Chain::Signet => false,
+        Chain::Main | Chain::Testnet5 | Chain::Signet => false,
     }
 }
 
@@ -516,7 +526,7 @@ fn pow_limit_target(chain: Chain) -> [u8; 32] {
             limit[..4].fill(0);
             limit
         }
-        Chain::Testnet3 | Chain::Testnet4 | Chain::Signet | Chain::Regtest => {
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
             target_from_compact(CompactTarget::from_consensus(pow_limit_bits(chain)))
         }
     }
@@ -623,6 +633,7 @@ mod tests {
             (Chain::Main, MAINNET_POWLIMIT_BITS),
             (Chain::Testnet3, TESTNET_POWLIMIT_BITS),
             (Chain::Testnet4, TESTNET_POWLIMIT_BITS),
+            (Chain::Testnet5, TESTNET5_POWLIMIT_BITS),
             (Chain::Signet, SIGNET_POWLIMIT_BITS),
             (Chain::Regtest, REGTEST_POWLIMIT_BITS),
         ] {
@@ -912,6 +923,154 @@ mod tests {
             matches!(res, Err(ValidationError::BadDifficulty)),
             "missing retarget seed must fail closed, got {res:?}"
         );
+    }
+
+    /// BIP 95: testnet5 has no minimum-difficulty exception. A block more
+    /// than 20 minutes after its parent claiming the network's minimum
+    /// difficulty mid-period is refused, where testnet4 takes the same block
+    /// at its own minimum.
+    #[test]
+    fn testnet5_rejects_a_min_difficulty_block() {
+        let period_bits = 0x1a00_ffffu32; // harder than testnet5's limit
+        for (chain, limit, accepted) in [
+            (Chain::Testnet5, TESTNET5_POWLIMIT_BITS, false),
+            (Chain::Testnet4, TESTNET_POWLIMIT_BITS, true),
+        ] {
+            let genesis = chain.genesis_block();
+            let mut prev_header = genesis.header;
+            prev_header.time = 1_700_000_000;
+            prev_header.bits = CompactTarget::from_consensus(period_bits);
+            let prev = entry(prev_header, 100); // child height 101, not a boundary
+
+            let mut new_header = genesis.header;
+            new_header.time = prev_header.time + TESTNET_ALLOW_MIN_DIFF_AFTER + 1;
+            new_header.bits = CompactTarget::from_consensus(limit);
+            let res = check_difficulty(&new_header, &prev, chain, |_| None);
+            if accepted {
+                assert!(res.is_ok(), "{chain:?}: got {res:?}");
+            } else {
+                assert!(
+                    matches!(res, Err(ValidationError::BadDifficulty)),
+                    "{chain:?}: got {res:?}"
+                );
+            }
+            // However late the block, testnet5 expects the period's bits.
+            let expected = next_bits(chain, &prev, new_header.time, |_| None).unwrap();
+            if !accepted {
+                assert_eq!(expected.to_consensus(), period_bits);
+                new_header.bits = expected;
+                assert!(check_difficulty(&new_header, &prev, chain, |_| None).is_ok());
+            }
+        }
+        assert!(!allows_min_difficulty_blocks(Chain::Testnet5));
+    }
+
+    /// Testnet5's proof-of-work limit is BIP 95's `0x1a0fffff`: its genesis
+    /// meets it, and testnet4's minimum difficulty is far easier than it
+    /// allows.
+    #[test]
+    fn testnet5_pow_limit_is_bip95s() {
+        let t = |bits: u32| derive_target(CompactTarget::from_consensus(bits), Chain::Testnet5);
+        assert!(t(TESTNET5_POWLIMIT_BITS).is_some());
+        assert!(t(0x1a10_0000).is_none(), "one step past the limit");
+        assert!(t(TESTNET_POWLIMIT_BITS).is_none(), "testnet4's minimum");
+        let genesis = Chain::Testnet5.genesis_block().header;
+        assert!(check_proof_of_work_bounded(&genesis, Chain::Testnet5).is_ok());
+        // The full 256-bit limit is the compact form exactly (Core's
+        // `0000000000000fffff00…00`).
+        let mut limit = [0u8; 32];
+        limit[6..9].copy_from_slice(&[0x0f, 0xff, 0xff]);
+        assert_eq!(pow_limit_target(Chain::Testnet5), limit);
+    }
+
+    /// The first headers on testnet5 follow the genesis: block 1 must carry
+    /// the genesis bits however late it comes, and any other bits are
+    /// refused, the minimum included (it is the genesis's own).
+    #[test]
+    fn testnet5_headers_from_genesis_keep_the_genesis_bits() {
+        let genesis = Chain::Testnet5.genesis_block();
+        let g = entry(genesis.header, 0);
+        let mut h1 = genesis.header;
+        h1.prev_blockhash = genesis.block_hash();
+        for gap in [600, 3 * 3600] {
+            h1.time = genesis.header.time + gap;
+            h1.bits = genesis.header.bits;
+            assert!(check_difficulty(&h1, &g, Chain::Testnet5, |_| None).is_ok());
+            h1.bits = CompactTarget::from_consensus(0x1a00_ffff);
+            assert!(matches!(
+                check_difficulty(&h1, &g, Chain::Testnet5, |_| None),
+                Err(ValidationError::BadDifficulty)
+            ));
+        }
+    }
+
+    /// Testnet5 retargets as mainnet does, against its own limit, with no
+    /// BIP 94: a fast period halves the target, a slow one from the limit
+    /// stays at the limit, and the boundary block is not held to BIP 94's
+    /// 600-second guard. The headers-presync transition bound applies.
+    #[test]
+    fn testnet5_retargets_as_mainnet_against_its_limit() {
+        let t0 = 1_700_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        for (period_bits, span, want) in [
+            // Twice as fast: the target halves (mantissa 0x00ffff → 0x7fff8).
+            (0x1a00_ffffu32, TARGET_TIMESPAN / 2, 0x197f_ff80u32),
+            // Four times slower from the limit: capped at the limit.
+            (
+                TESTNET5_POWLIMIT_BITS,
+                TARGET_TIMESPAN * 4,
+                TESTNET5_POWLIMIT_BITS,
+            ),
+        ] {
+            let mut first_header = genesis.header;
+            first_header.time = t0;
+            first_header.bits = CompactTarget::from_consensus(period_bits);
+            let first_entry = entry(first_header, 2016);
+            let mut prev_header = genesis.header;
+            prev_header.time = t0 + span;
+            prev_header.bits = CompactTarget::from_consensus(period_bits);
+            let prev = entry(prev_header, 4031);
+            let (prev, by_hash) = link_period(&first_entry, &prev);
+            let get_by_hash = |h: &BlockHash| by_hash.get(h).cloned();
+
+            let bits = next_bits(Chain::Testnet5, &prev, prev_header.time + 600, get_by_hash)
+                .expect("the seed is present");
+            let mainnet_rule = retarget(
+                CompactTarget::from_consensus(period_bits),
+                span,
+                TESTNET5_POWLIMIT_BITS,
+            );
+            assert_eq!(bits.to_consensus(), mainnet_rule, "{period_bits:08x}");
+            assert_eq!(bits.to_consensus(), want, "{period_bits:08x}");
+
+            // A boundary block 601 s before its parent: no BIP 94 guard.
+            let mut header = genesis.header;
+            header.time = prev_header.time - 601;
+            header.bits = next_bits(Chain::Testnet5, &prev, header.time, get_by_hash).unwrap();
+            assert!(check_difficulty(&header, &prev, Chain::Testnet5, get_by_hash).is_ok());
+        }
+        assert!(!enforces_bip94(Chain::Testnet5));
+        assert_eq!(difficulty_adjustment_interval(Chain::Testnet5), 2016);
+
+        // Presync's transition bound is on, as on mainnet.
+        assert!(permitted_difficulty_transition(
+            Chain::Testnet5,
+            4032,
+            TESTNET5_POWLIMIT_BITS,
+            0x1a03_ffff
+        ));
+        assert!(!permitted_difficulty_transition(
+            Chain::Testnet5,
+            4032,
+            TESTNET5_POWLIMIT_BITS,
+            0x1a01_0000
+        ));
+        assert!(!permitted_difficulty_transition(
+            Chain::Testnet5,
+            4033,
+            TESTNET5_POWLIMIT_BITS,
+            0x1a03_ffff
+        ));
     }
 
     #[test]

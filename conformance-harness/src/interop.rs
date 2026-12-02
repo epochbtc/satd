@@ -135,6 +135,7 @@ fn network(name: &str) -> Result<(Option<&'static str>, Option<&'static str>), S
         "main" => (None, None),
         "testnet3" => (Some("-testnet"), Some("testnet3")),
         "testnet4" => (Some("-testnet4"), Some("testnet4")),
+        "testnet5" => (Some("-testnet5"), Some("testnet5")),
         "signet" => (Some("-signet"), Some("signet")),
         "regtest" => (Some("-regtest"), Some("regtest")),
         other => return Err(format!("unknown network {other}")),

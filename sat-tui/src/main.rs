@@ -35,6 +35,9 @@ struct CliArgs {
     #[arg(long, help = "Use testnet4 network")]
     testnet4: bool,
 
+    #[arg(long, help = "Use testnet5 network")]
+    testnet5: bool,
+
     #[arg(long, help = "Use signet network")]
     signet: bool,
 
@@ -93,6 +96,7 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         "regtest",
         "testnet",
         "testnet4",
+        "testnet5",
         "signet",
         "signetchallenge",
         "rpcconnect",
@@ -132,6 +136,8 @@ fn net_subdir(cli: &CliArgs) -> Option<String> {
         Some("testnet3".into())
     } else if cli.testnet4 {
         Some("testnet4".into())
+    } else if cli.testnet5 {
+        Some("testnet5".into())
     } else if cli.signet {
         Some(signet_data_dir(cli.signetchallenge.as_deref()))
     } else {
@@ -178,6 +184,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         18332
     } else if cli.testnet4 {
         48332
+    } else if cli.testnet5 {
+        18352
     } else if cli.signet {
         38332
     } else {
@@ -833,6 +841,10 @@ mod cookie_dir_tests {
         assert_eq!(
             net_subdir(&args(&["-testnet4"])).as_deref(),
             Some("testnet4")
+        );
+        assert_eq!(
+            net_subdir(&args(&["-testnet5"])).as_deref(),
+            Some("testnet5")
         );
         assert_eq!(net_subdir(&args(&["-signet"])).as_deref(), Some("signet"));
         assert_eq!(

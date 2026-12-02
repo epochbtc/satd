@@ -60,6 +60,12 @@ const SIGNET_SEEDS: &[&str] = &[
 /// DNS seeds for regtest (none - local network only).
 const REGTEST_SEEDS: &[&str] = &[];
 
+/// Testnet5 has no DNS seeds and no fixed seeds in satd yet: no Core
+/// release ships any, so a testnet5 node is pointed at peers with
+/// `-connect`, `-addnode` or `-seednode`. Seeds follow Core's once they
+/// land in a release.
+const TESTNET5_SEEDS: &[&str] = &[];
+
 // The `.onion` seeds below are the Tor v3 entries of Bitcoin Core v31.2's
 // fixed seeds (`contrib/seeds/nodes_<net>.txt`, the input to
 // `chainparamsseeds.h`), plus satd's earlier lists, kept only where each
@@ -1238,6 +1244,7 @@ fn seeds_for_network(chain: Chain) -> &'static [&'static str] {
         Chain::Main => MAINNET_SEEDS,
         Chain::Testnet3 => TESTNET_SEEDS,
         Chain::Testnet4 => TESTNET4_SEEDS,
+        Chain::Testnet5 => TESTNET5_SEEDS,
         Chain::Signet => SIGNET_SEEDS,
         Chain::Regtest => REGTEST_SEEDS,
     }
@@ -1250,7 +1257,8 @@ fn onion_seeds_for_network(chain: Chain) -> &'static [(&'static str, u16)] {
         Chain::Testnet3 => TESTNET_ONION_SEEDS,
         Chain::Testnet4 => TESTNET4_ONION_SEEDS,
         Chain::Signet => SIGNET_ONION_SEEDS,
-        Chain::Regtest => &[],
+        // None yet; see `TESTNET5_SEEDS`.
+        Chain::Testnet5 | Chain::Regtest => &[],
     }
 }
 

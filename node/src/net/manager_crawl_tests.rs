@@ -3087,7 +3087,7 @@ async fn v2_only_peer(ip: &str) -> (PeerAddr, Arc<AtomicUsize>, Arc<AtomicUsize>
                 }
                 let Ok((cipher, leftover)) = crate::net::v2transport::responder_handshake(
                     &mut stream,
-                    bitcoin::Network::Regtest,
+                    Magic::REGTEST,
                     &[],
                     1,
                     None,

@@ -2051,7 +2051,9 @@ impl PeerManager {
         // private ones, which lab networks run on.
         let admit_private = match chain_state.chain {
             Chain::Regtest => true,
-            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => false,
+            Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
+                false
+            }
         };
         let (event_tx, event_rx) = mpsc::channel(4096);
         let (block_tx, block_rx) = mpsc::unbounded_channel();
@@ -17817,12 +17819,12 @@ impl PeerManager {
             return Err("v1 peer with the wrong network magic".to_string());
         }
 
-        let network = self.chain_state.network();
+        let magic = self.chain_state.p2p_magic();
         let (cipher, leftover) = tokio::time::timeout_at(
             deadline,
             crate::net::v2transport::responder_handshake(
                 &mut stream,
-                network,
+                magic,
                 &first,
                 id,
                 counters.as_ref(),
@@ -17968,11 +17970,10 @@ impl PeerManager {
             return Ok((Connection::with_magic(stream, magic), id));
         }
 
-        let network = self.chain_state.network();
         let timeout = Duration::from_millis(self.connect_timeout_ms.load(Ordering::Relaxed));
         let v2 = tokio::time::timeout(
             timeout,
-            crate::net::v2transport::initiator_handshake(&mut stream, network, id, None),
+            crate::net::v2transport::initiator_handshake(&mut stream, magic, id, None),
         )
         .await;
         match v2 {

@@ -71,8 +71,8 @@ pub fn default_assumevalid(chain: Chain, custom_signet: bool) -> AssumeValid {
         Chain::Testnet4 => "0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865",
         // Height 321,295.
         Chain::Signet => "00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923",
-        // Regtest has none, as in Core.
-        Chain::Regtest => return AssumeValid::Disabled,
+        // Regtest and testnet5 have none, as in Core (#35861 for testnet5).
+        Chain::Testnet5 | Chain::Regtest => return AssumeValid::Disabled,
     };
     AssumeValid::Hash(hex.parse().expect("a 64-digit hex block hash"))
 }
@@ -1540,7 +1540,8 @@ impl ChainState {
             Chain::Signet if self.signet_challenge.is_none() => {
                 "00000000000000000000000000000000000000000000000000001090e9dc1520"
             }
-            Chain::Signet | Chain::Regtest => return [0u8; 32],
+            // Testnet5 has none yet (Core #35861).
+            Chain::Testnet5 | Chain::Signet | Chain::Regtest => return [0u8; 32],
         };
         let mut work = [0u8; 32];
         hex::decode_to_slice(hex, &mut work).expect("a 64-digit hex constant");

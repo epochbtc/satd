@@ -99,6 +99,7 @@ fn map_network(chain: Chain) -> Network {
         Chain::Main => Network::Mainnet,
         Chain::Testnet3 => Network::Testnet,
         Chain::Testnet4 => Network::Testnet4,
+        Chain::Testnet5 => Network::Testnet5,
         Chain::Signet => Network::Signet,
         Chain::Regtest => Network::Regtest,
     }

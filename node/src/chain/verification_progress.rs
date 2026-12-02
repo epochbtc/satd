@@ -54,6 +54,12 @@ pub fn chain_tx_data(chain: Chain, custom_signet: bool) -> ChainTxData {
             tx_count: 14825119,
             tx_rate: 0.1148250171344748,
         },
+        // No data yet (Core #35861's `ChainTxData{0, 0, 0}`).
+        Chain::Testnet5 => ChainTxData {
+            time: 0,
+            tx_count: 0,
+            tx_rate: 0.0,
+        },
         Chain::Signet if custom_signet => ChainTxData {
             time: 0,
             tx_count: 0,

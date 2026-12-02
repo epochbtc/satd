@@ -844,7 +844,7 @@ impl Peer {
         let clone = || stream.try_clone().map_err(|e| e.to_string());
         let conn = if v2 {
             let proto = bip324::io::Protocol::new(
-                Network::Regtest,
+                MAGIC.to_bytes(),
                 bip324::Role::Initiator,
                 None,
                 None,

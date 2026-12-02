@@ -64,15 +64,17 @@ async fn a_send_counts_its_bytes_as_the_socket_takes_them() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
-        let (cipher, leftover) = responder_handshake(&mut sock, Network::Regtest, &[], 1, None)
-            .await
-            .unwrap();
+        let (cipher, leftover) =
+            responder_handshake(&mut sock, bitcoin::p2p::Magic::REGTEST, &[], 1, None)
+                .await
+                .unwrap();
         V2Connection::new(sock, cipher, leftover)
     });
     let mut client = TcpStream::connect(addr).await.unwrap();
-    let (cipher, leftover) = initiator_handshake(&mut client, Network::Regtest, 2, None)
-        .await
-        .unwrap();
+    let (cipher, leftover) =
+        initiator_handshake(&mut client, bitcoin::p2p::Magic::REGTEST, 2, None)
+            .await
+            .unwrap();
     let client = V2Connection::new(client, cipher, leftover);
     // The far end never reads.
     let _server = server.await.unwrap();

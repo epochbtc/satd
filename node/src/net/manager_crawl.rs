@@ -1698,7 +1698,7 @@ impl PeerManager {
             deadline,
             crate::net::v2transport::initiator_handshake_observed(
                 &mut stream,
-                self.chain_state.network(),
+                magic,
                 0,
                 Some(&stats),
             ),
