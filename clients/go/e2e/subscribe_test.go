@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,7 +44,8 @@ func TestSubscribeDeliversBlockConnected(t *testing.T) {
 
 // TestStreamsLearnTheNodeVersion: a live node advertises its version on both
 // streams and the SDK accepts it without a warning or refusal - the node under
-// test is built from the same tree, so the versions are equal. The Watch opens
+// test is built from the same tree, so the versions are equal, but for the
+// commit a development node adds (0.8.0-pre-abcd123). The Watch opens
 // with no registrations, so it also proves Watch does not wait for an event
 // before returning.
 func TestStreamsLearnTheNodeVersion(t *testing.T) {
@@ -56,7 +58,7 @@ func TestStreamsLearnTheNodeVersion(t *testing.T) {
 	if _, err := client.Subscribe(ctxWithTimeout(t, 30), satdevents.SubscribeOptions{}); err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
-	if got := client.NodeVersion(); got != satdevents.Version {
+	if got := client.NodeVersion(); !sameVersion(got) {
 		t.Errorf("after Subscribe, NodeVersion() = %q, want %q", got, satdevents.Version)
 	}
 
@@ -64,7 +66,7 @@ func TestStreamsLearnTheNodeVersion(t *testing.T) {
 	if _, _, err := quiet.Watch(ctxWithTimeout(t, 30)); err != nil {
 		t.Fatalf("watch: %v", err)
 	}
-	if got := quiet.NodeVersion(); got != satdevents.Version {
+	if got := quiet.NodeVersion(); !sameVersion(got) {
 		t.Errorf("after Watch, NodeVersion() = %q, want %q", got, satdevents.Version)
 	}
 }
@@ -330,4 +332,22 @@ func TestSubscribeSurfacesAServerClose(t *testing.T) {
 	case <-time.After(timeout(30)):
 		t.Fatal("Recv did not return after the node died")
 	}
+}
+
+// sameVersion: v is this tree's version, or for a development version
+// (-pre) that version and the 7-hex-digit commit the node was built from.
+func sameVersion(v string) bool {
+	if v == satdevents.Version {
+		return true
+	}
+	commit, ok := strings.CutPrefix(v, satdevents.Version+"-")
+	if !ok || !strings.Contains(satdevents.Version, "-pre") || len(commit) != 7 {
+		return false
+	}
+	for _, c := range commit {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
 }
