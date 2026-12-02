@@ -983,6 +983,7 @@ mod default_port_tests {
             (Chain::Main, 8333u16),
             (Chain::Testnet3, 18333),
             (Chain::Testnet4, 48333),
+            (Chain::Testnet5, 18353),
             (Chain::Signet, 38333),
             (Chain::Regtest, 18444),
         ] {

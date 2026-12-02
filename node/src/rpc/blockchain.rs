@@ -506,6 +506,17 @@ pub fn get_deployment_info(
         bip9_entry(&taproot_dep, &taproot_info, height),
     );
 
+    // `consensuscleanup` (BIP 54): Core #35793 / #35861 list it as an
+    // always-active BIP 9 deployment on regtest and testnet5 and skip it
+    // where it never activates. satd enforces BIP 54 on testnet5 and on
+    // regtest under `-test=bip54` only, and lists it exactly there.
+    if let Some(cc) = vb::consensuscleanup_deployment(chain) {
+        map.insert(
+            "consensuscleanup".to_string(),
+            bip9_entry(&cc, &vb::info(&view, &hash, &cc), height),
+        );
+    }
+
     Ok(json!({
         "hash": hash.to_string(),
         "height": height,

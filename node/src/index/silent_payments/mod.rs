@@ -25,7 +25,7 @@ pub mod stats;
 /// is measured from. On mainnet it is 709_632, so a walk to the tip covers
 /// roughly a quarter of the chain; treating 0 as the origin overstates
 /// progress from the first stamped block onward. Testnet3 is offset too
-/// (834_624). Signet, testnet4 and regtest have taproot from genesis, so
+/// (834_624). Signet, testnet4, testnet5 and regtest have taproot from genesis, so
 /// the offset is 1 there and the distinction is invisible — which is why
 /// it went unnoticed, every test having used a genesis-activation shape.
 pub fn walk_start(chain: crate::chain::Chain) -> u32 {
@@ -62,7 +62,12 @@ mod walk_start_tests {
         // carries a row: `ChainState::new` connects it, and both the emit
         // gate and the backfill floor start at 1. Deleting the `.max(1)`
         // must fail this.
-        for net in [Chain::Signet, Chain::Testnet4, Chain::Regtest] {
+        for net in [
+            Chain::Signet,
+            Chain::Testnet4,
+            Chain::Testnet5,
+            Chain::Regtest,
+        ] {
             assert_eq!(super::walk_start(net), 1, "{net:?}");
         }
     }

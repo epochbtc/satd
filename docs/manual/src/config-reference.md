@@ -97,8 +97,9 @@ track Bitcoin Core v30.
 | `regtest` | off | restart | core | Use the regtest network. |
 | `testnet` | off | restart | core | Use the testnet network. |
 | `testnet4` | off | restart | core | Use the testnet4 network. |
+| `testnet5` | off | restart | core | Use the testnet5 network (BIP 95; Core #35861, unreleased). No seeds ship for it: give it `-addnode` or `-connect`. See [Networks](networks.md#testnet5). |
 | `signet` | off | restart | core | Use the signet network. |
-| `chain` | main | restart | core | Unified network selector: `main`\|`test`\|`signet`\|`regtest`\|`testnet4`. Alternative to the per-net flags. |
+| `chain` | main | restart | core | Unified network selector: `main`\|`test`\|`signet`\|`regtest`\|`testnet4`\|`testnet5`. Alternative to the per-net flags. |
 
 The bare selectors (`signet=1`, `testnet4=1`, …) and `chain=` are honored both
 on the command line and in `bitcoin.conf`, as in Bitcoin Core. Command-line
@@ -138,7 +139,7 @@ startup error.
 
 | Key | Default | Reload | Compat | Description |
 |---|---|---|---|---|
-| `rpcport` | 8332 (network-dependent) | restart | core | RPC server port. Defaults: main 8332, test 18332, testnet4 48332, signet 38332, regtest 18443. |
+| `rpcport` | 8332 (network-dependent) | restart | core | RPC server port. Defaults: main 8332, test 18332, testnet4 48332, testnet5 18352, signet 38332, regtest 18443. |
 | `rpcbind` | `127.0.0.1:<rpcport>` and `[::1]:<rpcport>` | restart | core | Bind plain-HTTP JSON-RPC to address (repeatable). Non-loopback requires `rpcallowip`. With no `rpcbind`, a default that cannot be bound (no IPv6) is skipped. |
 | `rpcallowip` | loopback only | restart | core | Per-connection source-IP allowlist for JSON-RPC (repeatable). IPv6 may be bracketed (`[::1]`). Applies to the plain-HTTP binds always, and to `rpctlsbind` only once at least one entry is set (an empty list leaves a TLS bind reachable from wherever it is bound). Loopback is always allowed. |
 | `cjdnsreachable` | false | restart | core | satd has no CJDNS transport; as in Core, an `rpcallowip` in fc00::/8 is refused while it is set. |
@@ -535,7 +536,7 @@ the taxonomy and the details each event carries.
 | `alertdiskfreemb` | `10240` | hot | satd | Raise `disk_low` below this many MiB free on the blocks directory (or the data directory when `blocksdir` is not split out). Clears at 1.5× the floor, or as soon as you lower the floor below the current reading. |
 | `alertmempoolfullpct` | `90` | hot | satd | Raise `mempool_congested` at this percentage of `maxmempool`. Clears below 75 % of the raise line, or as soon as you raise the threshold above the current occupancy. Values above 100 are clamped. |
 | `alertpeerfloor` | `3` (`0` on regtest; capped by the `-connect=` count) | hot | satd | Raise `peer_floor` below this many connected peers (inbound + outbound). The count must hold for 60 s in either direction, so ordinary peer churn does not page you, and it does not raise until 90 s after startup or the first peer, whichever is sooner. Defaults to disabled on regtest only, where a node with no peers is normal; **signet keeps the floor** — set `alertpeerfloor=0` explicitly on a deliberately isolated signet node. When `connect=` is set the default drops to that many peers (never above `3`), since `connect=` suppresses DNS and fixed seeds and the node can never exceed the addresses you named — an explicit value here still overrides it. |
-| `alertreorgdepth` | `3` (`10` on test networks, `0` on regtest) | hot | satd | Emit the one-shot `deep_reorg` event for a reorg that rolls back at least this many blocks. Depth 3 is an incident on mainnet and ordinary on a chain with thin, volatile hashrate, so signet/testnet/testnet4 default to `10` — above the 6-confirmation convention, so a reorg that invalidated something a wallet called final still reports. Regtest defaults off: its test suites reorg deliberately. |
+| `alertreorgdepth` | `3` (`10` on test networks, `0` on regtest) | hot | satd | Emit the one-shot `deep_reorg` event for a reorg that rolls back at least this many blocks. Depth 3 is an incident on mainnet and ordinary on a chain with thin, volatile hashrate, so signet/testnet/testnet4/testnet5 default to `10` — above the 6-confirmation convention, so a reorg that invalidated something a wallet called final still reports. Regtest defaults off: its test suites reorg deliberately. |
 
 > **Note.** The `*notify` shell hooks (`blocknotify`, `alertnotify`,
 > `startupnotify`, `shutdownnotify`) exist for drop-in Bitcoin Core

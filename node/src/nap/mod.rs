@@ -54,8 +54,8 @@ pub const FRESHNESS_WINDOW: u32 = 26_208;
 /// is at most `anchor_height - MIN_COIN_AGE` (~4 weeks). Larger than
 /// coinbase maturity, so it covers that too.
 pub const MIN_COIN_AGE: u32 = 4_032;
-/// [`MIN_COIN_AGE`] on the test networks (testnet, testnet4, signet,
-/// regtest), so a test coin attests within an hour rather than four weeks.
+/// [`MIN_COIN_AGE`] on the test networks (testnet, testnet4, testnet5,
+/// signet, regtest), so a test coin attests within an hour rather than four weeks.
 /// A coinbase coin there must also be [`COINBASE_MATURITY`] blocks old.
 pub const TEST_MIN_COIN_AGE: u32 = 6;
 /// How old a coinbase coin must be at the anchor on every network: it cannot

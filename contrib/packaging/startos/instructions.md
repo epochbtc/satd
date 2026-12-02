@@ -13,7 +13,7 @@ REST API from the same process.
 | **Electrum** | For Sparrow, Electrum, BlueWallet and Zeus. Point the wallet at the Electrum address on the Interfaces tab. |
 | **Esplora** | Blockstream-compatible REST API under `/api`. |
 | **MCP** | Lets an AI assistant query your own node instead of a public explorer. Needs the bearer token from the **MCP Token** action, and the address you use listed under **MCP Hostnames**. |
-| **Peer** | Inbound connections from other Bitcoin nodes. The port follows the network: 8333 on mainnet, 38333 on signet, 48333 on testnet4, 18333 on testnet3, 18444 on regtest. |
+| **Peer** | Inbound connections from other Bitcoin nodes. The port follows the network: 8333 on mainnet, 38333 on signet, 48333 on testnet4, 18353 on testnet5, 18333 on testnet3, 18444 on regtest. |
 
 TLS is handled by StartOS, with a certificate chaining to this server's root
 CA — the one your browser already trusts here. There is no second certificate

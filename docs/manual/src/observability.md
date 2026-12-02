@@ -443,7 +443,7 @@ setting could clear it.
 
 `alertreorgdepth` defaults to `3` on mainnet, where a reorg that deep costs real
 hashrate and invalidates transactions merchants have started treating as
-settled. Signet, testnet and testnet4 default to `10`: those chains are not
+settled. Signet, testnet, testnet4 and testnet5 default to `10`: those chains are not
 economically secured, and reorgs a few blocks deep are an ordinary consequence
 of thin, volatile hashrate rather than an incident. Defaulting them to mainnet's
 sensitivity would run `-alertnotify` for the network working as designed, and an

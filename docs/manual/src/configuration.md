@@ -95,13 +95,15 @@ sat-cli -datadir=/path/to/datadir getblockcount
   directory), else `<datadir>/bitcoin.conf`; the data directory is
   `-datadir` or `~/.bitcoin`. A missing default file is fine; a missing
   `-conf` file is an error.
-- **Which chain.** `-chain=<name>`, `-regtest`, `-testnet`, `-testnet4` or
-  `-signet` on the command line, else the file's top-level `chain=` or
-  `regtest=1` / `testnet=1` / `testnet4=1` / `signet=1`, else mainnet. More
+- **Which chain.** `-chain=<name>`, `-regtest`, `-testnet`, `-testnet4`,
+  `-testnet5` or `-signet` on the command line, else the file's top-level
+  `chain=` or `regtest=1` / `testnet=1` / `testnet4=1` / `testnet5=1` /
+  `signet=1`, else mainnet. More
   than one selector is an error.
 - **Which settings.** `rpcconnect`, `rpcport`, `rpcuser`, `rpcpassword` and
   `rpccookiefile` come from the command line first, then the active chain's
-  section (`[main]`, `[test]`, `[testnet4]`, `[signet]`, `[regtest]`), then
+  section (`[main]`, `[test]`, `[testnet4]`, `[testnet5]`, `[signet]`,
+  `[regtest]`), then
   the top level of the file; the first value in a scope wins. A top-level
   `rpcport` applies on every chain, as it does for satd itself. The file is
   read with satd's rules: `#` starts a comment anywhere on a line, and an

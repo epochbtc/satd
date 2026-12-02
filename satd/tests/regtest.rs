@@ -20721,6 +20721,45 @@ fn getdeploymentinfo_reports_cores_deployment_set_and_honours_blockhash() {
     assert_eq!(missing["error"]["message"], "Block not found", "{missing}");
 }
 
+/// `getdeploymentinfo` lists `consensuscleanup` (BIP 54) where satd enforces
+/// it, in the shape Core #35793's `rpc_blockchain.py` expects on regtest and
+/// Core #35861 gives testnet5: an always-active BIP 9 deployment, no `bit`,
+/// `height` 0. Plain regtest omits it (checked above, Core skips a
+/// never-active deployment), so only `-test=bip54` and testnet5 list it.
+#[test]
+fn getdeploymentinfo_lists_consensuscleanup_where_bip54_is_enforced() {
+    let want = serde_json::json!({
+        "type": "bip9",
+        "bip9": {
+            "start_time": -1,
+            "timeout": 9_223_372_036_854_775_807i64,
+            "min_activation_height": 0,
+            "status": "active",
+            "status_next": "active",
+            "since": 0,
+        },
+        "height": 0,
+        "active": true,
+    });
+
+    let regtest = TestNode::start(&["-test=bip54"]);
+    let info = regtest.rpc_call("getdeploymentinfo").unwrap();
+    assert_eq!(
+        info["result"]["deployments"]["consensuscleanup"], want,
+        "{info}"
+    );
+    drop(regtest);
+
+    let testnet5 =
+        TestNode::start_on_chain("--testnet5", &["--connect=0", "--dnsseed=0", "--listen=0"]);
+    let info = testnet5.rpc_call("getdeploymentinfo").unwrap();
+    assert_eq!(info["result"]["height"], 0, "{info}");
+    assert_eq!(
+        info["result"]["deployments"]["consensuscleanup"], want,
+        "{info}"
+    );
+}
+
 /// Core's `-test=bip94` (#1245) gives regtest BIP 94's timewarp rule: the
 /// first block of a difficulty period may not be stamped more than 600 s
 /// before its parent. satd had no such option. Regtest's period is 144
