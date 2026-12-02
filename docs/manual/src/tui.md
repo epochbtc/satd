@@ -546,6 +546,10 @@ Survey detail:
   counted them in.
 - **top AS**: the 5 autonomous systems with the most addresses, by
   number and share. Without `-asmap` the node knows none.
+- **countries**: with the node's `-countryfile`, the 2 largest named
+  countries of its totals (`countries` in `getpeersurvey`), each with its
+  share, on one line; `none named` when every address is `other`,
+  `unknown` or `onion`. Not drawn without a country file.
 - **last survey**: when the last survey connection ended, and whether
   it completed or failed at the dial or the handshake.
 - **connections**: survey connections since the node started, completed

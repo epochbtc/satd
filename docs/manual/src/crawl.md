@@ -219,7 +219,7 @@ restart-only).
 | `-crawlprobes` | on | Send the four [survey probes](peer-behavior.md#probes) on each discovery session. |
 | `-crawlexportkeyfile` | `crawlexport.key` | The key a keyed `dumpcrawlsnapshot` computes node IDs under: a 32-byte file, relative paths under the network's data directory. See [Snapshots and export](#snapshots-and-export). |
 | `-crawlexportmink` | 10 | In a keyed export, an autonomous system with fewer nodes than this is `"other"`; 1 to 100000. With `-countryfile`, a country with fewer nodes than this is folded into `other` in the country totals, keyed export or not. |
-| `-countryfile` | none | A MaxMind DB (`.mmdb`) country file, for per-country totals in `getcrawlinfo` and the export's summary; relative paths are under the data directory. See [Country totals](#country-totals--countryfile). |
+| `-countryfile` | none | A MaxMind DB (`.mmdb`) country file, for per-country totals in `getcrawlinfo`, the export's summary and `getpeersurvey`; relative paths are under the data directory. See [Country totals](#country-totals--countryfile). |
 
 The limits hold whatever the options say: no option lifts concurrency past
 256 or the rate past 100 a second. On top of them, the crawl never opens
@@ -462,7 +462,10 @@ where clearnet IP addresses of home nodes are.
 With `-countryfile=<file>`, the crawl counts its reachable nodes per
 country: in `getcrawlinfo` (`countries`), in the summary of
 `dumpcrawlsnapshot` (`satd.countries`) and in the
-`satd_crawl_country{country}` metric. The file is in the MaxMind DB
+`satd_crawl_country{country}` metric. The
+[network survey](peer-behavior.md#getpeersurvey) counts its records the same
+way, under the same fold: `countries` in `getpeersurvey` and
+`satd_peer_survey_country{country}`. The file is in the MaxMind DB
 (`.mmdb`) format. Two free ones carry what it needs:
 
 - DB-IP's **IP to Country Lite**, under the Creative Commons Attribution

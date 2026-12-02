@@ -1093,6 +1093,7 @@ fn a_trial_result_keeps_the_survey_probes() {
         interval: Duration::from_secs(60),
         probes: true,
         path: None,
+        country_min_k: crate::net::crawlsnapshot::DEFAULT_EXPORT_MIN_K,
     });
     alt(&pm, 1, &["family:btcd"], UaTrust::Consistent);
     let addr = own_group(1);

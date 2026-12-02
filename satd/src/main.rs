@@ -3062,7 +3062,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     path = %country_path.display(),
                     database_type = map.database_type(),
                     build_epoch = map.build_epoch(),
-                    "Loaded the country file for the crawl's per-country totals"
+                    "Loaded the country file for the crawl's and the survey's per-country totals"
                 );
                 peer_manager.set_country_map(std::sync::Arc::new(map));
             }
@@ -3177,6 +3177,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             interval: std::time::Duration::from_secs(config.peersurveyinterval),
             probes: config.peersurveyprobes,
             path: Some(net_datadir.join(node::net::survey::SURVEY_FILE)),
+            country_min_k: config.crawlexportmink,
         });
         peer_manager.spawn_survey();
         tracing::info!(

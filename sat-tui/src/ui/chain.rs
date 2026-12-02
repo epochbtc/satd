@@ -713,7 +713,8 @@ pub fn survey_left_lines(s: &crate::survey::Survey, width: u16) -> Vec<Line<'sta
 }
 
 /// The Survey detail panel: v2 and mismatch shares, the claimed, fake
-/// and closed-early shares, the five largest autonomous systems, the last
+/// and closed-early shares, the five largest autonomous systems, with a
+/// node's `-countryfile` the two largest countries, the last
 /// survey connection against `now` (Unix seconds), the connection counts
 /// and, with probes on, how many addresses carry a probe outcome. The fake
 /// and closed-early lines are drawn for a node that reports them, zero or
@@ -762,6 +763,22 @@ pub fn survey_right_lines(s: &crate::survey::Survey, now: u64) -> Vec<Line<'stat
                 format!("{:.1} %", s.pct(*count)),
             ));
         }
+    }
+    // Only from a node with -countryfile: one line, the largest named
+    // countries (`other`, `unknown` and `onion` are no country).
+    if let Some(countries) = &s.countries {
+        let named: Vec<String> = countries
+            .iter()
+            .filter(|(k, _)| k.len() == 2 && k.chars().all(|c| c.is_ascii_uppercase()))
+            .take(crate::survey::TOP_COUNTRIES)
+            .map(|(k, n)| format!("{k} {:.1} %", s.pct(*n)))
+            .collect();
+        let value = if named.is_empty() {
+            "none named".to_string()
+        } else {
+            named.join(", ")
+        };
+        lines.push(row("countries:", value));
     }
     lines.push(row("last survey:", s.last_line(now)));
     lines.push(row(
@@ -1077,6 +1094,35 @@ mod tests {
         assert_eq!(right[6], "    core        0.3 % (4)");
         assert_eq!(right[7], "  closed early: 0.5 % (6)");
         assert_eq!(right[9], "    AS64496     7.0 %");
+        // The fixture's -countryfile totals: the two largest named
+        // countries, on one line; `other` and `onion` are larger but no
+        // country.
+        let at = right
+            .iter()
+            .position(|l| l == "  countries:    US 25.0 %, DE 19.9 %")
+            .expect("countries");
+        assert_eq!(right[at + 1], "  last survey:  42s ago, completed");
+        let mut unnamed = s.clone();
+        unnamed.countries = Some(vec![("other".to_string(), 4), ("onion".to_string(), 2)]);
+        let lines: Vec<String> = survey_right_lines(&unnamed, 1_790_000_042)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert!(
+            lines.contains(&"  countries:    none named".to_string()),
+            "{lines:?}"
+        );
+        // A node without a country file: no countries lines.
+        let no_file = crate::survey::Survey {
+            countries: None,
+            ..s.clone()
+        };
+        let plain: Vec<String> = survey_right_lines(&no_file, 1_790_000_042)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert!(!plain.iter().any(|l| l.contains("countries")), "{plain:?}");
+        assert_eq!(plain.len() + 1, right.len());
         assert!(
             right.contains(&"  last survey:  42s ago, completed".to_string()),
             "{right:?}"

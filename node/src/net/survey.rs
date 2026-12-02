@@ -587,6 +587,11 @@ pub struct Aggregate {
     pub retries_pending: usize,
     /// Closed-early records with no retry left ([`ClosedEarlyRetry::exhausted`]).
     pub retries_exhausted: usize,
+    /// Records per country under `-countryfile`
+    /// ([`crate::net::country::totals`]): ISO codes, `unknown`, `onion`,
+    /// and `other` for every country under `-crawlexportmink`, the crawl's
+    /// fold. `None` without a country file.
+    pub countries: Option<std::collections::BTreeMap<String, usize>>,
 }
 
 /// The survey's records, one per address.
@@ -742,7 +747,19 @@ impl SurveyStore {
         self.records.iter()
     }
 
+    /// The aggregate without per-country totals: [`Self::aggregate_in`]
+    /// with no country file.
     pub fn aggregate(&self) -> Aggregate {
+        self.aggregate_in(None)
+    }
+
+    /// The aggregate, with per-country totals over every record when given
+    /// `-countryfile`'s map and the minimum a country needs to be named
+    /// rather than folded into `other`.
+    pub fn aggregate_in(
+        &self,
+        countries: Option<(&crate::net::country::CountryMap, u32)>,
+    ) -> Aggregate {
         let mut agg = Aggregate {
             addresses: self.records.len(),
             ..Aggregate::default()
@@ -782,6 +799,8 @@ impl SurveyStore {
         top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         top.truncate(TOP_AS);
         agg.top_as = top;
+        agg.countries = countries
+            .map(|(map, min_k)| crate::net::country::totals(self.records.keys(), map, min_k));
         agg
     }
 
@@ -1232,9 +1251,10 @@ impl<'a> Reader<'a> {
 pub fn survey_json(
     store: &SurveyStore,
     verbose: bool,
+    countries: Option<(&crate::net::country::CountryMap, u32)>,
     settings: &serde_json::Value,
 ) -> serde_json::Value {
-    let mut out = aggregate_json(&store.aggregate(), settings);
+    let mut out = aggregate_json(&store.aggregate_in(countries), settings);
     if verbose {
         let mut rows: Vec<(&PeerAddr, &SurveyRecord)> = store.rows().collect();
         rows.sort_unstable_by(|a, b| b.1.last_seen.cmp(&a.1.last_seen).then(a.0.cmp(b.0)));
@@ -1299,6 +1319,9 @@ pub fn user_agents_json(store: &SurveyStore, count: usize) -> serde_json::Value 
 }
 
 /// [`survey_json`] without the rows, from an aggregate already taken.
+/// `countries` is null without `-countryfile`, never an empty object that
+/// would read as no addresses; with one, a count and share per key of
+/// [`Aggregate::countries`]. No row carries a country.
 pub fn aggregate_json(agg: &Aggregate, settings: &serde_json::Value) -> serde_json::Value {
     let share = |n: usize| {
         if agg.addresses == 0 {
@@ -1328,6 +1351,16 @@ pub fn aggregate_json(agg: &Aggregate, settings: &serde_json::Value) -> serde_js
         }
         out
     };
+    let countries = agg.countries.as_ref().map(|m| {
+        m.iter()
+            .map(|(k, n)| {
+                (
+                    k.clone(),
+                    serde_json::json!({ "count": n, "share": share(*n) }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+    });
     let mut out = serde_json::json!({
         "addresses": agg.addresses,
         "families": families,
@@ -1339,6 +1372,7 @@ pub fn aggregate_json(agg: &Aggregate, settings: &serde_json::Value) -> serde_js
         "top_as": agg.top_as.iter().map(|(asn, n)| serde_json::json!({ "asn": asn, "count": n })).collect::<Vec<_>>(),
         "probed": agg.probed,
         "retries": { "pending": agg.retries_pending, "exhausted": agg.retries_exhausted },
+        "countries": countries,
     });
     if let (Some(o), Some(s)) = (out.as_object_mut(), settings.as_object()) {
         for (k, v) in s {
@@ -1826,7 +1860,7 @@ mod tests {
             (agg.closed_early, agg.retries_pending, agg.retries_exhausted),
             (1, 1, 0)
         );
-        let json = survey_json(&store, true, &serde_json::Value::Null);
+        let json = survey_json(&store, true, None, &serde_json::Value::Null);
         assert_eq!(
             json["retries"],
             serde_json::json!({ "pending": 1, "exhausted": 0 })
@@ -1882,7 +1916,7 @@ mod tests {
             (agg.closed_early, agg.retries_pending, agg.retries_exhausted),
             (1, 0, 1)
         );
-        let json = survey_json(&store, true, &serde_json::Value::Null);
+        let json = survey_json(&store, true, None, &serde_json::Value::Null);
         assert_eq!(
             json["retries"],
             serde_json::json!({ "pending": 0, "exhausted": 1 })
@@ -2242,7 +2276,7 @@ mod tests {
         assert_eq!(counted, agg.addresses, "each record in exactly one tally");
         assert_eq!(agg.top_as, vec![(1, 2), (2, 1)]);
 
-        let json = survey_json(&store, true, &serde_json::json!({ "enabled": true }));
+        let json = survey_json(&store, true, None, &serde_json::json!({ "enabled": true }));
         assert_eq!(json["families"]["core"]["count"], 2);
         assert_eq!(json["families"]["core"]["share"], 2.0 / 9.0);
         assert_eq!(json["families"]["unknown"]["count"], 1);
@@ -2292,7 +2326,7 @@ mod tests {
         assert_eq!(early["claimed"], "core", "the user agent's claim is kept");
         assert_eq!(early["subver"], "/Satoshi:28.1.0/");
         assert!(
-            survey_json(&store, false, &serde_json::Value::Null)
+            survey_json(&store, false, None, &serde_json::Value::Null)
                 .get("peers")
                 .is_none()
         );

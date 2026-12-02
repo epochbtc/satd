@@ -56,6 +56,10 @@ pub const TOP_AS: usize = 5;
 /// Claimed families listed.
 pub const TOP_CLAIMED: usize = 3;
 
+/// Named countries listed, on one line: the survey row has no line to
+/// spare on a 44-row terminal, and two fit the panel's width.
+pub const TOP_COUNTRIES: usize = 2;
+
 /// Fake families listed.
 pub const TOP_FAKE: usize = 3;
 
@@ -152,6 +156,10 @@ pub struct Survey {
     pub v2: u64,
     /// `(asn, count)`, largest first, as the node lists them.
     pub top_as: Vec<(u64, u64)>,
+    /// `(country, count)` under the node's `-countryfile`, largest first,
+    /// zeros left out: ISO codes, `other`, `unknown` and `onion`. `None`
+    /// from a node without a country file or without the field.
+    pub countries: Option<Vec<(String, u64)>>,
     /// Records with at least one probe outcome.
     pub probed: u64,
     /// `-peersurveyprobes`.
@@ -174,7 +182,7 @@ pub struct Survey {
 #[derive(Debug)]
 pub enum Poll {
     /// The survey runs, or the crawl supersedes it: replace the copy.
-    On(Survey),
+    On(Box<Survey>),
     /// Hide the row: the survey is off (and not superseded), the node does
     /// not serve the method, or it refuses it to this connection.
     Hidden,
@@ -190,7 +198,7 @@ pub fn classify(res: Result<Value, RpcError>) -> Poll {
             match v.get("enabled").and_then(Value::as_bool) {
                 Some(false) if !superseded => Poll::Hidden,
                 Some(_) => match parse(&v) {
-                    Some(s) => Poll::On(Survey { superseded, ..s }),
+                    Some(s) => Poll::On(Box::new(Survey { superseded, ..s })),
                     None => Poll::Failed("unexpected reply".into()),
                 },
                 None => Poll::Failed("unexpected reply".into()),
@@ -212,10 +220,10 @@ pub fn classify(res: Result<Value, RpcError>) -> Poll {
 /// shown. Any error from the second leaves the list out, as the crawl's.
 pub fn classify_with_agents(res: Result<Value, RpcError>, agents: Result<Value, RpcError>) -> Poll {
     match classify(res) {
-        Poll::On(s) => Poll::On(Survey {
-            user_agents: crate::crawl::user_agents(agents),
-            ..s
-        }),
+        Poll::On(mut s) => {
+            s.user_agents = crate::crawl::user_agents(agents);
+            Poll::On(s)
+        }
         other => other,
     }
 }
@@ -243,6 +251,10 @@ pub fn parse(v: &Value) -> Option<Survey> {
         out
     };
     let mut families = counts("families");
+    let countries = v
+        .get("countries")
+        .filter(|c| c.is_object())
+        .map(|_| counts("countries"));
     let claimed = counts("claimed");
     let closed_early = v.get("closed_early").map(|c| count(c, "count"));
     if closed_early.is_none() {
@@ -274,6 +286,7 @@ pub fn parse(v: &Value) -> Option<Survey> {
         mismatches: count(v, "mismatches"),
         v2: v.get("v2").map(|x| count(x, "count")).unwrap_or(0),
         top_as,
+        countries,
         probed: count(v, "probed"),
         probes: v.get("probes").and_then(Value::as_bool).unwrap_or(false),
         completed: conns.map(|c| count(c, "completed")).unwrap_or(0),
@@ -390,6 +403,13 @@ pub(crate) mod tests {
             "mismatches": 5,
             "v2": {"count": 494, "share": 0.41},
             "top_as": [{"asn": 64496, "count": 84}, {"asn": 64497, "count": 61}],
+            "countries": {
+                "US": {"count": 301, "share": 0.25},
+                "DE": {"count": 240, "share": 0.199},
+                "other": {"count": 410, "share": 0.341},
+                "unknown": {"count": 3, "share": 0.002},
+                "onion": {"count": 250, "share": 0.208}
+            },
             "probed": 600,
             "enabled": true,
             "probes": true,
@@ -420,6 +440,26 @@ pub(crate) mod tests {
         assert_eq!(s.closed_early, Some(6));
         assert_eq!(s.v2, 494);
         assert_eq!(s.top_as, [(64496, 84), (64497, 61)]);
+        assert_eq!(
+            s.countries.as_deref(),
+            Some(
+                &[
+                    ("other".to_string(), 410),
+                    ("US".to_string(), 301),
+                    ("onion".to_string(), 250),
+                    ("DE".to_string(), 240),
+                    ("unknown".to_string(), 3),
+                ][..]
+            ),
+            "largest first"
+        );
+        // Without -countryfile the node answers null; an older node has no
+        // field at all.
+        let mut v = reply();
+        v["countries"] = Value::Null;
+        assert_eq!(parse(&v).unwrap().countries, None);
+        v.as_object_mut().unwrap().remove("countries");
+        assert_eq!(parse(&v).unwrap().countries, None);
         assert_eq!(
             (s.completed, s.failed, s.probed, s.probes),
             (1300, 2100, 600, true)
