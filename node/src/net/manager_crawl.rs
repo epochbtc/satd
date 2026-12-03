@@ -636,6 +636,15 @@ impl PeerManager {
         self.crawl.get().is_some()
     }
 
+    /// Run `f` on the crawl's book, locked, with the time now in Unix
+    /// seconds; `None` with the crawl off. Keep `f` short: the crawl's
+    /// sessions wait on the lock.
+    pub(super) fn read_crawl_book<R>(&self, f: impl FnOnce(&CrawlBook, u64) -> R) -> Option<R> {
+        let run = self.crawl.get()?;
+        let book = run.book.lock();
+        Some(f(&book, crate::time::now_secs()))
+    }
+
     /// Whether `nonce` is a crawl session's, still in its handshake.
     pub(super) fn is_crawl_nonce(&self, nonce: u64) -> bool {
         [self.crawl.get(), self.fingerprint.get()]

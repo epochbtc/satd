@@ -1122,3 +1122,131 @@ fn a_trial_result_keeps_the_survey_probes() {
         .flatten();
     assert_eq!(kept, Some(probes));
 }
+
+// ---- The crawl's book as a source (D26) ----
+
+/// What a crawl session that reached `fp` with `ua` at `at` showed.
+fn crawl_observation(fp: Fingerprint, ua: &str, at: u64) -> crate::net::crawlbook::Observation {
+    crate::net::crawlbook::Observation {
+        at,
+        fingerprint: fp,
+        user_agent: ua.to_string(),
+        protocol_version: 70016,
+        services: 1 | 8 | 1024,
+        asn: None,
+        probes: Default::default(),
+        v2: false,
+        height: 0,
+        our_height: 0,
+        chain_check: None,
+        clock_offset_secs: None,
+        handshake_rtt_ms: None,
+        getaddr: None,
+        shape: None,
+        verdict: Default::default(),
+    }
+}
+
+/// Put `addr` in the crawl's book as reached at `at`, showing `fp`/`ua`.
+fn crawl_reached(pm: &PeerManager, addr: SocketAddr, fp: Fingerprint, ua: &str, at: u64) {
+    use crate::net::crawlbook::{Attempt, SessionKind, SessionResult};
+    let run = pm.crawl.get().expect("the crawl is on");
+    let peer = PeerAddr::Socket(addr);
+    let mut book = run.book.lock();
+    book.seed(peer.clone(), 0, at);
+    book.record_result(
+        &peer,
+        None,
+        SessionKind::Liveness,
+        SessionResult {
+            v2: Attempt::Failed,
+            v1: Attempt::Ok,
+            observation: Some(crawl_observation(fp, ua, at)),
+        },
+        at,
+    );
+}
+
+fn enable_quiet_crawl(pm: &PeerManager) {
+    pm.enable_crawl(crate::net::crawl::CrawlConfig {
+        dns_seeds: false,
+        fixed_seeds: false,
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+/// With `-crawl`, an address the crawl reached within its liveness window
+/// whose session matches a rule is a trial candidate though it is not in
+/// the address book; one that matches none is not, nor is one reached
+/// before the window; and the newer of the crawl's and the store's word on
+/// an address decides.
+#[test]
+fn the_crawl_book_feeds_the_trials() {
+    let (pm, _dir) = mk_pm();
+    alt(&pm, 1, &[], UaTrust::Consistent);
+    let config = pm.alt_slot_config();
+    assert_eq!(pm.pick_alt_trial(Instant::now(), &[], &config), None);
+    enable_quiet_crawl(&pm);
+    let now = crate::time::now_secs();
+    let btcd = own_group(1);
+    let core = own_group(2);
+    let stale = own_group(3);
+    crawl_reached(&pm, btcd, known(Family::Btcd), BTCD, now);
+    crawl_reached(&pm, core, known(Family::Core), CORE, now);
+    crawl_reached(&pm, stale, known(Family::Btcd), BTCD, now - 3 * 60 * 60);
+    assert!(!pm.addrman.read().contains(&PeerAddr::Socket(btcd)));
+    for _ in 0..10 {
+        assert_eq!(
+            pm.pick_alt_trial(Instant::now(), &[], &config),
+            Some(PeerAddr::Socket(btcd))
+        );
+    }
+    // An older store record that missed does not outweigh the crawl's
+    // newer match; a newer one does.
+    let rec = |fp, ua: &str, at| crate::net::survey::SurveyRecord {
+        fingerprint: fp,
+        user_agent: ua.into(),
+        protocol_version: 70016,
+        services: 1 | 8 | 1024,
+        v2: false,
+        asn: None,
+        first_seen: at,
+        last_seen: at,
+        probes: Default::default(),
+        shape: None,
+        verdict: Default::default(),
+        retry: Default::default(),
+    };
+    pm.alt_slots.state.lock().results.insert(
+        PeerAddr::Socket(btcd),
+        rec(known(Family::Core), CORE, now - 60),
+        now - 60,
+    );
+    assert_eq!(
+        pm.pick_alt_trial(Instant::now(), &[], &config),
+        Some(PeerAddr::Socket(btcd))
+    );
+    pm.alt_slots.state.lock().results.insert(
+        PeerAddr::Socket(btcd),
+        rec(known(Family::Core), CORE, now + 60),
+        now + 60,
+    );
+    assert_eq!(pm.pick_alt_trial(Instant::now(), &[], &config), None);
+}
+
+/// A crawl candidate whose trial dial fails is passed over as a rejected
+/// trial: it never enters the address book's backoff.
+#[test]
+fn a_rejected_crawl_candidate_is_not_drawn_again() {
+    let (pm, _dir) = mk_pm();
+    alt(&pm, 1, &[], UaTrust::Consistent);
+    enable_quiet_crawl(&pm);
+    let now = crate::time::now_secs();
+    let btcd = own_group(1);
+    crawl_reached(&pm, btcd, known(Family::Btcd), BTCD, now);
+    let config = pm.alt_slot_config();
+    assert!(pm.pick_alt_trial(Instant::now(), &[], &config).is_some());
+    pm.note_alt_trial_ended(&PeerInfo::new(1, btcd, Direction::Outbound), Instant::now());
+    assert_eq!(pm.pick_alt_trial(Instant::now(), &[], &config), None);
+}

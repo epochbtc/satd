@@ -7,7 +7,8 @@
 //!
 //! - a **trial**: one dial at a time to an address whose survey record
 //!   matches a rule (the survey's store with `-peersurvey`, otherwise the
-//!   results of earlier trials, kept in memory), or else an address-book
+//!   results of earlier trials, kept in memory), or, with `-crawl`, whose
+//!   last crawl session within `-crawlliveness` does (D26); or else an address-book
 //!   entry drawn as any automatic dial is, whose stored services can meet a
 //!   rule. Once its fingerprint settles the peer is judged: it takes the
 //!   slot under the first rule it matches, or is disconnected, after which
@@ -129,6 +130,17 @@ pub struct AltSlotCounts {
     pub fallback: usize,
     /// Neither.
     pub empty: usize,
+}
+
+/// The newest record of an address among the trial candidates' sources.
+struct Seen {
+    /// Unix seconds.
+    at: u64,
+    /// The crawl's book said it.
+    from_crawl: bool,
+    /// The trust and services it matches an open rule with; `None` when it
+    /// matches none.
+    hit: Option<(Trust, u64)>,
 }
 
 /// A trial or fallback peer whose fingerprint has settled, as judged.
@@ -431,13 +443,17 @@ impl PeerManager {
         (f.take().expect("once"))(&self.alt_slots.state.lock().results)
     }
 
-    /// The address a trial is dialled at, or `None`. First an address in the
-    /// book whose record matches a rule with a slot left, verified agents before
+    /// The address a trial is dialled at, or `None`. First a known
+    /// candidate: an address in the book whose record matches a rule with a
+    /// slot left, or, with `-crawl`, an address the crawl reached within
+    /// `-crawlliveness` whose last session does (D26; the crawl never writes
+    /// to the book, so these need not be in it), the newer of the two
+    /// deciding when both know the address; verified agents before
     /// unverified ones under `-altuatrust=consistent`, at random within
-    /// each; then an address-book entry, drawn as any automatic dial is,
-    /// whose stored services can meet such a rule and whose record (if any)
-    /// does not rule it out. Every candidate passes the checks an automatic
-    /// dial makes, the network-group rule among them.
+    /// each. Then an address-book entry, drawn as any automatic dial is,
+    /// whose stored services can meet such a rule and which no record rules
+    /// out. Every candidate passes the checks an automatic dial makes, the
+    /// network-group rule among them.
     pub(super) fn pick_alt_trial(
         &self,
         now: Instant,
@@ -450,31 +466,64 @@ impl PeerManager {
             return None;
         }
         let matches_open = |c: &Candidate| open.iter().any(|r| r.matches(c, config.ua_trust));
-        let (mut known, ruled_out): (Vec<(Trust, PeerAddr)>, HashSet<PeerAddr>) = self
-            .read_alt_results(|store| {
-                let mut known = Vec::new();
-                let mut out = HashSet::new();
-                for (addr, r) in store.rows() {
-                    let c = Candidate {
-                        fingerprint: r.fingerprint,
-                        user_agent: &r.user_agent,
-                        services: r.services,
-                        flags: Default::default(),
-                    };
-                    if matches_open(&c) {
-                        known.push((c.trust(), addr.clone()));
-                    } else {
-                        out.insert(addr.clone());
-                    }
+        // Per address, the newest word on it: when it was seen, and the
+        // trust and services it matches with (`None` for a known miss).
+        let mut seen: HashMap<PeerAddr, Seen> = HashMap::new();
+        let mut note = |addr: &PeerAddr, at: u64, from_crawl: bool, c: &Candidate| {
+            let hit = matches_open(c).then(|| (c.trust(), c.services));
+            match seen.get(addr) {
+                Some(s) if s.at >= at => {}
+                _ => {
+                    seen.insert(
+                        addr.clone(),
+                        Seen {
+                            at,
+                            from_crawl,
+                            hit,
+                        },
+                    );
                 }
-                (known, out)
-            });
+            }
+        };
+        self.read_alt_results(|store| {
+            for (addr, r) in store.rows() {
+                let c = Candidate {
+                    fingerprint: r.fingerprint,
+                    user_agent: &r.user_agent,
+                    services: r.services,
+                    flags: Default::default(),
+                };
+                note(addr, r.last_seen, false, &c);
+            }
+        });
+        self.read_crawl_book(|book, now_secs| {
+            for (addr, e) in book.snapshot(now_secs) {
+                let Some(o) = &e.observation else { continue };
+                let c = Candidate {
+                    fingerprint: o.fingerprint,
+                    user_agent: &o.user_agent,
+                    services: o.services,
+                    flags: Default::default(),
+                };
+                note(addr, o.at, true, &c);
+            }
+        });
+        let mut ruled_out: HashSet<PeerAddr> = HashSet::new();
+        let mut known: Vec<(Trust, PeerAddr, u64, bool)> = Vec::new();
+        for (addr, s) in seen {
+            match s.hit {
+                Some((trust, services)) => known.push((trust, addr, services, s.from_crawl)),
+                None => {
+                    ruled_out.insert(addr);
+                }
+            }
+        }
         let mut rng = rand::thread_rng();
         // The book iterates in no fixed order; sorted, the shuffle alone
         // decides, and the stable sort keeps it within each trust level.
         known.sort_unstable_by(|a, b| a.1.cmp(&b.1));
         known.shuffle(&mut rng);
-        known.sort_by_key(|(trust, _)| *trust);
+        known.sort_by_key(|(trust, ..)| *trust);
         let rejected: HashSet<PeerAddr> = {
             let state = self.alt_slots.state.lock();
             state
@@ -490,24 +539,20 @@ impl PeerManager {
             PeerAddr::Socket(sa) => self.outbound_netgroup(sa.ip()),
             PeerAddr::Onion { .. } => None,
         }));
-        let services_of = |addr: &PeerAddr| {
-            self.read_alt_results(|store| store.get(addr).map(|r| r.services))
-                .unwrap_or(0)
-        };
-        for (_, addr) in known {
-            // Only an address still in the book: the book is where a failed
-            // dial's backoff and attempts are kept, and an address it dropped
-            // would otherwise be dialled again every trial.
+        for (_, addr, services, from_crawl) in known {
+            // A store candidate only while still in the book: the book is
+            // where a failed dial's backoff and attempts are kept, and an
+            // address it dropped would otherwise be dialled again every
+            // trial. A crawl candidate is never in the book; a failed dial
+            // passes it over as a rejected trial, and it leaves the
+            // candidates once the crawl stops reaching it.
             if dialled.contains(&addr)
                 || rejected.contains(&addr)
-                || !self.addrman.read().contains(&addr)
+                || (!from_crawl && !self.addrman.read().contains(&addr))
             {
                 continue;
             }
-            let c = DialCandidate {
-                services: services_of(&addr),
-                addr,
-            };
+            let c = DialCandidate { services, addr };
             if !self.automatic_dial_may_take(&c, 0, now, tip_depth, restore_pending) {
                 continue;
             }
