@@ -774,9 +774,12 @@ pub struct Config {
     /// `-peersurveyinterval`, to an address drawn uniformly from the address
     /// book, and keep what each peer showed in `peersurvey.dat`. Default
     /// false. satd-only.
+    /// `-altslots` above 0 turns it on unless it was set off (D26).
     pub peersurvey: bool,
+    /// The survey is on only because `-altslots` turned it on.
+    pub peersurvey_implied: bool,
     /// `-peersurveyinterval`: seconds between survey connections. Default
-    /// 60. satd-only.
+    /// 60, or 120 when `-altslots` turned the survey on. satd-only.
     pub peersurveyinterval: u64,
     /// `-peersurveyprobes`: with `-peersurvey`, send the vetted probes on
     /// each survey connection before it closes. Default true. satd-only.
@@ -4450,6 +4453,7 @@ impl Config {
         let alt_slots =
             resolve_alt_slots(&cli.alt_slot_args, &file_get, &file_get_all, maxconnections)?;
         let crawl = resolve_crawl(&cli.crawl_args, &file_get, &file_get_all, chain)?;
+        let survey = resolve_survey(&cli.peer_survey_args, &file_get, alt_slots.altslots)?;
         // Literal addresses only here: this runs on every SIGHUP reload
         // too, where a name lookup could stall. Names are compared once, at
         // startup (`Config::check_crawlproxy_tor_names`).
@@ -4564,11 +4568,9 @@ impl Config {
                 node::nap::aggregate::DEFAULT_MAX_ATTESTATIONS,
                 &file_get,
             )?,
-            peersurvey: resolve_nap(&cli.peer_survey_args.peersurvey, "peersurvey", &file_get),
-            peersurveyinterval: resolve_survey_interval(
-                &cli.peer_survey_args.peersurveyinterval,
-                &file_get,
-            )?,
+            peersurvey: survey.on,
+            peersurvey_implied: survey.implied,
+            peersurveyinterval: survey.interval,
             peersurveyprobes: cli
                 .peer_survey_args
                 .peersurveyprobes
@@ -5302,6 +5304,7 @@ impl Config {
             },
             "peer_survey": {
                 "enabled": self.peersurvey,
+                "implied_by_altslots": self.peersurvey_implied,
                 "interval_secs": self.peersurveyinterval,
                 "probes": self.peersurveyprobes,
             },
@@ -8654,26 +8657,53 @@ impl clap::FromArgMatches for NapArgs {
     }
 }
 
-/// `-peersurveyinterval`, out of `CliArgs` for the same reason as
-/// [`resolve_nap`]. Whole seconds, at least one; a config-file value that
+/// `-peersurvey` and `-peersurveyinterval` as they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurveyResolved {
+    on: bool,
+    /// On only because `-altslots` is above 0.
+    implied: bool,
+    interval: u64,
+}
+
+/// `-peersurvey` and `-peersurveyinterval`, out of `CliArgs` for the same
+/// reason as [`resolve_nap`]. `-altslots` above 0 turns the survey on unless
+/// `-peersurvey` was set (D26), at [`IMPLIED_SURVEY_INTERVAL_SECS`] unless
+/// `-peersurveyinterval` was set: the alt-slots draw their candidates from
+/// it. The interval is whole seconds, at least one; a config-file value that
 /// is not one is refused, as the command line refuses one.
 #[inline(never)]
-fn resolve_survey_interval(
-    cli: &Option<u64>,
+fn resolve_survey(
+    cli: &PeerSurveyArgs,
     file_get: &dyn Fn(&str) -> Option<String>,
-) -> Result<u64, String> {
-    let secs = match (cli, file_get("peersurveyinterval")) {
-        (Some(n), _) => *n,
+    altslots: usize,
+) -> Result<SurveyResolved, String> {
+    let set = cli
+        .peersurvey
+        .or_else(|| file_get("peersurvey").map(|v| conf_bool(&v)));
+    let implied = set.is_none() && altslots > 0;
+    let on = set.unwrap_or(implied);
+    let interval = match (cli.peersurveyinterval, file_get("peersurveyinterval")) {
+        (Some(n), _) => n,
         (None, Some(v)) => v.trim().parse().map_err(|_| {
             format!("-peersurveyinterval must be a whole number of seconds, not \"{v}\"")
         })?,
+        (None, None) if implied => IMPLIED_SURVEY_INTERVAL_SECS,
         (None, None) => node::net::survey::DEFAULT_INTERVAL_SECS,
     };
-    if secs == 0 {
+    if interval == 0 {
         return Err("-peersurveyinterval must be at least 1 second".to_string());
     }
-    Ok(secs)
+    Ok(SurveyResolved {
+        on,
+        implied,
+        interval,
+    })
 }
+
+/// `-peersurveyinterval`'s default when `-altslots` turned the survey on: a
+/// feeler's pace, one survey connection every two minutes.
+const IMPLIED_SURVEY_INTERVAL_SECS: u64 = 120;
 
 /// `-peerflagpolicy`, the command line over the file. A value other than
 /// `observe` or `evict` is a startup error, as the command line refuses one.
@@ -8704,13 +8734,13 @@ const PEER_SURVEY_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         "peersurvey",
         "BOOL",
         StratumArgKind::Bool,
-        "Survey the network: one short outbound connection at a time to an address drawn uniformly from the address book, recording which implementation each peer runs in peersurvey.dat, which holds peer addresses. See getpeersurvey (default: 0)",
+        "Survey the network: one short outbound connection at a time to an address drawn uniformly from the address book, recording which implementation each peer runs in peersurvey.dat, which holds peer addresses. See getpeersurvey (default: 0, or 1 with -altslots above 0)",
     ),
     (
         "peersurveyinterval",
         "SECS",
         StratumArgKind::U64,
-        "With -peersurvey, seconds between survey connections (default: 60)",
+        "With -peersurvey, seconds between survey connections (default: 60, or 120 when -altslots turned the survey on)",
     ),
     (
         "peersurveyprobes",
@@ -13465,6 +13495,54 @@ blockmintxfee=0.00001
         );
         std::fs::write(dir.path().join("bitcoin.conf"), "altslots=lots\n").unwrap();
         assert!(load(&[]).is_err());
+    }
+
+    /// D26: `-altslots` above 0 turns the survey on at 120 s unless
+    /// `-peersurvey` was set, on either source; `-peersurveyinterval` still
+    /// sets the pace; with no alt-slots the survey stays off at 60 s.
+    #[test]
+    fn altslots_turn_the_survey_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .unwrap()
+        };
+        let got = |c: Config| (c.peersurvey, c.peersurvey_implied, c.peersurveyinterval);
+        assert_eq!(got(load(&[])), (false, false, 60));
+        assert_eq!(got(load(&["-altslots=0"])), (false, false, 60));
+        assert_eq!(got(load(&["-altslots=2"])), (true, true, 120));
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurveyinterval=30"])),
+            (true, true, 30)
+        );
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurvey=0"])),
+            (false, false, 60)
+        );
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurvey=1"])),
+            (true, false, 60)
+        );
+        assert_eq!(got(load(&["-peersurvey=1"])), (true, false, 60));
+        std::fs::write(dir.path().join("bitcoin.conf"), "peersurvey=0\n").unwrap();
+        assert_eq!(
+            got(load(&["-altslots=1"])),
+            (false, false, 60),
+            "set off in the file"
+        );
+        std::fs::write(dir.path().join("bitcoin.conf"), "altslots=1\n").unwrap();
+        assert_eq!(got(load(&[])), (true, true, 120), "alt-slots from the file");
+        let json = load(&[]).effective_view();
+        assert_eq!(json["peer_survey"]["implied_by_altslots"], true);
     }
 
     /// `-crawl` and its options: off by default with the plan's defaults;

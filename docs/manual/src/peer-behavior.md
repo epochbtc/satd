@@ -194,8 +194,9 @@ a restart. `getconfig` reports it as `p2p.peer_flag_policy`.
 
 ## Network survey
 
-**Off by default.** With `-peersurvey=1` the node surveys the network: which
-implementations are reachable, and how many of each. It samples, from the
+**Off by default**, unless `-altslots` is above 0 (see
+[below](#where-trials-come-from)). With `-peersurvey=1` the node surveys the
+network: which implementations are reachable, and how many of each. It samples, from the
 node's own address book; the [network crawl](crawl.md) (`-crawl`) counts,
 and supersedes the survey while it is on.
 
@@ -211,7 +212,8 @@ and supersedes the survey while it is on.
 
 ### What a survey connection does
 
-Every `-peersurveyinterval` seconds (60 by default), if no survey connection
+Every `-peersurveyinterval` seconds (60 by default, 120 when `-altslots`
+turned the survey on), if no survey connection
 is open, the node draws an address uniformly from its whole address book,
 new and tried entries alike, and opens a survey connection to it. Nothing
 about the address weighs the draw. It passes over what an automatic dial
@@ -524,15 +526,27 @@ fills an alt-slot, whatever the rule.
 
 Ordinary dials leave the alt-slots empty. Each reconnect pass (every 10
 seconds) may dial one **trial**: an address whose survey record matches a
-rule with a slot left (with `-peersurvey`; without it, the results of
-earlier trials, kept in memory), or else an address-book entry, drawn as
-any automatic dial is, whose recorded services can meet such a rule. Once
+rule with a slot left (with `-peersurvey=0`, the results of earlier trials,
+kept in memory), or else an address-book entry, drawn as any automatic dial
+is, whose recorded services can meet such a rule. Once
 the trial's handshake has settled (at most about 15 seconds), it takes the
 slot under the first rule it matches, with one `net` log line naming the
 rule; otherwise it is disconnected (`alt-slot-no-match`), its address is
 passed over by trials for 24 hours, and the next trial waits 30 seconds, as
 it does when no candidate is found. One trial at a time. Every alt-slot dial obeys the same
 network-group rule as every other outbound.
+
+#### Where trials come from
+
+`-altslots` above 0 turns the [network survey](#network-survey) on, unless
+`-peersurvey` is set either way, at a feeler's pace: one survey connection
+every 120 seconds unless `-peersurveyinterval` says otherwise. The survey
+is what finds matching peers beyond the node's own connections; without it
+the trials only learn from themselves. `-peersurvey=0` keeps it off, and
+`getconfig`'s `peer_survey.implied_by_altslots` says when the alt-slots
+turned it on. With `-altslots=0` the survey stays off by default. The survey
+is restart-only, so raising `-altslots` from 0 on a reload reports
+`peersurvey` as needing a restart.
 
 A slot still empty after `-altfillwait` seconds (600) gets an ordinary
 **fallback** peer, so the node keeps all its outbounds even when no
