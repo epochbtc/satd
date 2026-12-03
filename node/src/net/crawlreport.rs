@@ -20,6 +20,7 @@ use crate::net::crawlbook::{
     ChainCheck, CrawlAddr, CrawlBook, CrawlEntry, GetaddrResult, Network, Observation,
 };
 use crate::net::fingerprint::{Confidence, Family, Fingerprint};
+use crate::net::peer::PeerAddr;
 use crate::net::survey::{self, Verdict};
 
 /// The networks the crawl dials, in [`Network::ALL`]'s order.
@@ -169,8 +170,18 @@ fn verdict_of(e: &CrawlEntry) -> (Verdict, Fingerprint) {
         })
 }
 
-/// The aggregate of `book` as of `now`.
+/// The aggregate of `book` as of `now`: the reachable counts over the
+/// reachable set ([`CrawlBook::snapshot`]).
 pub fn aggregate(book: &CrawlBook, now: u64) -> Aggregate {
+    aggregate_of(book, book.snapshot(now))
+}
+
+/// The aggregate of `book` with `reached` counted as its reachable set:
+/// [`aggregate`]'s, or a census pass's ([`CrawlBook::reached_in_pass`]).
+pub fn aggregate_of<'a>(
+    book: &'a CrawlBook,
+    reached: impl Iterator<Item = (&'a PeerAddr, &'a CrawlEntry)>,
+) -> Aggregate {
     let mut agg = Aggregate {
         entries: book.len(),
         ..Aggregate::default()
@@ -192,7 +203,7 @@ pub fn aggregate(book: &CrawlBook, now: u64) -> Aggregate {
             agg.retries_exhausted += 1;
         }
     }
-    for (peer, e) in book.snapshot(now) {
+    for (peer, e) in reached {
         let net = crate::net::crawl::network_of(peer);
         let i = DIALLED
             .iter()
@@ -321,6 +332,58 @@ pub fn aggregate_json(agg: &Aggregate, max_entries: usize) -> serde_json::Value 
         "retries": { "pending": agg.retries_pending, "exhausted": agg.retries_exhausted },
         "countries": countries,
     })
+}
+
+/// A completed census pass (D27): the nodes with a handshake completed
+/// during it, aggregated as the live view is.
+#[derive(Debug, Clone)]
+pub struct Census {
+    /// The pass, numbered from 1 in each process.
+    pub pass: u32,
+    /// When it started and completed, Unix seconds.
+    pub started: u64,
+    pub finished: u64,
+    /// The addresses it started with.
+    pub addresses: usize,
+    /// The reached set's aggregate; its book-wide counts are left out of
+    /// [`census_json`].
+    pub aggregate: Aggregate,
+}
+
+/// `getcrawlinfo`'s `census.last`: the pass, its start, end and duration,
+/// the addresses it started with, and [`aggregate_json`]'s counts over the
+/// nodes reached in it (`reachable`, `transport`, `families`, `claimed`,
+/// `fake`, `closed_early`, `mismatches`, `countries`), without the
+/// book-wide `book` and `retries`.
+pub fn census_json(c: &Census) -> serde_json::Value {
+    let mut out = aggregate_json(&c.aggregate, 0);
+    if let Some(o) = out.as_object_mut() {
+        o.remove("book");
+        o.remove("retries");
+        o.insert("pass".into(), serde_json::json!(c.pass));
+        o.insert("started".into(), serde_json::json!(c.started));
+        o.insert("finished".into(), serde_json::json!(c.finished));
+        o.insert(
+            "duration".into(),
+            serde_json::json!(c.finished.saturating_sub(c.started)),
+        );
+        o.insert("addresses".into(), serde_json::json!(c.addresses));
+    }
+    out
+}
+
+/// `getcrawlinfo`'s `census.current`: the pass under way and how far it
+/// is, or null before the first starts.
+pub fn pass_json(p: Option<crate::net::crawlbook::Pass>) -> serde_json::Value {
+    match p {
+        None => serde_json::Value::Null,
+        Some(p) => serde_json::json!({
+            "pass": p.id,
+            "started": p.started,
+            "addresses": p.total,
+            "settled": p.total - p.pending,
+        }),
+    }
 }
 
 /// The most user agents `getcrawluseragents` lists.

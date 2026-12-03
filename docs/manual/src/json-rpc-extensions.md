@@ -339,7 +339,9 @@ and traffic, and its count of the reachable network by network, transport
 (including nodes that speak BIP 324 only) and implementation family, with
 the families claimed by user agent alone and the fake and closed-early
 nodes counted apart, and how many closed-early addresses have a retry
-pending or none left. Counts only. `getcrawlnodes [verbose]` returns one row per address in the crawl's
+pending or none left, and the last completed census pass (every node
+reached during one walk of the whole book) with the progress of the pass
+under way. Counts only. `getcrawlnodes [verbose]` returns one row per address in the crawl's
 book (a closed-early one with its retry count and next due time), so its
 output holds raw peer addresses; it is operator control.
 `getcrawluseragents [count]` lists the user agents of the reachable nodes

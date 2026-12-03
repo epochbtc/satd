@@ -2085,3 +2085,130 @@ fn a_released_session_changes_nothing_but_the_marker() {
     assert_eq!(public(&after), public(&before));
     assert_eq!(due_kind(&book, &a, now), Some(kind), "due again, as before");
 }
+
+// ---- Census passes (D27) ----
+
+fn reached_set(book: &CrawlBook, pass: u32) -> Vec<PeerAddr> {
+    book.reached_in_pass(pass).map(|(p, _)| p.clone()).collect()
+}
+
+/// A pass starts with the book's addresses. One in failure back-off is
+/// settled from the start; the rest settle when a session to them starts
+/// or they leave the book. An address learned during the pass does not
+/// hold it up but counts as reached in it, and a pass's reached set is its
+/// own.
+/// Perturbation: drop the settle in `mark_dialling` and the pass never
+/// completes.
+#[test]
+fn a_pass_settles_by_session_back_off_and_leaving() {
+    let mut book = CrawlBook::default();
+    let (a, b, c, late) = (v4(1), v4(2), v4(3), v4(4));
+    for x in [&a, &b, &c] {
+        assert!(book.seed(x.clone(), 0, NOW));
+    }
+    let t = book.mark_dialling(&c, NOW).unwrap();
+    book.record_result(&c, Some(t), SessionKind::Discovery, down(), NOW);
+    assert!(
+        book.get(&CrawlAddr::Peer(c.clone()))
+            .unwrap()
+            .backing_off(NOW + 1),
+        "fixture: c is in back-off"
+    );
+    assert_eq!(book.pass(), None);
+
+    let p = book.start_pass(NOW + 1, |_| true);
+    assert_eq!(
+        (p.id, p.total, p.pending),
+        (1, 3, 2),
+        "c settled at the start"
+    );
+    assert!(book.seed(late.clone(), 0, NOW + 2));
+    assert_eq!(
+        book.pass().unwrap().pending,
+        2,
+        "a late address is not pending"
+    );
+
+    let ta = book.mark_dialling(&a, NOW + 2).unwrap();
+    assert_eq!(book.pass().unwrap().pending, 1, "a session settles a");
+    book.record_result(
+        &a,
+        Some(ta),
+        SessionKind::Discovery,
+        v2_ok(NOW + 3),
+        NOW + 3,
+    );
+    let tl = book.mark_dialling(&late, NOW + 3).unwrap();
+    book.record_result(
+        &late,
+        Some(tl),
+        SessionKind::Discovery,
+        v2_ok(NOW + 3),
+        NOW + 3,
+    );
+    assert!(!book.pass().unwrap().complete(), "b is still pending");
+    book.remove(&CrawlAddr::Peer(b.clone()));
+    let p = book.pass().unwrap();
+    assert!(p.complete(), "leaving the book settles b: {p:?}");
+
+    let reached = reached_set(&book, 1);
+    assert_eq!(reached.len(), 2, "{reached:?}");
+    assert!(
+        reached.contains(&a) && reached.contains(&late),
+        "{reached:?}"
+    );
+
+    let p2 = book.start_pass(NOW + 4, |_| true);
+    assert_eq!((p2.id, p2.total), (2, 3));
+    assert!(reached_set(&book, 2).is_empty(), "a new pass starts empty");
+    assert_eq!(reached_set(&book, 1).len(), 2, "pass 1's set is unchanged");
+}
+
+/// Only the addresses `member` accepts are in a pass, and a sweep settles
+/// the pending ones it no longer accepts (their network is no longer
+/// crawled), so the pass does not wait on them.
+#[test]
+fn a_pass_counts_members_and_a_sweep_settles_the_rest() {
+    let mut book = CrawlBook::default();
+    let onion = PeerAddr::Onion {
+        host: "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into(),
+        port: 8333,
+    };
+    for x in [v4(1), v4(2), onion.clone()] {
+        assert!(book.seed(x, 0, NOW));
+    }
+    let p = book.start_pass(NOW, |a| *a != v4(2));
+    assert_eq!((p.total, p.pending), (2, 2), "v4(2) is not a member");
+    assert_eq!(book.settle_non_members(|a| !a.is_onion()), 1);
+    assert_eq!(book.pass().unwrap().pending, 1);
+    assert_eq!(
+        book.settle_non_members(|a| !a.is_onion()),
+        0,
+        "settled once"
+    );
+    let t = book.mark_dialling(&v4(2), NOW).unwrap();
+    assert_eq!(
+        book.pass().unwrap().pending,
+        1,
+        "a non-member's session settles nothing"
+    );
+    book.release(&v4(2), Some(t));
+    book.mark_dialling(&v4(1), NOW).unwrap();
+    assert!(book.pass().unwrap().complete());
+}
+
+/// A pass is not written: a book read back has none, and no address is
+/// marked reached in any pass.
+#[test]
+fn a_pass_is_not_written() {
+    let mut book = CrawlBook::default();
+    assert!(book.seed(v4(1), 0, NOW));
+    book.start_pass(NOW, |_| true);
+    let t = book.mark_dialling(&v4(1), NOW).unwrap();
+    book.record_result(&v4(1), Some(t), SessionKind::Discovery, v2_ok(NOW), NOW);
+    assert_eq!(reached_set(&book, 1).len(), 1);
+    let back = CrawlBook::decode(&book.encode(MAGIC), MAGIC, NOW, *book.params()).unwrap();
+    assert_eq!(back.pass(), None);
+    assert!(reached_set(&back, 1).is_empty());
+    assert_eq!(back.len(), 1);
+}

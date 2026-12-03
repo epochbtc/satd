@@ -159,6 +159,13 @@ pub(super) struct CrawlRun {
     /// The aggregate the metrics and the status page read, and when it was
     /// taken: they are polled often, and a walk of a full book is not free.
     pub(super) aggregate: parking_lot::Mutex<Option<(Instant, crawlreport::Aggregate)>>,
+    /// The last completed census pass (D27), `None` until the first in
+    /// this process completes.
+    pub(super) census: parking_lot::Mutex<Option<crawlreport::Census>>,
+    /// When the census pass was last swept for addresses on networks the
+    /// crawl no longer dials ([`CrawlBook::settle_non_members`]), or an
+    /// empty pass restarted.
+    pub(super) pass_checked: parking_lot::Mutex<Option<Instant>>,
     /// The hourly snapshots; `None` without a data directory.
     snapshots: Option<parking_lot::Mutex<SnapshotStore>>,
     /// `checkcrawlnode`'s node-wide limits.
@@ -269,6 +276,10 @@ pub(super) const AGGREGATE_MAX_AGE: Duration = Duration::from_secs(10);
 /// under its lock, which the sessions need too; `getcrawlinfo` is a read
 /// call, so a client polling it in a loop must not keep the crawl waiting.
 pub(super) const INFO_AGGREGATE_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// How often the census pass is looked at: completed (its census kept and
+/// the next started), or swept for addresses the crawl no longer dials.
+const PASS_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Why the crawl starts no session now, as `getcrawlinfo` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,6 +593,8 @@ impl PeerManager {
             proxy_paused_until_ms: AtomicU64::new(0),
             proxy_silent_streak: std::sync::atomic::AtomicU32::new(0),
             aggregate: parking_lot::Mutex::new(None),
+            census: parking_lot::Mutex::new(None),
+            pass_checked: parking_lot::Mutex::new(None),
             snapshots,
             checks: Default::default(),
             #[cfg(test)]
@@ -783,6 +796,7 @@ impl PeerManager {
             out["proxy"] = serde_json::json!({ "set": false, "failures": 0 });
             out["sessions"] = serde_json::json!({ "reached": 0, "unreached": 0, "in_flight": { "clearnet": 0, "tor": 0 } });
             out["totals"] = serde_json::json!({ "totalbytessent": 0, "totalbytesrecv": 0 });
+            out["census"] = serde_json::json!({ "last": null, "current": null });
             return out;
         };
         let agg = self.crawl_aggregate(run, INFO_AGGREGATE_MAX_AGE);
@@ -829,6 +843,10 @@ impl PeerManager {
             "totals": {
                 "totalbytessent": run.totals.bytes_sent(),
                 "totalbytesrecv": run.totals.bytes_recv(),
+            },
+            "census": {
+                "last": run.census.lock().as_ref().map(crawlreport::census_json),
+                "current": crawlreport::pass_json(run.book.lock().pass()),
             },
         });
         if let (Some(o), Some(s)) = (out.as_object_mut(), settings.as_object()) {
@@ -1318,6 +1336,94 @@ impl PeerManager {
             && !self.fingerprinting.lock().contains(addr)
     }
 
+    /// The census pass's upkeep (D27), from the tick at most once a minute
+    /// once a pass is under way: start the first pass; when one completes,
+    /// keep its census and start the next; otherwise settle the pending
+    /// addresses on networks the crawl no longer dials, so a pass never
+    /// waits on them. A pass with no address is not a census: it is only
+    /// started again.
+    pub(super) fn crawl_pass_upkeep(&self, run: &CrawlRun, now: u64) {
+        let started = run.book.lock().pass().is_some();
+        let due_check = run
+            .pass_checked
+            .lock()
+            .is_none_or(|at| at.elapsed() >= PASS_CHECK_INTERVAL);
+        // Each step walks the book, so it runs at most once a minute: a
+        // pass every address of which was settled at its start (all in
+        // back-off) would otherwise complete and restart every tick.
+        if started && !due_check {
+            return;
+        }
+        // Read before the book's lock: crawl_networks takes it.
+        let member = self.crawl_pass_member();
+        let mut book = run.book.lock();
+        match book.pass() {
+            Some(p) if !p.complete() => {
+                book.settle_non_members(&member);
+            }
+            Some(p) => {
+                if p.total > 0 {
+                    let census = self.census_of(run, &book, p, now);
+                    tracing::info!(
+                        pass = p.id,
+                        addresses = p.total,
+                        reached = census.aggregate.reachable_total(),
+                        secs = now.saturating_sub(p.started),
+                        "crawl census pass complete"
+                    );
+                    *run.census.lock() = Some(census);
+                }
+                book.start_pass(now, &member);
+            }
+            None => {
+                book.start_pass(now, &member);
+            }
+        }
+        drop(book);
+        *run.pass_checked.lock() = Some(Instant::now());
+    }
+
+    /// Which addresses a census pass counts: those on a network the crawl
+    /// dials (`-crawlnet`, `-onlynet`, onion reachable), on a port it
+    /// dials, not banned or discouraged and not our own. Not whether a dial
+    /// could start this moment: a crawl-proxy outage does not settle every
+    /// clearnet address.
+    fn crawl_pass_member(&self) -> impl Fn(&PeerAddr) -> bool + '_ {
+        let nets = self.crawl_networks();
+        move |addr: &PeerAddr| {
+            nets.contains(&crawl::network_of(addr))
+                && !crate::net::is_bad_port(addr.port())
+                && !self.is_peer_addr_banned_or_discouraged(addr)
+                && !self.is_own_address(addr)
+        }
+    }
+
+    /// The census of completed pass `p`: the aggregate over the nodes
+    /// reached in it and, with `-countryfile`, their per-country totals.
+    fn census_of(
+        &self,
+        run: &CrawlRun,
+        book: &CrawlBook,
+        p: crate::net::crawlbook::Pass,
+        now: u64,
+    ) -> crawlreport::Census {
+        let mut aggregate = crawlreport::aggregate_of(book, book.reached_in_pass(p.id));
+        aggregate.countries = self.country_map.get().map(|map| {
+            crate::net::country::totals(
+                book.reached_in_pass(p.id).map(|(peer, _)| peer),
+                map,
+                run.config.export_min_k,
+            )
+        });
+        crawlreport::Census {
+            pass: p.id,
+            started: p.started,
+            finished: now,
+            addresses: p.total,
+            aggregate,
+        }
+    }
+
     /// One turn of the scheduler: start the sessions the limits allow now,
     /// spread over the next second at the rate.
     pub(super) fn crawl_tick(self: &Arc<Self>, sessions: &mut tokio::task::JoinSet<()>) {
@@ -1326,6 +1432,7 @@ impl PeerManager {
             return;
         }
         let now = crate::time::now_secs();
+        self.crawl_pass_upkeep(run, now);
         let now_ms = run.now_ms();
         let mut sched = run.scheduler.lock();
         let budget = sched.budget(now_ms);
