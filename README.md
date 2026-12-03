@@ -1,8 +1,9 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="satd" width="160" />
-
-<h1>satd</h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/satd-lockup-on-dark.svg" />
+  <img src="docs/assets/logo/satd-lockup.svg" alt="satd" width="320" />
+</picture>
 
 <p><strong>A Bitcoin Core-compatible full node in Rust.</strong></p>
 
