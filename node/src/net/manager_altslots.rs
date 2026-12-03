@@ -136,8 +136,6 @@ pub struct AltSlotCounts {
 struct Seen {
     /// Unix seconds.
     at: u64,
-    /// The crawl's book said it.
-    from_crawl: bool,
     /// The trust and services it matches an open rule with; `None` when it
     /// matches none.
     hit: Option<(Trust, u64)>,
@@ -469,19 +467,12 @@ impl PeerManager {
         // Per address, the newest word on it: when it was seen, and the
         // trust and services it matches with (`None` for a known miss).
         let mut seen: HashMap<PeerAddr, Seen> = HashMap::new();
-        let mut note = |addr: &PeerAddr, at: u64, from_crawl: bool, c: &Candidate| {
+        let mut note = |addr: &PeerAddr, at: u64, c: &Candidate| {
             let hit = matches_open(c).then(|| (c.trust(), c.services));
             match seen.get(addr) {
                 Some(s) if s.at >= at => {}
                 _ => {
-                    seen.insert(
-                        addr.clone(),
-                        Seen {
-                            at,
-                            from_crawl,
-                            hit,
-                        },
-                    );
+                    seen.insert(addr.clone(), Seen { at, hit });
                 }
             }
         };
@@ -493,26 +484,62 @@ impl PeerManager {
                     services: r.services,
                     flags: Default::default(),
                 };
-                note(addr, r.last_seen, false, &c);
+                note(addr, r.last_seen, &c);
             }
         });
-        self.read_crawl_book(|book, now_secs| {
-            for (addr, e) in book.snapshot(now_secs) {
-                let Some(o) = &e.observation else { continue };
-                let c = Candidate {
-                    fingerprint: o.fingerprint,
-                    user_agent: &o.user_agent,
-                    services: o.services,
-                    flags: Default::default(),
-                };
-                note(addr, o.at, true, &c);
-            }
-        });
+        // The crawl's reachable addresses, copied out under its book's lock
+        // and judged after it: the crawl's sessions wait on that lock. One
+        // with a crawl session open now is left out, so a trial does not
+        // open a second connection beside it.
+        let mut crawl_busy: HashSet<PeerAddr> = HashSet::new();
+        let crawl_live: Vec<(
+            PeerAddr,
+            u64,
+            crate::net::fingerprint::Fingerprint,
+            String,
+            u64,
+        )> = self
+            .read_crawl_book(|book, now_secs| {
+                let mut live = Vec::new();
+                for (addr, e) in book.snapshot(now_secs) {
+                    if e.in_flight(now_secs) {
+                        crawl_busy.insert(addr.clone());
+                        continue;
+                    }
+                    if let Some(o) = &e.observation {
+                        live.push((
+                            addr.clone(),
+                            o.at,
+                            o.fingerprint,
+                            o.user_agent.clone(),
+                            o.services,
+                        ));
+                    }
+                }
+                live
+            })
+            .unwrap_or_default();
+        for (addr, at, fingerprint, user_agent, services) in &crawl_live {
+            let c = Candidate {
+                fingerprint: *fingerprint,
+                user_agent,
+                services: *services,
+                flags: Default::default(),
+            };
+            note(addr, *at, &c);
+        }
+        // Reached by the crawl within its liveness window: dialled though
+        // not in the address book, whichever source's word is newer.
+        let crawl_reached: HashSet<&PeerAddr> = crawl_live.iter().map(|(a, ..)| a).collect();
         let mut ruled_out: HashSet<PeerAddr> = HashSet::new();
         let mut known: Vec<(Trust, PeerAddr, u64, bool)> = Vec::new();
         for (addr, s) in seen {
+            if crawl_busy.contains(&addr) {
+                continue;
+            }
+            let from_crawl = crawl_reached.contains(&addr);
             match s.hit {
-                Some((trust, services)) => known.push((trust, addr, services, s.from_crawl)),
+                Some((trust, services)) => known.push((trust, addr, services, from_crawl)),
                 None => {
                     ruled_out.insert(addr);
                 }
@@ -543,9 +570,10 @@ impl PeerManager {
             // A store candidate only while still in the book: the book is
             // where a failed dial's backoff and attempts are kept, and an
             // address it dropped would otherwise be dialled again every
-            // trial. A crawl candidate is never in the book; a failed dial
-            // passes it over as a rejected trial, and it leaves the
-            // candidates once the crawl stops reaching it.
+            // trial. An address the crawl reached within its liveness
+            // window need not be in it; a failed dial passes it over as a
+            // rejected trial, and it leaves the candidates once the crawl
+            // stops reaching it.
             if dialled.contains(&addr)
                 || rejected.contains(&addr)
                 || (!from_crawl && !self.addrman.read().contains(&addr))

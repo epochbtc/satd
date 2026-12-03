@@ -1227,6 +1227,31 @@ fn the_crawl_book_feeds_the_trials() {
         pm.pick_alt_trial(Instant::now(), &[], &config),
         Some(PeerAddr::Socket(btcd))
     );
+    // A newer store record that matches (a trial's own result) keeps the
+    // address a candidate though it is still not in the book: the crawl
+    // reached it within its window.
+    pm.alt_slots.state.lock().results.insert(
+        PeerAddr::Socket(btcd),
+        rec(known(Family::Btcd), BTCD, now + 30),
+        now + 30,
+    );
+    assert_eq!(
+        pm.pick_alt_trial(Instant::now(), &[], &config),
+        Some(PeerAddr::Socket(btcd))
+    );
+    // With a crawl session open to it, a trial leaves it alone.
+    let run = pm.crawl.get().unwrap();
+    let token = run
+        .book
+        .lock()
+        .mark_dialling(&PeerAddr::Socket(btcd), now)
+        .expect("dialling");
+    assert_eq!(pm.pick_alt_trial(Instant::now(), &[], &config), None);
+    assert!(
+        run.book
+            .lock()
+            .release(&PeerAddr::Socket(btcd), Some(token))
+    );
     pm.alt_slots.state.lock().results.insert(
         PeerAddr::Socket(btcd),
         rec(known(Family::Core), CORE, now + 60),
