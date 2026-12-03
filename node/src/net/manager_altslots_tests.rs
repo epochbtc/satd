@@ -1317,3 +1317,220 @@ fn an_address_mid_crawl_session_is_never_a_trial() {
         assert_eq!(pm.pick_alt_trial(Instant::now(), &[], &config), None);
     }
 }
+
+// ---- Family spread and -altrotate (D26) ----
+
+const BCOIN: &str = "/bcoin:2.2.0/";
+
+fn non_core(trust: Trust) -> AltRole {
+    AltRole::Matched {
+        rule: "family:non-core".into(),
+        trust,
+    }
+}
+
+fn store_record(pm: &PeerManager, addr: SocketAddr, fp: Fingerprint, ua: &str) {
+    let now = crate::time::now_secs();
+    pm.alt_slots.state.lock().results.insert(
+        PeerAddr::Socket(addr),
+        crate::net::survey::SurveyRecord {
+            fingerprint: fp,
+            user_agent: ua.into(),
+            protocol_version: 70016,
+            services: 1 | 8 | 1024,
+            v2: false,
+            asn: None,
+            first_seen: now,
+            last_seen: now,
+            probes: Default::default(),
+            shape: None,
+            verdict: Default::default(),
+            retry: Default::default(),
+        },
+        now,
+    );
+}
+
+/// Under the default rule, a trial goes to a family no slot holds before
+/// one the slots hold already; with no other family left, a second slot of
+/// one family is still filled. A rule that is not a bare `family:non-core`
+/// does not spread.
+#[test]
+fn the_default_rule_spreads_the_slots_over_families() {
+    for (rules, rule) in [
+        (&[][..], "family:non-core"),
+        (&["family:non-core@2"][..], "family:non-core@2"),
+    ] {
+        let (pm, _dir) = mk_pm();
+        alt(&pm, 2, rules, UaTrust::Consistent);
+        add_peer(
+            &pm,
+            settled(
+                1,
+                own_group(1),
+                Some(AltRole::Matched {
+                    rule: rule.into(),
+                    trust: Trust::Verified,
+                }),
+                known(Family::Btcd),
+                BTCD,
+            ),
+        );
+        let (btcd, bcoin) = (own_group(2), own_group(3));
+        // The repeat family is the better trusted, so trust alone would
+        // put it first.
+        store_record(&pm, btcd, known(Family::Btcd), BTCD);
+        store_record(&pm, bcoin, known(Family::Bcoin), "/Custom:1.0/");
+        learn(&pm, &[btcd, bcoin]);
+        let config = pm.alt_slot_config();
+        for _ in 0..10 {
+            assert_eq!(
+                pm.pick_alt_trial(Instant::now(), &[], &config),
+                Some(PeerAddr::Socket(bcoin)),
+                "{rules:?}"
+            );
+        }
+        pm.note_alt_trial_ended(
+            &PeerInfo::new(9, bcoin, Direction::Outbound),
+            Instant::now(),
+        );
+        assert_eq!(
+            pm.pick_alt_trial(Instant::now(), &[], &config),
+            Some(PeerAddr::Socket(btcd)),
+            "no other family: a second btcd slot"
+        );
+    }
+    // A rule with another term does not spread: trust alone orders.
+    let (pm, _dir) = mk_pm();
+    alt(
+        &pm,
+        2,
+        &["family:non-core+svc:witness"],
+        UaTrust::Consistent,
+    );
+    add_peer(
+        &pm,
+        settled(
+            1,
+            own_group(1),
+            Some(AltRole::Matched {
+                rule: "family:non-core+svc:witness".into(),
+                trust: Trust::Verified,
+            }),
+            known(Family::Btcd),
+            BTCD,
+        ),
+    );
+    let (btcd, bcoin) = (own_group(2), own_group(3));
+    store_record(&pm, btcd, known(Family::Btcd), BTCD);
+    store_record(&pm, bcoin, known(Family::Bcoin), "/Custom:1.0/");
+    learn(&pm, &[btcd, bcoin]);
+    let config = pm.alt_slot_config();
+    let picks: HashSet<_> = (0..40)
+        .filter_map(|_| pm.pick_alt_trial(Instant::now(), &[], &config))
+        .collect();
+    assert_eq!(picks, HashSet::from([PeerAddr::Socket(btcd)]), "by trust");
+}
+
+fn rotating_pm(rotate: Duration) -> (Arc<PeerManager>, tempfile::TempDir) {
+    let (pm, dir) = mk_pm();
+    pm.set_alt_slots(
+        AltConfig::new(1, Vec::new(), UaTrust::Consistent, Duration::from_secs(600))
+            .with_rotate(rotate),
+    );
+    add_peer(
+        &pm,
+        settled(
+            1,
+            own_group(1),
+            Some(non_core(Trust::Verified)),
+            known(Family::Btcd),
+            BTCD,
+        ),
+    );
+    (pm, dir)
+}
+
+/// `-altrotate`: a matched peer is due once it has held its slot that
+/// long, never with rotation off, and not twice at once.
+#[test]
+fn a_peer_is_due_to_rotate_after_altrotate() {
+    let hour = Duration::from_secs(3600);
+    let (pm, _dir) = rotating_pm(hour);
+    let now = Instant::now();
+    assert_eq!(
+        pm.alt_rotation_due(now, hour),
+        None,
+        "first look: held from now"
+    );
+    assert_eq!(pm.alt_rotation_due(now + hour, hour), Some(1));
+    assert_eq!(pm.alt_rotation_due(now + hour, Duration::ZERO), None, "off");
+    pm.alt_slots.state.lock().rotating = Some(1);
+    assert_eq!(pm.alt_rotation_due(now + hour, hour), None, "one at a time");
+    // A rotation lets a trial past "every alt-slot is filled".
+    assert!(pm.check_alt_trial(&pm.dials_in_flight.lock()).is_ok());
+    pm.alt_slots.state.lock().rotating = None;
+    assert!(pm.check_alt_trial(&pm.dials_in_flight.lock()).is_err());
+}
+
+/// A rotation trial that matches takes the slot and the old peer is
+/// disconnected after; one that does not match goes, and the old peer keeps
+/// its slot.
+#[test]
+fn a_rotation_trial_replaces_the_peer_only_when_it_matches() {
+    let (pm, _dir) = rotating_pm(Duration::from_secs(3600));
+    pm.alt_slots.state.lock().rotating = Some(1);
+    add_peer(
+        &pm,
+        settled(
+            2,
+            own_group(2),
+            Some(AltRole::Trial),
+            known(Family::Core),
+            CORE,
+        ),
+    );
+    pm.judge_alt_slot_peers();
+    assert!(!connected(&pm, 2), "no match");
+    assert_eq!(role(&pm, 1), Some(non_core(Trust::Verified)), "keeps it");
+    assert_eq!(pm.alt_slots.state.lock().rotating, None);
+
+    pm.alt_slots.state.lock().rotating = Some(1);
+    add_peer(
+        &pm,
+        settled(
+            3,
+            own_group(3),
+            Some(AltRole::Trial),
+            known(Family::Bcoin),
+            BCOIN,
+        ),
+    );
+    pm.judge_alt_slot_peers();
+    assert!(matches!(role(&pm, 3), Some(AltRole::Matched { .. })));
+    assert!(!connected(&pm, 1));
+    assert!(
+        pm.retired_behavior
+            .lock()
+            .contains(&(1, Some("alt-slot-rotated")))
+    );
+    assert_eq!(pm.alt_slot_counts().matched, 1);
+    assert!(pm.alt_slots.state.lock().held_since.contains_key(&3));
+}
+
+/// With no other candidate, a peer due to rotate keeps its slot and the
+/// rotation is not left pending.
+#[test]
+fn with_no_other_candidate_the_peer_keeps_its_slot() {
+    let hour = Duration::from_secs(3600);
+    let (pm, _dir) = rotating_pm(hour);
+    let now = Instant::now();
+    pm.alt_slots
+        .state
+        .lock()
+        .held_since
+        .insert(1, now - 2 * hour);
+    assert!(pm.open_alt_slot_peers(now, &[]).is_empty());
+    assert_eq!(pm.alt_slots.state.lock().rotating, None);
+    assert_eq!(role(&pm, 1), Some(non_core(Trust::Verified)));
+}
