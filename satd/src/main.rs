@@ -3173,8 +3173,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         tracing::warn!("fingerprintnode is off: {e}");
     }
 
-    // The network survey (#1353), off unless asked for: its store, then its
-    // loop, whose first connection waits one interval.
+    // The network survey (#1353), off unless asked for or turned on by
+    // `-altslots` (D26), whose trials draw on it: its store, then its loop,
+    // whose first connection waits one interval.
     if config.peersurvey {
         peer_manager.enable_survey(node::net::manager::SurveyConfig {
             interval: std::time::Duration::from_secs(config.peersurveyinterval),
@@ -3186,7 +3187,12 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         tracing::info!(
             interval_secs = config.peersurveyinterval,
             probes = config.peersurveyprobes,
-            "Network survey enabled"
+            "Network survey enabled{}",
+            if config.peersurvey_implied {
+                " for the alt-slots (-peersurvey=0 turns it off)"
+            } else {
+                ""
+            }
         );
     }
 
