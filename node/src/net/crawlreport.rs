@@ -348,6 +348,9 @@ pub struct Census {
     /// The reached set's aggregate; its book-wide counts are left out of
     /// [`census_json`].
     pub aggregate: Aggregate,
+    /// The addresses reached in it, for its file and the export: the book
+    /// cannot tell them once the next pass reaches them again.
+    pub members: Vec<PeerAddr>,
 }
 
 /// `getcrawlinfo`'s `census.last`: the pass, its start, end and duration,

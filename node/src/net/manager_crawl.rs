@@ -162,6 +162,12 @@ pub(super) struct CrawlRun {
     /// The last completed census pass (D27), `None` until the first in
     /// this process completes.
     pub(super) census: parking_lot::Mutex<Option<crawlreport::Census>>,
+    /// Completed census passes whose files are not written yet, oldest
+    /// first: `(pass, finished, members)`, at most [`CENSUS_FILES_QUEUED`].
+    census_files: parking_lot::Mutex<std::collections::VecDeque<(u32, u64, Vec<PeerAddr>)>>,
+    /// When a census file last failed to be written: the next try waits
+    /// [`crawlsnapshot::SNAPSHOT_RETRY_SECS`], as the hourly files' does.
+    census_failed: parking_lot::Mutex<Option<u64>>,
     /// When the census pass was last swept for addresses on networks the
     /// crawl no longer dials ([`CrawlBook::settle_non_members`]), or an
     /// empty pass restarted.
@@ -284,6 +290,10 @@ pub(super) const AGGREGATE_MAX_AGE: Duration = Duration::from_secs(10);
 /// under its lock, which the sessions need too; `getcrawlinfo` is a read
 /// call, so a client polling it in a loop must not keep the crawl waiting.
 pub(super) const INFO_AGGREGATE_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// Completed census passes whose files may wait to be written: more only
+/// on a book small enough for a pass a minute, where the oldest is dropped.
+const CENSUS_FILES_QUEUED: usize = 4;
 
 /// How often the census pass is looked at: completed (its census kept and
 /// the next started), or swept for addresses the crawl no longer dials.
@@ -605,6 +615,8 @@ impl PeerManager {
             proxy_silent_streak: std::sync::atomic::AtomicU32::new(0),
             aggregate: parking_lot::Mutex::new(None),
             census: parking_lot::Mutex::new(None),
+            census_files: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            census_failed: parking_lot::Mutex::new(None),
             pass_checked: parking_lot::Mutex::new(None),
             snapshots,
             checks: Default::default(),
@@ -943,10 +955,65 @@ impl PeerManager {
         }
     }
 
-    /// `dumpcrawlsnapshot`: the reachable set now, shaped as a Bitnodes
-    /// snapshot. Keyed unless `raw`; the first keyed export creates the
-    /// default key file. An error with the crawl off, or when the key does
-    /// not read.
+    /// Write the oldest completed census's file not written yet
+    /// (`census-<finished>.jsonl.gz`, lines as the hourly snapshot's), and
+    /// prune the old ones. Whether one was written. A failed write is tried
+    /// again after [`crawlsnapshot::SNAPSHOT_RETRY_SECS`], as an hourly
+    /// file's is; passes that complete faster than the checks
+    /// wait in a queue of [`CENSUS_FILES_QUEUED`], the oldest dropped past
+    /// it.
+    pub(super) fn crawl_census_file_tick(&self, now: u64) -> bool {
+        let Some(run) = self.crawl.get() else {
+            return false;
+        };
+        let Some(store) = &run.snapshots else {
+            return false;
+        };
+        if run
+            .census_failed
+            .lock()
+            .is_some_and(|f| now.saturating_sub(f) < crawlsnapshot::SNAPSHOT_RETRY_SECS)
+        {
+            return false;
+        }
+        // Oldest first; it leaves the queue only once written.
+        let Some((pass, finished, members)) = run.census_files.lock().front().cloned() else {
+            return false;
+        };
+        let ctx = self.crawl_export_context(run, finished);
+        let lines = {
+            let book = run.book.lock();
+            crawlsnapshot::snapshot_lines_of(book.entries_of(&members).collect(), &ctx)
+        };
+        let mut store = store.lock();
+        match store.write_census(finished, now, &lines) {
+            Ok(w) => {
+                *run.census_failed.lock() = None;
+                let mut queue = run.census_files.lock();
+                if queue.front().is_some_and(|(p, _, _)| *p == pass) {
+                    queue.pop_front();
+                }
+                tracing::debug!(file = %w.path.display(), bytes = w.bytes, pruned = w.pruned, "Wrote a crawl census file");
+                true
+            }
+            Err(e) => {
+                *run.census_failed.lock() = Some(now);
+                tracing::warn!(
+                    dir = %store.dir().display(),
+                    "Could not write a crawl census file (next try in {} min): {e}",
+                    crawlsnapshot::SNAPSHOT_RETRY_SECS / 60
+                );
+                false
+            }
+        }
+    }
+
+    /// `dumpcrawlsnapshot`: the last completed census (D27), or before one
+    /// completes in this run the reachable set now, shaped as a Bitnodes
+    /// snapshot; `satd.source` says which (`census` or `live`) and
+    /// `satd.census` gives the census's pass and times. Keyed unless `raw`;
+    /// the first keyed export creates the default key file. An error with
+    /// the crawl off, or when the key does not read.
     pub fn dump_crawl_snapshot(&self, raw: bool) -> Result<serde_json::Value, String> {
         let run = self.crawl.get().ok_or("The crawl is off (-crawl)")?;
         let mode = if raw {
@@ -962,8 +1029,32 @@ impl PeerManager {
                 min_k: run.config.export_min_k,
             }
         };
-        let ctx = self.crawl_export_context(run, crate::time::now_secs());
-        Ok(crawlsnapshot::export_json(&run.book.lock(), &ctx, &mode))
+        let census = run.census.lock().as_ref().map(|c| {
+            (
+                c.pass,
+                c.started,
+                c.finished,
+                c.addresses,
+                c.members.clone(),
+            )
+        });
+        let Some((pass, started, finished, addresses, members)) = census else {
+            let ctx = self.crawl_export_context(run, crate::time::now_secs());
+            let mut out = crawlsnapshot::export_json(&run.book.lock(), &ctx, &mode);
+            out["satd"]["source"] = serde_json::json!("live");
+            out["satd"]["census"] = serde_json::Value::Null;
+            return Ok(out);
+        };
+        let ctx = self.crawl_export_context(run, finished);
+        let mut out = {
+            let book = run.book.lock();
+            crawlsnapshot::export_json_of(&book, book.entries_of(&members).collect(), &ctx, &mode)
+        };
+        out["satd"]["source"] = serde_json::json!("census");
+        out["satd"]["census"] = serde_json::json!({
+            "pass": pass, "started": started, "finished": finished, "addresses": addresses,
+        });
+        Ok(out)
     }
 
     /// `checkcrawlnode` ([`crawlcheck`]): a live dial of `address`, and,
@@ -1303,7 +1394,11 @@ impl PeerManager {
                 _ = seed.tick() => self.crawl_seed_round().await,
                 _ = snapshot.tick() => {
                     let pm = Arc::clone(&self);
-                    let _ = tokio::task::spawn_blocking(move || pm.crawl_snapshot_tick(crate::time::now_secs())).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        pm.crawl_census_file_tick(crate::time::now_secs());
+                        pm.crawl_snapshot_tick(crate::time::now_secs())
+                    })
+                    .await;
                 }
             }
         }
@@ -1387,6 +1482,13 @@ impl PeerManager {
                         secs = now.saturating_sub(p.started),
                         "crawl census pass complete"
                     );
+                    {
+                        let mut queue = run.census_files.lock();
+                        if queue.len() == CENSUS_FILES_QUEUED {
+                            queue.pop_front();
+                        }
+                        queue.push_back((census.pass, census.finished, census.members.clone()));
+                    }
                     *run.census.lock() = Some(census);
                 }
                 book.start_pass(now, &member);
@@ -1449,6 +1551,10 @@ impl PeerManager {
             finished: now,
             addresses: p.total,
             aggregate,
+            members: book
+                .reached_in_pass(p.id)
+                .map(|(peer, _)| peer.clone())
+                .collect(),
         }
     }
 

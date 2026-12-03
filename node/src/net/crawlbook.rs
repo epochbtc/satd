@@ -870,6 +870,20 @@ impl CrawlBook {
         })
     }
 
+    /// The entries of `addrs` still in the book, each with the book's own
+    /// copy of its address.
+    pub fn entries_of<'a>(
+        &'a self,
+        addrs: &'a [PeerAddr],
+    ) -> impl Iterator<Item = (&'a PeerAddr, &'a CrawlEntry)> {
+        addrs.iter().filter_map(|a| {
+            match self.entries.get_key_value(&CrawlAddr::Peer(a.clone()))? {
+                (CrawlAddr::Peer(peer), e) => Some((peer, e)),
+                _ => None,
+            }
+        })
+    }
+
     /// Settle `e` in the pass under way if it was pending in it.
     fn settle(pass: &mut Option<Pass>, e: &mut CrawlEntry) {
         if let Some(p) = pass.as_mut()

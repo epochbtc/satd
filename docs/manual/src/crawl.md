@@ -810,7 +810,11 @@ read-only listener, and a bearer token needs `rpc:write` for it.
 
 A **snapshot** is the crawl's reachable set: every address with a completed
 handshake within the liveness window (`-crawlliveness`, 2 hours). It is the
-same set `getcrawlinfo` counts under `reachable`.
+same set `getcrawlinfo` counts under `reachable`. A **census** is the set of
+a completed [census pass](#census-passes): every node reached during one
+pass over the whole book, the set `getcrawlinfo` counts under
+`census.last`. The hourly files are snapshots; each completed pass is
+written as a census file, and `dumpcrawlsnapshot` gives the last census.
 
 ### Hourly snapshots
 
@@ -832,15 +836,32 @@ hourly and 90 MB of daily snapshots. A restart within the hour writes no
 second snapshot for it. Files in `crawl/` other than snapshots are left
 alone.
 
-**The snapshots hold raw IP addresses.** `crawl/` is created with the data
+### Census files
+
+When a census pass completes, its nodes are written to
+`crawl/census-<unix time>.jsonl.gz`, the time the pass completed, in the
+hourly snapshots' line format (each line's `timestamp` is that time). They
+are pruned as the hourly files are, apart from them: every census file of
+the last 7 days is kept, of older ones only the first of each UTC day, and
+none older than 90 days. Each hourly write prunes them too, so they age
+out while no pass completes. A census file is written at the next check,
+within a minute; a failed write is tried again 10 minutes later, as a
+failed hourly snapshot is. On a book
+small enough for passes to complete faster than that, up to four completed
+passes wait their turn, the oldest dropped past it.
+
+**The snapshots and census files hold raw IP addresses.** `crawl/` is created with the data
 directory's permissions, and each snapshot is written as `crawlbook.dat` is
 (the directory's permissions, execute bits dropped: 0600 under a 0700 data
 directory). Nothing reads them back over RPC.
 
 ### `dumpcrawlsnapshot [raw]`
 
-`dumpcrawlsnapshot` returns the reachable set now, shaped as a Bitnodes
-snapshot, so tools that read those read this:
+`dumpcrawlsnapshot` returns the last completed census, shaped as a Bitnodes
+snapshot, so tools that read those read this. Before a census pass
+completes in this run it returns the reachable set now instead, and
+`satd.source` says which. The nodes are the census's; each is given as the
+book holds it now (its `last_seen` may be later than the census):
 
 ```json
 {
@@ -856,7 +877,10 @@ snapshot, so tools that read those read this:
        "chain_check": null, "last_seen": 1790005980}],
     "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion": ["..."]
   },
-  "satd": {"export": "keyed", "chain": "main", "liveness": 7200,
+  "satd": {"source": "census",
+           "census": {"pass": 3, "started": 1790000000, "finished": 1790006400,
+                      "addresses": 58000},
+           "export": "keyed", "chain": "main", "liveness": 7200,
            "learned_not_dialled": {"i2p": 200, "cjdns": 34},
            "node_id": "hmac-sha256-128", "asn_min_count": 10,
            "countries": {"DE": 4100, "US": 3900, "...": "...", "other": 310,
@@ -867,11 +891,11 @@ snapshot, so tools that read those read this:
 
 | Field | What |
 |---|---|
-| `timestamp` | When the snapshot was taken, Unix seconds. |
+| `timestamp` | When the census completed (or, live, when the snapshot was taken), Unix seconds. |
 | `total_nodes` | Nodes in `nodes`. |
 | `latest_height` | This node's tip height. |
-| `nodes` | One entry per reachable node: keyed by node ID (or onion), or with `raw=true` by address. |
-| `satd` | `export` (`keyed` or `raw`), `chain`, `liveness` (the window, seconds), `learned_not_dialled` (I2P and CJDNS addresses learned: the crawl never dials them, so they are counts only); keyed, `node_id` (how IDs are made) and `asn_min_count`; `countries`, the nodes per country under `-countryfile` (null without one; folded below `-crawlexportmink` in both forms, as in `getcrawlinfo`), and with a country file `country_min_count`. |
+| `nodes` | One entry per node of the census (or reachable node): keyed by node ID (or onion), or with `raw=true` by address. |
+| `satd` | `source` (`census`, or `live` before a census completes), `census` (`pass`, `started`, `finished` and `addresses`, the addresses the pass started with; null when live), `export` (`keyed` or `raw`), `chain`, `liveness` (the window, seconds), `learned_not_dialled` (I2P and CJDNS addresses learned: the crawl never dials them, so they are counts only); keyed, `node_id` (how IDs are made) and `asn_min_count`; `countries`, the nodes per country under `-countryfile` (null without one; folded below `-crawlexportmink` in both forms, as in `getcrawlinfo`), and with a country file `country_min_count`. |
 
 Each node is Bitnodes' thirteen fields, then a `satd` object:
 

@@ -85,6 +85,14 @@ pub struct Transport {
     pub v2_advertised: u64,
 }
 
+/// A completed census pass, as `getcrawlinfo`'s `census.last` gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CensusPass {
+    pub pass: u64,
+    /// Seconds from its start to its end.
+    pub duration: u64,
+}
+
 /// One `getcrawlinfo` answer from a node running the crawl.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crawl {
@@ -92,8 +100,20 @@ pub struct Crawl {
     /// `-peersurvey` was asked for too: the survey row says it is
     /// superseded.
     pub peersurvey_superseded: bool,
-    /// Addresses with a handshake inside the liveness window.
+    /// The nodes the counts below are of: the last completed census's
+    /// (every node reached during one pass over the whole book) where the
+    /// node reports one, else those with a handshake inside the liveness
+    /// window.
     pub reachable: u64,
+    /// The last completed census pass, whose counts the panel shows;
+    /// `None` before one completes (or from a node without passes), and
+    /// the counts are the live ones.
+    pub census: Option<CensusPass>,
+    /// Addresses with a handshake inside the liveness window (two hours):
+    /// the live count, whichever the counts are of.
+    pub live_reachable: u64,
+    /// The pass under way: `(pass, settled, addresses)`.
+    pub pass: Option<(u64, u64, u64)>,
     /// `(network, count)` for each of [`NETWORKS`].
     pub by_network: Vec<(&'static str, u64)>,
     pub transport: Transport,
@@ -178,6 +198,9 @@ impl Default for Crawl {
             state: CrawlState::Running,
             peersurvey_superseded: false,
             reachable: 0,
+            census: None,
+            live_reachable: 0,
+            pass: None,
             by_network: NETWORKS.iter().map(|n| (*n, 0)).collect(),
             transport: Transport::default(),
             families: Vec::new(),
@@ -242,13 +265,32 @@ fn count(v: Option<&Value>, key: &str) -> u64 {
 /// Parse the answer of a node running the crawl. `None` without a
 /// reachable total or a state.
 pub fn parse(v: &Value) -> Option<Crawl> {
+    let live_reachable = v.get("reachable")?.get("total")?.as_u64()?;
+    let census_obj = v.pointer("/census/last").filter(|c| c.is_object());
+    let census = census_obj.map(|c| CensusPass {
+        pass: count(Some(c), "pass"),
+        duration: count(Some(c), "duration"),
+    });
+    let pass = v
+        .pointer("/census/current")
+        .filter(|c| c.is_object())
+        .map(|c| {
+            (
+                count(Some(c), "pass"),
+                count(Some(c), "settled"),
+                count(Some(c), "addresses"),
+            )
+        });
+    // The counts: the census's where there is one, else the live ones.
+    let top = v;
+    let v = census_obj.unwrap_or(v);
     let reachable_obj = v.get("reachable")?;
     let reachable = reachable_obj.get("total")?.as_u64()?;
-    let state = match v.get("state")?.as_str()? {
+    let state = match top.get("state")?.as_str()? {
         "running" => CrawlState::Running,
         "stopped" => CrawlState::Stopped,
         "held" => CrawlState::Held(
-            v.get("held_by")
+            top.get("held_by")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(word).collect())
                 .unwrap_or_default(),
@@ -290,17 +332,20 @@ pub fn parse(v: &Value) -> Option<Crawl> {
         // An older node counted its claimed addresses under `unknown` too.
         crate::survey::claimed_out_of_unknown(&mut families, &claimed);
     }
-    let sessions = v.get("sessions");
+    let sessions = top.get("sessions");
     let in_flight = sessions.and_then(|s| s.get("in_flight"));
-    let limits = v.get("limits");
-    let book = v.get("book");
+    let limits = top.get("limits");
+    let book = top.get("book");
     Some(Crawl {
         state,
-        peersurvey_superseded: v
+        peersurvey_superseded: top
             .get("peersurvey_superseded")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         reachable,
+        census,
+        live_reachable,
+        pass,
         by_network,
         transport,
         families,
@@ -318,6 +363,16 @@ pub fn parse(v: &Value) -> Option<Crawl> {
         book_max: count(book, "max_entries"),
         user_agents: None,
     })
+}
+
+/// A pass's duration as the panel gives it: minutes under two hours, else
+/// hours to a tenth.
+pub fn duration_text(secs: u64) -> String {
+    if secs < 2 * 3600 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{:.1} h", secs as f64 / 3600.0)
+    }
 }
 
 /// A hold reason as the panel states it.
@@ -393,12 +448,43 @@ impl Crawl {
         }
     }
 
+    /// What the counts are of: `N in census` or `N reachable`.
+    pub fn count_text(&self) -> String {
+        let n = crate::ui::format_num(self.reachable);
+        match self.census {
+            Some(_) => format!("{n} in census"),
+            None => format!("{n} reachable"),
+        }
+    }
+
+    /// The census line: the pass the counts are of and how long it took,
+    /// the live count, and how far the pass under way is. `None` before a
+    /// census.
+    pub fn census_line(&self) -> Option<String> {
+        let c = self.census?;
+        let mut out = format!(
+            "pass {}, {}; live {}",
+            c.pass,
+            duration_text(c.duration),
+            crate::ui::format_num(self.live_reachable)
+        );
+        if let Some((pass, settled, addresses)) = self.pass {
+            let pct = if addresses == 0 {
+                100.0
+            } else {
+                settled as f64 * 100.0 / addresses as f64
+            };
+            out.push_str(&format!("; pass {pass} {pct:.0} %"));
+        }
+        Some(out)
+    }
+
     /// The one line the row collapses to on a short terminal.
     pub fn summary(&self) -> String {
         format!(
-            "crawl: {}, {} reachable, non-Core {:.1} %, v2-only {}",
+            "crawl: {}, {}, non-Core {:.1} %, v2-only {}",
             self.state_text(),
-            crate::ui::format_num(self.reachable),
+            self.count_text(),
             self.non_core_pct(),
             crate::ui::format_num(self.transport.v2_only)
         )
@@ -734,5 +820,48 @@ pub(crate) mod tests {
             classify_with_agents(Ok(off), Ok(agents)),
             Poll::Hidden
         ));
+    }
+
+    /// With a completed census the counts are the census's, the live
+    /// count is kept beside them, and the census line gives the pass, its
+    /// duration, the live count and the pass under way.
+    /// Perturbation: parse the top-level counts and `reachable` is 21000.
+    #[test]
+    fn a_census_leads_and_the_live_count_follows() {
+        let mut v = reply();
+        let mut last = v.clone();
+        last["reachable"] = json!({"total": 30000, "ipv4": 18000, "ipv6": 4000, "onion": 8000});
+        last["pass"] = json!(3);
+        last["duration"] = json!(15800);
+        v["census"] = json!({
+            "last": last,
+            "current": {"pass": 4, "started": 0, "addresses": 60000, "settled": 15000},
+        });
+        let c = parse(&v).unwrap();
+        assert_eq!(c.reachable, 30000);
+        assert_eq!(c.live_reachable, 21000);
+        assert_eq!(c.by_network[0], ("ipv4", 18000));
+        assert_eq!(c.count_text(), "30,000 in census");
+        assert_eq!(
+            c.census_line().unwrap(),
+            "pass 3, 4.4 h; live 21,000; pass 4 25 %"
+        );
+        assert!(c.summary().contains("30,000 in census"), "{}", c.summary());
+    }
+
+    /// Before a census (`last` null) the counts are the live ones and
+    /// there is no census line; so from a node without passes.
+    #[test]
+    fn without_a_census_the_counts_are_live() {
+        let mut v = reply();
+        v["census"] = json!({"last": null, "current": {"pass": 1, "started": 0, "addresses": 10, "settled": 2}});
+        for v in [v, reply()] {
+            let c = parse(&v).unwrap();
+            assert_eq!((c.reachable, c.live_reachable), (21000, 21000));
+            assert_eq!(c.census, None);
+            assert_eq!(c.census_line(), None);
+            assert_eq!(c.count_text(), "21,000 reachable");
+        }
+        assert_eq!(duration_text(119 * 60), "119 min");
     }
 }
