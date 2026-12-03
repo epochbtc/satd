@@ -543,7 +543,17 @@ than a country is read at all.
                 "onion": {"count": 5900, "share": 0.281}},
   "sessions": {"reached": 50213, "unreached": 140022,
                "in_flight": {"clearnet": 31, "tor": 8}},
-  "totals": {"totalbytessent": 81234567, "totalbytesrecv": 912345678}
+  "totals": {"totalbytessent": 81234567, "totalbytesrecv": 912345678},
+  "census": {
+    "last": {"pass": 3, "started": 1796200000, "finished": 1796215800,
+             "duration": 15800, "addresses": 58000,
+             "reachable": {"total": 23400, "ipv4": 13600, "ipv6": 2900, "onion": 6900},
+             "transport": {"...": "..."}, "families": {"...": "..."},
+             "claimed": {"...": "..."}, "fake": {"...": "..."},
+             "closed_early": {"count": 110, "share": 0.0047}, "mismatches": 13,
+             "countries": null},
+    "current": {"pass": 4, "started": 1796215800, "addresses": 58100, "settled": 21000}
+  }
 }
 ```
 
@@ -568,6 +578,31 @@ than a country is read at all.
 | `countries` | With `-countryfile`, the reachable addresses per country, each with its share of `reachable.total`: ISO codes, `other` (countries under `-crawlexportmink`), `unknown` and `onion`. See [Country totals](#country-totals--countryfile). `null` without a country file. |
 | `sessions` | Sessions since start that completed a handshake (`reached`) or did not (`unreached`), and those open now. |
 | `totals` | The crawl's own bytes, as `getnettotals` names them; not counted there. |
+| `census` | The census passes (see [Census passes](#census-passes)). `last`: the last completed pass, the nodes with a handshake completed during it, counted as the live view counts the reachable set (`reachable`, `transport`, `families`, `claimed`, `fake`, `closed_early`, `mismatches`, `countries`), with the pass's number, `started` and `finished` (Unix seconds), `duration` and `addresses` (those it started with); `null` until a pass completes in this run. `current`: the pass under way, its start, the addresses it started with and how many of them are `settled`; `null` before the first starts. |
+
+### Census passes
+
+`reachable` is a live view: the nodes reached within the last liveness
+window (two hours). A walk of the whole book can take longer than that,
+so the crawl also runs in numbered **census passes**, and a completed
+pass is a census of the whole network as the crawl found it.
+
+A pass starts with the book as it stands: every address on a network the
+crawl dials, on a port it dials, not banned and not our own. It completes
+when each of those is **settled**: a session to it started since the pass
+began, it left the book, or it was in failure back-off when the pass began
+(a pass does not wait out back-offs). Addresses learned during the pass are
+dialled in it and counted if reached, but do not hold it up. Its census is
+every node with a handshake completed during the pass. The next pass
+starts as one completes; passes are looked at once a minute, so a census
+is kept up to a minute after its last address settles. A pass leaves
+nothing on disk: after a restart, `census.last` is `null` until the first
+pass of the new run completes, and the book read from `crawlbook.dat`
+makes that pass a whole one, started at once. A crawl that starts with an
+empty book (the first run, or no `crawlbook.dat`) starts its first pass
+after one liveness window of crawling, so its first census is not of the
+seeds alone. The scheduling, rates and liveness checks
+are the same with or without passes.
 
 It is a read: allowed on the read-only listener and to an `rpc:read` token.
 Over MCP it is `get_crawl_info`, in the read-only `mcp:read` profile.

@@ -400,6 +400,13 @@ pub struct CrawlEntry {
     /// For an address whose last observation is closed early only: when it
     /// is dialled again. Empty for every other entry.
     pub closed_early_retry: ClosedEarlyRetry,
+
+    // The census pass (D27). Kept in memory only, never written: a pass
+    // does not outlive the process.
+    /// The pass this address is still to be settled in, `0` for none.
+    pass_pending: u32,
+    /// The last pass a handshake with it completed in, `0` for none.
+    pass_reached: u32,
 }
 
 impl CrawlEntry {
@@ -429,6 +436,8 @@ impl CrawlEntry {
             first_reachable: None,
             observation: None,
             closed_early_retry: ClosedEarlyRetry::default(),
+            pass_pending: 0,
+            pass_reached: 0,
         }
     }
 
@@ -468,6 +477,12 @@ impl CrawlEntry {
     pub fn in_flight(&self, now: u64) -> bool {
         self.in_flight
             .is_some_and(|(opened, _)| now.saturating_sub(opened) < ABANDONED_AFTER_SECS)
+    }
+
+    /// Whether it is in failure back-off at `now`: its last session
+    /// completed no handshake and it is not due again yet.
+    pub fn backing_off(&self, now: u64) -> bool {
+        self.failures > 0 && self.retry_at.is_some_and(|retry| now < retry)
     }
 
     fn named(&mut self, source: u64, services: u64, time: u32, now: u64) {
@@ -738,6 +753,31 @@ pub struct CrawlBook {
     /// Observations the file held in an older format (version 2 or 3),
     /// dropped as it was read. Never written.
     dropped_old_observations: usize,
+    /// The census pass under way, if one was started. Never written.
+    pass: Option<Pass>,
+}
+
+/// A census pass (D27): it starts with the book as it stands and completes
+/// once every address it started with is settled, a session to it started
+/// since or it was in failure back-off. Addresses learned during the pass
+/// are dialled in it and count if reached, but do not hold it up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    /// Numbered from 1 in each process.
+    pub id: u32,
+    /// When it started, Unix seconds.
+    pub started: u64,
+    /// The addresses it started with.
+    pub total: usize,
+    /// Of those, the ones not settled yet.
+    pub pending: usize,
+}
+
+impl Pass {
+    /// Whether every address it started with is settled.
+    pub fn complete(&self) -> bool {
+        self.pending == 0
+    }
 }
 
 impl Default for CrawlBook {
@@ -755,6 +795,89 @@ impl CrawlBook {
             ips: HashMap::new(),
             params,
             dropped_old_observations: 0,
+            pass: None,
+        }
+    }
+
+    /// The census pass under way, if any.
+    pub fn pass(&self) -> Option<Pass> {
+        self.pass
+    }
+
+    /// Start a census pass at `now`, the one after the last. Its addresses
+    /// are those `member` accepts (on a network the crawl dials, not
+    /// banned): one in failure back-off, or with a session already open
+    /// (its result lands in this pass), is settled from the start; the rest
+    /// are pending until a session to it starts or it leaves the book.
+    pub fn start_pass(&mut self, now: u64, member: impl Fn(&PeerAddr) -> bool) -> Pass {
+        let id = self.pass.map_or(1, |p| p.id.wrapping_add(1).max(1));
+        let (mut total, mut pending) = (0, 0);
+        for (addr, e) in self.entries.iter_mut() {
+            e.pass_pending = 0;
+            let CrawlAddr::Peer(peer) = addr else {
+                continue;
+            };
+            if !member(peer) {
+                continue;
+            }
+            total += 1;
+            if !e.backing_off(now) && !e.in_flight(now) {
+                e.pass_pending = id;
+                pending += 1;
+            }
+        }
+        let pass = Pass {
+            id,
+            started: now,
+            total,
+            pending,
+        };
+        self.pass = Some(pass);
+        pass
+    }
+
+    /// Settle every pending address of the pass that `member` no longer
+    /// accepts (its network is no longer crawled), so a pass cannot wait
+    /// on addresses the crawl will never dial. Returns how many.
+    pub fn settle_non_members(&mut self, member: impl Fn(&PeerAddr) -> bool) -> usize {
+        let Some(pass) = self.pass.as_mut() else {
+            return 0;
+        };
+        let mut settled = 0;
+        for (addr, e) in self.entries.iter_mut() {
+            if e.pass_pending != pass.id {
+                continue;
+            }
+            let keep = match addr {
+                CrawlAddr::Peer(peer) => member(peer),
+                _ => false,
+            };
+            if !keep {
+                e.pass_pending = 0;
+                settled += 1;
+            }
+        }
+        pass.pending -= settled;
+        settled
+    }
+
+    /// The addresses with a handshake completed during pass `id`, as
+    /// [`Self::snapshot`] gives the reachable ones.
+    pub fn reached_in_pass(&self, id: u32) -> impl Iterator<Item = (&PeerAddr, &CrawlEntry)> {
+        self.entries.iter().filter_map(move |(addr, e)| match addr {
+            CrawlAddr::Peer(peer) if id != 0 && e.pass_reached == id => Some((peer, e)),
+            _ => None,
+        })
+    }
+
+    /// Settle `e` in the pass under way if it was pending in it.
+    fn settle(pass: &mut Option<Pass>, e: &mut CrawlEntry) {
+        if let Some(p) = pass.as_mut()
+            && e.pass_pending == p.id
+            && e.pass_pending != 0
+        {
+            e.pass_pending = 0;
+            p.pending -= 1;
         }
     }
 
@@ -993,6 +1116,7 @@ impl CrawlBook {
             Some(e) if !e.in_flight(now) => {
                 e.sessions = e.sessions.wrapping_add(1);
                 e.in_flight = Some((now, e.sessions));
+                Self::settle(&mut self.pass, e);
                 Some(e.sessions)
             }
             _ => None,
@@ -1048,6 +1172,7 @@ impl CrawlBook {
             _ => return false,
         }
         let liveness = self.params.liveness_secs;
+        let pass_id = self.pass.map(|p| p.id);
         let mut drop = false;
         self.update(&key, |e| {
             e.in_flight = None;
@@ -1085,6 +1210,9 @@ impl CrawlBook {
             }
             if result.reached() {
                 e.last_success = Some(now);
+                if let Some(id) = pass_id {
+                    e.pass_reached = id;
+                }
                 e.failures = 0;
                 e.failing_since = None;
                 e.retry_at = None;
@@ -1210,9 +1338,11 @@ impl CrawlBook {
     }
 
     fn remove(&mut self, addr: &CrawlAddr) {
-        let Some(e) = self.entries.remove(addr) else {
+        let Some(mut e) = self.entries.remove(addr) else {
             return;
         };
+        // Leaving the book settles it.
+        Self::settle(&mut self.pass, &mut e);
         self.lru.remove(&(e.lru_key(), addr.clone()));
         let Some(ip) = socket_ip(addr) else { return };
         let Some(n) = self.ips.get_mut(&ip) else {
@@ -1514,6 +1644,8 @@ fn decode_entry(r: &mut Reader, version: u32) -> Result<CrawlEntry, String> {
             None
         },
         closed_early_retry: ClosedEarlyRetry::default(),
+        pass_pending: 0,
+        pass_reached: 0,
     };
     if version >= 5 {
         entry.closed_early_retry = survey::decode_retry(r)?;

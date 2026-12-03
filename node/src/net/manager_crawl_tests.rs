@@ -3941,3 +3941,132 @@ fn a_fingerprint_sends_the_user_agent_its_capture_reports() {
     assert_eq!(v.user_agent, pm.session_run().unwrap().user_agent);
     assert!(v.user_agent.contains("census"), "{}", v.user_agent);
 }
+
+// ---- Census passes (D27) ----
+
+/// The first upkeep starts pass 1 over the book. Once every address in it
+/// is settled (two reached, one down and so in back-off), the next upkeep
+/// keeps its census as `getcrawlinfo`'s `census.last`, the nodes reached in
+/// the pass with its start, end and duration and none of the book-wide
+/// counts, and starts pass 2, where the down address is settled from the
+/// start. With the crawl off both are null.
+/// Perturbation: drop the census in `crawl_pass_upkeep` and `last` stays
+/// null.
+#[test]
+fn a_completed_pass_is_getcrawlinfos_census() {
+    let (off, _d) = mk_pm_with(None);
+    let census = &off.get_crawl_info()["census"];
+    assert!(
+        census["last"].is_null() && census["current"].is_null(),
+        "{census}"
+    );
+
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let now = crate::time::now_secs();
+    let peers = [
+        PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333))),
+        PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 2], 8333))),
+        PeerAddr::Socket(SocketAddr::from(([198, 51, 100, 7], 8333))),
+    ];
+    for peer in &peers {
+        assert!(run.book.lock().seed(peer.clone(), 0, now), "{peer}");
+    }
+    // The book started empty: let the first pass start now.
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    let info = pm.get_crawl_info();
+    assert!(info["census"]["last"].is_null(), "{info}");
+    assert_eq!(
+        info["census"]["current"],
+        serde_json::json!({ "pass": 1, "started": now, "addresses": 3, "settled": 0 })
+    );
+
+    for (i, peer) in peers.iter().enumerate() {
+        let token = run.book.lock().mark_dialling(peer, now).unwrap();
+        let result = SessionResult {
+            v2: Attempt::Failed,
+            v1: if i < 2 { Attempt::Ok } else { Attempt::Failed },
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(peer, Some(token), SessionKind::Discovery, result, now);
+    }
+    pm.crawl_pass_upkeep(run, now + 5);
+    let info = pm.get_crawl_info();
+    assert_eq!(
+        info["census"]["current"]["pass"], 1,
+        "not before the minute's check"
+    );
+
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 5);
+    let info = pm.get_crawl_info();
+    let last = &info["census"]["last"];
+    assert_eq!(last["pass"], 1, "{info}");
+    assert_eq!(last["started"], now);
+    assert_eq!(last["finished"], now + 5);
+    assert_eq!(last["duration"], 5);
+    assert_eq!(last["addresses"], 3);
+    assert_eq!(last["reachable"]["total"], 2, "{last}");
+    assert_eq!(last["reachable"]["ipv4"], 2);
+    assert!(
+        last.get("book").is_none() && last.get("retries").is_none(),
+        "{last}"
+    );
+    assert!(last["countries"].is_null(), "no country file");
+    assert_eq!(
+        info["census"]["current"],
+        serde_json::json!({ "pass": 2, "started": now + 5, "addresses": 3, "settled": 1 }),
+        "the down address is in back-off"
+    );
+}
+
+/// A crawl that starts with an empty book waits one liveness window before
+/// its first pass, which would otherwise be a census of the seeds alone; a
+/// crawl whose book is read from `crawlbook.dat` starts its first pass at
+/// once.
+/// Perturbation: start the first pass at once whatever the book and the
+/// empty book's pass starts at `now`.
+#[test]
+fn the_first_pass_waits_a_liveness_window_over_an_empty_book() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join(crate::net::crawlbook::CRAWL_FILE);
+    let (pm, _d) = mk_pm_with(None);
+    let run = enable(
+        &pm,
+        CrawlConfig {
+            path: Some(path.clone()),
+            ..config()
+        },
+    );
+    assert!(!run.book_loaded);
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    assert!(run.book.lock().seed(a, 0, now));
+    pm.crawl_pass_upkeep(run, now);
+    assert_eq!(run.book.lock().pass(), None, "not yet");
+    let window = run.config.liveness_secs;
+    pm.crawl_pass_upkeep(run, now + window - 1);
+    assert_eq!(run.book.lock().pass(), None, "still not");
+    pm.crawl_pass_upkeep(run, now + window);
+    assert_eq!(run.book.lock().pass().map(|p| p.total), Some(1));
+
+    pm.dump_crawl();
+    let (pm2, _d2) = mk_pm_with(None);
+    let run2 = enable(
+        &pm2,
+        CrawlConfig {
+            path: Some(path),
+            ..config()
+        },
+    );
+    assert!(run2.book_loaded);
+    pm2.crawl_pass_upkeep(run2, now);
+    assert_eq!(
+        run2.book.lock().pass().map(|p| (p.id, p.total)),
+        Some((1, 1)),
+        "a book read from disk starts its first pass at once"
+    );
+}
