@@ -20,7 +20,8 @@
 //!   `servicesnames` name in lower case.
 //!
 //! Earlier rules have priority. With alt-slots on and no rule, the one rule
-//! is `family:non-core`.
+//! is `family:non-core`. A `family:non-core` rule with no other term
+//! spreads its slots over families ([`Rule::spreads_families`], D26).
 
 use std::fmt;
 use std::time::Duration;
@@ -44,6 +45,8 @@ pub const MAX_OUTBOUND_FULL_RELAY_CEILING: usize = 64;
 pub const ALT_SLOTS_WARN: usize = 4;
 /// `-altfillwait`'s default, in seconds.
 pub const DEFAULT_ALT_FILL_WAIT_SECS: u64 = 600;
+/// `-altrotate`'s ceiling, in hours: ten years.
+pub const MAX_ALT_ROTATE_HOURS: u64 = 10 * 365 * 24;
 /// The least time between a trial connection that did not match and the
 /// next trial dial.
 pub const ALT_TRIAL_INTERVAL: Duration = Duration::from_secs(30);
@@ -269,6 +272,13 @@ impl Rule {
         })
     }
 
+    /// Whether the rule is `family:non-core` alone (with or without a cap),
+    /// whose slots go each to a family no other of its slots holds while a
+    /// candidate of one is known (D26).
+    pub fn spreads_families(&self) -> bool {
+        self.terms == [Term::Family(FamilyTerm::NonCore)]
+    }
+
     /// Whether a peer with `services` can meet the rule's `svc:` terms: what
     /// the address book tells before a dial.
     pub fn services_may_match(&self, services: u64) -> bool {
@@ -401,6 +411,9 @@ pub struct AltConfig {
     pub ua_trust: UaTrust,
     /// `-altfillwait`.
     pub fill_wait: Duration,
+    /// `-altrotate`: a matched peer that has held its slot this long is
+    /// replaced by another candidate, if one matches. Zero: never.
+    pub rotate: Duration,
 }
 
 impl Default for AltConfig {
@@ -410,6 +423,7 @@ impl Default for AltConfig {
             rules: vec![Rule::default_rule()],
             ua_trust: UaTrust::default(),
             fill_wait: Duration::from_secs(DEFAULT_ALT_FILL_WAIT_SECS),
+            rotate: Duration::ZERO,
         }
     }
 }
@@ -432,7 +446,13 @@ impl AltConfig {
             rules,
             ua_trust,
             fill_wait,
+            rotate: Duration::ZERO,
         }
+    }
+
+    /// With `-altrotate` set to `rotate` (zero: off).
+    pub fn with_rotate(self, rotate: Duration) -> AltConfig {
+        AltConfig { rotate, ..self }
     }
 
     /// The first rule `c` matches that has a slot left under its cap, with
@@ -694,6 +714,24 @@ mod tests {
             c.choose(&cand(known(Family::Core), "/Satoshi:28.1.0/"), |_| 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_a_bare_non_core_rule_spreads_families() {
+        for (text, spreads) in [
+            ("family:non-core", true),
+            ("family:non-core@2", true),
+            ("family:non-core+svc:p2p_v2", false),
+            ("family:btcd", false),
+            ("ua:*", false),
+        ] {
+            assert_eq!(
+                Rule::parse(text).unwrap().spreads_families(),
+                spreads,
+                "{text}"
+            );
+        }
+        assert!(Rule::default_rule().spreads_families());
     }
 
     #[test]

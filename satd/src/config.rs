@@ -841,6 +841,9 @@ pub struct Config {
     /// `-altfillwait`: seconds an alt-slot waits for a match before an
     /// ordinary fallback peer takes it. Default 600.
     pub altfillwait: u64,
+    /// `-altrotate`: hours a matched alt-slot peer holds its slot before
+    /// another matching candidate replaces it. Default 0 (never).
+    pub altrotate: u64,
     /// Bitcoin Core's `-networkactive`: start with P2P networking enabled.
     /// Default true; `-networkactive=0` boots with networking paused (no
     /// inbound accepts, no outbound dials) until `setnetworkactive true`.
@@ -4597,6 +4600,7 @@ impl Config {
             altprefer: alt_slots.altprefer,
             altuatrust: alt_slots.altuatrust,
             altfillwait: alt_slots.altfillwait,
+            altrotate: alt_slots.altrotate,
             networkactive,
             txindex,
             addressindex,
@@ -5406,6 +5410,7 @@ impl Config {
             "prefer": self.altprefer,
             "ua_trust": self.altuatrust,
             "fill_wait_secs": self.altfillwait,
+            "rotate_hours": self.altrotate,
         });
         out
     }
@@ -9283,8 +9288,8 @@ impl Config {
 }
 
 /// `-maxoutboundfullrelay`, `-enable-dangerously-large-outbound-peer-limit`,
-/// `-altslots`, `-altprefer`, `-altuatrust` and `-altfillwait` (see
-/// [`CliArgs::alt_slot_args`]).
+/// `-altslots`, `-altprefer`, `-altuatrust`, `-altfillwait` and
+/// `-altrotate` (see [`CliArgs::alt_slot_args`]).
 #[derive(Debug, Clone, Default)]
 pub struct AltSlotArgs {
     pub maxoutboundfullrelay: Option<usize>,
@@ -9293,6 +9298,7 @@ pub struct AltSlotArgs {
     pub altprefer: Vec<String>,
     pub altuatrust: Option<String>,
     pub altfillwait: Option<u64>,
+    pub altrotate: Option<u64>,
 }
 
 const ALT_SLOT_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
@@ -9332,6 +9338,12 @@ const ALT_SLOT_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         StratumArgKind::U64,
         "Seconds an alt-slot waits for a matching peer before an ordinary peer fills it, until a match turns up (default: 600)",
     ),
+    (
+        "altrotate",
+        "HOURS",
+        StratumArgKind::U64,
+        "Hours a matched alt-slot peer keeps its slot before another matching peer replaces it, connected before the old one is dropped; with no other match the peer keeps it. 0 never rotates (default: 0)",
+    ),
 ];
 
 impl clap::Args for AltSlotArgs {
@@ -9363,6 +9375,7 @@ impl clap::FromArgMatches for AltSlotArgs {
                 .unwrap_or_default(),
             altuatrust: m.remove_one("altuatrust"),
             altfillwait: m.remove_one("altfillwait"),
+            altrotate: m.remove_one("altrotate"),
         })
     }
 
@@ -9384,6 +9397,7 @@ struct AltSlotSettings {
     altprefer: Vec<String>,
     altuatrust: String,
     altfillwait: u64,
+    altrotate: u64,
 }
 
 /// `-maxoutboundfullrelay` and the alt-slot options, the command line over
@@ -9448,6 +9462,20 @@ fn resolve_alt_slots(
             .map_err(|_| format!("-altfillwait must be a whole number of seconds, not \"{v}\""))?,
         (None, None) => altslots::DEFAULT_ALT_FILL_WAIT_SECS,
     };
+    let altrotate = match (cli.altrotate, file_get("altrotate")) {
+        (Some(n), _) => n,
+        (None, Some(v)) => v
+            .trim()
+            .parse()
+            .map_err(|_| format!("-altrotate must be a whole number of hours, not \"{v}\""))?,
+        (None, None) => 0,
+    };
+    if altrotate > altslots::MAX_ALT_ROTATE_HOURS {
+        return Err(format!(
+            "-altrotate={altrotate} is above {} hours",
+            altslots::MAX_ALT_ROTATE_HOURS
+        ));
+    }
     Ok(AltSlotSettings {
         maxoutboundfullrelay,
         dangerous_outbound_limit,
@@ -9455,6 +9483,7 @@ fn resolve_alt_slots(
         altprefer,
         altuatrust,
         altfillwait,
+        altrotate,
     })
 }
 
@@ -9477,6 +9506,7 @@ impl Config {
             altslots::UaTrust::parse(&self.altuatrust).unwrap_or_default(),
             std::time::Duration::from_secs(self.altfillwait),
         )
+        .with_rotate(std::time::Duration::from_secs(self.altrotate * 3600))
     }
 }
 
@@ -10466,6 +10496,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "altprefer",
         "altuatrust",
         "altfillwait",
+        "altrotate",
         "minrelaytxfee",
         "dustrelayfee",
         "datacarriersize",
@@ -11349,6 +11380,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "altprefer",
     "altuatrust",
     "altfillwait",
+    "altrotate",
     "networkactive",
     // Esplora
     "esplora",
@@ -13478,6 +13510,19 @@ blockmintxfee=0.00001
             (3, 2, node::net::altslots::UaTrust::Strict)
         );
         assert_eq!(alt.fill_wait, std::time::Duration::from_secs(30));
+        assert_eq!(alt.rotate, std::time::Duration::ZERO, "-altrotate is off");
+        let c = load(&["-altslots=2", "-altrotate=6"]).unwrap();
+        assert_eq!(c.altrotate, 6);
+        assert_eq!(
+            c.alt_slot_config().rotate,
+            std::time::Duration::from_secs(6 * 3600)
+        );
+        assert_eq!(c.effective_view()["p2p"]["alt_slots"]["rotate_hours"], 6);
+        assert!(
+            load(&["-altrotate=87601"])
+                .unwrap_err()
+                .contains("-altrotate")
+        );
         std::fs::write(
             dir.path().join("bitcoin.conf"),
             "altslots=2\naltprefer=family:floresta\naltprefer=family:btcd\n",

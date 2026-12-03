@@ -564,6 +564,29 @@ matching peer is reachable. Trials go on; when one matches, it takes the
 slot and the fallback is disconnected (`alt-slot-fallback-replaced`). A
 fallback that turns out to match takes the slot itself.
 
+#### One family per slot
+
+Under a `family:non-core` rule with no other term (the default rule, with
+or without a cap), trials go first to families none of that rule's slots
+holds: with a btcd peer in one slot, a known bcoin or Floresta candidate is
+tried before another btcd one, whatever their trust. A second slot of one
+family is filled only when no candidate of another family is known. A peer
+already in a slot is never dropped for it. Other rules fill by trust alone.
+
+#### Rotation (`-altrotate`)
+
+`-altrotate=<hours>` (default 0: never) bounds how long one matched peer
+holds a slot. Once a peer has held its slot that long (counted from when it
+matched; a restart starts the count again), and
+every slot is matched, the next trial looks for a replacement as for an
+empty slot, the leaving peer's family and rule counted as free. The trial
+is connected while the old peer still holds the slot; only if it matches
+does it take the slot, and the old peer is then disconnected
+(`alt-slot-rotated`), so the slot is never empty for the rotation. A trial
+that does not match goes as any trial does; with no other candidate the
+peer keeps its slot, and the next look waits the trial interval. One
+rotation at a time, the longest-held peer first.
+
 ### The full-relay outbound count
 
 `-maxoutboundfullrelay=<n>` (default 8, Core's
@@ -586,7 +609,7 @@ is a startup error.
 
 ### Reload
 
-All six options reload on SIGHUP. A value past its limits refuses the
+All seven options (with `-altrotate`) reload on SIGHUP. A value past its limits refuses the
 whole reload, with the running values kept. Raising `-altslots` fills the
 new slots from the next pass; when every full-relay slot is taken, a match
 pushes the count one over and the usual surplus rule then drops an ordinary

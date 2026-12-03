@@ -886,6 +886,7 @@ fn field_specs() -> Vec<FieldSpec> {
         live!("altprefer", altprefer, apply_outbound_slots),
         live!("altuatrust", altuatrust, apply_outbound_slots),
         live!("altfillwait", altfillwait, apply_outbound_slots),
+        live!("altrotate", altrotate, apply_outbound_slots),
         live!("maxinboundperip", maxinboundperip, |c, h| {
             h.peer_manager.set_max_inbound_per_ip(c.maxinboundperip)
         }),
