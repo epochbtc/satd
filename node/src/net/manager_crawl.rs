@@ -165,6 +165,9 @@ pub(super) struct CrawlRun {
     /// Completed census passes whose files are not written yet, oldest
     /// first: `(pass, finished, members)`, at most [`CENSUS_FILES_QUEUED`].
     census_files: parking_lot::Mutex<std::collections::VecDeque<(u32, u64, Vec<PeerAddr>)>>,
+    /// When a census file last failed to be written: the next try waits
+    /// [`crawlsnapshot::SNAPSHOT_RETRY_SECS`], as the hourly files' does.
+    census_failed: parking_lot::Mutex<Option<u64>>,
     /// When the census pass was last swept for addresses on networks the
     /// crawl no longer dials ([`CrawlBook::settle_non_members`]), or an
     /// empty pass restarted.
@@ -613,6 +616,7 @@ impl PeerManager {
             aggregate: parking_lot::Mutex::new(None),
             census: parking_lot::Mutex::new(None),
             census_files: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            census_failed: parking_lot::Mutex::new(None),
             pass_checked: parking_lot::Mutex::new(None),
             snapshots,
             checks: Default::default(),
@@ -954,7 +958,8 @@ impl PeerManager {
     /// Write the oldest completed census's file not written yet
     /// (`census-<finished>.jsonl.gz`, lines as the hourly snapshot's), and
     /// prune the old ones. Whether one was written. A failed write is tried
-    /// again on the next check; passes that complete faster than the checks
+    /// again after [`crawlsnapshot::SNAPSHOT_RETRY_SECS`], as an hourly
+    /// file's is; passes that complete faster than the checks
     /// wait in a queue of [`CENSUS_FILES_QUEUED`], the oldest dropped past
     /// it.
     pub(super) fn crawl_census_file_tick(&self, now: u64) -> bool {
@@ -964,6 +969,13 @@ impl PeerManager {
         let Some(store) = &run.snapshots else {
             return false;
         };
+        if run
+            .census_failed
+            .lock()
+            .is_some_and(|f| now.saturating_sub(f) < crawlsnapshot::SNAPSHOT_RETRY_SECS)
+        {
+            return false;
+        }
         // Oldest first; it leaves the queue only once written.
         let Some((pass, finished, members)) = run.census_files.lock().front().cloned() else {
             return false;
@@ -976,6 +988,7 @@ impl PeerManager {
         let mut store = store.lock();
         match store.write_census(finished, now, &lines) {
             Ok(w) => {
+                *run.census_failed.lock() = None;
                 let mut queue = run.census_files.lock();
                 if queue.front().is_some_and(|(p, _, _)| *p == pass) {
                     queue.pop_front();
@@ -984,7 +997,12 @@ impl PeerManager {
                 true
             }
             Err(e) => {
-                tracing::warn!(dir = %store.dir().display(), "Could not write a crawl census file: {e}");
+                *run.census_failed.lock() = Some(now);
+                tracing::warn!(
+                    dir = %store.dir().display(),
+                    "Could not write a crawl census file (next try in {} min): {e}",
+                    crawlsnapshot::SNAPSHOT_RETRY_SECS / 60
+                );
                 false
             }
         }

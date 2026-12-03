@@ -845,7 +845,8 @@ are pruned as the hourly files are, apart from them: every census file of
 the last 7 days is kept, of older ones only the first of each UTC day, and
 none older than 90 days. Each hourly write prunes them too, so they age
 out while no pass completes. A census file is written at the next check,
-within a minute; a failed write is tried again at the one after. On a book
+within a minute; a failed write is tried again 10 minutes later, as a
+failed hourly snapshot is. On a book
 small enough for passes to complete faster than that, up to four completed
 passes wait their turn, the oldest dropped past it.
 

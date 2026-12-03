@@ -4187,3 +4187,38 @@ fn every_completed_pass_gets_its_census_file() {
         vec![now + 10, now + 20]
     );
 }
+
+/// A census file that cannot be written is tried again only after
+/// `SNAPSHOT_RETRY_SECS`, as an hourly file is: a failing disk is not
+/// walked and warned about every minute.
+/// Perturbation: drop the back-off and the write at +60 s succeeds.
+#[test]
+fn a_failed_census_file_waits_before_its_retry() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    assert!(run.book.lock().seed(a.clone(), 0, now));
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    let token = run.book.lock().mark_dialling(&a, now).unwrap();
+    let ok = SessionResult {
+        v2: Attempt::Failed,
+        v1: Attempt::Ok,
+        observation: None,
+    };
+    run.book
+        .lock()
+        .record_result(&a, Some(token), SessionKind::Liveness, ok, now);
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 1);
+    // A file where the directory should be: the write fails.
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    std::fs::write(&snaps, b"").unwrap();
+    assert!(!pm.crawl_census_file_tick(now + 2));
+    std::fs::remove_file(&snaps).unwrap();
+    assert!(!pm.crawl_census_file_tick(now + 62), "not before the retry");
+    assert!(pm.crawl_census_file_tick(now + 2 + crawlsnapshot::SNAPSHOT_RETRY_SECS));
+    assert_eq!(crawlsnapshot::list_census(&snaps).unwrap(), vec![now + 1]);
+}
