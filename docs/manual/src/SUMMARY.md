@@ -10,6 +10,7 @@
 
 - [Observability & Metrics](observability.md)
 - [Configuration, Tuning & Reload](configuration.md)
+- [Networks (testnet5)](networks.md)
 - [Transaction-Filtering Policy](policy.md)
 - [Consensus Engines & Shadow Verification](consensus.md)
 - [Initial Block Download & Fast Sync](ibd.md)

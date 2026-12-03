@@ -18,7 +18,7 @@ It includes every fix shipped in 0.7.1:
 
 - Consensus: `-consensus` defaults to `cpp-shadow`, the Rust engine deciding and Core's interpreter checking it; `rust-shadow` keeps the old order.
 - Network: testnet5 (BIP 95): `-testnet5`, `-chain=testnet5` or `testnet5=1`; data in `testnet5/`, ports 18353 (P2P) and 18352 (RPC); no seeds yet, so give it `-connect` or `-addnode`.
-- Consensus: testnet5 enforces BIP 54 (the consensus cleanup) from block 1: `time-timewarp-attack`, `time-negative-interval`, `bad-txns-legacy-sigops`, `bad-txns-size`, `bad-cb-locktime`, `bad-cb-sequence`, as Core #35793. Regtest gets it with `-test=bip54`.
+- Consensus: testnet5 enforces BIP 54 (the consensus cleanup) from block 1: `time-timewarp-attack`, `time-negative-interval`, `bad-txns-legacy-sigops`, `bad-txns-size`, `bad-cb-locktime`, `bad-cb-sequence`, as Core #35793, listed by `getdeploymentinfo` as `consensuscleanup`. Regtest gets it with `-test=bip54`.
 - Mining: on testnet5 (and regtest `-test=bip54`) every template time-locks its coinbase to the previous height and keeps BIP 54's time floors; `getblocktemplate` lists `!consensuscleanup` and requires the client rule; the mempool refuses `txn-size-64` and `bad-txns-legacy-sigops`.
 - Consensus: `-test=bip94` enforces BIP 94's timewarp rule on regtest, as in Core (#1245).
 - Consensus: P2SH, WITNESS and TAPROOT are on for every block except Core's three exception blocks, as in Core, instead of from activation heights; main-chain verdicts are unchanged (#1244, #724).

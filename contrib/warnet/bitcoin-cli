@@ -21,7 +21,7 @@ for a in "$@"; do
         -rpcuser=*|--rpcuser=*) user="${a#*=}" ;;
         -rpcpassword=*|--rpcpassword=*) pass="${a#*=}" ;;
         -rpcport=*|--rpcport=*) port="${a#*=}" ;;
-        -regtest|--regtest|-testnet|--testnet|-testnet4|--testnet4|-signet|--signet|-chain=*|--chain=*) chain="$a" ;;
+        -regtest|--regtest|-testnet|--testnet|-testnet4|--testnet4|-testnet5|--testnet5|-signet|--signet|-chain=*|--chain=*) chain="$a" ;;
         -generate|-generate=*|--generate|--generate=*)
             echo "bitcoin-cli (satd): -generate needs a wallet and satd is keyless; use generatetoaddress or generatetodescriptor" >&2
             exit 1 ;;

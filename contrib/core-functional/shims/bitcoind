@@ -59,6 +59,7 @@ CHAIN_DIRS = {
     "regtest": "regtest",
     "testnet": "testnet3",
     "testnet4": "testnet4",
+    "testnet5": "testnet5",
     "signet": "signet",
     "main": "",
 }

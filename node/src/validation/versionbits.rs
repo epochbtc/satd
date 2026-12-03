@@ -139,6 +139,32 @@ pub fn taproot_deployment(chain: Chain) -> Bip9Deployment {
     }
 }
 
+/// `consensuscleanup` (BIP 54), where satd enforces it: Core #35793's
+/// regtest row and Core #35861's testnet5 row, both always active, bit 3.
+///
+/// `None` on every chain where [`crate::validation::pow::enforces_bip54`]
+/// is false. Core gives those chains a [`NEVER_ACTIVE`] row, and
+/// `getdeploymentinfo` skips a never-active deployment
+/// (`DeploymentEnabled`), so absent here and absent there agree. Like
+/// `taproot`, this is reported, not run: satd enforces BIP 54 by chain.
+pub fn consensuscleanup_deployment(chain: Chain) -> Option<Bip9Deployment> {
+    if !crate::validation::pow::enforces_bip54(chain) {
+        return None;
+    }
+    let (threshold, period) = match chain {
+        Chain::Regtest => (108, 144),
+        _ => (1512, 2016),
+    };
+    Some(Bip9Deployment {
+        bit: 3,
+        start_time: ALWAYS_ACTIVE,
+        timeout: NO_TIMEOUT,
+        min_activation_height: 0,
+        threshold,
+        period,
+    })
+}
+
 /// Core's `ThresholdState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThresholdState {
@@ -1138,6 +1164,28 @@ mod tests {
             (Chain::Regtest, (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 108, 144)),
         ] {
             assert_eq!(field(taproot_deployment(net)), want, "{net:?}");
+        }
+    }
+
+    /// `consensuscleanup` exists only where BIP 54 is enforced: testnet5,
+    /// always active from genesis (Core #35861). Regtest gets it only under
+    /// `-test=bip54`, a process-wide switch this unit test leaves alone.
+    #[test]
+    fn consensuscleanup_only_where_bip54_is_enforced() {
+        let t5 = consensuscleanup_deployment(Chain::Testnet5).expect("testnet5 row");
+        assert_eq!(
+            (
+                t5.bit,
+                t5.start_time,
+                t5.timeout,
+                t5.min_activation_height,
+                t5.threshold,
+                t5.period
+            ),
+            (3, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 1512, 2016)
+        );
+        for net in [Chain::Main, Chain::Testnet3, Chain::Testnet4, Chain::Signet] {
+            assert_eq!(consensuscleanup_deployment(net), None, "{net:?}");
         }
     }
 }

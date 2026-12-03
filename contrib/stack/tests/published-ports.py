@@ -30,6 +30,7 @@ ALLOWED = {
     "18444": "Bitcoin P2P (regtest)",
     "38333": "Bitcoin P2P (signet)",
     "48333": "Bitcoin P2P (testnet4)",
+    "18353": "Bitcoin P2P (testnet5)",
     "8339": "satd MCP, native TLS plus a bearer token",
     # The Umbrel package's own block, clear of the ports other store apps use.
     "8433": "Bitcoin P2P (Umbrel package)",

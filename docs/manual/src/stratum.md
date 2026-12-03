@@ -320,7 +320,7 @@ Every Stratum key is restart-only.
 | `--stratummtlsclientca=<path>` | none | PEM CA bundle for client certificates. |
 | `--stratummtlsclientallow=<name>` | any CA-signed | Accepted client-certificate CN / DNS-SAN names. Repeatable or comma-separated. Requires `--stratummtls=1`. |
 | `--stratumaddress=<address>` | none | Payout address for a miner whose username is not a valid address for this network. |
-| `--stratumdifficulty=<n>` | `10000` mainnet, `1000` testnet3/testnet4, `1` regtest | Initial share difficulty. |
+| `--stratumdifficulty=<n>` | `10000` mainnet/testnet5, `1000` testnet3/testnet4, `1` regtest | Initial share difficulty. |
 | `--stratummaxconns=<n>` | `64` | Connection cap across both listeners. |
 | `--stratumallowplaintextremote=<0\|1>` | `0` | Accept a non-loopback `--stratumbind` with no TLS listener. |
 | `--stratumv2bind=<addr:port>` | none | Stratum V2 listener. Noise-encrypted; may bind a network address without TLS. Requires `--stratum=1`. |
@@ -345,9 +345,9 @@ The address is resolved on `mining.authorize`, in order:
 
 "For this network" means mainnet versus the test networks. A mainnet address
 is refused on testnet and regtest, and a test address on mainnet; but testnet3,
-testnet4 and signet share an address encoding, so one test network's address
-is accepted on another. The log line for each authorize shows the address and
-script that will be paid.
+testnet4, testnet5 and signet share an address encoding, so one test network's
+address is accepted on another. The log line for each authorize shows the
+address and script that will be paid.
 
 ## Difficulty and vardiff
 
@@ -607,7 +607,10 @@ cannot be written, the node logs an error and submits the block anyway.
 
 ## Networks
 
-- **mainnet, testnet3, testnet4, regtest**: supported.
+- **mainnet, testnet3, testnet4, testnet5, regtest**: supported. On
+  testnet5 (and regtest under `-test=bip54`) every job's coinbase carries
+  BIP 54's lock time and sequence; see
+  [Mining on testnet5](networks.md#mining-on-testnet5).
 - **signet**: refused at startup with
   `--stratum is not available on signet: signet blocks require the network's signing key`.
   Signet blocks carry a signature from the network's signing key (BIP 325),

@@ -59,11 +59,12 @@ case "$NETWORK" in
     mainnet) P2P_PORT=8333 ;;
     signet)  P2P_PORT=38333 ;;
     testnet4) P2P_PORT=48333 ;;
+    testnet5) P2P_PORT=18353 ;;
     testnet) P2P_PORT=18333 ;;
     regtest) P2P_PORT=18444 ;;
     *)
         echo "satd-init: unknown NETWORK '$NETWORK'" >&2
-        echo "satd-init: expected one of: mainnet signet testnet4 testnet regtest" >&2
+        echo "satd-init: expected one of: mainnet signet testnet4 testnet5 testnet regtest" >&2
         exit 2
         ;;
 esac

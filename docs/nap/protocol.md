@@ -76,7 +76,7 @@ output index, as in a transaction input.
 | Name | Value | Meaning |
 |---|---|---|
 | `FRESHNESS_WINDOW` | 26,208 blocks (~6 months) | How long a signature stands without re-signing |
-| `MIN_COIN_AGE` | 4,032 blocks (~4 weeks) on mainnet; 6 on testnet3, testnet4, signet and regtest | How old a coin must be at the anchor |
+| `MIN_COIN_AGE` | 4,032 blocks (~4 weeks) on mainnet; 6 on testnet3, testnet4, testnet5, signet and regtest | How old a coin must be at the anchor |
 | `COINBASE_MATURITY` | 100 blocks | The least age of a coinbase coin at the anchor, on every network |
 | `MIN_COIN_VALUE` | 10,000 satoshis | The smallest coin that attests, on every network |
 | `MAX_ATTESTATION_SIZE` | 4,000 bytes | The largest serialized attestation |

@@ -19,6 +19,7 @@ sat-tui                        # mainnet, default RPC port (8332)
 sat-tui --regtest              # regtest, port 18443
 sat-tui --testnet              # testnet, port 18332
 sat-tui --testnet4             # testnet4, port 48332
+sat-tui --testnet5             # testnet5, port 18352
 sat-tui --signet               # signet, port 38332
 sat-tui --signet --signetchallenge=<hex>   # a custom signet
 ```

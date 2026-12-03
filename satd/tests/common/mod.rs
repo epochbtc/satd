@@ -530,6 +530,7 @@ impl TestNode {
             "--regtest" => "regtest",
             "--signet" => "signet",
             "--testnet4" => "testnet4",
+            "--testnet5" => "testnet5",
             "--testnet" => "testnet3",
             other => panic!("unsupported chain flag for the test harness: {other}"),
         };

@@ -441,6 +441,18 @@ No Bitcoin Core equivalent.
 These ride on top of Core-shape behavior. The Core-shape default is
 preserved; the satd extension is opt-in per request or per flag.
 
+- **Testnet5 (BIP 95) and BIP 54, ahead of a Core release** — `-testnet5`
+  follows Core #35861 and enforces BIP 54 (the consensus cleanup) as Core
+  #35793 does: its rules, reject reasons, templates, the `consensuscleanup`
+  `getblocktemplate` rule and `getdeploymentinfo` row. Neither PR is in a
+  Core release. satd's scope is narrower than #35793's: BIP 54 applies on
+  testnet5 and, on regtest, only under `-test=bip54` (#35793 makes it always
+  active on regtest). On other networks the mempool keeps Core v31's
+  policy: the legacy sigop limit refuses as `bad-txns-nonstandard-inputs`
+  (#35793: `bad-txns-legacy-sigops` everywhere), and BIP 54's 64-byte rule
+  (#35793: `txn-size-64` everywhere) is not applied. Revisited when Core
+  releases BIP 54.
+
 - **`-v2only`** — refuse peers that do not speak the BIP 324 v2 encrypted
   transport. Core's `-v2transport` (offer/accept v2, fall back to v1) is
   supported and on by default; `-v2only` is a satd-specific privacy lever
