@@ -1275,3 +1275,45 @@ fn a_rejected_crawl_candidate_is_not_drawn_again() {
     pm.note_alt_trial_ended(&PeerInfo::new(1, btcd, Direction::Outbound), Instant::now());
     assert_eq!(pm.pick_alt_trial(Instant::now(), &[], &config), None);
 }
+
+/// An address in the book with a crawl session open is drawn by no trial,
+/// reachable or not, and neither from the store nor from the address book.
+#[test]
+fn an_address_mid_crawl_session_is_never_a_trial() {
+    let (pm, _dir) = mk_pm();
+    alt(&pm, 1, &[], UaTrust::Consistent);
+    enable_quiet_crawl(&pm);
+    let now = crate::time::now_secs();
+    let (stored, booked) = (own_group(1), own_group(2));
+    // Neither reached by the crawl: one a matching store record, one only
+    // in the address book.
+    pm.alt_slots.state.lock().results.insert(
+        PeerAddr::Socket(stored),
+        crate::net::survey::SurveyRecord {
+            fingerprint: known(Family::Btcd),
+            user_agent: BTCD.into(),
+            protocol_version: 70016,
+            services: 1 | 8 | 1024,
+            v2: false,
+            asn: None,
+            first_seen: now,
+            last_seen: now,
+            probes: Default::default(),
+            shape: None,
+            verdict: Default::default(),
+            retry: Default::default(),
+        },
+        now,
+    );
+    learn(&pm, &[stored, booked]);
+    let run = pm.crawl.get().unwrap();
+    for a in [stored, booked] {
+        let peer = PeerAddr::Socket(a);
+        assert!(run.book.lock().seed(peer.clone(), 0, now));
+        assert!(run.book.lock().mark_dialling(&peer, now).is_some());
+    }
+    let config = pm.alt_slot_config();
+    for _ in 0..20 {
+        assert_eq!(pm.pick_alt_trial(Instant::now(), &[], &config), None);
+    }
+}

@@ -487,10 +487,12 @@ impl PeerManager {
                 note(addr, r.last_seen, &c);
             }
         });
-        // The crawl's reachable addresses, copied out under its book's lock
-        // and judged after it: the crawl's sessions wait on that lock. One
-        // with a crawl session open now is left out, so a trial does not
-        // open a second connection beside it.
+        // The crawl's reachable addresses (a completed handshake within
+        // `-crawlliveness`), copied out under its book's lock and judged
+        // after it: the crawl's sessions wait on that lock. Any address in
+        // the book with a crawl session open now, reachable or not, is left
+        // out of every draw below, so a trial does not open a second
+        // connection beside it.
         let mut crawl_busy: HashSet<PeerAddr> = HashSet::new();
         let crawl_live: Vec<(
             PeerAddr,
@@ -501,12 +503,18 @@ impl PeerManager {
         )> = self
             .read_crawl_book(|book, now_secs| {
                 let mut live = Vec::new();
-                for (addr, e) in book.snapshot(now_secs) {
+                let since = now_secs.saturating_sub(book.params().liveness_secs);
+                for (addr, e) in book.rows() {
+                    let crate::net::crawlbook::CrawlAddr::Peer(addr) = addr else {
+                        continue;
+                    };
                     if e.in_flight(now_secs) {
                         crawl_busy.insert(addr.clone());
                         continue;
                     }
-                    if let Some(o) = &e.observation {
+                    if e.last_success.is_some_and(|s| s >= since)
+                        && let Some(o) = &e.observation
+                    {
                         live.push((
                             addr.clone(),
                             o.at,
@@ -596,6 +604,7 @@ impl PeerManager {
         self.pick_automatic_dial(now, dialled, &mut rng, |c| {
             !ruled_out.contains(&c.addr)
                 && !rejected.contains(&c.addr)
+                && !crawl_busy.contains(&c.addr)
                 && open.iter().any(|r| r.services_may_match(c.services))
         })
     }
