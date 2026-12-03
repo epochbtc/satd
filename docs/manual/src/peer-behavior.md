@@ -527,8 +527,9 @@ fills an alt-slot, whatever the rule.
 Ordinary dials leave the alt-slots empty. Each reconnect pass (every 10
 seconds) may dial one **trial**: an address whose survey record matches a
 rule with a slot left (with `-peersurvey=0`, the results of earlier trials,
-kept in memory), or else an address-book entry, drawn as any automatic dial
-is, whose recorded services can meet such a rule. Once
+kept in memory) or, with `-crawl`, whose last crawl session does, or else
+an address-book entry, drawn as any automatic dial is, whose recorded
+services can meet such a rule. Once
 the trial's handshake has settled (at most about 15 seconds), it takes the
 slot under the first rule it matches, with one `net` log line naming the
 rule; otherwise it is disconnected (`alt-slot-no-match`), its address is
@@ -547,6 +548,15 @@ the trials only learn from themselves. `-peersurvey=0` keeps it off, and
 turned it on. With `-altslots=0` the survey stays off by default. The survey
 is restart-only, so raising `-altslots` from 0 on a reload reports
 `peersurvey` as needing a restart.
+
+With [`-crawl`](crawl.md) on, which supersedes the survey, the trials also
+draw on the crawl's book: every address the crawl reached within
+`-crawlliveness` (2 hours) whose last session matches a rule, in the same
+order (verified before unverified, contradicted never under the default
+trust). When the survey's store and the crawl both know an address, the
+newer word decides. The crawl never writes to the address book, so these
+addresses need not be in it; a trial to one that fails passes it over for
+24 hours, as any failed trial does.
 
 A slot still empty after `-altfillwait` seconds (600) gets an ordinary
 **fallback** peer, so the node keeps all its outbounds even when no
