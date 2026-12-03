@@ -564,7 +564,7 @@ fn a_block_that_fails_itself_charges_its_sender_unless_rebuilt() {
 /// A header forking below the last checkpoint in the index
 /// (`bad-fork-prior-to-checkpoint`) is `BLOCK_CHECKPOINT`, which Core's
 /// `MaybePunishNodeForBlock` answers with `Misbehaving`: the sender is
-/// discouraged at once, not charged the 20 points of other header refusals.
+/// discouraged at once, as for any other invalid header.
 /// A peer re-sending the main chain's headers below the checkpoint is not
 /// charged at all.
 #[test]
@@ -751,4 +751,129 @@ async fn a_discouraged_inbound_peer_is_admitted_only_with_slots_free() {
     let peers = pm.peers.read();
     assert_eq!(peers.len(), 2);
     assert_eq!(peers.values().filter(|h| h.info.prefer_evict).count(), 1);
+}
+
+/// #1424 (3): an IPv4 peer that reached a dual-stack socket as an
+/// IPv4-mapped IPv6 address is the IPv4 peer from accept on, as Core's
+/// `AcceptConnection` flips it (`MaybeFlipIPv6toIPv4`): `-whitelist` and
+/// `setban` on the IPv4 address match it, and `getpeerinfo` shows the IPv4
+/// address. Perturbation: drop the normalization and the banned peer is
+/// admitted.
+#[tokio::test]
+async fn an_ipv4_mapped_inbound_peer_is_its_ipv4_address() {
+    use crate::net::permissions::{NetPermissions, WhitelistEntry};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mapped = |port: u16| -> SocketAddr {
+        SocketAddr::new(
+            IpAddr::V6(std::net::Ipv4Addr::new(10, 1, 2, 3).to_ipv6_mapped()),
+            port,
+        )
+    };
+    let accept = |pm: Arc<PeerManager>| {
+        let listener = &listener;
+        async move {
+            let dialer = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+            let (dialed, accepted) = tokio::join!(dialer, listener.accept());
+            let (accepted, peer_addr) = accepted.unwrap();
+            pm.accept_inbound_with_perms(
+                accepted,
+                mapped(peer_addr.port()),
+                NetPermissions::NONE,
+                false,
+            );
+            dialed.unwrap()
+        }
+    };
+
+    // Banned as 10.1.2.3: refused.
+    let (pm, _dir) = mk_pm();
+    let _ = pm.ban_list.write().add(
+        &crate::net::ban::BanTarget::Net(ipnet::IpNet::from("10.1.2.3".parse::<IpAddr>().unwrap())),
+        crate::time::now_secs(),
+        crate::time::now_secs() + 3_600,
+    );
+    let _keep = accept(pm.clone()).await;
+    assert!(pm.peers.read().is_empty(), "a banned peer is refused");
+
+    // Whitelisted as 10.0.0.0/8: granted, and reported as IPv4.
+    let (pm, _dir) = mk_pm();
+    pm.set_whitelist(vec![WhitelistEntry::parse("noban@10.0.0.0/8").unwrap()]);
+    let _keep = accept(pm.clone()).await;
+    let peers = pm.peers.read();
+    let h = peers.values().next().expect("admitted");
+    assert!(h.info.permissions.noban, "the whitelist matches it");
+    assert_eq!(h.info.addr.ip(), IpAddr::from([10, 1, 2, 3]));
+    let rpc = h.info.to_rpc_json(&h.stats);
+    assert!(
+        rpc["addr"].as_str().unwrap().starts_with("10.1.2.3:"),
+        "{}",
+        rpc["addr"]
+    );
+}
+
+/// #1424 (3): an IPv6 listener takes IPv6 only (`IPV6_V6ONLY`), as Core's
+/// listeners do, so an IPv4 peer cannot reach it as a mapped address.
+/// Perturbation: drop `set_only_v6` and the IPv4 dial connects.
+#[tokio::test]
+async fn an_ipv6_listener_takes_no_ipv4_peers() {
+    let Ok(listener) = PeerManager::bind_listener("[::]:0".parse().unwrap()).await else {
+        // No IPv6 on this host: nothing to check.
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "an IPv4 dial must not reach an IPv6 listener"
+    );
+}
+
+/// #1424 (4): an invalid header (`BLOCK_INVALID_HEADER`, here
+/// time-too-old) or a header on an invalid block (`BLOCK_INVALID_PREV`,
+/// bad-prevblk) is `Misbehaving` at once in Core's
+/// `MaybePunishNodeForBlock`; a header ahead of the clock
+/// (`BLOCK_TIME_FUTURE`) charges nothing. Perturbation: charge 20 points
+/// again and the first two peers stay.
+#[test]
+fn an_invalid_header_discourages_its_sender_at_once() {
+    use crate::chain::state::tests::build_test_block;
+    let genesis = bitcoin::constants::genesis_block(Network::Regtest).block_hash();
+    let now = crate::time::now_secs() as u32;
+
+    // time-too-old: below the median time past of its parent.
+    let (pm, _dir) = mk_pm();
+    let _rx = add_peer(&pm, peer(1, "10.64.0.1:50000", Direction::Inbound));
+    let b1 = build_test_block(genesis, 1, 1_710_000_600);
+    let old = build_test_block(b1.block_hash(), 2, 1_000_000_000);
+    pm.handle_headers(1, vec![b1.header, old.header]);
+    assert!(pm.chain_state.get_block_index(&b1.block_hash()).is_some());
+    assert!(pm.chain_state.get_block_index(&old.block_hash()).is_none());
+    assert_eq!(outcome(&pm, 1), Outcome::Discouraged, "time-too-old");
+
+    // bad-prevblk: on a block marked invalid.
+    let (pm, _dir) = mk_pm();
+    let _rx = add_peer(&pm, peer(1, "10.64.0.1:50000", Direction::Inbound));
+    pm.chain_state.accept_block(&b1).unwrap();
+    pm.chain_state.invalidate_block(b1.block_hash()).unwrap();
+    let child = build_test_block(b1.block_hash(), 2, 1_710_001_200);
+    pm.handle_headers(1, vec![child.header]);
+    assert!(
+        pm.chain_state
+            .get_block_index(&child.block_hash())
+            .is_none()
+    );
+    assert_eq!(outcome(&pm, 1), Outcome::Discouraged, "bad-prevblk");
+
+    // time-too-new: not the peer's fault.
+    let (pm, _dir) = mk_pm();
+    let _rx = add_peer(&pm, peer(1, "10.64.0.1:50000", Direction::Inbound));
+    let ahead = build_test_block(genesis, 1, now + 3 * 60 * 60);
+    pm.handle_headers(1, vec![ahead.header]);
+    assert!(
+        pm.chain_state
+            .get_block_index(&ahead.block_hash())
+            .is_none()
+    );
+    assert_eq!(outcome(&pm, 1), Outcome::Kept, "time-too-new");
 }

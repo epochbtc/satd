@@ -166,6 +166,8 @@ fn headers_past_max_headers_results_are_misbehaviour() {
             let mut h = genesis;
             h.prev_blockhash = parent;
             h.time = genesis.time + 1 + i;
+            // Past the BIP 34/65/66 heights a version-1 header is invalid.
+            h.version = bitcoin::block::Version::from_consensus(4);
             while crate::validation::pow::check_proof_of_work(&h).is_err() {
                 h.nonce += 1;
             }

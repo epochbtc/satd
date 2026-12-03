@@ -370,6 +370,10 @@ pub struct PeerInfo {
     /// The peer has sent a `getaddr` this connection. Core answers one per
     /// connection (`m_getaddr_recvd`).
     pub getaddr_recvd: bool,
+    /// The last block of a `getblocks` answer that stopped at its 500-block
+    /// limit (Core's `m_continuation_block`): when the peer asks for it, an
+    /// `inv` of the tip follows, so a getblocks-driven client asks again.
+    pub continuation_block: Option<bitcoin::BlockHash>,
     /// The local socket address this connection is bound to
     /// (`getsockname()`), behind `getpeerinfo`'s `addrbind`. `None` until the
     /// socket exists, and for onion peers, whose local end belongs to the
@@ -461,6 +465,7 @@ impl PeerInfo {
             inbound_onion: false,
             prefer_evict: false,
             getaddr_recvd: false,
+            continuation_block: None,
             conn_type: match direction {
                 Direction::Inbound => ConnType::Inbound,
                 Direction::Outbound => ConnType::OutboundFullRelay,

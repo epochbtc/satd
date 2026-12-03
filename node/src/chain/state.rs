@@ -3590,9 +3590,18 @@ impl ChainState {
                 .or_else(|| batch_index.get(&header.prev_blockhash).cloned());
 
             let parent = match parent {
+                // Core's `AcceptBlockHeader`: a header on an invalid block is
+                // `bad-prevblk` (`BLOCK_INVALID_PREV`), which the sender is
+                // punished for; one on an unknown block is
+                // `prev-blk-not-found` (`BLOCK_MISSING_PREV`), which asks for
+                // the headers between.
+                Some(p) if p.status == BlockStatus::Invalid => {
+                    refused = Some(ChainError::BadPrevBlock);
+                    break;
+                }
                 Some(p) => p,
                 None => {
-                    refused = Some(ChainError::BadPrevBlock);
+                    refused = Some(ChainError::PrevBlockNotFound);
                     break;
                 }
             };

@@ -691,3 +691,109 @@ fn a_reply_that_is_not_sent_does_not_move_the_mark() {
         assert_eq!(known(&pm), Some(hash), "closed={closed}");
     }
 }
+
+/// #1422: `MSG_BLOCK` is answered without witness data and
+/// `MSG_WITNESS_BLOCK` with it, as Core's `ProcessGetBlockData` serializes
+/// them, and `-maxuploadtarget` is charged the bytes sent. Perturbation:
+/// serve the stored block as is and the `MSG_BLOCK` answer's coinbase keeps
+/// its witness.
+#[test]
+fn msg_block_is_served_without_the_witness() {
+    let (pm, _dir) = mk_pm();
+    let hash = mine(&pm, 1, 1)[0];
+    let stored = pm.chain_state.get_block(&hash).unwrap();
+    assert!(
+        stored
+            .txdata
+            .iter()
+            .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty())),
+        "premise: the block carries a witness"
+    );
+    pm.set_max_upload_target(1 << 40);
+    let mut rx = add_peer(&pm, 1, false);
+
+    pm.handle_getdata(1, vec![Inventory::Block(hash)]);
+    let stripped = match drain(&mut rx).as_slice() {
+        [NetworkMessage::Block(b)] => b.clone(),
+        other => panic!("expected one block, got {other:?}"),
+    };
+    assert_eq!(stripped.block_hash(), hash);
+    assert!(
+        stripped
+            .txdata
+            .iter()
+            .all(|tx| tx.input.iter().all(|i| i.witness.is_empty()))
+    );
+    let sent = bitcoin::consensus::serialize(&stripped).len() as u64;
+    assert!(sent < stored.total_size() as u64);
+    assert_eq!(
+        pm.upload_bytes.load(Ordering::Relaxed),
+        sent,
+        "charged the bytes sent"
+    );
+
+    pm.handle_getdata(1, vec![Inventory::WitnessBlock(hash)]);
+    match drain(&mut rx).as_slice() {
+        [NetworkMessage::Block(b)] => assert_eq!(b, &stored, "the witness form"),
+        other => panic!("expected one block, got {other:?}"),
+    }
+}
+
+/// #1424 (2): a `getblocks` answer that stops at its 500-block limit
+/// remembers its last block (Core's `m_continuation_block`), and when the
+/// peer asks for that block an `inv` of the tip follows it, so a
+/// getblocks-driven client asks for the next page. Perturbation: drop the
+/// continuation and nothing follows the block.
+#[test]
+fn getblocks_continues_once_the_last_block_of_a_full_page_is_fetched() {
+    let (pm, _dir) = mk_pm();
+    let chain = mine(&pm, 510, 1);
+    let tip = *chain.last().unwrap();
+    let mut rx = add_peer(&pm, 1, false);
+    let none = bitcoin::BlockHash::from_byte_array([0; 32]);
+    let genesis = pm.chain_state.get_block_hash_by_height(0).unwrap();
+
+    pm.handle_getblocks(1, GetBlocksMessage::new(vec![genesis], none));
+    let invd: Vec<Inventory> = drain(&mut rx)
+        .into_iter()
+        .flat_map(|m| match m {
+            NetworkMessage::Inv(inv) => inv,
+            other => panic!("expected an inv, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(invd.len(), 500);
+    let last = chain[499];
+    assert_eq!(invd.last(), Some(&Inventory::Block(last)));
+
+    // Another block of the page: no continuation.
+    pm.handle_getdata(1, vec![Inventory::WitnessBlock(chain[10])]);
+    assert!(matches!(
+        drain(&mut rx).as_slice(),
+        [NetworkMessage::Block(_)]
+    ));
+
+    // The last one: the block, then the tip.
+    pm.handle_getdata(1, vec![Inventory::WitnessBlock(last)]);
+    match drain(&mut rx).as_slice() {
+        [NetworkMessage::Block(b), NetworkMessage::Inv(inv)] => {
+            assert_eq!(b.block_hash(), last);
+            assert_eq!(inv, &vec![Inventory::Block(tip)]);
+        }
+        other => panic!("expected the block and an inv of the tip, got {other:?}"),
+    }
+    // Once only.
+    pm.handle_getdata(1, vec![Inventory::WitnessBlock(last)]);
+    assert!(matches!(
+        drain(&mut rx).as_slice(),
+        [NetworkMessage::Block(_)]
+    ));
+
+    // A short page sets none.
+    pm.handle_getblocks(1, GetBlocksMessage::new(vec![chain[499]], none));
+    drain(&mut rx);
+    pm.handle_getdata(1, vec![Inventory::WitnessBlock(tip)]);
+    assert!(matches!(
+        drain(&mut rx).as_slice(),
+        [NetworkMessage::Block(_)]
+    ));
+}
