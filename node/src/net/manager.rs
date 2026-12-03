@@ -14440,8 +14440,13 @@ impl PeerManager {
                 // reconstruction (Core's first-time-reject insertion). A
                 // consensus-invalid transaction is not kept, and one we
                 // already hold is not a rejection.
-                let consensus_invalid =
-                    matches!(e, MempoolError::Script(..) | MempoolError::BadAmounts);
+                let consensus_invalid = matches!(
+                    e,
+                    MempoolError::Script(..)
+                        | MempoolError::BadAmounts
+                        | MempoolError::Bip54Size64
+                        | MempoolError::Bip54LegacySigops
+                );
                 if !consensus_invalid && !matches!(e, MempoolError::AlreadyExists) {
                     if package.is_some() {
                         self.keep_for_reconstruction(tx.clone());

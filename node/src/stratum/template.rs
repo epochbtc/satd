@@ -20,7 +20,7 @@ use bitcoin::{
 };
 
 use crate::chain::Chain;
-use crate::mining::template::{BlockTemplate, compute_witness_commitment};
+use crate::mining::template::{BlockTemplate, coinbase_lock, compute_witness_commitment};
 use crate::storage::blockindex::target_from_compact;
 
 /// Bytes of the coinbase scriptSig after the extranonce hole.
@@ -54,6 +54,15 @@ pub struct Work {
     /// `cur_time`.
     pub min_difficulty_after: Option<u32>,
     pub coinbase_value: u64,
+    /// The coinbase `nLockTime` and input `nSequence` a block at `height`
+    /// needs ([`coinbase_lock`]): BIP 54's on testnet5 and regtest under
+    /// `-test=bip54`, `0` and final elsewhere.
+    pub coinbase_lock_time: u32,
+    pub coinbase_sequence: u32,
+    /// Whether BIP 54 holds for the block, so a coinbase a miner builds
+    /// itself (Job Declaration) must carry the two values above and must
+    /// not be 64 bytes without its witness.
+    pub bip54: bool,
     /// Sum of the included transactions' fees.
     pub fees: u64,
     pub witness_commitment: [u8; 32],
@@ -85,6 +94,7 @@ impl Work {
                 .height
                 .is_multiple_of(crate::validation::pow::RETARGET_INTERVAL))
         .then(|| prev_time.saturating_add(20 * 60));
+        let (coinbase_lock_time, coinbase_sequence) = coinbase_lock(chain, template.height);
         Self {
             id: 0,
             height: template.height,
@@ -96,6 +106,9 @@ impl Work {
             min_time: template.min_time,
             min_difficulty_after,
             coinbase_value: template.coinbase_value,
+            coinbase_lock_time,
+            coinbase_sequence,
+            bip54: crate::validation::pow::bip54_active_at(chain, template.height),
             fees,
             witness_commitment,
             merkle_branch: merkle_branch(&txids),
@@ -208,13 +221,15 @@ impl ActiveTemplate {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::from_bytes(commitment),
         });
+        // The witness commitment output keeps the coinbase well above BIP
+        // 54's 64 bytes, whatever the payout script.
         let coinbase = Transaction {
             version: bitcoin::transaction::Version(2),
-            lock_time: bitcoin::absolute::LockTime::ZERO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(work.coinbase_lock_time),
             input: vec![TxIn {
                 previous_output: OutPoint::null(),
                 script_sig,
-                sequence: Sequence::MAX,
+                sequence: Sequence(work.coinbase_sequence),
                 witness: Witness::new(),
             }],
             output,

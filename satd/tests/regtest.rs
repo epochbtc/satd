@@ -20986,6 +20986,170 @@ fn test_bip54_enforces_the_consensus_cleanup_on_regtest_only_when_asked() {
     );
 }
 
+/// Re-grind a regtest block after its transactions changed.
+fn regrind_regtest_block(mut block: bitcoin::Block) -> bitcoin::Block {
+    use bitcoin::hashes::Hash as _;
+    block.header.merkle_root = block.compute_merkle_root().expect("non-empty block");
+    for nonce in 0u32..u32::MAX {
+        block.header.nonce = nonce;
+        if block.block_hash().as_raw_hash().as_byte_array()[31] < 0x7f {
+            return block;
+        }
+    }
+    panic!("could not grind a regtest block header");
+}
+
+/// `build_regtest_block` with the coinbase lock time and sequence `(lock,
+/// sequence)`.
+fn regtest_block_locked(
+    prev: bitcoin::BlockHash,
+    height: u32,
+    time: u32,
+    lock: u32,
+    sequence: u32,
+) -> bitcoin::Block {
+    let mut block = build_regtest_block(prev, height, time, vec![]);
+    block.txdata[0].lock_time = bitcoin::absolute::LockTime::from_consensus(lock);
+    block.txdata[0].input[0].sequence = bitcoin::Sequence(sequence);
+    regrind_regtest_block(block)
+}
+
+/// Under `-test=bip54` every template path makes a block BIP 54 accepts:
+/// `generatetoaddress`, `generateblock` and `generatetodescriptor` time-lock
+/// the coinbase to the height before; `getblocktemplate` lists
+/// `!consensuscleanup`, refuses a client that does not name the rule (Core
+/// #35793's message), and a block a client builds from it connects when its
+/// coinbase is time-locked and is `bad-cb-locktime` when the lock time is
+/// zero. The template's time floor holds at both edges of a period: at a
+/// period's last block (287) it is the period's first block's time, BIP 54's
+/// `time-negative-interval` bound; at the next period's first (288) BIP 94's
+/// 600 s floor, which BIP 54's two hours never undercut. A plain regtest node
+/// lists no such rule and refuses nothing.
+#[test]
+fn bip54_templates_mine_valid_blocks_on_regtest() {
+    use serde_json::json;
+    let addr = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+    let node = TestNode::start(&["-test=bip54"]);
+    let gbt = |node: &TestNode, rules: serde_json::Value| {
+        node.rpc_call_with_params("getblocktemplate", vec![json!({ "rules": rules })])
+            .unwrap()
+    };
+    let coinbase_of = |node: &TestNode, hash: &serde_json::Value| {
+        node.rpc_ok("getblock", vec![hash.clone(), json!(2)])["tx"][0].clone()
+    };
+
+    // The generate RPCs.
+    let hashes = node.rpc_ok("generatetoaddress", vec![json!(2), json!(addr)]);
+    let cb = coinbase_of(&node, &hashes[1]);
+    assert_eq!(cb["locktime"], json!(1), "{cb}");
+    assert_eq!(cb["vin"][0]["sequence"], json!(0xffff_fffe_u32), "{cb}");
+    let block = node.rpc_ok("generateblock", vec![json!(addr), json!([])]);
+    assert_eq!(coinbase_of(&node, &block["hash"])["locktime"], json!(2));
+    let hashes = node.rpc_ok("generatetodescriptor", vec![json!(1), json!("raw(51)")]);
+    assert_eq!(coinbase_of(&node, &hashes[0])["locktime"], json!(3));
+
+    // getblocktemplate: the rule, the refusal, and a client's block.
+    let refused = gbt(&node, json!(["segwit"]));
+    assert_eq!(refused["error"]["code"], json!(-8), "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        json!("Support for 'consensuscleanup' rule requires explicit client support"),
+        "{refused}"
+    );
+    let refused = node.rpc_call("getblocktemplate").unwrap();
+    assert_eq!(refused["error"]["code"], json!(-8), "{refused}");
+    let t = gbt(&node, json!(["segwit", "consensuscleanup"]))["result"].clone();
+    assert_eq!(
+        t["rules"],
+        json!(["csv", "!segwit", "taproot", "!consensuscleanup"]),
+        "{t}"
+    );
+    assert_eq!(t["height"], json!(5), "{t}");
+    let prev: bitcoin::BlockHash = t["previousblockhash"].as_str().unwrap().parse().unwrap();
+    let time = t["curtime"].as_u64().unwrap() as u32;
+    let submit = |node: &TestNode, block: &bitcoin::Block| -> serde_json::Value {
+        let hex = hex::encode(bitcoin::consensus::serialize(block));
+        node.rpc_ok("submitblock", vec![json!(hex)])
+    };
+    let zero = regtest_block_locked(prev, 5, time, 0, 0xffff_fffe);
+    assert_eq!(submit(&node, &zero), json!("bad-cb-locktime"));
+    let locked = regtest_block_locked(prev, 5, time, 4, 0xffff_fffe);
+    assert_eq!(submit(&node, &locked), serde_json::Value::Null);
+
+    // Plain regtest: no rule, no refusal, coinbases as before.
+    let plain = TestNode::start(&[]);
+    let t = gbt(&plain, json!(["segwit"]));
+    assert_eq!(
+        t["result"]["rules"],
+        json!(["csv", "!segwit", "taproot"]),
+        "{t}"
+    );
+    let hashes = plain.rpc_ok("generatetoaddress", vec![json!(2), json!(addr)]);
+    let cb = coinbase_of(&plain, &hashes[1]);
+    assert_eq!(cb["locktime"], json!(0), "{cb}");
+    assert_eq!(cb["vin"][0]["sequence"], json!(u32::MAX), "{cb}");
+    drop(plain);
+
+    // The time floors, on a fresh node. Blocks 1..=143 well in the past, 144 (a period's
+    // first) an hour ahead of the clock, 145..=286 in the past again:
+    // the median time past stays low, so only BIP 54 holds block 287 up.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    drop(node);
+    let node = TestNode::start(&["-test=bip54"]);
+    let mut tip: bitcoin::BlockHash = node
+        .rpc_ok("getblockhash", vec![json!(0)])
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let past = |h: u32| now - 20_000 + h;
+    let first_time = now + 3_600;
+    for height in 1..=286u32 {
+        let time = if height == 144 {
+            first_time
+        } else {
+            past(height)
+        };
+        let block = regtest_block_locked(tip, height, time, height - 1, 0xffff_fffe);
+        assert_eq!(submit(&node, &block), serde_json::Value::Null, "{height}");
+        tip = block.block_hash();
+    }
+    let t = gbt(&node, json!(["segwit", "consensuscleanup"]))["result"].clone();
+    assert_eq!(t["height"], json!(287), "{t}");
+    assert_eq!(t["mintime"], json!(first_time), "{t}");
+    assert_eq!(t["curtime"], json!(first_time), "{t}");
+    let hashes = node.rpc_ok("generatetoaddress", vec![json!(1), json!(addr)]);
+    let header = node.rpc_ok("getblockheader", vec![hashes[0].clone()]);
+    assert_eq!(header["height"], json!(287), "{header}");
+    let last_time = header["time"].as_u64().unwrap() as u32;
+    assert!(last_time >= first_time, "{header}");
+    // 288 opens the next period: at most 600 s before its parent.
+    let t = gbt(&node, json!(["segwit", "consensuscleanup"]))["result"].clone();
+    assert_eq!(t["mintime"], json!(last_time - 600), "{t}");
+    let hashes = node.rpc_ok("generatetoaddress", vec![json!(1), json!(addr)]);
+    let header = node.rpc_ok("getblockheader", vec![hashes[0].clone()]);
+    assert_eq!(header["height"], json!(288), "{header}");
+}
+
+/// A coinbase of exactly 64 bytes is `bad-txns-size` under BIP 54. Before
+/// segwit activates a template's coinbase has no witness commitment, so one
+/// paying `raw(51)` at heights 17 to 127 would be 64 bytes; the miner pads
+/// its scriptSig instead, and every block connects.
+#[test]
+fn bip54_coinbase_is_never_64_bytes_on_regtest() {
+    use serde_json::json;
+    let node = TestNode::start(&["-test=bip54", "-testactivationheight=segwit@500"]);
+    let hashes = node.rpc_ok("generatetodescriptor", vec![json!(20), json!("raw(51)")]);
+    assert_eq!(hashes.as_array().unwrap().len(), 20, "{hashes}");
+    let block = node.rpc_ok("getblock", vec![hashes[16].clone(), json!(2)]);
+    assert_eq!(block["height"], json!(17), "{block}");
+    let cb = &block["tx"][0];
+    assert_eq!(cb["size"], json!(65), "{cb}");
+}
+
 /// Core's `-vbparams=deployment:start:end[:min_activation_height]` moves the
 /// BIP 9 window. satd had no such option, so a test framework that sets one
 /// got a node whose reported deployment did not match what it asked for.
@@ -24770,6 +24934,63 @@ fn stratum_v1_mined_share_connects_block() {
 /// blocks without chain events, so a node that caught up through it kept
 /// handing out work on its old tip until the 30-second refresh, and a Job
 /// Declaration client that asked in between was refused.
+/// Under `-test=bip54` a Stratum V1 job's coinbase is time-locked to the
+/// height before its block, so a share that solves it connects.
+#[test]
+fn stratum_v1_block_connects_under_bip54() {
+    use serde_json::json;
+    let port = find_available_port();
+    let node = TestNode::start(&[
+        "-test=bip54",
+        "--stratum=1",
+        &format!("--stratumbind=127.0.0.1:{port}"),
+    ]);
+    let miner = DeterministicWallet::from_secret(STRATUM_MINER_SECRET)
+        .address
+        .to_string();
+    node.rpc_ok("generatetoaddress", vec![json!(1), json!(miner)]);
+    let best = get_rpc_str(&node, "getbestblockhash").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut client = plain_stratum_client(port);
+        let (extranonce1, mut params) = client.handshake(&format!("{miner}.rig1")).await;
+        while notify_prevhash(&params) != best {
+            params = client
+                .notification("mining.notify", Duration::from_secs(10))
+                .await["params"]
+                .clone();
+        }
+        assert_eq!(notify_height(&params), 2);
+        let (extranonce2, ntime, nonce) = grind_stratum_block(&extranonce1, &params);
+        let reply = client
+            .call(
+                "mining.submit",
+                json!([
+                    format!("{miner}.rig1"),
+                    params[0],
+                    hex::encode(extranonce2),
+                    format!("{ntime:08x}"),
+                    format!("{nonce:08x}"),
+                ]),
+            )
+            .await;
+        assert_eq!(reply["result"], true, "{reply}");
+    });
+    poll_until(
+        || get_rpc_u64(&node, "getblockcount") == Some(2),
+        test_timeout(10),
+        "the stratum block connects",
+    );
+    let best = get_rpc_str(&node, "getbestblockhash").unwrap();
+    let block = node.rpc_ok("getblock", vec![json!(best), json!(2)]);
+    assert_eq!(block["tx"][0]["locktime"], json!(1), "{block}");
+    assert_eq!(
+        block["tx"][0]["vin"][0]["sequence"],
+        json!(0xffff_fffe_u32),
+        "{block}"
+    );
+}
+
 #[test]
 fn stratum_work_follows_a_tip_reached_by_block_download() {
     use serde_json::json;
@@ -25929,6 +26150,89 @@ fn stratum_v2_extended_share_connects_block() {
     assert!(
         !closed.contains("best_share=0.000"),
         "the block is the best share: {closed}"
+    );
+}
+
+/// Under `-test=bip54` an extended channel's coinbase is time-locked to the
+/// height before its block, so a share that solves it connects.
+#[cfg(feature = "stratum-v2")]
+#[test]
+fn stratum_v2_extended_block_connects_under_bip54() {
+    use bitcoin::hashes::{Hash, sha256d};
+    use serde_json::json;
+    use stratum_core::binary_sv2::{self, B032};
+    use stratum_core::mining_sv2::{
+        NewExtendedMiningJob, SubmitSharesExtended, SubmitSharesSuccess,
+    };
+    let (node, _, v2_port) = start_stratum_v2_node(&["-test=bip54"]);
+    let miner_addr = DeterministicWallet::from_secret(STRATUM_MINER_SECRET)
+        .address
+        .to_string();
+    node.rpc_ok("generatetoaddress", vec![json!(1), json!(miner_addr)]);
+    let best = get_rpc_str(&node, "getbestblockhash").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut miner = sv2::Client::connect(v2_port, None)
+            .await
+            .expect("handshake");
+        miner.setup().await;
+        let (channel_id, prefix, _) = miner.open_extended(&miner_addr, 2).await;
+        let (job, prev, min_ntime, nbits) = loop {
+            let mut payload = miner.expect(0x1f, Duration::from_secs(10)).await;
+            let job: NewExtendedMiningJob = binary_sv2::from_bytes(&mut payload).unwrap();
+            let job = (
+                job.job_id,
+                job.version,
+                job.coinbase_tx_prefix.inner_as_ref().to_vec(),
+                job.coinbase_tx_suffix.inner_as_ref().to_vec(),
+            );
+            let (activated, prev, min_ntime, nbits) =
+                miner.set_new_prev_hash(Duration::from_secs(10)).await;
+            assert_eq!(activated, job.0);
+            if prev == best {
+                break (job, prev, min_ntime, nbits);
+            }
+        };
+        let (job_id, version, cb_prefix, cb_suffix) = job;
+        // The suffix ends with the lock time.
+        assert_eq!(cb_suffix[cb_suffix.len() - 4..], 1u32.to_le_bytes());
+        let miner_extranonce = [0xab, 0xcd];
+        let mut coinbase = cb_prefix;
+        coinbase.extend_from_slice(&prefix);
+        coinbase.extend_from_slice(&miner_extranonce);
+        coinbase.extend_from_slice(&cb_suffix);
+        let root = sha256d::Hash::hash(&coinbase).to_byte_array();
+        let nonce = sv2::grind(version, sv2::internal(&prev), root, min_ntime, nbits);
+        miner
+            .send(
+                0x1b,
+                SubmitSharesExtended {
+                    channel_id,
+                    sequence_number: 1,
+                    job_id,
+                    nonce,
+                    ntime: min_ntime,
+                    version,
+                    extranonce: B032::try_from(miner_extranonce.to_vec()).unwrap(),
+                },
+            )
+            .await;
+        let mut payload = miner.expect(0x1c, Duration::from_secs(10)).await;
+        let ok: SubmitSharesSuccess = binary_sv2::from_bytes(&mut payload).unwrap();
+        assert_eq!(ok.last_sequence_number, 1);
+    });
+    poll_until(
+        || get_rpc_u64(&node, "getblockcount") == Some(2),
+        test_timeout(10),
+        "the extended-channel block connects",
+    );
+    let best = get_rpc_str(&node, "getbestblockhash").unwrap();
+    let block = node.rpc_ok("getblock", vec![json!(best), json!(2)]);
+    assert_eq!(block["tx"][0]["locktime"], json!(1), "{block}");
+    assert_eq!(
+        block["tx"][0]["vin"][0]["sequence"],
+        json!(0xffff_fffe_u32),
+        "{block}"
     );
 }
 

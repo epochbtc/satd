@@ -1961,6 +1961,16 @@ pub async fn start(
         if let Some(lpval) = request.as_ref().and_then(|r| r.get("longpollid")) {
             wait_for_longpoll(&ctx, lpval).await?;
         }
+        // The client's `rules`: the strings of the array, as Core's
+        // `setClientRules`.
+        let client_rules: Vec<&str> = request
+            .as_ref()
+            .and_then(|r| r.get("rules"))
+            .and_then(|r| r.as_array())
+            .map(|rules| rules.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        mining::check_client_rules(ctx.chain_state.chain, &client_rules)
+            .map_err(|(code, message)| ErrorObjectOwned::owned(code, message, None::<()>))?;
         mining::get_block_template(&ctx.chain_state, &ctx.mempool)
             .map_err(|(code, message)| ErrorObjectOwned::owned(code, message, None::<()>))
     })?;

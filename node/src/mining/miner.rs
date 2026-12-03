@@ -441,6 +441,7 @@ pub(crate) fn unsolved_block(
         });
         coinbase_tx.input[0].witness = Witness::from_slice(&[witness_nonce]);
     }
+    bip54_coinbase(&mut coinbase_tx, chain_state.chain, template.height);
 
     let mut txdata = vec![coinbase_tx];
     txdata.extend(txs);
@@ -487,6 +488,28 @@ fn needs_witness_commitment(chain_state: &ChainState, height: u32, txs: &[Transa
         || txs
             .iter()
             .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()))
+}
+
+/// BIP 54 on a coinbase built for a block at `height` on `chain`, where
+/// the chain enforces it (rules 4 and 5): lock time and sequence from
+/// [`coinbase_lock`](crate::mining::template::coinbase_lock), and, should
+/// the coinbase be exactly 64 bytes without its witness (no witness
+/// commitment, a one-byte output script), one more `OP_0` at the end of its
+/// scriptSig so it is not `bad-txns-size`. Core's miner has no such guard:
+/// its coinbases always carry a commitment once segwit is active. Elsewhere
+/// the coinbase is left as it is.
+fn bip54_coinbase(coinbase: &mut Transaction, chain: crate::chain::Chain, height: u32) {
+    if !crate::validation::pow::bip54_active_at(chain, height) {
+        return;
+    }
+    let (lock_time, sequence) = crate::mining::template::coinbase_lock(chain, height);
+    coinbase.lock_time = bitcoin::absolute::LockTime::from_consensus(lock_time);
+    coinbase.input[0].sequence = Sequence(sequence);
+    if coinbase.base_size() == crate::chain::connect::BIP54_INVALID_TX_NONWITNESS_SIZE {
+        let mut script_sig = coinbase.input[0].script_sig.to_bytes();
+        script_sig.push(opcodes::OP_FALSE.to_u8());
+        coinbase.input[0].script_sig = ScriptBuf::from_bytes(script_sig);
+    }
 }
 
 fn build_coinbase(height: u32, value: u64, output_script: &ScriptBuf) -> Transaction {
