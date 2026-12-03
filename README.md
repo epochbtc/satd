@@ -1,9 +1,7 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/satd-lockup-on-dark.svg" />
-  <img src="docs/assets/logo/satd-lockup.svg" alt="satd" width="320" />
-</picture>
+<img src="docs/assets/logo/satd-lockup.svg#gh-light-mode-only" alt="satd" width="320" />
+<img src="docs/assets/logo/satd-lockup-on-dark.svg#gh-dark-mode-only" alt="satd" width="320" />
 
 <p><strong>A Bitcoin Core-compatible full node in Rust.</strong></p>
 
