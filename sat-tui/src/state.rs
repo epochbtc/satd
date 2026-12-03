@@ -224,8 +224,14 @@ pub enum WarningSeverity {
 /// 4-tier fee summary derived from estimatefees (mempool.space convention).
 #[derive(Debug, Clone, Default)]
 pub struct FeeSummary {
-    /// sat/vB for the 1-block target.
+    /// sat/vB for the 1-block target (the default: the next block
+    /// template's 75% point).
     pub high: Option<f64>,
+    /// sat/vB for the 1-block target under `conservative`: the next block
+    /// template's median, or the recent-blocks estimate when that is
+    /// higher; close to mempool.space's "high priority". `None` when the
+    /// node gave none.
+    pub high_median: Option<f64>,
     /// sat/vB for the 3-block target.
     pub medium: Option<f64>,
     /// sat/vB for the 6-block target.
@@ -234,6 +240,19 @@ pub struct FeeSummary {
     pub none: Option<f64>,
     pub confidence: Option<String>,
     pub mode: Option<String>,
+}
+
+impl FeeSummary {
+    /// The High tier as text: `5.0 / 6.0` (default / median) when the
+    /// node gave the median, the default alone otherwise, `-` with neither.
+    pub fn high_text(&self) -> String {
+        match (self.high, self.high_median) {
+            (Some(h), Some(m)) => format!("{h:.1} / {m:.1}"),
+            (Some(h), None) => format!("{h:.1}"),
+            (None, Some(m)) => format!("- / {m:.1}"),
+            (None, None) => "-".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1297,8 +1316,11 @@ impl AppState {
         let (low, _) = tier("6");
         let none = v.get("economy_feerate").and_then(parse_rate);
 
+        let high_median = v.get(crate::rpc::HIGH_MEDIAN_KEY).and_then(parse_rate);
+
         self.fees = FeeSummary {
             high,
+            high_median,
             medium,
             low,
             none,
@@ -2291,6 +2313,27 @@ mod tests {
         assert_eq!(st.fees.confidence.as_deref(), Some("high"));
         assert_eq!(st.fees.mode.as_deref(), Some("blend"));
         assert!(st.loaded.fee_estimates);
+    }
+
+    #[test]
+    fn update_fee_estimates_reads_the_median_beside_the_default() {
+        let mut v = json!({
+            "targets": { "1": {"feerate": 0.00005016, "confidence": "high"} },
+            "economy_feerate": 0.0000012,
+            "mode": "blend",
+        });
+        v[crate::rpc::HIGH_MEDIAN_KEY] = json!(0.00006);
+        let mut st = AppState::new();
+        st.update_fee_estimates(&v);
+        assert_eq!(st.fees.high.map(|r| (r * 100.0).round()), Some(502.0));
+        assert_eq!(st.fees.high_median, Some(6.0));
+        assert_eq!(st.fees.high_text(), "5.0 / 6.0");
+        // Without it, the default alone.
+        let mut st = AppState::new();
+        st.update_fee_estimates(&json!({"targets": {"1": {"feerate": 0.00005}}}));
+        assert_eq!(st.fees.high_median, None);
+        assert_eq!(st.fees.high_text(), "5.0");
+        assert_eq!(FeeSummary::default().high_text(), "-");
     }
 
     #[test]

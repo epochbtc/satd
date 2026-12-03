@@ -16,6 +16,7 @@ written up in full in the in-development
 [`docs/release-notes/0.8.0-pre.md`](docs/release-notes/0.8.0-pre.md).
 It includes every fix shipped in 0.7.1:
 
+- sat-tui: the High fee tier shows the next block's median beside the default (`5.0 / 6.0`), the median being the `conservative` estimate and what mempool.space quotes as high priority.
 - Consensus: `-consensus` defaults to `cpp-shadow`, the Rust engine deciding and Core's interpreter checking it; `rust-shadow` keeps the old order.
 - Network: testnet5 (BIP 95): `-testnet5`, `-chain=testnet5` or `testnet5=1`; data in `testnet5/`, ports 18353 (P2P) and 18352 (RPC); no seeds yet, so give it `-connect` or `-addnode`.
 - Consensus: testnet5 enforces BIP 54 (the consensus cleanup) from block 1: `time-timewarp-attack`, `time-negative-interval`, `bad-txns-legacy-sigops`, `bad-txns-size`, `bad-cb-locktime`, `bad-cb-sequence`, as Core #35793, listed by `getdeploymentinfo` as `consensuscleanup`. Regtest gets it with `-test=bip54`.

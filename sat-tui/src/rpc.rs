@@ -3,6 +3,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use std::path::{Path, PathBuf};
 use tls_config::client::{ClientTlsError, ClientTlsOptions};
 
+/// The key [`RpcClient::estimate_fees`] adds to the `estimatefees` answer:
+/// the next block's median rate (`conservative`), in the answer's unit.
+pub const HIGH_MEDIAN_KEY: &str = "satd_tui_high_median";
+
 /// RPC client for communicating with satd.
 /// Automatically re-reads the cookie file on auth failure (handles satd restarts).
 pub struct RpcClient {
@@ -220,8 +224,25 @@ impl RpcClient {
         // Positional: [targets_array, mode]. Targets map mempool.space tiers:
         // 1=High, 3=Medium, 6=Low. `none` tier is the economy_feerate that
         // estimatefees always returns alongside targets.
-        self.call("estimatefees", &[serde_json::json!([1, 3, 6])])
+        let mut v = self
+            .call("estimatefees", &[serde_json::json!([1, 3, 6])])
+            .await?;
+        // The next block's median too: `conservative` reads the template's
+        // 50% point where the default reads its 75% point, and the median
+        // is what mempool.space quotes as high priority. Shown beside the
+        // default; a node that refuses the mode leaves it out.
+        if let Ok(c) = self
+            .call(
+                "estimatefees",
+                &[serde_json::json!([1]), serde_json::json!("conservative")],
+            )
             .await
+            && let Some(rate) = c.pointer("/targets/1/feerate")
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.insert(HIGH_MEDIAN_KEY.to_string(), rate.clone());
+        }
+        Ok(v)
     }
 
     pub async fn get_reorg_history(&self) -> Result<serde_json::Value, RpcError> {

@@ -490,7 +490,11 @@ fn tier_spans(fees: &FeeSummary) -> Vec<Span<'static>> {
             (*label).to_string(),
             Style::default().fg(Color::DarkGray),
         ));
-        let val = v.map(|n| format!("{:.1}", n)).unwrap_or_else(|| "-".into());
+        let val = if i == 0 {
+            fees.high_text()
+        } else {
+            v.map(|n| format!("{:.1}", n)).unwrap_or_else(|| "-".into())
+        };
         spans.push(Span::styled(
             val,
             Style::default().fg(*color).add_modifier(Modifier::BOLD),
