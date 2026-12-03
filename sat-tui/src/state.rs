@@ -228,7 +228,8 @@ pub struct FeeSummary {
     /// template's 75% point).
     pub high: Option<f64>,
     /// sat/vB for the 1-block target under `conservative`: the next block
-    /// template's median, mempool.space's "high priority". `None` when the
+    /// template's median, or the recent-blocks estimate when that is
+    /// higher; close to mempool.space's "high priority". `None` when the
     /// node gave none.
     pub high_median: Option<f64>,
     /// sat/vB for the 3-block target.

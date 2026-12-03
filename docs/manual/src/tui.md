@@ -247,8 +247,9 @@ Fees (right half), fee tier estimates from `estimatefees`
 - **High**: next-block target (1-block confirmation), shown as
   `default / median`, for example `5.0 / 6.0`. The first figure is the
   node's default answer, the rate at the 75% point of the projected next
-  block (Core's economical); the second is the block's median, its
-  `conservative` answer and what mempool.space quotes as high priority.
+  block (Core's economical); the second is its `conservative` answer, the
+  block's median (or the recent-blocks estimate when that is higher),
+  close to what mempool.space quotes as high priority.
   The bar is the default. A node that gives no median shows the default
   alone.
 - **Medium**: about 30 minutes (3-block target).
