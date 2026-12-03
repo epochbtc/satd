@@ -166,6 +166,14 @@ pub(super) struct CrawlRun {
     /// crawl no longer dials ([`CrawlBook::settle_non_members`]), or an
     /// empty pass restarted.
     pub(super) pass_checked: parking_lot::Mutex<Option<Instant>>,
+    /// Whether the book held addresses when the crawl started (read from
+    /// `crawlbook.dat`): its first pass starts at once. A crawl that
+    /// started with an empty book waits one liveness window first, so its
+    /// first census is not of the seeds alone.
+    pub(super) book_loaded: bool,
+    /// The earliest time (Unix seconds) the first pass may start, set by the
+    /// first upkeep.
+    pub(super) first_pass_at: parking_lot::Mutex<Option<u64>>,
     /// The hourly snapshots; `None` without a data directory.
     snapshots: Option<parking_lot::Mutex<SnapshotStore>>,
     /// `checkcrawlnode`'s node-wide limits.
@@ -576,7 +584,10 @@ impl PeerManager {
             .snapshot_dir
             .clone()
             .map(|dir| parking_lot::Mutex::new(SnapshotStore::open(dir)));
+        let book_loaded = !book.is_empty();
         CrawlRun {
+            book_loaded,
+            first_pass_at: parking_lot::Mutex::new(None),
             scheduler: parking_lot::Mutex::new(Scheduler::new(config.limits, 0)),
             config,
             user_agent,
@@ -1337,12 +1348,17 @@ impl PeerManager {
     }
 
     /// The census pass's upkeep (D27), from the tick at most once a minute
-    /// once a pass is under way: start the first pass; when one completes,
+    /// once a pass is under way: start the first pass (at once over a book
+    /// read from disk, else after one liveness window); when one completes,
     /// keep its census and start the next; otherwise settle the pending
     /// addresses on networks the crawl no longer dials, so a pass never
     /// waits on them. A pass with no address is not a census: it is only
     /// started again.
     pub(super) fn crawl_pass_upkeep(&self, run: &CrawlRun, now: u64) {
+        // Before the first pass may start there is nothing to do.
+        if run.first_pass_at.lock().is_some_and(|at| now < at) {
+            return;
+        }
         let started = run.book.lock().pass().is_some();
         let due_check = run
             .pass_checked
@@ -1376,7 +1392,19 @@ impl PeerManager {
                 book.start_pass(now, &member);
             }
             None => {
-                book.start_pass(now, &member);
+                // The first pass: at once over a book read from disk, after
+                // one liveness window of crawling over one that started
+                // empty, which would otherwise be a census of the seeds.
+                let at = *run.first_pass_at.lock().get_or_insert_with(|| {
+                    if run.book_loaded {
+                        now
+                    } else {
+                        now.saturating_add(run.config.liveness_secs)
+                    }
+                });
+                if now >= at {
+                    book.start_pass(now, &member);
+                }
             }
         }
         drop(book);

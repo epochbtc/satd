@@ -3972,6 +3972,8 @@ fn a_completed_pass_is_getcrawlinfos_census() {
     for peer in &peers {
         assert!(run.book.lock().seed(peer.clone(), 0, now), "{peer}");
     }
+    // The book started empty: let the first pass start now.
+    *run.first_pass_at.lock() = Some(now);
     pm.crawl_pass_upkeep(run, now);
     let info = pm.get_crawl_info();
     assert!(info["census"]["last"].is_null(), "{info}");
@@ -4018,5 +4020,53 @@ fn a_completed_pass_is_getcrawlinfos_census() {
         info["census"]["current"],
         serde_json::json!({ "pass": 2, "started": now + 5, "addresses": 3, "settled": 1 }),
         "the down address is in back-off"
+    );
+}
+
+/// A crawl that starts with an empty book waits one liveness window before
+/// its first pass, which would otherwise be a census of the seeds alone; a
+/// crawl whose book is read from `crawlbook.dat` starts its first pass at
+/// once.
+/// Perturbation: start the first pass at once whatever the book and the
+/// empty book's pass starts at `now`.
+#[test]
+fn the_first_pass_waits_a_liveness_window_over_an_empty_book() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join(crate::net::crawlbook::CRAWL_FILE);
+    let (pm, _d) = mk_pm_with(None);
+    let run = enable(
+        &pm,
+        CrawlConfig {
+            path: Some(path.clone()),
+            ..config()
+        },
+    );
+    assert!(!run.book_loaded);
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    assert!(run.book.lock().seed(a, 0, now));
+    pm.crawl_pass_upkeep(run, now);
+    assert_eq!(run.book.lock().pass(), None, "not yet");
+    let window = run.config.liveness_secs;
+    pm.crawl_pass_upkeep(run, now + window - 1);
+    assert_eq!(run.book.lock().pass(), None, "still not");
+    pm.crawl_pass_upkeep(run, now + window);
+    assert_eq!(run.book.lock().pass().map(|p| p.total), Some(1));
+
+    pm.dump_crawl();
+    let (pm2, _d2) = mk_pm_with(None);
+    let run2 = enable(
+        &pm2,
+        CrawlConfig {
+            path: Some(path),
+            ..config()
+        },
+    );
+    assert!(run2.book_loaded);
+    pm2.crawl_pass_upkeep(run2, now);
+    assert_eq!(
+        run2.book.lock().pass().map(|p| (p.id, p.total)),
+        Some((1, 1)),
+        "a book read from disk starts its first pass at once"
     );
 }

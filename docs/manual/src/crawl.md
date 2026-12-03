@@ -598,7 +598,10 @@ starts as one completes; passes are looked at once a minute, so a census
 is kept up to a minute after its last address settles. A pass leaves
 nothing on disk: after a restart, `census.last` is `null` until the first
 pass of the new run completes, and the book read from `crawlbook.dat`
-makes that pass a whole one. The scheduling, rates and liveness checks
+makes that pass a whole one, started at once. A crawl that starts with an
+empty book (the first run, or no `crawlbook.dat`) starts its first pass
+after one liveness window of crawling, so its first census is not of the
+seeds alone. The scheduling, rates and liveness checks
 are the same with or without passes.
 
 It is a read: allowed on the read-only listener and to an `rpc:read` token.
