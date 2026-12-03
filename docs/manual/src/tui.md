@@ -592,9 +592,15 @@ Network crawl:
 - The crawl's state: **running**; **held**, with each reason (initial
   block download, `-connect`, networking off), when no session may
   start; or **stopped**, after a panic in a crawl task.
-- `21,000 reachable`: the addresses with a completed handshake inside
-  the liveness window (`-crawlliveness`), the crawl's count of the
-  reachable network.
+- `23,400 in census`: the nodes of the last completed
+  [census pass](./crawl.md#census-passes), every node reached during one
+  pass over the whole book; the bars below and the Crawl detail panel
+  count the same nodes. Before a pass completes it reads
+  `21,000 reachable`, the addresses with a completed handshake inside the
+  liveness window (`-crawlliveness`), and the counts are of those.
+- With a census, one line: the pass the counts are of and how long it
+  took, the live count (reachable in the liveness window), and how far
+  the pass under way is, as `pass 3, 4.4 h; live 7,241; pass 4 25 %`.
 - One bar per family, the 8 largest, then "other", each with its count
   after the name and its share of the reachable addresses, and the **non-Core** share, counted as in
   the survey row. As in the survey row, a bar is the family's observed

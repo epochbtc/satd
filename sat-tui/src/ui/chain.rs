@@ -548,7 +548,9 @@ fn non_core_line(pct: f64) -> Line<'static> {
 }
 
 /// The Network crawl panel, `width` cells inside its border: the state
-/// (with every hold reason), the reachable count, a bar per family
+/// (with every hold reason), the count the panel is of (the last census's,
+/// else the reachable one) and, with a census, its pass and duration, the
+/// live count and the pass under way, a bar per family
 /// (observed and claimed, as the survey's; the eight largest, then
 /// `other`), the non-Core share, and the unknown addresses' most common
 /// user agents where the node serves them.
@@ -566,10 +568,19 @@ pub fn crawl_left_lines(c: &crate::crawl::Crawl, width: u16) -> Vec<Line<'static
             Style::default().fg(color),
         )),
         Line::from(Span::styled(
-            format!("  {} reachable", format_num(c.reachable)),
+            format!("  {}", c.count_text()),
             Style::default().fg(Color::White),
         )),
     ];
+    if let Some(census) = c.census_line() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                truncate(&census, (width as usize).saturating_sub(2))
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+    }
     if c.reachable == 0 {
         lines.push(Line::from(Span::styled(
             "  no address reachable yet",

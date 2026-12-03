@@ -819,3 +819,29 @@ fn a_failed_snapshot_write_waits_before_the_next_try() {
     store.write(NOW + SNAPSHOT_RETRY_SECS, b"{}\n").unwrap();
     assert!(store.due(NOW + SNAPSHOT_RETRY_SECS + HOUR), "the next hour");
 }
+
+/// Census files and hourly files share the directory and never read as
+/// each other: each list holds its own kind only.
+#[test]
+fn census_and_hourly_names_do_not_mix() {
+    assert_eq!(
+        census_file_name(1_790_000_000),
+        "census-1790000000.jsonl.gz"
+    );
+    assert_eq!(
+        parse_census_name("census-1790000000.jsonl.gz"),
+        Some(1_790_000_000)
+    );
+    assert_eq!(parse_census_name("1790000000.jsonl.gz"), None);
+    assert_eq!(parse_snapshot_name("census-1790000000.jsonl.gz"), None);
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "1790000000.jsonl.gz",
+        "census-1790003600.jsonl.gz",
+        "census-x.jsonl.gz",
+    ] {
+        std::fs::write(dir.path().join(name), b"").unwrap();
+    }
+    assert_eq!(list_snapshots(dir.path()).unwrap(), vec![1_790_000_000]);
+    assert_eq!(list_census(dir.path()).unwrap(), vec![1_790_003_600]);
+}
