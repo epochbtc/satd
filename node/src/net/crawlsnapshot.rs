@@ -657,6 +657,9 @@ impl SnapshotStore {
                 }
             }
         }
+        // The census files age too while no pass completes (a pass held up
+        // by a crawl-proxy outage): prune them with every hourly write.
+        pruned += self.prune_census(now);
         Ok(Written {
             path,
             bytes: gz.len(),
@@ -669,7 +672,8 @@ impl SnapshotStore {
     /// Write a census's lines as `census-<finished>.jsonl.gz` and prune
     /// the census files as the hourly ones are ([`prune_plan`]: all of the
     /// last 7 days, then the first of each UTC day to 90 days), as of `now`.
-    /// The hourly schedule is not touched.
+    /// The hourly schedule is not touched; each hourly write prunes the
+    /// census files too.
     pub fn write_census(
         &mut self,
         finished: u64,
@@ -680,11 +684,21 @@ impl SnapshotStore {
         let path = self.dir.join(census_file_name(finished));
         let gz = gzip(lines, finished as u32);
         survey::write_private_file(&path, &gz)?;
-        let mut pruned = 0;
+        let pruned = self.prune_census(now);
+        Ok(Written {
+            path,
+            bytes: gz.len(),
+            pruned,
+        })
+    }
+
+    /// Delete the census files [`prune_plan`] drops as of `now`; how many.
+    fn prune_census(&self, now: u64) -> usize {
         let existing = list_census(&self.dir).unwrap_or_else(|e| {
             tracing::warn!(dir = %self.dir.display(), "Could not list the crawl census files to prune: {e}");
             Vec::new()
         });
+        let mut pruned = 0;
         for t in prune_plan(&existing, now) {
             let p = self.dir.join(census_file_name(t));
             match std::fs::remove_file(&p) {
@@ -694,11 +708,7 @@ impl SnapshotStore {
                 }
             }
         }
-        Ok(Written {
-            path,
-            bytes: gz.len(),
-            pruned,
-        })
+        pruned
     }
 
     fn ensure_dir(&self) -> Result<(), String> {

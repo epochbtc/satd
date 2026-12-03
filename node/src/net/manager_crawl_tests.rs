@@ -4149,3 +4149,41 @@ fn the_export_and_the_census_file_are_the_last_census() {
     assert_eq!(lines.lines().count(), 2, "{lines}");
     assert!(lines.contains(&b.to_string()) && !lines.contains(&late.to_string()));
 }
+
+/// Two passes that complete before a file check both get their census
+/// files, oldest first, one per check.
+/// Perturbation: write only the current census and pass 1's file is
+/// never written.
+#[test]
+fn every_completed_pass_gets_its_census_file() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    assert!(run.book.lock().seed(a.clone(), 0, now));
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    for at in [now + 10, now + 20] {
+        let token = run.book.lock().mark_dialling(&a, at).unwrap();
+        let ok = SessionResult {
+            v2: Attempt::Failed,
+            v1: Attempt::Ok,
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(&a, Some(token), SessionKind::Liveness, ok, at);
+        *run.pass_checked.lock() = None;
+        pm.crawl_pass_upkeep(run, at);
+    }
+    assert_eq!(pm.get_crawl_info()["census"]["last"]["pass"], 2);
+    assert!(pm.crawl_census_file_tick(now + 30));
+    assert!(pm.crawl_census_file_tick(now + 31));
+    assert!(!pm.crawl_census_file_tick(now + 32), "both written");
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    assert_eq!(
+        crawlsnapshot::list_census(&snaps).unwrap(),
+        vec![now + 10, now + 20]
+    );
+}

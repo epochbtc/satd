@@ -843,8 +843,11 @@ When a census pass completes, its nodes are written to
 hourly snapshots' line format (each line's `timestamp` is that time). They
 are pruned as the hourly files are, apart from them: every census file of
 the last 7 days is kept, of older ones only the first of each UTC day, and
-none older than 90 days. A failed write is tried again at the next check,
-within a minute.
+none older than 90 days. Each hourly write prunes them too, so they age
+out while no pass completes. A census file is written at the next check,
+within a minute; a failed write is tried again at the one after. On a book
+small enough for passes to complete faster than that, up to four completed
+passes wait their turn, the oldest dropped past it.
 
 **The snapshots and census files hold raw IP addresses.** `crawl/` is created with the data
 directory's permissions, and each snapshot is written as `crawlbook.dat` is

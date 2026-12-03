@@ -845,3 +845,19 @@ fn census_and_hourly_names_do_not_mix() {
     assert_eq!(list_snapshots(dir.path()).unwrap(), vec![1_790_000_000]);
     assert_eq!(list_census(dir.path()).unwrap(), vec![1_790_003_600]);
 }
+
+/// An hourly write prunes the census files too, so they age out while no
+/// pass completes (no census write prunes them).
+#[test]
+fn an_hourly_write_prunes_old_census_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_790_000_000;
+    let old = now - DAILY_KEEP_SECS - DAY;
+    let mut store = SnapshotStore::open(dir.path().to_path_buf());
+    store.write_census(old, old, b"").unwrap();
+    store.write_census(now - DAY, old, b"").unwrap();
+    assert_eq!(list_census(dir.path()).unwrap(), vec![old, now - DAY]);
+    let w = store.write(now, b"").unwrap();
+    assert_eq!(w.pruned, 1);
+    assert_eq!(list_census(dir.path()).unwrap(), vec![now - DAY]);
+}
