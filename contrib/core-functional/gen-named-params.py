@@ -348,7 +348,7 @@ SATD_ONLY = {
 def satd_methods(repo_root):
     """Every method name registered in node/src/rpc/server.rs."""
     src = open(os.path.join(repo_root, "node/src/rpc/server.rs"), errors="replace").read()
-    names = set(re.findall(r'register_(?:async_)?method\(\s*"([a-z0-9_]+)"', src))
+    names = set(re.findall(r'register_(?:async_|blocking_)?method\(\s*"([a-z0-9_]+)"', src))
     # register_subscription("sub", "notif", "unsub", ...) registers two methods.
     for sub, _notif, unsub in re.findall(
         r'register_subscription\(\s*"([a-z0-9_]+)"\s*,\s*"([a-z0-9_]+)"\s*,\s*"([a-z0-9_]+)"', src
