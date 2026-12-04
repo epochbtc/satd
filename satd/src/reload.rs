@@ -1205,6 +1205,7 @@ fn field_specs() -> Vec<FieldSpec> {
         // ---- Mining ----
         restart!("blockmaxweight", blockmaxweight),
         restart!("blockmintxfee", blockmintxfee),
+        restart!("blockversion", blockversion),
         // ---- Events ----
         restart!("eventsnodeid", events_node_id),
         restart!("eventsregion", events_region),

@@ -1875,9 +1875,8 @@ impl Config {
     ///   key can never crash the daemon),
     /// - never panics on operator input.
     ///
-    /// The only side effect is a pair of benign `eprintln!` warnings on a
-    /// malformed `storageprofile`/`consensus` value (it falls back to the
-    /// default). These are idempotent and acceptable; do not add others.
+    /// The only side effects are idempotent `eprintln!` warnings; do not add
+    /// others.
     pub fn from_cli(cli: CliArgs) -> Result<Self, String> {
         // Resolve named profile (if any). Fields from the profile flow
         // through as a lower-priority default: CLI flags always override,
@@ -4511,6 +4510,42 @@ impl Config {
         // instead of read as the default. The file's value is checked even when
         // the command line sets the key, as for every other typed setting
         // ([`file_value`]).
+        // `-storageprofile` and `-consensus` (#1500): a value that names no
+        // profile or engine is refused, on the command line or in the file,
+        // rather than warned about and read as the default.
+        let storage_profile = {
+            let parse = |raw: &str| {
+                raw.parse::<node::storage::profile::StorageProfile>()
+                    .map_err(|_| {
+                        format!("invalid value {raw:?} for storageprofile: expected `ssd` or `hdd`")
+                    })
+            };
+            let from_file = file_get("storageprofile")
+                .map(|v| parse(&v).map_err(|e| format!("Error reading configuration file: {e}")))
+                .transpose()?;
+            match cli.storageprofile.as_deref() {
+                Some(v) => parse(v)?,
+                None => from_file.unwrap_or_default(),
+            }
+        };
+        let consensus = {
+            let parse = |raw: &str| {
+                ConsensusEngine::from_str(raw).ok_or_else(|| {
+                    format!(
+                        "invalid value {raw:?} for consensus: expected `cpp-shadow`, \
+                         `rust-shadow`, `cpp` or `rust`"
+                    )
+                })
+            };
+            let from_file = file_get("consensus")
+                .map(|v| parse(&v).map_err(|e| format!("Error reading configuration file: {e}")))
+                .transpose()?;
+            match cli.consensus.as_deref() {
+                Some(v) => parse(v)?,
+                None => from_file.unwrap_or(ConsensusEngine::CppShadow),
+            }
+        };
+
         let dbcache_size = {
             let parse = |raw: &str| {
                 DbCacheSize::parse(raw).ok_or_else(|| {
@@ -4932,17 +4967,7 @@ impl Config {
                 .maxopenfiles
                 .or(file_value("maxopenfiles", &file_get)?)
                 .unwrap_or(2048),
-            storage_profile: {
-                let raw = cli
-                    .storageprofile
-                    .clone()
-                    .or_else(|| file_get("storageprofile"))
-                    .unwrap_or_else(|| "ssd".to_string());
-                raw.parse().unwrap_or_else(|e| {
-                    eprintln!("warning: {}, falling back to 'ssd'", e);
-                    node::storage::profile::StorageProfile::default()
-                })
-            },
+            storage_profile,
             rocksdb_background_jobs: cli
                 .rocksdbbackgroundjobs
                 .or(file_value("rocksdbbackgroundjobs", &file_get)?),
@@ -4974,19 +4999,7 @@ impl Config {
                 .stallabortsecs
                 .or(file_value("stallabortsecs", &file_get)?)
                 .unwrap_or(300),
-            consensus: {
-                let raw = cli
-                    .consensus
-                    .or_else(|| file_get("consensus"))
-                    .unwrap_or_else(|| "cpp-shadow".to_string());
-                ConsensusEngine::from_str(&raw).unwrap_or_else(|| {
-                    eprintln!(
-                        "Warning: unknown consensus engine '{}', using default 'cpp-shadow'",
-                        raw
-                    );
-                    ConsensusEngine::CppShadow
-                })
-            },
+            consensus,
             shadow_queue_size: cli
                 .shadowqueuesize
                 .or(file_value("shadowqueuesize", &file_get)?)
@@ -11536,6 +11549,8 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     // Mining
     "blockmaxweight",
     "blockmintxfee",
+    // Regtest only, as in Core: main.rs applies it on regtest alone.
+    "blockversion",
     "par",
     // Events
     "eventsnodeid",
@@ -20407,6 +20422,58 @@ notarealkey=1
             .unwrap();
             assert!(Config::from_cli(cli).is_err(), "{arg}");
         }
+    }
+
+    /// #1500: a `-storageprofile` or `-consensus` value that names no
+    /// profile or engine refuses startup, from the file or the command line,
+    /// instead of warning and starting on the default.
+    #[test]
+    fn an_unknown_storageprofile_or_consensus_refuses_to_start() {
+        for (key, value) in [("storageprofile", "nvme2"), ("consensus", "rust-only")] {
+            let (_d, cfg) = load_with_files(&format!("{key}={value}\n"), &[]);
+            let err = cfg.expect_err(key);
+            assert_eq!(
+                err.split(':').take(2).collect::<Vec<_>>().join(":"),
+                format!("Error reading configuration file: invalid value \"{value}\" for {key}"),
+            );
+        }
+        let tmpdir = tempfile::tempdir().unwrap();
+        for (key, arg) in [
+            ("storageprofile", "--storageprofile=nvme2"),
+            ("consensus", "--consensus=rust-only"),
+        ] {
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            let err = Config::from_cli(cli).expect_err(arg);
+            assert!(
+                err.starts_with("invalid value") && err.contains(key),
+                "{err}"
+            );
+        }
+        // A good value still loads, from either place.
+        let (_d, cfg) = load_with_files("storageprofile=hdd\nconsensus=rust\n", &[]);
+        let cfg = cfg.unwrap();
+        assert_eq!(
+            cfg.storage_profile,
+            node::storage::profile::StorageProfile::Hdd
+        );
+        assert_eq!(cfg.consensus, ConsensusEngine::Rust);
+    }
+
+    /// #1500: `blockversion` in `bitcoin.conf` is read, not skipped as a
+    /// recognised but unsupported Core key.
+    #[test]
+    fn blockversion_is_read_from_the_file() {
+        let (_d, cfg) = load_with_files("blockversion=536870913\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(536_870_913));
+        let (_d, cfg) = load_with_files("blockversion=high\n", &[]);
+        assert!(cfg.unwrap_err().contains("for blockversion"));
     }
 
     #[test]

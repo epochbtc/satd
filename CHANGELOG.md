@@ -19,6 +19,8 @@ It includes every fix shipped in 0.7.1:
 - P2P: gossiped addresses are relayed on to one or two peers, as Core's `RelayAddress` (#1423).
 - P2P: Core parity: addr times kept (#1421); no witness for `MSG_TX`/`MSG_BLOCK` (#1422); `MSG_TX` invs, `getblocks` continuation, mapped-IPv4 normalization and `IPV6_V6ONLY`, invalid headers disconnect (#1424).
 - Config: `bitcoin.conf` refuses a line without `=` (#1466) and a value that does not parse (#1464), and reads `regtest.key=` as Core does (#1465).
+- Config: `blockversion` is read from `bitcoin.conf`; a bad `-storageprofile` or `-consensus` refuses startup; sat-cli reads `regtest=` as satd does (#1500).
+- RPC: `getblockfilter` for a reorged-out block with no stored filter is `-5`, not `-32603` index corruption (#1502).
 - sat-cli: `-rpcwait` retries a node in warmup, `-rpcwaittimeout` added, `-rpcclienttimeout` applied (#1425).
 - RPC: `getblockfilter` answers for a block reorged off the active chain (its filter kept by hash, as Core), with Core's `Filter not found.` errors; BIP 157 `getcfilters`/`getcfheaders`/`getcfcheckpt` serve such a stop block as Core does (#1428).
 - RPC/mempool: Core's texts and order: a loose coinbase is `coinbase`, standardness before `non-final`, `getrawtransaction` `Block not available`, the package array size before `maxfeerate`; Electrum `blockchain.transaction.get` of an unknown txid is code 2 with Core's message (#1427).

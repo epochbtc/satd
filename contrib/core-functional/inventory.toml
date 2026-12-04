@@ -596,8 +596,8 @@ status = "run"
 [[test]]
 file = "p2p_blockfilters.py"
 status = "skip"
-reason = "feature-missing"
-note = "measured 2026-12-03: every filter check passes, the stale-block requests included (hash-keyed filters, #1428); fails at L270, where -peerblockfilters without -blockfilterindex must refuse to start ('Cannot set -peerblockfilters without -blockfilterindex.') and satd starts. Follow-up: that startup check"
+reason = "core-difference"
+note = "measured 2026-12-03: every filter check passes, the stale-block requests included (hash-keyed filters, #1428); fails at L270, where -peerblockfilters without -blockfilterindex must refuse to start ('Cannot set -peerblockfilters without -blockfilterindex.'). satd turns the index on instead, by design (CORE_DIFFERENCES.md, behavioral defaults: '--peerblockfilters without --blockfilterindex', #1501). Everything before L270 passes; the one check after it (L273, '-blockfilterindex=abc') is not reached, though satd refuses that value with Core's text ('Unknown -blockfilterindex value abc.'). The harness cannot excuse one assertion without patching Core's script, so the row stays skip"
 
 [[test]]
 file = "p2p_blocksonly.py"
