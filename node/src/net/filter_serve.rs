@@ -219,10 +219,17 @@ impl Worker {
         }
     }
 
-    /// Answer one request. A row missing from the index, or a stop block no
-    /// longer on the active chain, ends the reply where it is; only a closed
-    /// send queue is an error.
+    /// Answer one request. A row missing from the index, or a reorg that
+    /// takes the stop block's active ancestors off the active chain, ends the
+    /// reply where it is; only a closed send queue is an error.
     async fn serve(&self, req: FilterRequest, index: Arc<dyn FilterIndex>) -> Result<(), Closed> {
+        let chain = Arc::clone(&self.chain_state);
+        let Ok(Some(ancestry)) =
+            tokio::task::spawn_blocking(move || Ancestry::of(&chain, &req)).await
+        else {
+            return Ok(());
+        };
+        let ancestry = Arc::new(ancestry);
         let mut from = req.start_height;
         loop {
             let to = match req.kind {
@@ -231,7 +238,9 @@ impl Worker {
                 }
                 _ => req.stop_height,
             };
-            let msgs = self.read(req, from, to, Arc::clone(&index)).await;
+            let msgs = self
+                .read(req, from, to, Arc::clone(&index), Arc::clone(&ancestry))
+                .await;
             let complete = match req.kind {
                 FilterRequestKind::CFilters => msgs.len() as u64 == u64::from(to - from) + 1,
                 _ => true,
@@ -254,6 +263,7 @@ impl Worker {
         from: u32,
         to: u32,
         index: Arc<dyn FilterIndex>,
+        ancestry: Arc<Ancestry>,
     ) -> Vec<NetworkMessage> {
         while self.msg_tx.queue().over_limit() {
             tokio::time::sleep(SEND_BUFFER_POLL).await;
@@ -266,7 +276,11 @@ impl Worker {
         tokio::task::spawn_blocking(move || {
             // Held by the read itself: it outlives a worker stopped here.
             let _permit = permit;
-            let index = CheckedIndex { index, gone };
+            let index = CheckedIndex {
+                index,
+                gone,
+                ancestry: Arc::clone(&ancestry),
+            };
             let ty = req.filter_type;
             let msgs = match req.kind {
                 FilterRequestKind::CFilters => read_cfilters(&index, &chain, ty, from, to),
@@ -277,9 +291,10 @@ impl Worker {
                     .into_iter()
                     .collect(),
             };
-            // Rows are read by height, so after a reorg they belong to
-            // another chain than the one asked about.
-            if chain.active_chain_contains(&req.stop_hash, req.stop_height) {
+            // Rows read by height belong to whichever chain is active, so
+            // after a reorg they may be another chain's than the one asked
+            // about. Rows read by hash are the block's own.
+            if ancestry.still_active(&chain) {
                 msgs
             } else {
                 Vec::new()
@@ -290,19 +305,116 @@ impl Worker {
     }
 }
 
-/// The index as one peer's read sees it: no more rows once the peer is gone.
+/// Which block each height of a request names: the stop block's ancestors.
+///
+/// Core serves a stop block off the active chain that its
+/// `BlockRequestAllowed` admits, reading each height's filter from the height
+/// index when that height's active block is the ancestor and from the hash
+/// index otherwise (`LookupRange`, `index/blockfilterindex.cpp`). Here the
+/// ancestors above the highest one still on the active chain (`fork`) are
+/// read by hash, and the rest by height. For a stop block on the active
+/// chain, the usual case, `fork` is the stop block and everything is read by
+/// height.
+struct Ancestry {
+    /// The highest ancestor on the active chain when the request was taken
+    /// up, if the walk reached one: the height reads are its ancestors only
+    /// while it stays there.
+    fork: Option<(u32, bitcoin::BlockHash)>,
+    /// The height of `off_chain[0]`.
+    off_chain_from: u32,
+    /// The ancestors above `fork`, lowest first, read by hash.
+    off_chain: Vec<bitcoin::BlockHash>,
+}
+
+impl Default for Ancestry {
+    /// Everything read by height, with nothing to check afterwards.
+    fn default() -> Self {
+        Self {
+            fork: None,
+            off_chain_from: u32::MAX,
+            off_chain: Vec::new(),
+        }
+    }
+}
+
+impl Ancestry {
+    /// Walk back from the stop block until an ancestor on the active chain,
+    /// or below the lowest height the request reads. `None` when the walk
+    /// meets a block it cannot look up.
+    fn of(chain: &ChainState, req: &FilterRequest) -> Option<Self> {
+        let lowest = match req.kind {
+            // The header before the range, too.
+            FilterRequestKind::CFHeaders => req.start_height.saturating_sub(1),
+            FilterRequestKind::CFilters => req.start_height,
+            // Every 1000th height; the walk ends at the fork, which
+            // `BlockRequestAllowed` keeps within a month's work of the tip.
+            FilterRequestKind::CFCheckpt => 0,
+        };
+        let (mut hash, mut height) = (req.stop_hash, req.stop_height);
+        let mut off_chain = Vec::new();
+        let fork = loop {
+            if chain.active_chain_contains(&hash, height) {
+                break Some((height, hash));
+            }
+            off_chain.push(hash);
+            if height <= lowest {
+                break None;
+            }
+            hash = chain.get_block_index(&hash)?.header.prev_blockhash;
+            height -= 1;
+        };
+        off_chain.reverse();
+        Some(Self {
+            fork,
+            off_chain_from: height + u32::from(fork.is_some()),
+            off_chain,
+        })
+    }
+
+    /// The block at `height` when it is read by hash.
+    fn off_chain_at(&self, height: u32) -> Option<bitcoin::BlockHash> {
+        let i = height.checked_sub(self.off_chain_from)?;
+        self.off_chain.get(i as usize).copied()
+    }
+
+    /// Whether `height` is read by hash.
+    fn is_off_chain(&self, height: u32) -> bool {
+        height >= self.off_chain_from
+    }
+
+    /// Whether the rows read by height are still the stop block's ancestors.
+    fn still_active(&self, chain: &ChainState) -> bool {
+        self.fork
+            .is_none_or(|(height, hash)| chain.active_chain_contains(&hash, height))
+    }
+}
+
+/// The index as one peer's read sees it: no more rows once the peer is gone,
+/// and each height's rows those of the stop block's ancestor.
 struct CheckedIndex {
     index: Arc<dyn FilterIndex>,
     gone: watch::Receiver<()>,
+    ancestry: Arc<Ancestry>,
 }
 
 impl CheckedIndex {
     fn is_gone(&self) -> bool {
         self.gone.has_changed().is_err()
     }
+    /// The filter and header of the off-chain ancestor at `height`.
+    fn off_chain_rows(&self, filter_type: u8, height: u32) -> Option<(Vec<u8>, [u8; 32])> {
+        let hash = self.ancestry.off_chain_at(height)?;
+        self.index
+            .stale_filter(filter_type, &hash.to_byte_array())
+            .ok()
+            .flatten()
+    }
     fn filter_at(&self, filter_type: u8, height: u32) -> Option<Vec<u8>> {
         if self.is_gone() {
             return None;
+        }
+        if self.ancestry.is_off_chain(height) {
+            return self.off_chain_rows(filter_type, height).map(|(f, _)| f);
         }
         self.index.filter_at(filter_type, height).ok()
     }
@@ -310,7 +422,17 @@ impl CheckedIndex {
         if self.is_gone() {
             return None;
         }
+        if self.ancestry.is_off_chain(height) {
+            return self.off_chain_rows(filter_type, height).map(|(_, h)| h);
+        }
         self.index.header_at(filter_type, height).ok()
+    }
+    /// The hash of the stop block's ancestor at `height`.
+    fn block_hash_at(&self, chain_state: &ChainState, height: u32) -> Option<bitcoin::BlockHash> {
+        if self.ancestry.is_off_chain(height) {
+            return self.ancestry.off_chain_at(height);
+        }
+        chain_state.get_block_hash_by_height(height)
     }
 }
 
@@ -325,7 +447,7 @@ fn read_cfilters(
 ) -> Vec<NetworkMessage> {
     let mut out = Vec::with_capacity((to - from + 1) as usize);
     for h in from..=to {
-        let Some(block_hash) = chain_state.get_block_hash_by_height(h) else {
+        let Some(block_hash) = index.block_hash_at(chain_state, h) else {
             break;
         };
         let Some(filter) = index.filter_at(filter_type, h) else {
@@ -402,7 +524,14 @@ mod tests {
     fn checked(index: impl FilterIndex + 'static) -> (CheckedIndex, watch::Sender<()>) {
         let (alive, gone) = watch::channel(());
         let index = Arc::new(index);
-        (CheckedIndex { index, gone }, alive)
+        (
+            CheckedIndex {
+                index,
+                gone,
+                ancestry: Default::default(),
+            },
+            alive,
+        )
     }
 
     /// A read in progress stops at its next row once the peer has gone.

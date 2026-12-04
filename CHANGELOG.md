@@ -16,6 +16,10 @@ written up in full in the in-development
 [`docs/release-notes/0.8.0-pre.md`](docs/release-notes/0.8.0-pre.md).
 It includes every fix shipped in 0.7.1:
 
+- RPC: `getblockfilter` answers for a block reorged off the active chain (its filter kept by hash, as Core), with Core's `Filter not found.` errors; BIP 157 `getcfilters`/`getcfheaders`/`getcfcheckpt` serve such a stop block as Core does (#1428).
+- RPC/mempool: Core's texts and order: a loose coinbase is `coinbase`, standardness before `non-final`, `getrawtransaction` `Block not available`, the package array size before `maxfeerate`; Electrum `blockchain.transaction.get` of an unknown txid is code 2 with Core's message (#1427).
+- Esplora: `/tx/:txid/status` of an unknown txid is `{"confirmed":false}` (404 under `?asof=`), as electrs and mempool.space (#1426).
+- MCP: `send_transaction` applies `sendrawtransaction`'s default `maxfeerate` and `maxburnamount` (#1456).
 - sat-tui: the High fee tier shows the next block's median beside the default (`5.0 / 6.0`), the median being the `conservative` estimate and what mempool.space quotes as high priority.
 - Consensus: `-consensus` defaults to `cpp-shadow`, the Rust engine deciding and Core's interpreter checking it; `rust-shadow` keeps the old order.
 - Network: testnet5 (BIP 95): `-testnet5`, `-chain=testnet5` or `testnet5=1`; data in `testnet5/`, ports 18353 (P2P) and 18352 (RPC); no seeds yet, so give it `-connect` or `-addnode`.

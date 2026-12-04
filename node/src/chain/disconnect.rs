@@ -263,8 +263,28 @@ pub fn disconnect_block(params: &DisconnectParams) -> Result<StoreBatch, Disconn
     // so a single key drops both. Reorg correctness comes from the
     // `(type, height)` keying — a subsequent connect of a different
     // block at the same height overwrites the row deterministically.
+    //
+    // Before the rows go, they are kept under the block's hash (Core's
+    // `BlockFilterIndex::CustomRemove` → `CopyHeightIndexToHashIndex`), so
+    // `getblockfilter` and BIP 157 requests still answer for the block once
+    // it is off the active chain. Rows the index never wrote (a backfill
+    // that had not reached this height) have nothing to keep.
     #[cfg(feature = "block-filter-index")]
     if let Some(key) = crate::index::filter::filter_remove_key(filter_index, block_height) {
+        if let (Some(filter), Some(header)) = (
+            store.get_filter(key.filter_type, key.height),
+            store.get_filter_header(key.filter_type, key.height),
+        ) {
+            use bitcoin::hashes::Hash as _;
+            batch
+                .filter_hash_puts
+                .push(node_filter_index::FilterHashRow {
+                    filter_type: key.filter_type,
+                    block_hash: block.block_hash().to_byte_array(),
+                    filter,
+                    header,
+                });
+        }
         batch.filter_removes.push(key);
     }
 
@@ -1807,6 +1827,66 @@ mod tests {
         assert_eq!(batch.filter_removes.len(), 1);
         assert_eq!(batch.filter_removes[0].height, 42);
         assert_eq!(batch.filter_removes[0].filter_type, FILTER_TYPE_BASIC);
+        // No rows at 42, so nothing to keep under the hash.
+        assert!(batch.filter_hash_puts.is_empty());
+    }
+
+    /// A disconnected block's filter and header are kept under its hash, as
+    /// Core's `CopyHeightIndexToHashIndex` does, in the same batch as the
+    /// height rows' remove.
+    #[cfg(feature = "block-filter-index")]
+    #[test]
+    fn disconnect_keeps_the_filter_under_the_block_hash() {
+        use crate::index::filter::{FILTER_TYPE_BASIC, FilterHeaderRow, FilterKey, FilterRow};
+        let (store, outpoint, coin) = make_test_store_with_coin(0, false);
+        let block = make_block_spending(outpoint, 1, 2, 0xffff_ffff, 0);
+        let key = FilterKey {
+            filter_type: FILTER_TYPE_BASIC,
+            height: 42,
+        };
+        let mut rows = StoreBatch::default();
+        rows.filter_puts.push(FilterRow {
+            key,
+            filter: vec![7, 8, 9],
+        });
+        rows.filter_header_puts.push(FilterHeaderRow {
+            key,
+            header: [0x5a; 32],
+        });
+        store.write_batch(rows).unwrap();
+        let fcfg = crate::index::filter::FilterIndexConfig {
+            enabled: true,
+            peer_serve: false,
+        };
+        let batch = disconnect_block(&DisconnectParams {
+            store: &store,
+            block: &block,
+            undo: &UndoData {
+                spent_coins: vec![coin],
+            },
+            block_height: 42,
+            prev_hash: BlockHash::all_zeros(),
+            first_txseq: 0,
+            address_index: &Default::default(),
+            filter_index: &fcfg,
+            sp_index: &Default::default(),
+        })
+        .unwrap();
+        assert_eq!(
+            batch.filter_hash_puts,
+            vec![node_filter_index::FilterHashRow {
+                filter_type: FILTER_TYPE_BASIC,
+                block_hash: block.block_hash().to_byte_array(),
+                filter: vec![7, 8, 9],
+                header: [0x5a; 32],
+            }]
+        );
+        store.write_batch(batch).unwrap();
+        assert_eq!(store.get_filter(FILTER_TYPE_BASIC, 42), None);
+        assert_eq!(
+            store.get_filter_by_hash(FILTER_TYPE_BASIC, &block.block_hash().to_byte_array()),
+            Some((vec![7, 8, 9], [0x5a; 32]))
+        );
     }
 
     #[cfg(feature = "block-filter-index")]

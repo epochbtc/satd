@@ -2325,10 +2325,20 @@ impl RocksDbStore {
             if !batch.filter_puts.is_empty()
                 || !batch.filter_header_puts.is_empty()
                 || !batch.filter_removes.is_empty()
+                || !batch.filter_hash_puts.is_empty()
             {
-                use node_filter_index::encode_filter_key;
+                use node_filter_index::{encode_filter_hash_key, encode_filter_key};
                 let cf_f = self.cf(CF_FILTER);
                 let cf_fh = self.cf(CF_FILTER_HEADER);
+                // A disconnected block's rows under its hash, in the same
+                // families as the height rows (`HASH_KEY_TAG` keeps the key
+                // shapes apart), so a datadir that holds them opens on any
+                // release.
+                for row in &batch.filter_hash_puts {
+                    let key = encode_filter_hash_key(row.filter_type, &row.block_hash);
+                    wb.put_cf(&cf_f, key, &row.filter);
+                    wb.put_cf(&cf_fh, key, row.header);
+                }
                 let mut max_height: Option<u32> = None;
                 for row in &batch.filter_puts {
                     let key = encode_filter_key(&row.key);
@@ -3516,6 +3526,23 @@ impl Store for RocksDbStore {
         let mut out = [0u8; 32];
         out.copy_from_slice(&v);
         Some(out)
+    }
+
+    #[cfg(feature = "block-filter-index")]
+    fn get_filter_by_hash(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Option<(Vec<u8>, [u8; 32])> {
+        let key = node_filter_index::encode_filter_hash_key(filter_type, block_hash);
+        let filter = self.db.get_cf(&self.cf(CF_FILTER), key).ok().flatten()?;
+        let header = self
+            .db
+            .get_cf(&self.cf(CF_FILTER_HEADER), key)
+            .ok()
+            .flatten()?;
+        let header: [u8; 32] = header.as_slice().try_into().ok()?;
+        Some((filter, header))
     }
 
     #[cfg(feature = "block-filter-index")]

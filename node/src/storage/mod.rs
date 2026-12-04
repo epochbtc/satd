@@ -201,6 +201,12 @@ pub struct StoreBatch {
     /// connected block's filter rows.
     #[cfg(feature = "block-filter-index")]
     pub filter_removes: Vec<FilterKey>,
+    /// A disconnected block's filter and header, kept under its hash (Core's
+    /// `CopyHeightIndexToHashIndex`). Written by `disconnect_block` beside
+    /// the `filter_removes` entry for its height. Never removed: the rows
+    /// are fixed by the block and its ancestry.
+    #[cfg(feature = "block-filter-index")]
+    pub filter_hash_puts: Vec<node_filter_index::FilterHashRow>,
     /// Persist a filter-index backfill cursor advance atomically with
     /// the filter rows it describes. `None` for non-backfill writes.
     /// Mirrors `backfill_cursor_advance` for the address-index family.
@@ -300,8 +306,10 @@ impl StoreBatch {
     /// transaction, output or input) dominate it.
     pub fn index_row_count(&self) -> usize {
         #[cfg(feature = "block-filter-index")]
-        let filter_rows =
-            self.filter_puts.len() + self.filter_header_puts.len() + self.filter_removes.len();
+        let filter_rows = self.filter_puts.len()
+            + self.filter_header_puts.len()
+            + self.filter_removes.len()
+            + self.filter_hash_puts.len();
         #[cfg(not(feature = "block-filter-index"))]
         let filter_rows = 0;
         self.block_index_puts.len()
@@ -520,6 +528,9 @@ impl StoreBatch {
             self.filter_puts.extend(other.filter_puts);
             self.filter_header_puts.extend(other.filter_header_puts);
             self.filter_removes.extend(other.filter_removes);
+            // Hash-keyed rows are never removed, and two for one block
+            // carry the same bytes.
+            self.filter_hash_puts.extend(other.filter_hash_puts);
 
             // Filter-index backfill cursor advance: incoming wins.
             // Same shape as the address-index advance — the runner emits
@@ -1330,6 +1341,17 @@ pub trait Store: Send + Sync {
     /// Default: `None`.
     #[cfg(feature = "block-filter-index")]
     fn get_filter_header(&self, _filter_type: u8, _height: u32) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Read a disconnected block's filter and filter header, kept under its
+    /// hash (`StoreBatch::filter_hash_puts`). Default: `None`.
+    #[cfg(feature = "block-filter-index")]
+    fn get_filter_by_hash(
+        &self,
+        _filter_type: u8,
+        _block_hash: &[u8; 32],
+    ) -> Option<(Vec<u8>, [u8; 32])> {
         None
     }
 

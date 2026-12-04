@@ -33,6 +33,10 @@ pub const INVALID_REQUEST_MSG: &str = "invalid request";
 pub const METHOD_NOT_FOUND_MSG: &str = "method not found";
 pub const INVALID_PARAMS_MSG: &str = "invalid params";
 pub const UNAVAILABLE_INDEX_MSG: &str = "unavailable index";
+/// Core's `getrawtransaction` refusal for an unknown txid (with `-txindex`),
+/// which electrs passes through as a code-`2` `DaemonError`.
+pub const TX_NOT_FOUND_MSG: &str =
+    "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.";
 
 /// Wire-format error per JSON-RPC 2.0 §5.1.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,6 +121,14 @@ impl JsonRpcError {
         let message = message.into();
         tracing::debug!(target = "electrum::rpc", detail = %message, "bad request");
         Self::new(1, message)
+    }
+
+    /// `blockchain.transaction.get` for a txid that is neither in the mempool
+    /// nor confirmed. electrs forwards that lookup to Core's
+    /// `getrawtransaction` and answers Core's refusal as a `DaemonError`:
+    /// code `2` with Core's own message, which some clients match on.
+    pub fn tx_not_found() -> Self {
+        Self::new(2, TX_NOT_FOUND_MSG)
     }
 
     /// A JSON-RPC batch holds more requests than the configured cap
@@ -230,6 +242,16 @@ mod tests {
         let e = JsonRpcError::bad_request("tx not found: deadbeef");
         assert_eq!(e.code, 1);
         assert_eq!(e.message, "tx not found: deadbeef");
+    }
+
+    #[test]
+    fn tx_not_found_is_electrs_daemon_error() {
+        let e = JsonRpcError::tx_not_found();
+        assert_eq!(e.code, 2);
+        assert_eq!(
+            e.message,
+            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+        );
     }
 
     #[test]

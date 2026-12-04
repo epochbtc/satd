@@ -3222,6 +3222,31 @@ impl Mempool {
         Ok(())
     }
 
+    /// Core's `CheckFinalTxAtTip`: `IsFinalTx(tx, tip_height + 1, tip MTP)`.
+    /// Final iff the locktime is zero, the locktime is *strictly* below the
+    /// cutoff — the next block's height for height locktimes, the tip's MTP
+    /// for time locktimes (BIP 113 semantics, which the policy layer applies
+    /// unconditionally as Core does) — or every input's sequence is
+    /// SEQUENCE_FINAL.
+    fn is_final_at_next_block(tx: &Transaction, chain_state: &ChainState) -> bool {
+        let next_height = chain_state.tip_height() + 1;
+        let locktime = tx.lock_time.to_consensus_u32();
+        if locktime == 0
+            || tx
+                .input
+                .iter()
+                .all(|i| i.sequence == bitcoin::Sequence::MAX)
+        {
+            return true;
+        }
+        let cutoff = if locktime < 500_000_000 {
+            next_height
+        } else {
+            chain_state.get_median_time_past(next_height)
+        };
+        locktime < cutoff
+    }
+
     fn check_standardness(
         tx: &Transaction,
         cfg: &MempoolConfig,
@@ -3539,41 +3564,14 @@ impl Mempool {
 
         // Must not be coinbase
         if tx.is_coinbase() {
-            return Err(MempoolError::Validation(
-                "coinbase not accepted in mempool".to_string(),
-            ));
-        }
-
-        // Absolute finality with next-block semantics (#588; Core:
-        // `CheckFinalTxAtTip` → `IsFinalTx(tx, tip_height + 1, tip MTP)`).
-        // A transaction the next block cannot legally include would flow
-        // straight into `getblocktemplate` and mine an invalid block.
-        // Final iff the locktime is zero, the locktime is *strictly* below
-        // the cutoff — the next block's height for height locktimes, the
-        // tip's MTP for time locktimes (BIP 113 semantics, which the
-        // policy layer applies unconditionally as Core does) — or every
-        // input's sequence is SEQUENCE_FINAL.
-        let next_height = chain_state.tip_height() + 1;
-        let locktime = tx.lock_time.to_consensus_u32();
-        if locktime > 0
-            && !tx
-                .input
-                .iter()
-                .all(|i| i.sequence == bitcoin::Sequence::MAX)
-        {
-            let cutoff = if locktime < 500_000_000 {
-                next_height
-            } else {
-                chain_state.get_median_time_past(next_height)
-            };
-            if locktime >= cutoff {
-                return Err(MempoolError::NonFinal);
-            }
+            // Core's `PreChecks`: `coinbase`, `TX_CONSENSUS`.
+            return Err(MempoolError::Validation("coinbase".to_string()));
         }
 
         // BIP 68 gate for the per-input checks during resolution below.
         // The version comparison is unsigned, as in Core's
         // `static_cast<uint32_t>(tx.nVersion) >= 2`.
+        let next_height = chain_state.tip_height() + 1;
         let bip68_enforced = (tx.version.0 as u32) >= 2;
         let tip_mtp = chain_state.get_median_time_past(next_height);
 
@@ -3606,6 +3604,16 @@ impl Mempool {
         }
         // After `IsStandardTx`, as Core's `PreChecks`; never forgiven.
         Self::check_bip54_size(&tx, chain_state.chain)?;
+
+        // Absolute finality with next-block semantics (#588; Core:
+        // `CheckFinalTxAtTip` → `IsFinalTx(tx, tip_height + 1, tip MTP)`),
+        // after standardness as in Core's `PreChecks`, so a transaction that
+        // is both non-standard and non-final reports the standardness reason.
+        // A transaction the next block cannot legally include would flow
+        // straight into `getblocktemplate` and mine an invalid block.
+        if !Self::is_final_at_next_block(&tx, chain_state) {
+            return Err(MempoolError::NonFinal);
+        }
 
         let tx_size = bitcoin::consensus::serialize(&tx).len();
 
@@ -6916,10 +6924,9 @@ impl Mempool {
         crate::validation::tx::check_transaction(tx)
             .map_err(|e| MempoolError::Validation(e.to_string()))?;
 
+        // Core's `PreChecks`: `coinbase`, `TX_CONSENSUS`.
         if tx.is_coinbase() {
-            return Err(MempoolError::Validation(
-                "coinbase not accepted".to_string(),
-            ));
+            return Err(MempoolError::Validation("coinbase".to_string()));
         }
 
         // `tx-size` is part of `check_standardness` on admission, so
@@ -6939,22 +6946,16 @@ impl Mempool {
         // rather than "dust" (Core parity).
 
         // Absolute finality check (Core parity: locktime against next block).
+        // Core's `PreChecks` runs `IsStandardTx` before `CheckFinalTxAtTip`,
+        // as admission does: a non-final transaction that is also
+        // non-standard reports the standardness reason. (A final one keeps
+        // the deferred standardness check below.)
         let next_height = chain_state.tip_height() + 1;
-        let locktime = tx.lock_time.to_consensus_u32();
-        if locktime > 0
-            && !tx
-                .input
-                .iter()
-                .all(|i| i.sequence == bitcoin::Sequence::MAX)
-        {
-            let cutoff = if locktime < 500_000_000 {
-                next_height
-            } else {
-                chain_state.get_median_time_past(next_height)
-            };
-            if locktime >= cutoff {
-                return Err(MempoolError::NonFinal);
+        if !Self::is_final_at_next_block(tx, chain_state) {
+            if !cfg.accept_non_std_txn && !has_allow {
+                Self::check_standardness(tx, &cfg, weight)?;
             }
+            return Err(MempoolError::NonFinal);
         }
 
         let bip68_enforced = (tx.version.0 as u32) >= 2;
@@ -15790,6 +15791,43 @@ mod tests {
         let tx = spend_with(op, 40_000, 0x21, 2, 0, 1);
         let r = mp.accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false);
         assert!(matches!(r, Err(MempoolError::NonFinal)), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nonstandard_nonfinal_tx_reports_standardness_first() {
+        // Core's `PreChecks` runs `IsStandardTx` before `CheckFinalTxAtTip`:
+        // a transaction that is both non-standard (version 4) and non-final
+        // is refused for its version, on admission and on test-accept alike.
+        let op = outpoint(0xE4);
+        let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000))]);
+        let tx = spend_with(op, 40_000, 0x24, 4, 0, 1);
+        let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
+        assert_eq!(tested.reject_reason(), "version", "{tested:?}");
+        let r = mp
+            .accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .unwrap_err();
+        assert_eq!(r.reject_reason(), "version", "{r:?}");
+        // Standard but non-final is still `non-final` on both paths.
+        let tx = spend_with(op, 40_000, 0x24, 2, 0, 1);
+        let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
+        assert!(matches!(tested, MempoolError::NonFinal), "{tested:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loose_coinbase_is_refused_with_cores_reason() {
+        // Core's `PreChecks`: `coinbase` (TX_CONSENSUS), on both paths.
+        let (cs, mp, dir) = make_funded_env(&[]);
+        let mut cb = spend(OutPoint::null(), 40_000, 0x25);
+        cb.input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x51]);
+        assert!(cb.is_coinbase());
+        let tested = mp.test_accept(&cb, &cs, &NoopVerifier).unwrap_err();
+        assert_eq!(tested.reject_reason(), "coinbase", "{tested:?}");
+        let r = mp
+            .accept_transaction(cb, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .unwrap_err();
+        assert_eq!(r.reject_reason(), "coinbase", "{r:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

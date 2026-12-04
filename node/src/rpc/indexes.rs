@@ -1050,7 +1050,11 @@ fn map_sp_backfill_err(e: silent_payments::BackfillError) -> (i32, String) {
 /// - `RPC_MISC_ERROR` (-1) "Index is not enabled for filtertype basic" when
 ///   the index is off, whether or not the block is known;
 /// - `RPC_INVALID_ADDRESS_OR_KEY` (-5) "Block not found" for an unknown hash;
-/// - then the filter lookup's own errors.
+/// - then, when there is no filter, Core's "Filter not found." refusals
+///   ([`filter_not_found`]).
+///
+/// A block that a reorg took off the active chain keeps its filter under its
+/// hash, as in Core, so it is still answered.
 #[cfg(feature = "block-filter-index")]
 pub fn get_block_filter(
     chain: &Arc<ChainState>,
@@ -1077,42 +1081,30 @@ pub fn get_block_filter(
     let entry = chain
         .get_block_index(&block_hash)
         .ok_or_else(|| (-5, "Block not found".to_string()))?;
-    let height = entry.height;
+    // Core's `IsValid(BLOCK_VALID_SCRIPTS)`: connected at some point, which
+    // a reorg does not undo and pruning keeps.
+    let block_was_connected = matches!(
+        entry.status,
+        crate::storage::blockindex::BlockStatus::Valid
+            | crate::storage::blockindex::BlockStatus::Pruned
+    );
 
-    // Active-chain check (review 2026-05-04 H2): the filter index is
-    // height-keyed, so resolving a stale/fork/header-only block hash
-    // through `get_block_index` and then reading by height would
-    // return the active block's filter under the wrong hash. Reject
-    // any hash that isn't the active chain at its claimed height.
-    match chain.get_block_hash_by_height(height) {
-        Some(active) if active == block_hash => {}
-        _ => {
-            return Err((-5, "filter not found for non-active block".to_string()));
+    // The block's own rows, by height while it is on the active chain and by
+    // hash once a reorg has taken it off (Core's hash index): any block that
+    // was ever connected while the index ran has a filter.
+    let (filter_bytes, header_bytes) = match crate::index::filter::lookups::block_filter(
+        chain,
+        idx.as_ref(),
+        filter_type,
+        &block_hash,
+        entry.height,
+    ) {
+        Ok(Some(rows)) => rows,
+        Ok(None) | Err(node_filter_index::IndexError::Incomplete) => {
+            return Err(filter_not_found(block_was_connected, idx.is_complete()));
         }
-    }
-
-    let filter_bytes = idx
-        .filter_at(filter_type, height)
-        .map_err(map_filter_index_err)?;
-    let header_bytes = idx
-        .header_at(filter_type, height)
-        .map_err(map_filter_index_err)?;
-
-    // Re-check the active-chain mapping after the index reads to
-    // prevent a concurrent reorg from interleaving a filter from one
-    // block with the active-chain hash of another. If the height
-    // mapping changed under us, surface as not-found rather than
-    // returning stale data.
-    match chain.get_block_hash_by_height(height) {
-        Some(active) if active == block_hash => {}
-        _ => {
-            return Err((
-                -5,
-                "filter not found: concurrent reorg displaced the requested block".to_string(),
-            ));
-        }
-    }
-
+        Err(e) => return Err(map_filter_index_err(e)),
+    };
     // Header byte order (review 2026-05-04 M2): Bitcoin Core's RPC
     // convention for uint256-shaped fields is the display/reversed
     // hex encoding, which is what `FilterHeader::to_string()` /
@@ -1125,6 +1117,31 @@ pub fn get_block_filter(
         "filter": hex::encode(filter_bytes),
         "header": header_display,
     }))
+}
+
+/// Core's `getblockfilter` refusal when the lookup finds no filter
+/// (`src/rpc/blockchain.cpp`): a block never connected, an index still
+/// catching up, and otherwise an index that lost a row.
+#[cfg(feature = "block-filter-index")]
+fn filter_not_found(block_was_connected: bool, index_ready: bool) -> (i32, String) {
+    if !block_was_connected {
+        (
+            -5,
+            "Filter not found. Block was not connected to active chain.".to_string(),
+        )
+    } else if !index_ready {
+        (
+            -1,
+            "Filter not found. Block filters are still in the process of being indexed."
+                .to_string(),
+        )
+    } else {
+        (
+            -32603,
+            "Filter not found. This error is unexpected and indicates index corruption."
+                .to_string(),
+        )
+    }
 }
 
 /// Core's refusal when no index runs for the requested filter type. `basic`

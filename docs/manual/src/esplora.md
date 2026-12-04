@@ -89,7 +89,7 @@ address-index docs) and `--txindex=1` (auto-enabled by the reconciliation in
 | Method | URL | Returns |
 |---|---|---|
 | GET | `/tx/:txid` | JSON: full tx (`vin`/`vout`/`status`/`fee`/`sigops`). 404 if unknown. |
-| GET | `/tx/:txid/status` | JSON: `{confirmed, block_height?, block_hash?, block_time?}`. |
+| GET | `/tx/:txid/status` | JSON: `{confirmed, block_height?, block_hash?, block_time?}`. A txid that is neither confirmed nor in the mempool answers `{"confirmed":false}`, as Blockstream's electrs and mempool.space do; the other `/tx/:txid` routes are 404 for it. |
 | GET | `/tx/:txid/hex` | `text/plain`: hex-encoded serialized tx. |
 | GET | `/tx/:txid/raw` | `application/octet-stream`: raw tx bytes. |
 | POST | `/tx` | Body: hex-encoded tx. Returns the txid as plain text on accept. Bad hex or a mempool reject returns 400. With bearer auth, the token must hold `rpc:submit` (or `rpc:write`) as well as `esplora:read`; a read-only token gets 403. |
@@ -299,7 +299,7 @@ curl "http://127.0.0.1:3000/address/bc1q.../utxo?asof=00000000000000000002a7c4..
 | `.../txs/chain[/:last_seen_txid]` | The confirmed transactions up to it. |
 | `.../txs/summary[/:last_seen_txid]` | The rows of the confirmed transactions up to it. |
 | `.../utxo` | Outputs funded up to it and not spent up to it, all confirmed. |
-| `/tx/:txid/status` | `confirmed: true` if it confirmed up to it, `confirmed: false` if later; 404 if only in the mempool. |
+| `/tx/:txid/status` | `confirmed: true` if it confirmed up to it, `confirmed: false` if later; 404 if only in the mempool or unknown. |
 | `/tx/:txid/outspend/:vout` <br> `/tx/:txid/outspends` | Spent only by a spend confirmed up to it; a later or mempool spend leaves the output unspent. 404 for a transaction only in the mempool. |
 | `/txs/outspends?txids=` | Each txid as `/tx/:txid/outspends` answers as of it; `[]` for a transaction only in the mempool. |
 
