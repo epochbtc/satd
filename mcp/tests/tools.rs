@@ -773,10 +773,10 @@ mod mining {
         assert!(json["network_hashrate"].is_number());
     }
 
-    #[test]
-    fn test_generate_blocks_regtest() {
+    #[tokio::test]
+    async fn test_generate_blocks_regtest() {
         let (ctx, _dir) = make_test_ctx();
-        let result = mine::generate_blocks(&ctx, 5, REGTEST_ADDR);
+        let result = mine::generate_blocks(&ctx, 5, REGTEST_ADDR).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
 
         assert!(json.is_array());
@@ -784,8 +784,8 @@ mod mining {
         assert_eq!(ctx.chain_state.tip_height(), 5);
     }
 
-    #[test]
-    fn test_generate_blocks_mainnet_rejected() {
+    #[tokio::test]
+    async fn test_generate_blocks_mainnet_rejected() {
         // Create a mainnet context — generate_blocks should refuse
         let dir = tempfile::TempDir::new().unwrap();
         let store = Box::new(InMemoryStore::new());
@@ -828,15 +828,15 @@ mod mining {
             shutdown: None,
         };
 
-        let result = mine::generate_blocks(&ctx, 1, REGTEST_ADDR);
+        let result = mine::generate_blocks(&ctx, 1, REGTEST_ADDR).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(json["error"].is_string());
     }
 
-    #[test]
-    fn test_get_block_template() {
+    #[tokio::test]
+    async fn test_get_block_template() {
         let (ctx, _dir) = make_test_ctx_with_blocks(1);
-        let result = mine::get_block_template(&ctx);
+        let result = mine::get_block_template(&ctx).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
 
         assert!(json["height"].is_number());
