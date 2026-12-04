@@ -735,6 +735,7 @@ struct StdEnter {
     fee_rate: u64,
     time: u64,
     raw_tx: Option<Arc<Transaction>>,
+    prev_amounts: Option<Arc<[u64]>>,
 }
 
 /// Load metadata for the currently-installed ruleset — the source of
@@ -2845,6 +2846,10 @@ impl Mempool {
                 .map(|(t, _)| *t)
                 .collect();
             let order = Self::topological_order(&inner.entries);
+            // The spent output values of each tx held before the reload, in
+            // input order: an `Enter` for one it promotes carries them, as
+            // admission's does, for the address index.
+            let mut held_amounts: HashMap<Txid, Arc<[u64]>> = HashMap::new();
 
             for txid in order {
                 let (tx, fee, fee_rate, weight, source, old_scope) = match inner.entries.get(&txid)
@@ -2900,6 +2905,12 @@ impl Mempool {
                          it should be reaped by mempool maintenance)"
                     );
                     continue;
+                }
+                if !prior_visible.contains(&txid) {
+                    held_amounts.insert(
+                        txid,
+                        prev_outputs.iter().map(|o| o.value.to_sat()).collect(),
+                    );
                 }
 
                 // Own scope from the verdict.
@@ -3047,6 +3058,7 @@ impl Mempool {
                         fee_rate: e.fee_rate,
                         time: e.time,
                         raw_tx: self.raw_tx_for_event(&e.tx),
+                        prev_amounts: held_amounts.remove(txid),
                     });
                 }
             }
@@ -3123,6 +3135,7 @@ impl Mempool {
                 time: e.time,
                 mempool_sequence: seq,
                 raw_tx: e.raw_tx,
+                prev_amounts: e.prev_amounts,
             });
             seq += 1;
         }
@@ -4194,6 +4207,11 @@ impl Mempool {
         } else {
             self.raw_tx_for_event(&tx)
         };
+        // The spent output values for the `Enter`, which the address index
+        // takes them from (#1459); `prev_amounts` above keeps them on the
+        // entry only under `streamprevoutmeta`.
+        let enter_amounts: Option<Arc<[u64]>> = (!scope.is_quarantined())
+            .then(|| prev_outputs.iter().map(|o| o.value.to_sat()).collect());
         // The number this insert takes (`account_insert` below). A
         // transaction a reorg returns takes 0, as with Core's
         // `bypass_limits`: it was in a block, so a peer may fetch it before
@@ -4295,6 +4313,7 @@ impl Mempool {
                 time: now,
                 mempool_sequence,
                 raw_tx,
+                prev_amounts: enter_amounts,
             };
             if hold {
                 pkg.held.push(enter);
@@ -8731,6 +8750,9 @@ impl Mempool {
         // The mempool sequence number each admitted ephemeral parent took,
         // for its `Enter`, which waits for the child that sweeps its dust.
         let mut parent_sequence: HashMap<Txid, u64> = HashMap::new();
+        // The spent output values each admitted dust parent's held `Enter`
+        // carried, for the `Enter` announced in its place.
+        let mut parent_amounts: HashMap<Txid, Arc<[u64]>> = HashMap::new();
         // The quarantine-channel events of the dust parents, sent for those
         // still in once the package is settled.
         let mut dust_quarantine: HashMap<Txid, Vec<QuarantineEvent>> = HashMap::new();
@@ -8855,15 +8877,20 @@ impl Mempool {
                     // An acting parent's `Enter` waits for its child. A held
                     // one has none: it is off the standard stream, and only
                     // its quarantine-channel event goes out, once settled.
-                    let seq = admit.held.iter().find_map(|e| match e {
+                    let held = admit.held.iter().find_map(|e| match e {
                         MempoolEvent::Enter {
-                            mempool_sequence, ..
-                        } => Some(*mempool_sequence),
+                            mempool_sequence,
+                            prev_amounts,
+                            ..
+                        } => Some((*mempool_sequence, prev_amounts.clone())),
                         _ => None,
                     });
                     dust_quarantine.insert(parent_txid, std::mem::take(&mut admit.held_quarantine));
-                    if let Some(seq) = seq {
+                    if let Some((seq, amounts)) = held {
                         parent_sequence.insert(parent_txid, seq);
+                        if let Some(amounts) = amounts {
+                            parent_amounts.insert(parent_txid, amounts);
+                        }
                     }
                     accepted_txids.insert(parent_txid);
                     let inner = self.inner.read();
@@ -8966,7 +8993,9 @@ impl Mempool {
             swept.sort_unstable();
             let mut lead: Vec<MempoolEvent> = swept
                 .iter()
-                .filter_map(|(seq, parent)| self.dust_parent_enter(parent, *seq))
+                .filter_map(|(seq, parent)| {
+                    self.dust_parent_enter(parent, *seq, parent_amounts.get(parent).cloned())
+                })
                 .collect();
             // The held events of the below-floor parents it pays for, all in
             // the order the parents went in.
@@ -9106,7 +9135,8 @@ impl Mempool {
             let Some(&mempool_sequence) = parent_sequence.get(parent_txid) else {
                 continue;
             };
-            if let Some(event) = self.dust_parent_enter(parent_txid, mempool_sequence) {
+            let amounts = parent_amounts.get(parent_txid).cloned();
+            if let Some(event) = self.dust_parent_enter(parent_txid, mempool_sequence, amounts) {
                 self.emit(event);
             }
         }
@@ -9324,8 +9354,14 @@ impl Mempool {
     }
 
     /// The `Enter` of an ephemeral dust parent, whose admission held it back,
-    /// with the sequence number its insert took. `None` if it is no longer in the pool.
-    fn dust_parent_enter(&self, txid: &Txid, mempool_sequence: u64) -> Option<MempoolEvent> {
+    /// with the sequence number its insert took and the spent output values
+    /// its held `Enter` carried. `None` if it is no longer in the pool.
+    fn dust_parent_enter(
+        &self,
+        txid: &Txid,
+        mempool_sequence: u64,
+        prev_amounts: Option<Arc<[u64]>>,
+    ) -> Option<MempoolEvent> {
         let entry = self.get(txid)?;
         Some(MempoolEvent::Enter {
             txid: *txid,
@@ -9335,6 +9371,7 @@ impl Mempool {
             time: entry.time,
             mempool_sequence,
             raw_tx: self.raw_tx_for_event(&entry.tx),
+            prev_amounts,
         })
     }
 

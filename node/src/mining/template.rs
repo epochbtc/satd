@@ -299,20 +299,26 @@ pub fn create_template_with_limits(
     block_min_tx_fee: u64,
     block_max_weight: usize,
 ) -> BlockTemplate {
-    if let Some(template) = chain_state.coherent_read(|| {
-        assemble_template(
-            chain_state,
-            mempool,
-            true,
-            block_min_tx_fee,
-            block_max_weight,
-        )
-    }) {
+    // Outside a reorg's settling window too: the transactions a reorg
+    // disconnected are back in the mempool only once it closes, and a
+    // template assembled inside it would leave them out (#1455).
+    let assemble = || {
+        chain_state.coherent_read(|| {
+            assemble_template(
+                chain_state,
+                mempool,
+                true,
+                block_min_tx_fee,
+                block_max_weight,
+            )
+        })
+    };
+    if let Some(template) = chain_state.settled_read(assemble).flatten() {
         return template;
     }
     tracing::warn!(
         target: "mining::template",
-        "chain advanced during every template assembly attempt; \
+        "chain moved during every template assembly attempt; \
          emitting a coinbase-only template rather than one assembled across two chains"
     );
     assemble_template(

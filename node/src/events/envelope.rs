@@ -809,6 +809,7 @@ mod tests {
             time: 1_700_000_000,
             mempool_sequence: 1,
             raw_tx: None,
+            prev_amounts: None,
         });
         let env = NodeEvent::new(stamp(), body);
         let v = serde_json::to_value(&env).unwrap();

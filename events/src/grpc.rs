@@ -3604,6 +3604,7 @@ fn mempool_event_to_proto(ev: &node::mempool::events::MempoolEvent) -> pb::Mempo
             time,
             mempool_sequence: _,
             raw_tx: _,
+            prev_amounts: _,
         } => MpBody::Enter(pb::MempoolEnter {
             txid: txid.as_raw_hash().to_byte_array().to_vec(),
             fee: *fee,
@@ -4955,6 +4956,7 @@ mod tests {
             time: 1_700_000_000,
             mempool_sequence: 1,
             raw_tx: None,
+            prev_amounts: None,
         }
     }
 

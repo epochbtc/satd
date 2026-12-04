@@ -529,6 +529,10 @@ mod historycap_tests;
 mod pin_tests;
 
 #[cfg(test)]
+#[path = "address_race_tests.rs"]
+mod race_tests;
+
+#[cfg(test)]
 #[path = "address_txssummary_tests.rs"]
 mod txssummary_tests;
 
@@ -1153,12 +1157,25 @@ fn build_utxos(state: &EsploraState, pin: &Pin, sh: &Scripthash) -> EsploraResul
     if !pin.mempool {
         return build_utxos_as_of(state, pin, sh);
     }
-    // Build the mempool-spent-outpoint set up front so we can filter
-    // both confirmed and mempool-created UTXOs against it. The set
-    // covers every prev_output of every mempool tx touching `sh`.
-    let mempool_entries = state.address_index.mempool_history(sh);
-    let mempool_spends: std::collections::HashSet<OutPoint> =
-        collect_mempool_spent_outpoints(state, &mempool_entries);
+    // The mempool transactions touching `sh`, read once, before the coin
+    // set. A connect commits the coin set before it takes the block's
+    // transactions out of the mempool, so a transaction confirming between
+    // the two reads is in at least one of them; reading the mempool again
+    // after the coin set could find it in neither, and lose its outputs
+    // (#1429). One in both is listed once, from the coin set.
+    let mempool_txs: Vec<(Txid, bitcoin::Transaction)> = state
+        .address_index
+        .mempool_history(sh)
+        .into_iter()
+        .filter_map(|e| state.mempool.get(&e.txid).map(|entry| (e.txid, entry.tx)))
+        .collect();
+    // The outpoints those transactions spend, to filter both confirmed and
+    // mempool-created UTXOs against.
+    let mempool_spends: std::collections::HashSet<OutPoint> = mempool_txs
+        .iter()
+        .flat_map(|(_, tx)| tx.input.iter().map(|i| i.previous_output))
+        .filter(|op| !op.is_null())
+        .collect();
 
     // The UTXO walk checks every funding row for a live coin, so its cost
     // follows the history: refuse a history over the cap before it starts.
@@ -1167,11 +1184,14 @@ fn build_utxos(state: &EsploraState, pin: &Pin, sh: &Scripthash) -> EsploraResul
         .check_history_cap(sh, state.config.max_history_entries)?;
     let utxos = state.address_index.utxos(sh)?;
     let mut out = Vec::with_capacity(utxos.len());
+    let mut listed: std::collections::HashSet<OutPoint> =
+        std::collections::HashSet::with_capacity(utxos.len());
     for u in utxos {
         let outpoint = OutPoint {
             txid: u.txid,
             vout: u.vout,
         };
+        listed.insert(outpoint);
         // Skip confirmed UTXOs already consumed by an unconfirmed
         // mempool tx (review H2).
         if mempool_spends.contains(&outpoint) {
@@ -1199,26 +1219,23 @@ fn build_utxos(state: &EsploraState, pin: &Pin, sh: &Scripthash) -> EsploraResul
         });
     }
 
-    // Mempool funding outputs: walk the mempool history for sh, scan
-    // each tx's outputs for ones whose script hashes to sh and whose
-    // resulting OutPoint isn't already spent (within the mempool).
-    for e in mempool_entries {
-        let Some(entry) = state.mempool.get(&e.txid) else {
-            continue;
-        };
-        for (i, output) in entry.tx.output.iter().enumerate() {
+    // Mempool funding outputs: scan each captured tx's outputs for ones
+    // whose script hashes to sh and whose resulting OutPoint isn't already
+    // spent (within the mempool) or listed from the coin set.
+    for (txid, tx) in &mempool_txs {
+        for (i, output) in tx.output.iter().enumerate() {
             if &scripthash_of(&output.script_pubkey) != sh {
                 continue;
             }
             let outpoint = OutPoint {
-                txid: e.txid,
+                txid: *txid,
                 vout: i as u32,
             };
-            if mempool_spends.contains(&outpoint) {
+            if mempool_spends.contains(&outpoint) || listed.contains(&outpoint) {
                 continue;
             }
             out.push(UtxoJson {
-                txid: e.txid.to_string(),
+                txid: txid.to_string(),
                 vout: i as u32,
                 value: output.value.to_sat(),
                 status: TxStatusJson {
@@ -1290,22 +1307,4 @@ fn build_utxos_as_of(
         });
     }
     Ok(out)
-}
-
-fn collect_mempool_spent_outpoints(
-    state: &EsploraState,
-    entries: &[node_index::MempoolHistoryEntry],
-) -> std::collections::HashSet<OutPoint> {
-    let mut out = std::collections::HashSet::new();
-    for e in entries {
-        if let Some(entry) = state.mempool.get(&e.txid) {
-            for input in &entry.tx.input {
-                if input.previous_output.is_null() {
-                    continue;
-                }
-                out.insert(input.previous_output);
-            }
-        }
-    }
-    out
 }
