@@ -3406,12 +3406,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         None => None,
     };
 
-    // Stop the startup RPC server and start the real one on the same port
-    startup_handle.stop().expect("Failed to stop startup RPC");
-    // Give the port a moment to be released
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    let bind_addrs: Vec<SocketAddr> = rpc_binds.clone();
+    // Stop the startup RPC server and hand its listening sockets, still
+    // bound, to the full one (#1503): a connection made in between waits in
+    // the listen queue for the full server rather than being reset or
+    // refused.
+    let rpc_handed_over = startup_handle.hand_off().await;
 
     let effective_config_view = config.effective_view();
 
@@ -3967,7 +3966,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // load cannot starve. A scalable read-only RPC listener on the API
     // runtime is a planned follow-up.
     let server_handle = match node::rpc::server::start(
-        bind_addrs.clone(),
+        rpc_handed_over,
         allowip,
         rpc_tls,
         auth.clone(),
@@ -4049,7 +4048,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     };
 
     tracing::info!(
-        binds = ?bind_addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        binds = ?rpc_binds.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
         "RPC server listening"
     );
     // Core's end-of-init line, which tooling waits for.
@@ -6056,27 +6055,21 @@ async fn start_metrics_startup(
     })
 }
 
-/// Composite handle returned by `start_startup_rpc` — one handle per
-/// `--rpcbind` value. `.stop()` fires every handle (ignoring already-
-/// stopped errors so a half-stopped state never propagates).
+/// Composite handle returned by `start_startup_rpc` — one listener per
+/// `--rpcbind` value, each handed to the full server when the node is up.
 pub struct StartupRpcHandle {
-    handles: Vec<jsonrpsee::server::ServerHandle>,
+    surfaces: Vec<node::rpc::server::PlainSurface>,
 }
 
 impl StartupRpcHandle {
-    pub fn stop(&self) -> Result<(), jsonrpsee::server::AlreadyStoppedError> {
-        let mut first_err = None;
-        for h in &self.handles {
-            if let Err(e) = h.stop()
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
+    /// Stop every startup listener and return its bind with the socket still
+    /// bound, for the full server to accept on.
+    pub async fn hand_off(self) -> Vec<node::rpc::server::RpcBind> {
+        let mut binds = Vec::with_capacity(self.surfaces.len());
+        for surface in self.surfaces {
+            binds.push(surface.hand_off().await);
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        binds
     }
 }
 
@@ -6131,10 +6124,10 @@ async fn start_startup_rpc(
     // The startup RPC honors the same admission budget as the full server,
     // so an operator's `-rpcthreads` / `-rpcworkqueue` applies during IBD too.
     let admission = node::rpc::admission::AdmissionState::new(rpc_threads, rpc_workqueue);
-    let mut handles = Vec::with_capacity(bind_addrs.len());
+    let mut surfaces = Vec::with_capacity(bind_addrs.len());
     for bind_addr in &bind_addrs {
-        let handle = node::rpc::server::spawn_plain_surface(
-            *bind_addr,
+        let surface = node::rpc::server::spawn_plain_surface(
+            node::rpc::server::RpcBind::from(*bind_addr),
             server_cfg.clone(),
             auth.clone(),
             allowip.clone(),
@@ -6160,9 +6153,9 @@ async fn start_startup_rpc(
             eprintln!("Failed to start startup RPC server on {bind_addr}: {e}");
             node::shutdown::exit_now(1);
         });
-        handles.push(handle);
+        surfaces.push(surface);
     }
-    StartupRpcHandle { handles }
+    StartupRpcHandle { surfaces }
 }
 
 /// Reload all TLS surfaces' leaf certificates from their configured paths, in

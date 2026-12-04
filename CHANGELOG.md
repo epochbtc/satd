@@ -42,6 +42,8 @@ It includes every fix shipped in 0.7.1:
 - Dependencies: `bip324` 0.11.1: the BIP 324 handshake takes the chain's own message start (testnet5, custom signets) and no longer sends a key encoding that identifies the library.
 - Dependencies: `url` 2.5.9 (RUSTSEC-2026-0592) and `cookie` 0.18.3 (RUSTSEC-2026-0594, test-only); neither affects satd.
 - RPC: a client connected when the startup listener hands over to the full server gets `-28` and a close, not a broken pipe (#1458).
+- RPC: the full server takes over the startup listener's sockets; no connection is refused or reset at the hand-off (#1503).
+- Mining: template assembly waits up to 10 s, not 500 ms, for a reorg to settle before going coinbase-only (#1506).
 - RPC: any request `Content-Type` is read as JSON, as in Core (#824).
 - RPC: `invalidateblock`, `reconsiderblock` and `preciousblock` go on to the next-best valid chain, as in Core (#1261).
 - RPC: `getrawtransaction`'s not-found message matches the node's `-txindex` state (#1066).

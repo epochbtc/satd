@@ -155,11 +155,18 @@ impl HeldReorg {
 
     /// Let the reorg finish once a `settled_read` caller is waiting on it,
     /// or after a few seconds if none comes (a reader that does not wait).
-    pub(crate) fn release_once_awaited(mut self) {
+    pub(crate) fn release_once_awaited(self) {
+        self.release_after_awaited(std::time::Duration::ZERO);
+    }
+
+    /// [`Self::release_once_awaited`], holding the reorg in its window for
+    /// `hold` more once a caller is waiting on it.
+    pub(crate) fn release_after_awaited(mut self, hold: std::time::Duration) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while self.cs.settled_read_waiters() == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        std::thread::sleep(hold);
         self.finish();
     }
 
