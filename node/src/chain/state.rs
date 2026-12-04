@@ -2635,8 +2635,8 @@ impl ChainState {
     /// whole of `ActivateBestChain`'s disconnect and `MaybeUpdateMempoolForReorg`
     /// run under, so they never see that gap.
     ///
-    /// Waits out a window already open, up to [`COHERENT_READ_WAIT`] each
-    /// time, and runs `read` again if one opened while it ran. `read` may run
+    /// Waits out a window already open, up to [`COHERENT_READ_WAIT`] in all,
+    /// and runs `read` again if one opened while it ran. `read` may run
     /// more than once and must be side-effect free. `None` when a reorg
     /// stayed in its window past the wait, or one landed under every run:
     /// ask again.
@@ -2648,16 +2648,19 @@ impl ChainState {
     }
 
     /// [`Self::settled_read`], waiting up to `wait` rather than
-    /// [`COHERENT_READ_WAIT`] for a window already open. It blocks the
-    /// calling thread for as long, so a long `wait` belongs on a blocking
-    /// thread, not on an async runtime worker.
+    /// [`COHERENT_READ_WAIT`] for reorgs to settle. The bound is on every
+    /// wait together, not on each: reorgs landing under one run after
+    /// another do not stretch it. It blocks the calling thread for as long,
+    /// so a long `wait` belongs on a blocking thread, not on an async
+    /// runtime worker.
     pub fn settled_read_within<T>(
         &self,
         wait: std::time::Duration,
         mut read: impl FnMut() -> T,
     ) -> Option<T> {
+        let deadline = std::time::Instant::now() + wait;
         for _ in 0..COHERENT_READ_ATTEMPTS {
-            let before = self.wait_reorg_settled(wait)?;
+            let before = self.wait_reorg_settled(deadline)?;
             let value = read();
             if self.reorg_settles.load(Ordering::Acquire) == before {
                 return Some(value);
@@ -2666,15 +2669,14 @@ impl ChainState {
         None
     }
 
-    /// The settle count once no reorg is settling, waiting up to `wait` for
-    /// one in its window. `None` if it stays.
-    fn wait_reorg_settled(&self, wait: std::time::Duration) -> Option<u64> {
+    /// The settle count once no reorg is settling, waiting until `deadline`
+    /// for one in its window. `None` if it stays.
+    fn wait_reorg_settled(&self, deadline: std::time::Instant) -> Option<u64> {
         let settles = self.reorg_settles.load(Ordering::Acquire);
         if settles.is_multiple_of(2) {
             return Some(settles);
         }
         self.settle_waiters.fetch_add(1, Ordering::AcqRel);
-        let deadline = std::time::Instant::now() + wait;
         let settled = loop {
             // A reorg's window spans its script checks and the mempool
             // re-add, not one store commit: a millisecond's sleep, as the
@@ -12432,6 +12434,38 @@ pub(crate) mod tests {
     ///
     /// Perturbation: charge the wait to the read attempts (spin and `continue`
     /// in the outer loop) and this fails, because the window outlives them.
+    /// `settled_read_within`'s wait bounds the whole call: a reorg landing
+    /// under every run, each settling well inside the wait, does not let it
+    /// wait the full bound again per run (#1506 review).
+    ///
+    /// Perturbation: give each attempt a fresh deadline and this takes
+    /// about eight windows, far past the bound.
+    #[test]
+    fn settled_read_within_bounds_its_waits_together() {
+        let (cs, dir) = make_chain_state();
+        let wait = std::time::Duration::from_millis(500);
+        let window = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let got = std::thread::scope(|scope| {
+            cs.settled_read_within(wait, || {
+                // A reorg opens its window under this run and settles a
+                // little later.
+                let guard = cs.begin_reorg_settling();
+                scope.spawn(move || {
+                    std::thread::sleep(window);
+                    drop(guard);
+                });
+            })
+        });
+        let waited = started.elapsed();
+        assert!(got.is_none(), "a reorg landed under every run");
+        assert!(
+            waited < wait + window,
+            "waited {waited:?}, past the {wait:?} bound"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_read_waits_out_an_in_flight_commit_rather_than_failing() {
         let (cs, dir) = make_chain_state();

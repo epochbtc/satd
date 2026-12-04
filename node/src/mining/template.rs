@@ -294,7 +294,7 @@ pub fn create_template_with_floor(
 /// `-blockmaxweight` cap, so tests need not depend on, or disturb, the
 /// process-wide values.
 ///
-/// Waits up to [`TEMPLATE_SETTLE_WAIT`] for a reorg in its settling window, so
+/// Waits up to [`TEMPLATE_SETTLE_WAIT`] in all for reorgs to settle, so
 /// it blocks the calling thread for as long: call it from a blocking thread,
 /// never from an async runtime worker.
 ///
