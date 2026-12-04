@@ -1709,6 +1709,12 @@ fn parse_maxconnections_arg(raw: &str) -> Result<usize, String> {
     }
 }
 
+/// `-blockversion` on the command line: Core's `GetIntArg<int>`, so a value
+/// past `int`'s range saturates instead of failing the parse.
+fn parse_blockversion_arg(raw: &str) -> Result<i64, String> {
+    saturating_int_arg(raw).ok_or_else(|| format!("invalid value {raw:?} for blockversion"))
+}
+
 /// Core v32.1's `-maxconnections` cap (bitcoin/bitcoin#35919,
 /// `AppInitParameterInteraction` in `src/init.cpp`): a value above
 /// [`node::net::manager::MAX_PEER_CONNECTIONS`] is lowered to it, with
@@ -4513,6 +4519,22 @@ impl Config {
         // `-storageprofile` and `-consensus` (#1500): a value that names no
         // profile or engine is refused, on the command line or in the file,
         // rather than warned about and read as the default.
+        // `-blockversion`: Core reads it as an `int` (`GetIntArg`), so a value
+        // past its range saturates rather than wrapping. The file's value is
+        // checked even when the command line sets the key.
+        let blockversion = {
+            let from_file = file_get("blockversion")
+                .map(|v| {
+                    saturating_int_arg(&v).ok_or_else(|| {
+                        format!(
+                            "Error reading configuration file: invalid value {v:?} \
+                             for blockversion"
+                        )
+                    })
+                })
+                .transpose()?;
+            cli.blockversion.or(from_file)
+        };
         let storage_profile = {
             let parse = |raw: &str| {
                 raw.parse::<node::storage::profile::StorageProfile>()
@@ -4937,22 +4959,7 @@ impl Config {
             noonion,
             blockmaxweight,
             blockmintxfee,
-            // Core reads `-blockversion` as an `int` (`GetIntArg`), so a value
-            // past its range saturates rather than wrapping.
-            blockversion: match cli.blockversion {
-                Some(v) => Some(v),
-                None => file_get("blockversion")
-                    .map(|v| {
-                        saturating_int_arg(&v).ok_or_else(|| {
-                            format!(
-                                "Error reading configuration file: invalid value {v:?} \
-                                 for blockversion"
-                            )
-                        })
-                    })
-                    .transpose()?,
-            }
-            .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX))),
+            blockversion,
             pid: cli.pid.or_else(|| file_get("pid")),
             mcp: cli
                 .mcp
@@ -6982,7 +6989,8 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Override block version to test forking scenarios (regtest only)"
+        help = "Override block version to test forking scenarios (regtest only)",
+        value_parser = parse_blockversion_arg
     )]
     pub blockversion: Option<i64>,
 
@@ -20510,6 +20518,29 @@ notarealkey=1
             Config::from_cli(cli).unwrap().blockversion,
             Some(i64::from(i32::MAX))
         );
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=-99999999999999999999",
+        ])
+        .unwrap();
+        assert_eq!(
+            Config::from_cli(cli).unwrap().blockversion,
+            Some(i64::from(i32::MIN))
+        );
+        // A bad file value is refused even when the command line sets it.
+        std::fs::write(tmpdir.path().join("bitcoin.conf"), "blockversion=abc\n").unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=4",
+        ])
+        .unwrap();
+        assert!(Config::from_cli(cli).is_err());
     }
 
     #[test]
