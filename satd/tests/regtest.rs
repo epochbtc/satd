@@ -4636,8 +4636,8 @@ fn wtxid_relay_is_negotiated_and_announces_by_wtxid() {
         })
     };
     assert_eq!(announced(&mut by_wtxid), Inventory::WTx(wtxid));
-    assert_eq!(announced(&mut by_txid), Inventory::WitnessTransaction(txid));
-    assert_eq!(announced(&mut too_old), Inventory::WitnessTransaction(txid));
+    assert_eq!(announced(&mut by_txid), Inventory::Transaction(txid));
+    assert_eq!(announced(&mut too_old), Inventory::Transaction(txid));
 
     by_wtxid.send(NetworkMessage::GetData(vec![Inventory::WTx(wtxid)]));
     let served = by_wtxid.recv_until(Duration::from_secs(30), |m| match m {

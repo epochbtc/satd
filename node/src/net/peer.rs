@@ -337,6 +337,9 @@ pub struct PeerInfo {
     /// lazily, on the first addr-related message the peer sends, so a peer
     /// that never participates in addr relay is never counted as doing so.
     pub addr_relay_enabled: bool,
+    /// What the peer is known to have and what is queued for it: Core's
+    /// `m_addr_known`, `m_addrs_to_send` and `m_next_addr_send`.
+    pub addr_relay: crate::net::addr_relay::AddrRelay,
     /// The rate limit on the addresses this peer announces, and its
     /// `getpeerinfo` counters: Core's address token bucket.
     pub addr_rate: crate::net::addr_rate::AddrTokenBucket,
@@ -370,6 +373,10 @@ pub struct PeerInfo {
     /// The peer has sent a `getaddr` this connection. Core answers one per
     /// connection (`m_getaddr_recvd`).
     pub getaddr_recvd: bool,
+    /// The last block of a `getblocks` answer that stopped at its 500-block
+    /// limit (Core's `m_continuation_block`): when the peer asks for it, an
+    /// `inv` of the tip follows, so a getblocks-driven client asks again.
+    pub continuation_block: Option<bitcoin::BlockHash>,
     /// The local socket address this connection is bound to
     /// (`getsockname()`), behind `getpeerinfo`'s `addrbind`. `None` until the
     /// socket exists, and for onion peers, whose local end belongs to the
@@ -450,6 +457,7 @@ impl PeerInfo {
             wants_addrv2: false,
             wtxid_relay: false,
             addr_relay_enabled: false,
+            addr_relay: Default::default(),
             addr_rate: crate::net::addr_rate::AddrTokenBucket::new(crate::time::now_micros()),
             fee_filter: 0,
             conn_time: std::time::UNIX_EPOCH
@@ -461,6 +469,7 @@ impl PeerInfo {
             inbound_onion: false,
             prefer_evict: false,
             getaddr_recvd: false,
+            continuation_block: None,
             conn_type: match direction {
                 Direction::Inbound => ConnType::Inbound,
                 Direction::Outbound => ConnType::OutboundFullRelay,
