@@ -506,9 +506,11 @@ fn a_flipped_byte_outside_the_spans_is_caught_by_the_filled_hash() {
         StoredBlockError::FilledHashMismatch
     );
     // A byte inside a span is overwritten by the fill, so it does not matter.
-    let mut in_span = filled;
+    // Flipped rather than set, so it is a change whatever the byte was.
+    let mut in_span = filled.clone();
     let o = spans[1].outputs[1];
-    in_span[o.script_offset + 5] = 0xee;
+    in_span[o.script_offset + 5] ^= 0xff;
+    assert_ne!(in_span, filled, "fixture: a byte in the span changed");
     assert!(StoredBlock::from_bytes(in_span, Some(record), &b.block_hash()).is_ok());
 }
 
