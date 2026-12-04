@@ -1105,8 +1105,13 @@ async fn main() {
     // then, or at once without `-rpcwait`, the last transient error is
     // reported as Core reports it.
     let wait_timeout = cli.rpcwaittimeout.unwrap_or(0);
+    // A timeout too large to represent waits forever rather than panicking.
     let deadline = (wait_timeout > 0)
-        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(wait_timeout as u64));
+        .then(|| {
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(wait_timeout as u64))
+        })
+        .flatten();
     let transient = |what: String| {
         if cli.rpcwait && deadline.is_none_or(|d| std::time::Instant::now() < d) {
             return;
@@ -1163,7 +1168,19 @@ async fn main() {
                     std::process::exit(1);
                 }
 
-                let response_body: serde_json::Value = match response.json().await {
+                // The body is read, then parsed, in two steps: a connection
+                // that fails while the body is read (reset, `-rpcclienttimeout`)
+                // is Core's `CConnectionFailed`, which `-rpcwait` retries; a
+                // body that is not JSON is not.
+                let bytes = match response.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        transient(cannot_connect(&e));
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                let response_body: serde_json::Value = match serde_json::from_slice(&bytes) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("error: Failed to parse response: {}", e);

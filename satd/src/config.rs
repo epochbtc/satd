@@ -1660,6 +1660,27 @@ fn file_value<T: std::str::FromStr>(
     }
 }
 
+/// `-maxahead`: a block count, `N%` (stored as the sentinel
+/// `1_000_000_000 + N`, N capped at 100, resolved when the scheduler is
+/// built) or `all` (`u32::MAX`). Anything else is refused rather than read as
+/// the default.
+fn parse_maxahead(raw: &str) -> Result<u32, String> {
+    let invalid = || {
+        format!(
+            "invalid value {raw:?} for maxahead: expected a block count, \
+             a percentage (`N%`) or `all`"
+        )
+    };
+    if raw == "all" {
+        Ok(u32::MAX)
+    } else if let Some(pct) = raw.strip_suffix('%') {
+        let pct: u32 = pct.parse().map_err(|_| invalid())?;
+        Ok(1_000_000_000 + pct.min(100))
+    } else {
+        raw.parse().map_err(|_| invalid())
+    }
+}
+
 /// An integer option read the way Core's `GetArg<int>` reads an oversized
 /// one: a value past `int`'s range saturates to `i32::MAX` / `i32::MIN`
 /// (`LocaleIndependentAtoi`, `src/util/strencodings.h`) instead of failing
@@ -4485,16 +4506,38 @@ impl Config {
         // `-dbcache`: MiB or `auto`. Resolved ahead of the struct below so an
         // unparsable value, on the command line or in the file, is refused
         // instead of read as the 450 MiB default.
+        // `-dbcache` (MiB or `auto`) and `-maxahead` (blocks, `N%` or `all`):
+        // resolved ahead of the struct below so an unparsable value is refused
+        // instead of read as the default. The file's value is checked even when
+        // the command line sets the key, as for every other typed setting
+        // ([`file_value`]).
         let dbcache_size = {
-            let raw = cli
-                .dbcache
-                .clone()
-                .or_else(|| file_get("dbcache"))
-                .or_else(|| profile_defaults.dbcache.map(|v| v.to_string()))
-                .unwrap_or_else(|| "450".to_string());
-            DbCacheSize::parse(&raw).ok_or_else(|| {
-                format!("invalid value {raw:?} for dbcache: expected a size in MiB or `auto`")
-            })?
+            let parse = |raw: &str| {
+                DbCacheSize::parse(raw).ok_or_else(|| {
+                    format!("invalid value {raw:?} for dbcache: expected a size in MiB or `auto`")
+                })
+            };
+            let from_file = file_get("dbcache").map(|v| parse(&v)).transpose()?;
+            match cli.dbcache.as_deref() {
+                Some(v) => parse(v)?,
+                None => match from_file {
+                    Some(size) => size,
+                    None => parse(
+                        &profile_defaults
+                            .dbcache
+                            .map_or_else(|| "450".to_string(), |v| v.to_string()),
+                    )?,
+                },
+            }
+        };
+        let max_ahead = {
+            let from_file = file_get("maxahead")
+                .map(|v| parse_maxahead(&v))
+                .transpose()?;
+            match cli.maxahead.as_deref() {
+                Some(v) => parse_maxahead(v)?,
+                None => from_file.unwrap_or(50_000),
+            }
         };
 
         Ok(Config {
@@ -4884,30 +4927,7 @@ impl Config {
                         .map(|n| n.get())
                         .unwrap_or(4)
                 }),
-            max_ahead: {
-                let raw = cli
-                    .maxahead
-                    .or_else(|| file_get("maxahead"))
-                    .unwrap_or_else(|| "50000".to_string());
-                // An unparsable value is refused rather than read as the
-                // default (100% or 50000), from the command line or the file.
-                let invalid = || {
-                    format!(
-                        "invalid value {raw:?} for maxahead: expected a block count, \
-                         a percentage (`N%`) or `all`"
-                    )
-                };
-                if raw == "all" {
-                    u32::MAX
-                } else if let Some(pct) = raw.strip_suffix('%') {
-                    // Store as a sentinel — will be computed at scheduler creation time
-                    // Values > 1_000_000_000 are percentages encoded as 1_000_000_000 + pct
-                    let pct: u32 = pct.parse().map_err(|_| invalid())?;
-                    1_000_000_000 + pct.min(100)
-                } else {
-                    raw.parse().map_err(|_| invalid())?
-                }
-            },
+            max_ahead,
             max_open_files: cli
                 .maxopenfiles
                 .or(file_value("maxopenfiles", &file_get)?)
@@ -10952,6 +10972,10 @@ pub fn filter_unsupported_core_cli_args(
     Ok((kept, warnings))
 }
 
+/// The `bitcoin.conf` sections satd reads: each network's [`Chain::chain_name`].
+/// A key qualified with one of these (`regtest.rpcport=`) belongs to it.
+const NETWORK_SECTIONS: &[&str] = &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
+
 /// Trim a `bitcoin.conf` line, key or value the way Bitcoin Core does
 /// (`TrimString(str, " \t\r\n")` in src/common/config.cpp): spaces, tabs,
 /// CRs and LFs only, not every Unicode whitespace character.
@@ -11015,9 +11039,11 @@ impl ConfigFile {
                 let mut err = format!(
                     "Error reading configuration file: parse error on line {line_no}: {trimmed}"
                 );
-                if trimmed.len() >= 2 && trimmed.starts_with("no") {
+                // Core's hint here is `use no<key>=1`, which satd's file does
+                // not take (no `no` negation in the file): point at `<key>=0`.
+                if let Some(base) = trimmed.strip_prefix("no").filter(|b| !b.is_empty()) {
                     err.push_str(&format!(
-                        ", if you intended to specify a negated option, use {trimmed}=1 instead"
+                        ", if you intended to specify a negated option, use {base}=0 instead"
                     ));
                 }
                 return Err(err);
@@ -11044,12 +11070,17 @@ impl ConfigFile {
             // `regtest.rpcport` and refuses it as unknown; so does satd, below.
             // Every check from here on is on the key without its prefix. A
             // key qualified for another network lands in that network's
-            // section and is never read on this one.
+            // section and is never read on this one. Only a network's name
+            // is split off: Core takes any prefix and only warns about an
+            // unknown one ("Section [regetst] is not recognized"), but a
+            // typo'd prefix would make the key silently unread, so here
+            // `regetst.rpcport` stays one key and is refused as unknown.
             let (scope, key) = match (&current_section, key.split_once('.')) {
-                (None, Some((prefix, rest))) => {
-                    let scope = (!prefix.is_empty()).then(|| prefix.to_string());
-                    (scope, rest.to_string())
+                (None, Some((prefix, rest))) if NETWORK_SECTIONS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
                 }
+                // A leading `.` names the default section, as in Core.
+                (None, Some(("", rest))) => (None, rest.to_string()),
                 _ => (current_section.clone(), key),
             };
 
@@ -20194,7 +20225,7 @@ notarealkey=1
         assert_eq!(
             ConfigFile::parse("  nolisten  # off\n").unwrap_err(),
             "Error reading configuration file: parse error on line 1: nolisten, if you \
-             intended to specify a negated option, use nolisten=1 instead"
+             intended to specify a negated option, use listen=0 instead"
         );
         // `n` alone is too short for the hint, as in Core.
         assert_eq!(
@@ -20232,6 +20263,10 @@ notarealkey=1
         assert!(err.contains("'i2psam' is a Bitcoin Core option"), "{err}");
         let cf = ConfigFile::parse("testnet4.reindex-chainstate=1\n").unwrap();
         assert_eq!(cf.sections["testnet4"]["reindexchainstate"], ["1"]);
+        // A prefix that names no network is not split off: a typo'd network
+        // is refused rather than leaving the key silently unread.
+        let err = ConfigFile::parse("regetst.rpcport=8332\n").unwrap_err();
+        assert!(err.contains("unrecognized key 'regetst.rpcport'"), "{err}");
         // A leading `.` names the default section, as in Core.
         let cf = ConfigFile::parse(".server=1\n").unwrap();
         assert_eq!(cf.global["server"], ["1"]);
@@ -20346,6 +20381,21 @@ notarealkey=1
     #[test]
     fn an_unparsable_dbcache_or_maxahead_on_the_command_line_is_refused() {
         let tmpdir = tempfile::tempdir().unwrap();
+        // A bad file value is refused even when the command line sets the
+        // key, as for every other typed setting.
+        for (key, arg) in [("dbcache", "--dbcache=100"), ("maxahead", "--maxahead=10")] {
+            std::fs::write(tmpdir.path().join("bitcoin.conf"), format!("{key}=lots\n")).unwrap();
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            assert!(Config::from_cli(cli).is_err(), "{key}");
+        }
+        std::fs::remove_file(tmpdir.path().join("bitcoin.conf")).unwrap();
         for arg in ["--dbcache=lots", "--maxahead=many"] {
             let cli = parse_cli([
                 "satd",

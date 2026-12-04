@@ -134,9 +134,9 @@ impl ConfFile {
             // A line without `=` is a parse error, as in Core (and satd).
             let Some((key, value)) = line.split_once('=') else {
                 let mut err = format!("parse error on line {}: {line}", idx + 1);
-                if line.len() >= 2 && line.starts_with("no") {
+                if let Some(base) = line.strip_prefix("no").filter(|b| !b.is_empty()) {
                     err.push_str(&format!(
-                        ", if you intended to specify a negated option, use {line}=1 instead"
+                        ", if you intended to specify a negated option, use {base}=0 instead"
                     ));
                 }
                 return Err(err);
@@ -151,12 +151,15 @@ impl ConfFile {
             }
             // `regtest.rpcport=` outside a section is `rpcport=` in
             // `[regtest]`, as Core's `InterpretKey` reads it. Inside a
-            // section the key keeps its dot and, being unknown, is ignored.
+            // section, or with a prefix that names no network (as satd), the
+            // key keeps its dot and, being unknown, is ignored.
+            const NETWORKS: &[&str] =
+                &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
             let (scope, key) = match (&section, key.split_once('.')) {
-                (None, Some((prefix, rest))) => (
-                    (!prefix.is_empty()).then(|| prefix.to_string()),
-                    rest.to_string(),
-                ),
+                (None, Some((prefix, rest))) if NETWORKS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
+                }
+                (None, Some(("", rest))) => (None, rest.to_string()),
                 _ => (section.clone(), key),
             };
             let map = match scope {
@@ -728,7 +731,7 @@ signetchallenge=51
         assert_eq!(
             err,
             "parse error on line 1: nolisten, if you intended to specify a negated \
-             option, use nolisten=1 instead"
+             option, use listen=0 instead"
         );
     }
 
@@ -741,6 +744,9 @@ signetchallenge=51
         assert_eq!((c.chain, c.port), (Chain::Main, 19006));
         // Inside a section the prefix is not split off; the key is unknown.
         let c = resolve_str(&CliConn::default(), "[main]\nregtest.rpcport=19007\n").unwrap();
+        assert_eq!(c.port, 8332);
+        // A prefix that names no network is not split off either.
+        let c = resolve_str(&CliConn::default(), "regetst.rpcport=19008\n").unwrap();
         assert_eq!(c.port, 8332);
     }
 }

@@ -29,12 +29,14 @@ track Bitcoin Core v30.
   contains a `#` is refused at load (`using # in rpcpassword can be ambiguous
   and should be avoided`), as Core refuses it.
 - **Lines.** Every line is `key=value`. A line without `=` is refused at load
-  (`parse error on line N: listen`), as Core refuses it; write `listen=1`, and
-  `nolisten=1` for a negated option.
+  (`parse error on line N: listen`), as Core refuses it; write `listen=1`, or
+  `listen=0` to turn it off.
 - **Network-qualified keys.** As in Core, `regtest.rpcport=18443` at the top
   of the file means `rpcport=18443` under `[regtest]`: it applies on that
-  network only, and the key checks below apply to `rpcport`. Inside a section
-  the prefix is not split off, so the key is unknown and refused.
+  network only, and the key checks below apply to `rpcport`. The prefix must
+  be a network's section name; inside a section, or with any other prefix
+  (`regetst.rpcport`), the key is unknown and refused, where Core would only
+  warn that the section is not recognized.
 - **Typed values.** A value that does not parse as its option's type refuses
   startup with an error naming the key and the value (`maxmempool=300MB`).
   Core reads the leading integer instead.

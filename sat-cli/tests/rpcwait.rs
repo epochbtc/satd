@@ -172,3 +172,52 @@ fn rpcclienttimeout_bounds_a_request_the_server_never_answers() {
         "stderr: {stderr}"
     );
 }
+
+#[test]
+fn a_huge_rpcwaittimeout_waits_rather_than_panicking() {
+    let (port, _) = warming_up_server(1);
+    let out = sat_cli(
+        port,
+        &[
+            "-rpcwait",
+            "-rpcwaittimeout=9223372036854775807",
+            "getblockchaininfo",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn rpcwait_retries_a_connection_lost_while_the_reply_is_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { return };
+            read_request(&stream);
+            if n == 0 {
+                // Promise a body, send part of it, and hang up.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                      Content-Length: 1000\r\nConnection: close\r\n\r\n{\"res",
+                );
+                continue;
+            }
+            respond(
+                stream,
+                r#"{"jsonrpc":"2.0","id":"sat-cli","result":"ready","error":null}"#,
+            );
+        }
+    });
+    let out = sat_cli(port, &["-rpcwait", "getblockchaininfo"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ready");
+}
