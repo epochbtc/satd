@@ -106,8 +106,10 @@ sat-cli -datadir=/path/to/datadir getblockcount
   `[regtest]`), then
   the top level of the file; the first value in a scope wins. A top-level
   `rpcport` applies on every chain, as it does for satd itself. The file is
-  read with satd's rules: `#` starts a comment anywhere on a line, and an
-  `rpcpassword` line holding a `#` is an error.
+  read with satd's rules: `#` starts a comment anywhere on a line, an
+  `rpcpassword` line holding a `#` is an error, a line without `=` is an
+  error, and `regtest.rpcport=` at the top level counts as `rpcport=` under
+  `[regtest]`.
 - **Which credentials.** A non-empty `rpcpassword` from either source means
   user/password authentication, with `rpcuser` looked up the same way;
   otherwise the cookie file, whose relative path is under the chain's data
@@ -115,7 +117,11 @@ sat-cli -datadir=/path/to/datadir getblockcount
   `sat-cli` takes `-signetchallenge` (command line, else the `[signet]`
   section or the top level of the file) to find it, as `bitcoin-cli` does. satd writes no cookie when `rpcuser` and `rpcpassword` are both
   set, so this is how `sat-cli` reaches such a node. With `-rpcwait`, a
-  cookie that does not exist yet is read again until the node writes it.
+  cookie that does not exist yet is read again until the node writes it, and
+  a node that cannot be reached or is still warming up (error -28) is retried
+  every second, as `bitcoin-cli` does; `-rpcwaittimeout=<n>` gives up after
+  n seconds (default 0, never). `-rpcclienttimeout=<n>` bounds each request
+  (default 900 seconds, 0 for none).
   `-stdinrpcpass` reads the password from the first line of standard input
   instead, ahead of any `-stdin` arguments, and overrides `rpcpassword`.
 - **`-generate`** is refused: it mines to a wallet address in `bitcoin-cli`,

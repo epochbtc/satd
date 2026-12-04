@@ -1642,6 +1642,45 @@ impl std::fmt::Debug for Config {
     }
 }
 
+/// A typed setting's value from the config file, through `get` (the
+/// `file_get` lookup in [`Config::load`]): `Ok(None)` when the file does not
+/// set it, an error naming the key and the value when the value does not
+/// parse. Every typed setting reads the file through here; the old
+/// `.and_then(|v| v.parse().ok())` turned `maxmempool=300MB` into the
+/// default without a word.
+fn file_value<T: std::str::FromStr>(
+    key: &str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<T>, String> {
+    match get(key) {
+        None => Ok(None),
+        Some(v) => v.parse().map(Some).map_err(|_| {
+            format!("Error reading configuration file: invalid value {v:?} for {key}")
+        }),
+    }
+}
+
+/// `-maxahead`: a block count, `N%` (stored as the sentinel
+/// `1_000_000_000 + N`, N capped at 100, resolved when the scheduler is
+/// built) or `all` (`u32::MAX`). Anything else is refused rather than read as
+/// the default.
+fn parse_maxahead(raw: &str) -> Result<u32, String> {
+    let invalid = || {
+        format!(
+            "invalid value {raw:?} for maxahead: expected a block count, \
+             a percentage (`N%`) or `all`"
+        )
+    };
+    if raw == "all" {
+        Ok(u32::MAX)
+    } else if let Some(pct) = raw.strip_suffix('%') {
+        let pct: u32 = pct.parse().map_err(|_| invalid())?;
+        Ok(1_000_000_000 + pct.min(100))
+    } else {
+        raw.parse().map_err(|_| invalid())
+    }
+}
+
 /// An integer option read the way Core's `GetArg<int>` reads an oversized
 /// one: a value past `int`'s range saturates to `i32::MAX` / `i32::MIN`
 /// (`LocaleIndependentAtoi`, `src/util/strencodings.h`) instead of failing
@@ -2134,7 +2173,7 @@ impl Config {
         // Merge: CLI > config file > defaults
         let rpcport = cli
             .rpcport
-            .or_else(|| file_get("rpcport").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcport", &file_get)?)
             .unwrap_or_else(|| default_rpc_port(chain));
 
         // --rpcbind resolution: command line, then config file
@@ -2307,11 +2346,11 @@ impl Config {
         // Defaults match Bitcoin Core (16 / 64).
         let rpc_threads = cli
             .rpcthreads
-            .or_else(|| file_get("rpcthreads").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcthreads", &file_get)?)
             .unwrap_or(16);
         let rpc_workqueue = cli
             .rpcworkqueue
-            .or_else(|| file_get("rpcworkqueue").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcworkqueue", &file_get)?)
             .unwrap_or(64);
 
         // Per-connection request timeout.  Bitcoin Core's libevent surface
@@ -2320,7 +2359,7 @@ impl Config {
         // default).  A value of 0 disables the timeout.
         let rpc_server_timeout_secs: u64 = cli
             .rpcservertimeout
-            .or_else(|| file_get("rpcservertimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcservertimeout", &file_get)?)
             .unwrap_or(30);
         let rpc_server_timeout = if rpc_server_timeout_secs > 0 {
             Some(std::time::Duration::from_secs(rpc_server_timeout_secs))
@@ -2337,7 +2376,7 @@ impl Config {
         // host benefits from more than this many API worker threads.
         let api_threads = cli
             .apithreads
-            .or_else(|| file_get("apithreads").and_then(|v| v.parse().ok()))
+            .or(file_value("apithreads", &file_get)?)
             .unwrap_or_else(default_api_threads)
             .clamp(1, 1024);
 
@@ -2349,7 +2388,7 @@ impl Config {
         // any, replaces the config file's.
         let rpc_readonly_port = cli
             .rpcreadonlyport
-            .or_else(|| file_get("rpcreadonlyport").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlyport", &file_get)?)
             .unwrap_or(8330);
         let rpc_readonly_bind_raw: Vec<String> = if !cli.rpcreadonlybind.is_empty() {
             cli.rpcreadonlybind.clone()
@@ -2393,12 +2432,12 @@ impl Config {
         // Read-only admission budget defaults to the main listener's values.
         let rpc_readonly_threads = cli
             .rpcreadonlythreads
-            .or_else(|| file_get("rpcreadonlythreads").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlythreads", &file_get)?)
             .unwrap_or(rpc_threads)
             .max(1);
         let rpc_readonly_workqueue = cli
             .rpcreadonlyworkqueue
-            .or_else(|| file_get("rpcreadonlyworkqueue").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlyworkqueue", &file_get)?)
             .unwrap_or(rpc_workqueue);
 
         // Read-only listener TLS + optional mTLS. Independent of the main
@@ -2602,7 +2641,7 @@ impl Config {
             .unwrap_or(false);
         let rpc_tls_handshake_timeout = cli
             .rpctlshandshaketimeout
-            .or_else(|| file_get("rpctlshandshaketimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("rpctlshandshaketimeout", &file_get)?)
             .unwrap_or(10);
 
         // mTLS validation, mirroring the other surfaces.
@@ -2801,7 +2840,7 @@ impl Config {
 
         let port = cli
             .port
-            .or_else(|| file_get("port").and_then(|v| v.parse().ok()))
+            .or(file_value("port", &file_get)?)
             .unwrap_or_else(|| default_p2p_port(chain));
 
         // -bind: every listener the operator asked for. An explicit -bind
@@ -2979,10 +3018,18 @@ impl Config {
         // accepting peers where Core would have taken none.
         let mut maxconnections: usize = cli
             .maxconnections
-            .or_else(|| {
-                file_get("maxconnections")
-                    .and_then(|v| saturating_int_arg(&v))
-                    .map(|n| usize::try_from(n).unwrap_or(0))
+            .or(match file_get("maxconnections") {
+                Some(v) => Some(
+                    saturating_int_arg(&v)
+                        .map(|n| usize::try_from(n).unwrap_or(0))
+                        .ok_or_else(|| {
+                            format!(
+                                "Error reading configuration file: invalid value {v:?} \
+                                 for maxconnections"
+                            )
+                        })?,
+                ),
+                None => None,
             })
             .or(profile_defaults.maxconnections)
             .unwrap_or(node::net::manager::DEFAULT_MAX_PEER_CONNECTIONS);
@@ -3072,7 +3119,7 @@ impl Config {
         // by the time it reaches the `alert_peer_floor` field.
         let alert_peer_floor = cli
             .alert_peer_floor
-            .or_else(|| file_get("alertpeerfloor").and_then(|v| v.parse().ok()))
+            .or(file_value("alertpeerfloor", &file_get)?)
             .unwrap_or_else(|| {
                 if automatic_outbound {
                     node::health::defaults::peer_floor_for(chain, 0)
@@ -3089,14 +3136,14 @@ impl Config {
 
         let assumevalidage = cli
             .assumevalidage
-            .or_else(|| file_get("assumevalidage").and_then(|v| v.parse().ok()))
+            .or(file_value("assumevalidage", &file_get)?)
             .unwrap_or(86400); // default: 24 hours
 
         // `0`, Core's default, is off (`m_stop_at_height && ...`). Taken as
         // a target, it stopped the node at the first block it connected.
         let stopatheight = cli
             .stopatheight
-            .or_else(|| file_get("stopatheight").and_then(|v| v.parse().ok()))
+            .or(file_value("stopatheight", &file_get)?)
             .filter(|&height| height != 0);
 
         // `-testactivationheight=name@height` (Core-compatible, regtest
@@ -3247,9 +3294,7 @@ impl Config {
             }
         };
 
-        let mocktime = cli
-            .mocktime
-            .or_else(|| file_get("mocktime").and_then(|v| v.parse().ok()));
+        let mocktime = cli.mocktime.or(file_value("mocktime", &file_get)?);
 
         // Mempool policy: CLI > config file > defaults
         let mempoolfullrbf = cli
@@ -3261,7 +3306,7 @@ impl Config {
 
         let maxmempool = cli
             .maxmempool
-            .or_else(|| file_get("maxmempool").and_then(|v| v.parse().ok()))
+            .or(file_value("maxmempool", &file_get)?)
             .unwrap_or(300); // MB
         // Core's floor (`CTxMemPool` `Flatten`): room for 40 of the largest
         // cluster (`-limitclustersize`, 101 kvB by default), rounded up to
@@ -3277,7 +3322,7 @@ impl Config {
 
         let quarantinemempool = cli
             .quarantinemempool
-            .or_else(|| file_get("quarantinemempool").and_then(|v| v.parse().ok()))
+            .or(file_value("quarantinemempool", &file_get)?)
             .unwrap_or(50); // MB (matches DEFAULT_QUARANTINE_MEMPOOL_SIZE)
 
         // Transaction-filtering policy file. CLI > file > unset. Absolute paths
@@ -3393,7 +3438,7 @@ impl Config {
         // and the `mempool_datacarrier` functional test passes.
         let datacarriersize = cli
             .datacarriersize
-            .or_else(|| file_get("datacarriersize").and_then(|v| v.parse().ok()))
+            .or(file_value("datacarriersize", &file_get)?)
             .unwrap_or(100_000);
 
         let datacarrier = cli
@@ -3404,13 +3449,13 @@ impl Config {
         let limitancestorcount = cli
             .policy_size_args
             .limitancestorcount
-            .or_else(|| file_get("limitancestorcount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitancestorcount", &file_get)?)
             .unwrap_or(25);
 
         let limitdescendantcount = cli
             .policy_size_args
             .limitdescendantcount
-            .or_else(|| file_get("limitdescendantcount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitdescendantcount", &file_get)?)
             .unwrap_or(25);
 
         // Core clamps rather than defaults: `mempool_args.cpp` errors when the
@@ -3419,7 +3464,7 @@ impl Config {
         let limitclustercount = cli
             .policy_size_args
             .limitclustercount
-            .or_else(|| file_get("limitclustercount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitclustercount", &file_get)?)
             .unwrap_or(node::mempool::policy::MAX_CLUSTER_COUNT);
         if limitclustercount > node::mempool::policy::MAX_CLUSTER_COUNT {
             return Err(format!(
@@ -3430,7 +3475,7 @@ impl Config {
 
         let mempoolexpiry = cli
             .mempoolexpiry
-            .or_else(|| file_get("mempoolexpiry").and_then(|v| v.parse().ok()))
+            .or(file_value("mempoolexpiry", &file_get)?)
             .unwrap_or(336); // hours
 
         let maxtipage = match cli.maxtipage {
@@ -3528,7 +3573,7 @@ impl Config {
         // Resolved in a helper, to keep `from_cli`'s debug-build stack frame
         // from growing.
         let (addrindexsubscriptions, addrindexmaxhistory) =
-            resolve_addrindex_limits(cli.addrindex_args, &file_get);
+            resolve_addrindex_limits(cli.addrindex_args, &file_get)?;
 
         // BIP 158 compact-block-filter index + peerblockfilters: see
         // the resolution block below near line 833 (it includes the
@@ -3560,19 +3605,19 @@ impl Config {
         };
         let esplora_request_timeout = cli
             .esplorarequesttimeout
-            .or_else(|| file_get("esplorarequesttimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("esplorarequesttimeout", &file_get)?)
             .unwrap_or(30);
         let esplora_max_conns = cli
             .esploramaxconns
-            .or_else(|| file_get("esploramaxconns").and_then(|v| v.parse().ok()))
+            .or(file_value("esploramaxconns", &file_get)?)
             .unwrap_or(256);
         let esplora_max_sockets = cli
             .esploramaxsockets
-            .or_else(|| file_get("esploramaxsockets").and_then(|v| v.parse().ok()))
+            .or(file_value("esploramaxsockets", &file_get)?)
             .unwrap_or(1024);
         let esplora_sse_max_conns = cli
             .esplorasseconns
-            .or_else(|| file_get("esplorasseconns").and_then(|v| v.parse().ok()))
+            .or(file_value("esplorasseconns", &file_get)?)
             .unwrap_or(esplora_max_conns);
         let esplora_auth = cli
             .esploraauth
@@ -3659,7 +3704,7 @@ impl Config {
         };
         let events_grpc_tls_handshake_timeout = cli
             .events_grpc_tls_handshake_timeout
-            .or_else(|| file_get("eventsgrpctlshandshaketimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("eventsgrpctlshandshaketimeout", &file_get)?)
             .unwrap_or(30);
         // mTLS requires the TLS cert/key and a client CA bundle; a non-empty
         // allowlist is meaningless without an mTLS handshake (no peer cert to
@@ -3937,10 +3982,8 @@ impl Config {
                 })
                 .collect()
         };
-        let metrics_port_set = cli.metricsport.is_some()
-            || file_get("metricsport")
-                .and_then(|v| v.parse::<u16>().ok())
-                .is_some();
+        let metrics_port_set =
+            cli.metricsport.is_some() || file_value::<u16>("metricsport", &file_get)?.is_some();
         if metrics_tls_bind.is_some() && !metrics_port_set {
             // The TLS listener is an addition to the plain one, never a
             // replacement: without the plain listener the image's
@@ -4015,31 +4058,31 @@ impl Config {
         // ElectrumConfig::default().
         let electrum_max_conns = cli
             .electrummaxconns
-            .or_else(|| file_get("electrummaxconns").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxconns", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS);
         let electrum_max_subs_per_conn = cli
             .electrummaxsubsperconn
-            .or_else(|| file_get("electrummaxsubsperconn").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxsubsperconn", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_SUBS_PER_CONN);
         let electrum_request_timeout = cli
             .electrumrequesttimeout
-            .or_else(|| file_get("electrumrequesttimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("electrumrequesttimeout", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_REQUEST_TIMEOUT_SECS);
         let electrum_max_batch_requests = cli
             .electrummaxbatchrequests
-            .or_else(|| file_get("electrummaxbatchrequests").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxbatchrequests", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_BATCH_REQUESTS);
         let electrum_max_reply_bytes = cli
             .electrummaxreplybytes
-            .or_else(|| file_get("electrummaxreplybytes").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxreplybytes", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_REPLY_BYTES);
         let electrum_max_broadcast_package_txs = cli
             .electrummaxbroadcastpackagetxs
-            .or_else(|| file_get("electrummaxbroadcastpackagetxs").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxbroadcastpackagetxs", &file_get)?)
             .unwrap_or(25);
         let electrum_fee_histogram_ttl = cli
             .electrumfeehistogramttl
-            .or_else(|| file_get("electrumfeehistogramttl").and_then(|v| v.parse().ok()))
+            .or(file_value("electrumfeehistogramttl", &file_get)?)
             .unwrap_or(10);
         let electrum_banner = cli.electrumbanner.or_else(|| file_get("electrumbanner"));
         // A blank override (`electrumservername=` with nothing after it, the
@@ -4164,7 +4207,7 @@ impl Config {
 
         let prune = cli
             .prune
-            .or_else(|| file_get("prune").and_then(|v| v.parse().ok()))
+            .or(file_value("prune", &file_get)?)
             .or(profile_defaults.prune)
             .unwrap_or(0); // 0 = no pruning
         // Core reserves `-prune=1` for *manual* pruning (`blockmanager_args.cpp`
@@ -4419,9 +4462,7 @@ impl Config {
 
         // Parsed here rather than inline below: `statuspage` is validated
         // against it.
-        let metricsport: Option<u16> = cli
-            .metricsport
-            .or_else(|| file_get("metricsport").and_then(|v| v.parse().ok()));
+        let metricsport: Option<u16> = cli.metricsport.or(file_value("metricsport", &file_get)?);
         let statuspage = cli
             .statuspage
             .or_else(|| file_get("statuspage").map(|v| conf_bool(&v)))
@@ -4461,6 +4502,43 @@ impl Config {
         // too, where a name lookup could stall. Names are compared once, at
         // startup (`Config::check_crawlproxy_tor_names`).
         check_crawlproxy_not_tor(crawl.proxy, proxy.as_deref(), onion.as_deref(), false)?;
+
+        // `-dbcache`: MiB or `auto`. Resolved ahead of the struct below so an
+        // unparsable value, on the command line or in the file, is refused
+        // instead of read as the 450 MiB default.
+        // `-dbcache` (MiB or `auto`) and `-maxahead` (blocks, `N%` or `all`):
+        // resolved ahead of the struct below so an unparsable value is refused
+        // instead of read as the default. The file's value is checked even when
+        // the command line sets the key, as for every other typed setting
+        // ([`file_value`]).
+        let dbcache_size = {
+            let parse = |raw: &str| {
+                DbCacheSize::parse(raw).ok_or_else(|| {
+                    format!("invalid value {raw:?} for dbcache: expected a size in MiB or `auto`")
+                })
+            };
+            let from_file = file_get("dbcache").map(|v| parse(&v)).transpose()?;
+            match cli.dbcache.as_deref() {
+                Some(v) => parse(v)?,
+                None => match from_file {
+                    Some(size) => size,
+                    None => parse(
+                        &profile_defaults
+                            .dbcache
+                            .map_or_else(|| "450".to_string(), |v| v.to_string()),
+                    )?,
+                },
+            }
+        };
+        let max_ahead = {
+            let from_file = file_get("maxahead")
+                .map(|v| parse_maxahead(&v))
+                .transpose()?;
+            match cli.maxahead.as_deref() {
+                Some(v) => parse_maxahead(v)?,
+                None => from_file.unwrap_or(50_000),
+            }
+        };
 
         Ok(Config {
             chain,
@@ -4712,15 +4790,13 @@ impl Config {
             maxconnections,
             maxinboundperip: cli
                 .maxinboundperip
-                .or_else(|| file_get("maxinboundperip").and_then(|v| v.parse().ok()))
+                .or(file_value("maxinboundperip", &file_get)?)
                 .unwrap_or(3),
             // Core: `std::clamp(GetIntArg("-inboundrelaypercent", 50), 0, 100)`
             // (v32.1 `init.cpp`).
             inboundrelaypercent: cli
                 .inboundrelaypercent
-                .or_else(|| {
-                    file_get("inboundrelaypercent").and_then(|v| v.trim().parse::<i64>().ok())
-                })
+                .or(file_value::<i64>("inboundrelaypercent", &file_get)?)
                 .map_or(node::net::manager::DEFAULT_INBOUND_RELAY_PERCENT, |n| {
                     n.clamp(0, 100) as usize
                 }),
@@ -4797,15 +4873,15 @@ impl Config {
                 .unwrap_or(true),
             bantime: cli
                 .bantime
-                .or_else(|| file_get("bantime").and_then(|v| v.parse().ok()))
+                .or(file_value("bantime", &file_get)?)
                 .unwrap_or(86400),
             rebroadcastinterval: cli
                 .rebroadcastinterval
-                .or_else(|| file_get("rebroadcastinterval").and_then(|v| v.parse().ok()))
+                .or(file_value("rebroadcastinterval", &file_get)?)
                 .unwrap_or(0),
             broadcastconfirmpeers: cli
                 .broadcastconfirmpeers
-                .or_else(|| file_get("broadcastconfirmpeers").and_then(|v| v.parse().ok()))
+                .or(file_value("broadcastconfirmpeers", &file_get)?)
                 .unwrap_or(1),
             txannouncedelay: resolve_tx_announce_delay(&cli.tx_announce_args, &file_get),
             proxy,
@@ -4823,16 +4899,12 @@ impl Config {
             noonion,
             blockmaxweight,
             blockmintxfee,
-            blockversion: cli
-                .blockversion
-                .or_else(|| file_get("blockversion").and_then(|v| v.parse().ok())),
+            blockversion: cli.blockversion.or(file_value("blockversion", &file_get)?),
             pid: cli.pid.or_else(|| file_get("pid")),
             mcp: cli
                 .mcp
                 .unwrap_or_else(|| file_get("mcp").map(|v| conf_bool(&v)).unwrap_or(false)),
-            mcp_port: cli
-                .mcpport
-                .or_else(|| file_get("mcpport").and_then(|v| v.parse().ok())),
+            mcp_port: cli.mcpport.or(file_value("mcpport", &file_get)?),
             mcp_bind: cli
                 .mcpbind
                 .or_else(|| file_get("mcpbind"))
@@ -4845,55 +4917,20 @@ impl Config {
             mcp_mtls_client_ca,
             mcp_mtls_client_allow,
             mcp_allowed_hosts,
-            dbcache: {
-                // Pre-compute static-partition size: the initial budget that
-                // the coin/rocksdb partition is built from. For Auto we use
-                // the max cap, and the adaptive controller shrinks from there.
-                let raw = cli
-                    .dbcache
-                    .clone()
-                    .or_else(|| file_get("dbcache"))
-                    .or_else(|| profile_defaults.dbcache.map(|v| v.to_string()))
-                    .unwrap_or_else(|| "450".to_string());
-                DbCacheSize::parse(&raw)
-                    .unwrap_or(DbCacheSize::Fixed(450))
-                    .initial_mb()
-            },
-            dbcache_mode: {
-                let raw = cli
-                    .dbcache
-                    .or_else(|| file_get("dbcache"))
-                    .or_else(|| profile_defaults.dbcache.map(|v| v.to_string()))
-                    .unwrap_or_else(|| "450".to_string());
-                DbCacheSize::parse(&raw).unwrap_or(DbCacheSize::Fixed(450))
-            },
+            dbcache: dbcache_size.initial_mb(),
+            dbcache_mode: dbcache_size,
             prefetch_workers: cli
                 .prefetchworkers
-                .or_else(|| file_get("prefetchworkers").and_then(|v| v.parse().ok()))
+                .or(file_value("prefetchworkers", &file_get)?)
                 .unwrap_or_else(|| {
                     std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(4)
                 }),
-            max_ahead: {
-                let raw = cli
-                    .maxahead
-                    .or_else(|| file_get("maxahead"))
-                    .unwrap_or_else(|| "50000".to_string());
-                if raw == "all" {
-                    u32::MAX
-                } else if raw.ends_with('%') {
-                    // Store as a sentinel — will be computed at scheduler creation time
-                    // Values > 1_000_000_000 are percentages encoded as 1_000_000_000 + pct
-                    let pct: u32 = raw.trim_end_matches('%').parse().unwrap_or(100);
-                    1_000_000_000 + pct.min(100)
-                } else {
-                    raw.parse().unwrap_or(50_000)
-                }
-            },
+            max_ahead,
             max_open_files: cli
                 .maxopenfiles
-                .or_else(|| file_get("maxopenfiles").and_then(|v| v.parse().ok()))
+                .or(file_value("maxopenfiles", &file_get)?)
                 .unwrap_or(2048),
             storage_profile: {
                 let raw = cli
@@ -4908,36 +4945,34 @@ impl Config {
             },
             rocksdb_background_jobs: cli
                 .rocksdbbackgroundjobs
-                .or_else(|| file_get("rocksdbbackgroundjobs").and_then(|v| v.parse().ok())),
+                .or(file_value("rocksdbbackgroundjobs", &file_get)?),
             rocksdb_subcompactions: cli
                 .rocksdbsubcompactions
-                .or_else(|| file_get("rocksdbsubcompactions").and_then(|v| v.parse().ok())),
-            rocksdb_wal_mb: cli
-                .rocksdbwalmb
-                .or_else(|| file_get("rocksdbwalmb").and_then(|v| v.parse().ok())),
+                .or(file_value("rocksdbsubcompactions", &file_get)?),
+            rocksdb_wal_mb: cli.rocksdbwalmb.or(file_value("rocksdbwalmb", &file_get)?),
             compaction_diag_interval_secs: cli
                 .compactiondiagintervalsecs
-                .or_else(|| file_get("compactiondiagintervalsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("compactiondiagintervalsecs", &file_get)?)
                 .unwrap_or(60),
             ibd_l0_pause_at: cli
                 .ibdl0pauseat
-                .or_else(|| file_get("ibdl0pauseat").and_then(|v| v.parse().ok()))
+                .or(file_value("ibdl0pauseat", &file_get)?)
                 .unwrap_or(64),
             compaction_interval_secs: cli
                 .compactionintervalsecs
-                .or_else(|| file_get("compactionintervalsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("compactionintervalsecs", &file_get)?)
                 .unwrap_or(1800),
             compaction_l0_at: cli
                 .compactionl0at
-                .or_else(|| file_get("compactionl0at").and_then(|v| v.parse().ok()))
+                .or(file_value("compactionl0at", &file_get)?)
                 .unwrap_or(16),
             stall_watchdog_secs: cli
                 .stallwatchdogsecs
-                .or_else(|| file_get("stallwatchdogsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("stallwatchdogsecs", &file_get)?)
                 .unwrap_or(300),
             stall_abort_secs: cli
                 .stallabortsecs
-                .or_else(|| file_get("stallabortsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("stallabortsecs", &file_get)?)
                 .unwrap_or(300),
             consensus: {
                 let raw = cli
@@ -4954,21 +4989,17 @@ impl Config {
             },
             shadow_queue_size: cli
                 .shadowqueuesize
-                .or_else(|| file_get("shadowqueuesize").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowqueuesize", &file_get)?)
                 .unwrap_or(4_194_304),
             shadow_queue_mb: cli
                 .shadowqueuemb
-                .or_else(|| file_get("shadowqueuemb").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowqueuemb", &file_get)?)
                 .unwrap_or(node::validation::script::DEFAULT_SHADOW_QUEUE_MB),
             shadow_workers: cli
                 .shadowworkers
-                .or_else(|| file_get("shadowworkers").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowworkers", &file_get)?)
                 // --par as fallback for shadow workers (was previously a no-op)
-                .or_else(|| {
-                    cli.par
-                        .or_else(|| file_get("par").and_then(|v| v.parse().ok()))
-                        .filter(|&n| n > 0)
-                })
+                .or(cli.par.or(file_value("par", &file_get)?).filter(|&n| n > 0))
                 .unwrap_or(4),
             server: cli
                 .server
@@ -4996,7 +5027,7 @@ impl Config {
             }),
             max_shutdown_secs: cli
                 .maxshutdownsecs
-                .or_else(|| file_get("maxshutdownsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("maxshutdownsecs", &file_get)?)
                 .unwrap_or(30),
             rpc_default_units: {
                 let raw = cli
@@ -5046,20 +5077,20 @@ impl Config {
                 .or_else(|| file_get("alertfile").map(PathBuf::from)),
             alert_tip_stall_seconds: cli
                 .alert_tip_stall_seconds
-                .or_else(|| file_get("alerttipstallseconds").and_then(|v| v.parse().ok()))
+                .or(file_value("alerttipstallseconds", &file_get)?)
                 .unwrap_or_else(|| node::health::defaults::tip_stall_for(chain)),
             alert_disk_free_mb: cli
                 .alert_disk_free_mb
-                .or_else(|| file_get("alertdiskfreemb").and_then(|v| v.parse().ok()))
+                .or(file_value("alertdiskfreemb", &file_get)?)
                 .unwrap_or(node::health::defaults::DISK_FREE_MB),
             alert_mempool_full_pct: cli
                 .alert_mempool_full_pct
-                .or_else(|| file_get("alertmempoolfullpct").and_then(|v| v.parse().ok()))
+                .or(file_value("alertmempoolfullpct", &file_get)?)
                 .unwrap_or(node::health::defaults::MEMPOOL_FULL_PCT),
             alert_peer_floor,
             alert_reorg_depth: cli
                 .alert_reorg_depth
-                .or_else(|| file_get("alertreorgdepth").and_then(|v| v.parse().ok()))
+                .or(file_value("alertreorgdepth", &file_get)?)
                 .unwrap_or(node::health::defaults::reorg_depth_for(chain)),
             startup_notify: cli
                 .startupnotify
@@ -5077,12 +5108,12 @@ impl Config {
             events_grpc_allow_remote,
             events_grpc_max_conns: cli
                 .events_grpc_max_conns
-                .or_else(|| file_get("eventsgrpcmaxconns").and_then(|v| v.parse().ok()))
+                .or(file_value("eventsgrpcmaxconns", &file_get)?)
                 .unwrap_or(64),
             events_grpc_auth,
             events_grpc_max_subscriptions: cli
                 .events_grpc_max_subscriptions
-                .or_else(|| file_get("eventsgrpcmaxsubscriptions").and_then(|v| v.parse().ok()))
+                .or(file_value("eventsgrpcmaxsubscriptions", &file_get)?)
                 .unwrap_or(256),
             events_grpc_tls_cert,
             events_grpc_tls_key,
@@ -5095,31 +5126,31 @@ impl Config {
             streamws_auth,
             streamws_max_conns: cli
                 .streamws_max_conns
-                .or_else(|| file_get("streamwsmaxconns").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxconns", &file_get)?)
                 .unwrap_or(256),
             streamws_max_sockets: cli
                 .streamws_max_sockets
-                .or_else(|| file_get("streamwsmaxsockets").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxsockets", &file_get)?)
                 .unwrap_or(1024),
             streamws_max_subscriptions: cli
                 .streamws_max_subscriptions
-                .or_else(|| file_get("streamwsmaxsubscriptions").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxsubscriptions", &file_get)?)
                 .unwrap_or(256),
             streamws_max_message_bytes: cli
                 .streamws_max_message_bytes
-                .or_else(|| file_get("streamwsmaxmessagebytes").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxmessagebytes", &file_get)?)
                 .unwrap_or(262_144),
             stream_max_resync_blocks: cli
                 .stream_max_resync_blocks
-                .or_else(|| file_get("streammaxresyncblocks").and_then(|v| v.parse().ok()))
+                .or(file_value("streammaxresyncblocks", &file_get)?)
                 .unwrap_or(10_000),
             stream_prefix_min_bits: cli
                 .stream_prefix_min_bits
-                .or_else(|| file_get("streamprefixminbits").and_then(|v| v.parse().ok()))
+                .or(file_value("streamprefixminbits", &file_get)?)
                 .unwrap_or(8),
             stream_prefix_max_bits: cli
                 .stream_prefix_max_bits
-                .or_else(|| file_get("streamprefixmaxbits").and_then(|v| v.parse().ok()))
+                .or(file_value("streamprefixmaxbits", &file_get)?)
                 .unwrap_or(32),
             stream_prevout_meta: {
                 let raw = cli
@@ -9922,16 +9953,16 @@ fn resolve_rpc_whitelist(
 fn resolve_addrindex_limits(
     cli: AddrIndexArgs,
     file_get: &dyn Fn(&str) -> Option<String>,
-) -> (usize, usize) {
+) -> Result<(usize, usize), String> {
     let subscriptions = cli
         .addrindexsubscriptions
-        .or_else(|| file_get("addrindexsubscriptions").and_then(|v| v.parse().ok()))
+        .or(file_value("addrindexsubscriptions", &file_get)?)
         .unwrap_or(node_index::config::DEFAULT_MAX_SUBSCRIPTIONS);
     let max_history = cli
         .addrindexmaxhistory
-        .or_else(|| file_get("addrindexmaxhistory").and_then(|v| v.parse().ok()))
+        .or(file_value("addrindexmaxhistory", &file_get)?)
         .unwrap_or(node_index::DEFAULT_MAX_HISTORY_ENTRIES);
-    (subscriptions, max_history)
+    Ok((subscriptions, max_history))
 }
 
 /// Resolve `-cmpctblockprefill` and `-cmpctblockprefillbytes` from CLI then
@@ -10016,7 +10047,7 @@ fn resolve_stratum(
     };
     let stratum_max_conns = cli
         .stratummaxconns
-        .or_else(|| file_get("stratummaxconns").and_then(|v| v.parse().ok()))
+        .or(file_value("stratummaxconns", &file_get)?)
         .unwrap_or(64);
     let stratum_allow_plaintext_remote = cli
         .stratumallowplaintextremote
@@ -10028,7 +10059,7 @@ fn resolve_stratum(
         .or_else(|| file_get("stratumv2key").map(std::path::PathBuf::from));
     let stratum_v2_max_channels = cli
         .stratumv2maxchannels
-        .or_else(|| file_get("stratumv2maxchannels").and_then(|v| v.parse().ok()))
+        .or(file_value("stratumv2maxchannels", &file_get)?)
         .unwrap_or(16);
     let stratum_v2_jd = cli
         .stratumv2jd
@@ -10941,6 +10972,10 @@ pub fn filter_unsupported_core_cli_args(
     Ok((kept, warnings))
 }
 
+/// The `bitcoin.conf` sections satd reads: each network's [`Chain::chain_name`].
+/// A key qualified with one of these (`regtest.rpcport=`) belongs to it.
+const NETWORK_SECTIONS: &[&str] = &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
+
 /// Trim a `bitcoin.conf` line, key or value the way Bitcoin Core does
 /// (`TrimString(str, " \t\r\n")` in src/common/config.cpp): spaces, tabs,
 /// CRs and LFs only, not every Unicode whitespace character.
@@ -10996,14 +11031,25 @@ impl ConfigFile {
                 continue;
             }
 
-            // Key=value or bare key
-            let (key, value) = if let Some(eq_pos) = trimmed.find('=') {
-                let k = trim_conf_whitespace(&trimmed[..eq_pos]).to_string();
-                let v = trim_conf_whitespace(&trimmed[eq_pos + 1..]).to_string();
-                (k, v)
-            } else {
-                (trimmed.to_string(), "1".to_string())
+            // `key=value`. A line without `=` is a parse error, as in Core's
+            // GetConfigOptions; it used to be read as `key=1`, which made a
+            // bare `maxmempool` a 1 MB mempool. Core's hint for a `no…` line
+            // is kept word for word.
+            let Some(eq_pos) = trimmed.find('=') else {
+                let mut err = format!(
+                    "Error reading configuration file: parse error on line {line_no}: {trimmed}"
+                );
+                // Core's hint here is `use no<key>=1`, which satd's file does
+                // not take (no `no` negation in the file): point at `<key>=0`.
+                if let Some(base) = trimmed.strip_prefix("no").filter(|b| !b.is_empty()) {
+                    err.push_str(&format!(
+                        ", if you intended to specify a negated option, use {base}=0 instead"
+                    ));
+                }
+                return Err(err);
             };
+            let key = trim_conf_whitespace(&trimmed[..eq_pos]).to_string();
+            let value = trim_conf_whitespace(&trimmed[eq_pos + 1..]).to_string();
 
             // Core refuses a `#` on an rpcpassword line rather than guess
             // whether it starts a comment or belongs to the password. Its
@@ -11014,6 +11060,29 @@ impl ConfigFile {
                      in rpcpassword can be ambiguous and should be avoided"
                 ));
             }
+
+            // A network-qualified key outside a section (`regtest.rpcport=`)
+            // means the key inside that section, as in Core, where a section
+            // header only prefixes `<section>.` to the keys under it and
+            // `InterpretKey` (common/args.cpp) splits the name at its first
+            // `.`. Inside a section the prefix comes on top of the section's,
+            // so Core reads `[main]` + `regtest.rpcport=` as the key
+            // `regtest.rpcport` and refuses it as unknown; so does satd, below.
+            // Every check from here on is on the key without its prefix. A
+            // key qualified for another network lands in that network's
+            // section and is never read on this one. Only a network's name
+            // is split off: Core takes any prefix and only warns about an
+            // unknown one ("Section [regetst] is not recognized"), but a
+            // typo'd prefix would make the key silently unread, so here
+            // `regetst.rpcport` stays one key and is refused as unknown.
+            let (scope, key) = match (&current_section, key.split_once('.')) {
+                (None, Some((prefix, rest))) if NETWORK_SECTIONS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
+                }
+                // A leading `.` names the default section, as in Core.
+                (None, Some(("", rest))) => (None, rest.to_string()),
+                _ => (current_section.clone(), key),
+            };
 
             // Accept Bitcoin Core's hyphenated `reindex-chainstate` config
             // spelling — Core's own conf-file key is hyphenated, so a
@@ -11073,8 +11142,8 @@ impl ConfigFile {
                 }
             }
 
-            let map = match &current_section {
-                Some(section) => file.sections.entry(section.clone()).or_default(),
+            let map = match scope {
+                Some(section) => file.sections.entry(section).or_default(),
                 None => &mut file.global,
             };
             map.entry(key).or_default().push(value);
@@ -14753,11 +14822,10 @@ rpcport=8332
     }
 
     #[test]
-    fn test_config_file_bare_keys() {
-        let content = "listen\nserver\n";
-        let cf = ConfigFile::parse(content).unwrap();
-        assert_eq!(cf.global.get("listen").unwrap().last().unwrap(), "1");
-        assert_eq!(cf.global.get("server").unwrap().last().unwrap(), "1");
+    fn test_config_file_bare_keys_are_refused() {
+        // Core refuses a key without `=`; see
+        // `a_line_without_equals_is_a_parse_error`.
+        assert!(ConfigFile::parse("listen\nserver\n").is_err());
     }
 
     #[test]
@@ -20142,6 +20210,202 @@ notarealkey=1
                 err.contains("unrecognized key") && err.contains("typo"),
                 "expected a typo error for {typo:?}, got: {err}"
             );
+        }
+    }
+
+    /// #1466: a line without `=` is refused as Core's GetConfigOptions
+    /// refuses it, with Core's hint on a `no…` line. It used to read as
+    /// `key=1`, so a bare `maxmempool` meant a 1 MB mempool.
+    #[test]
+    fn a_line_without_equals_is_a_parse_error() {
+        assert_eq!(
+            ConfigFile::parse("server=1\nmaxmempool\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 2: maxmempool"
+        );
+        assert_eq!(
+            ConfigFile::parse("  nolisten  # off\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 1: nolisten, if you \
+             intended to specify a negated option, use listen=0 instead"
+        );
+        // `n` alone is too short for the hint, as in Core.
+        assert_eq!(
+            ConfigFile::parse("[regtest]\nn\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 2: n"
+        );
+        // An empty value is still a value.
+        assert!(ConfigFile::parse("server=\n").is_ok());
+    }
+
+    /// #1465: `regtest.rpcport=` outside a section is `rpcport=` in
+    /// `[regtest]`, as Core's `InterpretKey` reads it; the key checks apply
+    /// to the key without its prefix; a key qualified for another network is
+    /// not read on this one; inside a section the prefix is not split off.
+    #[test]
+    fn network_qualified_keys_are_read_as_core_reads_them() {
+        let cf = ConfigFile::parse("regtest.rpcport=19000\nmain.rpcport=19001\n").unwrap();
+        assert_eq!(cf.sections["regtest"]["rpcport"], ["19000"]);
+        assert_eq!(cf.sections["main"]["rpcport"], ["19001"]);
+        assert!(cf.global.is_empty());
+
+        let (_d, cfg) = load_with_files(
+            "main.rpcport=19001\nregtest.rpcport=19000\ntest.maxmempool=garbage\n",
+            &[],
+        );
+        assert_eq!(cfg.unwrap().rpcport, 19000);
+        // Inside a section the prefix stays on the key, which is unknown.
+        let (_d, cfg) = load_with_files("[regtest]\nrpcport=19002\n[main]\nregtest.x=1\n", &[]);
+        let err = cfg.unwrap_err();
+        assert!(err.contains("unrecognized key 'regtest.x'"), "{err}");
+
+        let err = ConfigFile::parse("regtest.rpcusser=alice\n").unwrap_err();
+        assert!(err.contains("unrecognized key 'rpcusser'"), "{err}");
+        let err = ConfigFile::parse("signet.i2psam=127.0.0.1:7656\n").unwrap_err();
+        assert!(err.contains("'i2psam' is a Bitcoin Core option"), "{err}");
+        let cf = ConfigFile::parse("testnet4.reindex-chainstate=1\n").unwrap();
+        assert_eq!(cf.sections["testnet4"]["reindexchainstate"], ["1"]);
+        // A prefix that names no network is not split off: a typo'd network
+        // is refused rather than leaving the key silently unread.
+        let err = ConfigFile::parse("regetst.rpcport=8332\n").unwrap_err();
+        assert!(err.contains("unrecognized key 'regetst.rpcport'"), "{err}");
+        // A leading `.` names the default section, as in Core.
+        let cf = ConfigFile::parse(".server=1\n").unwrap();
+        assert_eq!(cf.global["server"], ["1"]);
+    }
+
+    /// #1464: every typed setting refuses a value it cannot parse, naming
+    /// the key and the value, instead of starting on the default.
+    #[test]
+    fn an_unparsable_typed_value_refuses_to_start() {
+        let mut failures = Vec::new();
+        for key in [
+            "addrindexmaxhistory",
+            "addrindexsubscriptions",
+            "alertdiskfreemb",
+            "alertmempoolfullpct",
+            "alertpeerfloor",
+            "alertreorgdepth",
+            "alerttipstallseconds",
+            "apithreads",
+            "assumevalidage",
+            "bantime",
+            "broadcastconfirmpeers",
+            "compactiondiagintervalsecs",
+            "compactionintervalsecs",
+            "compactionl0at",
+            "datacarriersize",
+            "electrumfeehistogramttl",
+            "electrummaxbatchrequests",
+            "electrummaxbroadcastpackagetxs",
+            "electrummaxconns",
+            "electrummaxreplybytes",
+            "electrummaxsubsperconn",
+            "electrumrequesttimeout",
+            "esploramaxconns",
+            "esploramaxsockets",
+            "esplorarequesttimeout",
+            "esplorasseconns",
+            "eventsgrpcmaxconns",
+            "eventsgrpcmaxsubscriptions",
+            "eventsgrpctlshandshaketimeout",
+            "ibdl0pauseat",
+            "inboundrelaypercent",
+            "limitancestorcount",
+            "limitclustercount",
+            "limitdescendantcount",
+            "maxinboundperip",
+            "maxmempool",
+            "maxopenfiles",
+            "maxshutdownsecs",
+            "mcpport",
+            "mempoolexpiry",
+            "metricsport",
+            "mocktime",
+            "par",
+            "port",
+            "prefetchworkers",
+            "prune",
+            "quarantinemempool",
+            "rebroadcastinterval",
+            "rocksdbbackgroundjobs",
+            "rocksdbsubcompactions",
+            "rocksdbwalmb",
+            "rpcport",
+            "rpcreadonlyport",
+            "rpcreadonlythreads",
+            "rpcreadonlyworkqueue",
+            "rpcservertimeout",
+            "rpcthreads",
+            "rpctlshandshaketimeout",
+            "rpcworkqueue",
+            "shadowqueuemb",
+            "shadowqueuesize",
+            "shadowworkers",
+            "stallabortsecs",
+            "stallwatchdogsecs",
+            "stopatheight",
+            "stratummaxconns",
+            "stratumv2maxchannels",
+            "streammaxresyncblocks",
+            "streamprefixmaxbits",
+            "streamprefixminbits",
+            "streamwsmaxconns",
+            "streamwsmaxmessagebytes",
+            "streamwsmaxsockets",
+            "streamwsmaxsubscriptions",
+            "maxconnections",
+        ] {
+            let (_d, cfg) = load_with_files(&format!("{key}=300MB\n"), &[]);
+            match cfg {
+                Err(err) if err.contains(key) && err.contains("\"300MB\"") => {}
+                other => failures.push(format!("{key}: {:?}", other.err())),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        for (key, value) in [
+            ("dbcache", "lots"),
+            ("maxahead", "x%"),
+            ("maxahead", "many"),
+        ] {
+            let (_d, cfg) = load_with_files(&format!("{key}={value}\n"), &[]);
+            let err = cfg.expect_err(key);
+            assert!(err.contains(key) && err.contains(value), "{key}: {err}");
+        }
+        // A parsable value still loads.
+        let (_d, cfg) = load_with_files("maxmempool=300\ndbcache=auto\nmaxahead=50%\n", &[]);
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.maxmempool, 300);
+    }
+
+    /// #1464: the command-line `-dbcache` and `-maxahead`, read through the
+    /// same path as the file, refuse an unparsable value too.
+    #[test]
+    fn an_unparsable_dbcache_or_maxahead_on_the_command_line_is_refused() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        // A bad file value is refused even when the command line sets the
+        // key, as for every other typed setting.
+        for (key, arg) in [("dbcache", "--dbcache=100"), ("maxahead", "--maxahead=10")] {
+            std::fs::write(tmpdir.path().join("bitcoin.conf"), format!("{key}=lots\n")).unwrap();
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            assert!(Config::from_cli(cli).is_err(), "{key}");
+        }
+        std::fs::remove_file(tmpdir.path().join("bitcoin.conf")).unwrap();
+        for arg in ["--dbcache=lots", "--maxahead=many"] {
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            assert!(Config::from_cli(cli).is_err(), "{arg}");
         }
     }
 
