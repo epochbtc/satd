@@ -417,7 +417,7 @@ startup error.
 | `upgradechainstate` | off | restart | satd | Rebuild the UTXO set from the block files, unprompted, when the datadir's chainstate schema is older than this satd's or a previous rebuild did not finish; otherwise nothing. Safe to leave on. Pruned nodes are refused (they must resync), and a newer schema is never downgraded. The app-store packages set it. |
 | `checkblockindex` | off (on for regtest) | restart | core | Audit block-index / active-chain consistency at startup (Core `-checkblockindex`). |
 | `dbcache` | 450 MB (or `auto`) | restart | core | Total write-cache size in MB, or `auto` for adaptive sizing within host memory and the node's memory cgroup limit. |
-| `storageprofile` | ssd | restart | satd | Storage class for chainstate tuning: `ssd` or `hdd`. |
+| `storageprofile` | ssd | restart | satd | Storage class for chainstate tuning: `ssd` (aliases `nvme`, `fast`) or `hdd` (aliases `rotational`, `slow`). Any other value refuses startup. |
 | `prefetchworkers` | CPU cores | restart | satd | Number of IBD prefetch worker threads. |
 | `maxahead` | 50000 | restart | satd | Max blocks ahead during IBD: number, `N%`, or `all`. |
 | `maxopenfiles` | 2048 | restart | satd | RocksDB `max_open_files` cap; `-1` = unlimited. |
@@ -440,6 +440,7 @@ startup error.
 |---|---|---|---|---|
 | `blockmaxweight` | 4000000 | restart | core | Maximum block weight for templates, coinbase reserve included (Core's `-blockmaxweight`). Applies to `getblocktemplate`, `generatetoaddress` / `generatetodescriptor` and Stratum jobs (not to `generateblock`, whose caller lists the transactions, as in Core); a transaction package that would bring the template to the cap is left out, as in Core. Above 4,000,000 is refused at startup; below the 8,000 WU coinbase reserve is raised to it, which leaves room for no transactions. `getblocktemplate`'s `weightlimit` still reports the consensus limit, as Core's does. |
 | `blockmintxfee` | 1 sat/kvB | restart | core | Minimum fee rate for a transaction (judged with its package) to enter the block template. A bare integer is sat/kvB; a decimal is BTC/kvB, Bitcoin Core's spelling (`0.00001` = 1000 sat/kvB). |
+| `blockversion` | computed | restart | core | Regtest only, as in Core: the version stamped on block templates. Ignored on other networks. |
 | `par` | unset | restart | core | Script-verification threads (Core name). When `shadowworkers` is unset, a positive value sets the shadow-verification worker count. It does not size the connect path. |
 
 ## Node attestation (NAP)
@@ -618,7 +619,7 @@ warning names the satd equivalent where one exists. This covers the long tail:
 | `logtimemicros` | satd's logger always emits sub-second timestamps; there is no seconds-only mode, so the option has no effect. Use `-logtimestamps=0` to drop timestamps entirely. |
 | `maxorphantx` | Removed in Core v30 too. |
 | `wallet`, `walletdir`, `walletnotify`, … | satd is keyless (no wallet); use external wallets + PSBT, and watch scripts via the streaming/Esplora API. |
-| `coinstatsindex`, `loadblock`, `checkblocks`/`checklevel`, `maxsigcachesize`, `blockversion`, `printpriority`, `txreconciliation`, `persistmempoolv1`, `acceptstalefeeestimates`, `settings`, `daemonwait`, `rpcdoccheck`, … | Recognized Core v30 options satd does not implement; skipped (generic warning). |
+| `coinstatsindex`, `loadblock`, `checkblocks`/`checklevel`, `maxsigcachesize`, `printpriority`, `txreconciliation`, `persistmempoolv1`, `acceptstalefeeestimates`, `settings`, `daemonwait`, `rpcdoccheck`, … | Recognized Core v30 options satd does not implement; skipped (generic warning). |
 
 ### Rejected at load (fail-closed)
 

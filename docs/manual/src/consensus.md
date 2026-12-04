@@ -24,8 +24,7 @@ scripts in the background and logs any disagreement. So:
 | `cpp` | C++ (`libbitcoinkernel`) | none (single engine) |
 
 The option takes effect at startup and can be set on the command line or in
-`bitcoin.conf`. An unknown value prints a warning and falls back to the
-default.
+`bitcoin.conf`. An unknown value refuses startup, naming the value.
 
 ## Why the Rust engine is primary
 

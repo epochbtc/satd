@@ -1101,7 +1101,14 @@ pub fn get_block_filter(
     ) {
         Ok(Some(rows)) => rows,
         Ok(None) | Err(node_filter_index::IndexError::Incomplete) => {
-            return Err(filter_not_found(block_was_connected, idx.is_complete()));
+            // A block off the active chain with no hash row was disconnected
+            // before satd kept those rows (0.8.0) or while the index was off.
+            // The index is not corrupt; it never had the row (#1502).
+            let on_active_chain = chain.active_chain_contains(&block_hash, entry.height);
+            return Err(filter_not_found(
+                block_was_connected && on_active_chain,
+                idx.is_complete(),
+            ));
         }
         Err(e) => return Err(map_filter_index_err(e)),
     };
@@ -1120,8 +1127,9 @@ pub fn get_block_filter(
 }
 
 /// Core's `getblockfilter` refusal when the lookup finds no filter
-/// (`src/rpc/blockchain.cpp`): a block never connected, an index still
-/// catching up, and otherwise an index that lost a row.
+/// (`src/rpc/blockchain.cpp`): a block never connected (or, in satd, one off
+/// the active chain whose filter was never kept under its hash), an index
+/// still catching up, and otherwise an index that lost a row.
 #[cfg(feature = "block-filter-index")]
 fn filter_not_found(block_was_connected: bool, index_ready: bool) -> (i32, String) {
     if !block_was_connected {

@@ -7223,6 +7223,61 @@ fn getblockfilter_answers_for_a_block_reorged_out() {
     node.stop();
 }
 
+/// A block reorged out while the filter index was off (or before 0.8.0 kept
+/// filters under the block hash) has no filter at all. That is not index
+/// corruption: `getblockfilter` answers -5 "Block was not connected to
+/// active chain." rather than -32603 (#1502).
+#[test]
+fn getblockfilter_for_a_block_reorged_out_before_the_index_ran() {
+    use serde_json::json;
+    let addr = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+    let other = "bcrt1q6rhpng9evdsfnn833a4f4vej0asu6dk5srld6x";
+    let datadir = fresh_test_datadir("satd-stale-filter-norow");
+    let rpcport = find_available_port();
+
+    // A heavier branch, mined apart, so the reorg below is an ordinary one:
+    // the blocks it disconnects stay connected-valid, as Core's
+    // `BLOCK_VALID_SCRIPTS` does (invalidateblock would mark them otherwise).
+    let mut miner = TestNode::start(&[]);
+    let branch = miner.rpc_ok("generatetoaddress", vec![json!(3), json!(other)]);
+    let branch_hex: Vec<serde_json::Value> = branch
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| miner.rpc_ok("getblock", vec![h.clone(), json!(0)]))
+        .collect();
+    miner.stop();
+
+    // Index off: the reorg writes no hash row for the blocks it disconnects.
+    let mut node = TestNode::start_with_datadir(&datadir, rpcport, &[]);
+    let mined = node.rpc_ok("generatetoaddress", vec![json!(2), json!(addr)]);
+    let stale = mined[1].as_str().unwrap().to_string();
+    for hex in branch_hex {
+        node.rpc_ok("submitblock", vec![hex]);
+    }
+    assert_eq!(node.rpc_ok("getbestblockhash", vec![]), branch[2]);
+    node.stop();
+
+    // Index on: the backfill covers the active chain only.
+    let mut node = TestNode::start_with_datadir(&datadir, rpcport, &["--blockfilterindex=basic"]);
+    let _ = node.rpc_call_with_params("backfillindex", vec![json!("blockfilter")]);
+    poll_filter_backfill_state(&node, &["completed"], Duration::from_secs(30));
+    let filter = |hash: &str| {
+        node.rpc_call_with_params("getblockfilter", vec![json!(hash)])
+            .unwrap()
+    };
+    let active = filter(branch[2].as_str().unwrap());
+    assert!(active["result"]["filter"].is_string(), "{active}");
+    let refused = filter(&stale);
+    assert_eq!(refused["error"]["code"], -5, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "Filter not found. Block was not connected to active chain."
+    );
+    node.stop();
+    let _ = std::fs::remove_dir_all(&datadir);
+}
+
 #[test]
 fn test_getindexinfo_includes_basic_block_filter_index_key() {
     // With --blockfilterindex=basic, the Core-compat getindexinfo must

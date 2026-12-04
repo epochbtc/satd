@@ -264,8 +264,20 @@ pub fn signet_data_dir(challenge_hex: Option<&str>) -> String {
     format!("signet_{}", hex::encode(start))
 }
 
+/// A config-file boolean, read as satd's `conf_bool` reads it: Core's
+/// `InterpretBool` (empty is true, otherwise the leading integer is nonzero,
+/// so `2` and `2x` are true and `abc` is false) plus `true` and `yes`. An
+/// empty `regtest=` selects regtest in both binaries.
 fn is_true(v: &str) -> bool {
-    matches!(v, "1" | "true" | "yes")
+    if matches!(v, "true" | "yes") || v.is_empty() {
+        return true;
+    }
+    let s = v.trim_start();
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].bytes().any(|b| b != b'0')
 }
 
 /// What the command line said, before the config file is consulted.
@@ -589,6 +601,28 @@ signetchallenge=51
             ),
             Creds::Cookie(PathBuf::from("/d/regtest/.cookie"))
         );
+    }
+
+    /// A chain selector reads as satd's `conf_bool` reads it (#1500): an
+    /// empty `regtest=` selects regtest, as it does in satd and Core.
+    #[test]
+    fn a_chain_selector_reads_like_satds_booleans() {
+        for (body, chain) in [
+            ("regtest=\n", Chain::Regtest),
+            ("signet=2\n", Chain::Signet),
+            ("testnet4=1x\n", Chain::Testnet4),
+            ("regtest=true\n", Chain::Regtest),
+            ("regtest=yes\n", Chain::Regtest),
+            ("regtest=abc\n", Chain::Main),
+            ("regtest=-0\n", Chain::Main),
+            ("regtest=no\n", Chain::Main),
+        ] {
+            assert_eq!(
+                resolve_str(&CliConn::default(), body).unwrap().chain,
+                chain,
+                "{body:?}"
+            );
+        }
     }
 
     #[test]
