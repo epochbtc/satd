@@ -1082,3 +1082,43 @@ async fn an_open_slot_holds_its_target_before_the_peer_is_registered() {
         Some(target)
     );
 }
+
+/// An address that just failed is drawn far less often than a fresh one,
+/// as Core's `GetChance` weighs it (a hundredth for a dial in the last ten
+/// minutes, times 0.66 per failed attempt): with a seeded draw, the fresh
+/// address wins at least 950 of 1000. A uniform draw gives it about half.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recently_failed_address_is_drawn_rarely() {
+    use rand::SeedableRng as _;
+    let (pm, _dir, _s) = mk_pm_proxies(None, Some("127.0.0.1:9"));
+    let fresh = onion(ONION_A);
+    let failed = onion(ONION_B);
+    book_add_peer(&pm, &fresh);
+    book_add_peer(&pm, &failed);
+    pm.addrman.write().mark_attempt(&failed, now_unix_secs());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let mut fresh_wins = 0;
+    let mut failed_wins = 0;
+    for _ in 0..1000 {
+        match pm.private_broadcast_draw_target_with(Network::Onion, &mut rng) {
+            Some(a) if a == fresh => fresh_wins += 1,
+            Some(a) if a == failed => failed_wins += 1,
+            other => panic!("drew {other:?}"),
+        }
+    }
+    assert!(
+        fresh_wins >= 950,
+        "fresh {fresh_wins}, just failed {failed_wins}"
+    );
+    // Still drawable: with the fresh one out of reach, the failed one is
+    // the target.
+    pm.private_broadcast
+        .slots
+        .lock()
+        .dialing
+        .insert(0, fresh.clone());
+    assert_eq!(
+        pm.private_broadcast_draw_target_with(Network::Onion, &mut rng),
+        Some(failed)
+    );
+}

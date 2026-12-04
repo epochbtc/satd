@@ -11,7 +11,8 @@
 //! address book: an onion, or (once an outbound onion handshake has shown
 //! the proxy is Tor) an IPv4 or IPv6 address reached through a Tor exit.
 //! Never one already connected or being dialled, banned, discouraged, or
-//! one of ours.
+//! one of ours; and, as Core's address book weighs its draw, an address
+//! tried in the last ten minutes or failing repeatedly is drawn rarely.
 //!
 //! The session ([`PeerManager::run_private_broadcast_session`]): a blank
 //! `version` (no services, time 0, empty addresses, the user agent
@@ -313,27 +314,53 @@ impl PeerManager {
         nets.choose(&mut rand::thread_rng()).copied()
     }
 
-    /// A target on `net`, drawn uniformly from the address book among
-    /// those [`Self::private_broadcast_may_target`] allows.
+    /// A target on `net`, drawn from the address book among those
+    /// [`Self::private_broadcast_may_target`] allows, each weighted by its
+    /// [`crate::net::addrman::AddrEntry::chance`], as Core's
+    /// `addrman.Select` weighs an entry by `GetChance`: an address dialled
+    /// in the last ten minutes counts a hundredth, and each failed attempt
+    /// takes a third off, so the loop does not keep returning to addresses
+    /// that just failed.
     pub(super) fn private_broadcast_draw_target(&self, net: Network) -> Option<PeerAddr> {
+        self.private_broadcast_draw_target_with(net, &mut rand::thread_rng())
+    }
+
+    /// [`Self::private_broadcast_draw_target`] with the random source given.
+    pub(super) fn private_broadcast_draw_target_with(
+        &self,
+        net: Network,
+        rng: &mut impl rand::Rng,
+    ) -> Option<PeerAddr> {
         let reachable = *self.reachable.read();
-        let mut addrs: Vec<PeerAddr> = self
+        let now = now_unix_secs();
+        let mut candidates: Vec<(PeerAddr, f64)> = self
             .addrman
             .read()
             .iter()
-            .map(|e| e.addr.clone())
-            .filter(|a| match a {
+            .filter(|e| match &e.addr {
                 PeerAddr::Onion { .. } => net == Network::Onion,
                 PeerAddr::Socket(sa) => reachable.network_of(sa) == net,
             })
+            .map(|e| (e.addr.clone(), e.chance(now)))
             .collect();
-        // The book iterates in no fixed order; sorted first, the shuffle
-        // alone decides.
-        addrs.sort_unstable();
-        addrs.shuffle(&mut rand::thread_rng());
-        addrs
-            .into_iter()
-            .find(|a| self.private_broadcast_may_target(a))
+        // Filtered with the book's lock let go: the checks take other locks.
+        candidates.retain(|(a, _)| self.private_broadcast_may_target(a));
+        // The book iterates in no fixed order; sorted, a seeded draw is
+        // reproducible.
+        candidates.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let total: f64 = candidates.iter().map(|(_, c)| c).sum();
+        if candidates.is_empty() || total <= 0.0 {
+            return None;
+        }
+        let mut point = rng.gen_range(0.0..total);
+        for (addr, chance) in &candidates {
+            if point < *chance {
+                return Some(addr.clone());
+            }
+            point -= chance;
+        }
+        // Rounding left the point past the last weight.
+        candidates.pop().map(|(a, _)| a)
     }
 
     /// Whether a private broadcast connection may go to `target`: a valid
