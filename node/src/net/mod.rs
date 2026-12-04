@@ -35,6 +35,7 @@ pub mod orphan_blocks;
 pub mod payload;
 pub mod peer;
 pub mod permissions;
+pub mod private_broadcast;
 pub mod proxy;
 pub mod reachable;
 pub mod recent_rejects;

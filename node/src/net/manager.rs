@@ -1491,6 +1491,9 @@ pub struct PeerManager {
     survey: std::sync::OnceLock<survey_conn::SurveyRun>,
     /// The crawl (`-crawl`), when it is on.
     crawl: std::sync::OnceLock<crawl_conn::CrawlRun>,
+    /// Private broadcast: its queue and connections. Idle until a
+    /// transaction is queued.
+    private_broadcast: privbcast_conn::PrivateBroadcastState,
     /// The run `fingerprintnode` dials with while the crawl is off
     /// (`enable_fingerprint`); unset, it is refused with the crawl off.
     fingerprint: std::sync::OnceLock<crawl_conn::CrawlRun>,
@@ -2127,6 +2130,7 @@ impl PeerManager {
             inbound_netgroups: Default::default(),
             survey: Default::default(),
             crawl: Default::default(),
+            private_broadcast: Default::default(),
             fingerprint: Default::default(),
             fingerprinting: Default::default(),
             checking: Default::default(),
@@ -4326,7 +4330,8 @@ impl PeerManager {
             | ConnType::Manual
             | ConnType::NapPull
             | ConnType::Survey
-            | ConnType::Crawl => {
+            | ConnType::Crawl
+            | ConnType::PrivateBroadcast => {
                 return Err(format!(
                     "cannot open a {} connection this way",
                     conn_type.as_str()
@@ -4370,8 +4375,14 @@ impl PeerManager {
             // Core exempts MANUAL: `-addnode` peers have their own semaphore
             // (`semAddnode`) and do not consume an automatic slot. Nor does a
             // NAP pull, which the aggregator bounds itself, nor a survey
-            // connection, which is outside every budget.
-            .filter(|h| !matches!(h.info.conn_type, ConnType::Manual | ConnType::NapPull) && !h.info.conn_type.is_measurement())
+            // connection, which is outside every budget, nor a private
+            // broadcast connection, which has a cap of its own.
+            .filter(|h| {
+                !matches!(
+                    h.info.conn_type,
+                    ConnType::Manual | ConnType::NapPull | ConnType::PrivateBroadcast
+                ) && !h.info.conn_type.is_measurement()
+            })
             .count()
             + pending.len()
             // The reconnect loop's dials in flight hold grants too.
@@ -4691,6 +4702,7 @@ impl PeerManager {
                             | ConnType::BlockRelay
                             | ConnType::Survey
                             | ConnType::Crawl
+                            | ConnType::PrivateBroadcast
                     )
                     && h.info.state != PeerState::Disconnected
             })
@@ -4792,7 +4804,10 @@ impl PeerManager {
             .values()
             .filter(|h| {
                 h.info.direction == Direction::Outbound
-                    && !matches!(h.info.conn_type, ConnType::Manual | ConnType::NapPull)
+                    && !matches!(
+                        h.info.conn_type,
+                        ConnType::Manual | ConnType::NapPull | ConnType::PrivateBroadcast
+                    )
                     && !h.info.conn_type.is_measurement()
                     && h.info.state != PeerState::Disconnected
             })
@@ -18380,10 +18395,26 @@ impl PeerManager {
             conn.set_counters(stats);
         }
 
+        // The peer may already be gone: `setnetworkactive false` or shutdown
+        // cleared the table between its registration and here. Its type is
+        // then unknown, and guessing (`conn_type_of`'s full-relay default)
+        // would send our real `version` over a connection that may have
+        // been a private broadcast or survey one. Close it unused, and free
+        // a private broadcast slot it held.
+        let Some(conn_type) = self.peers.read().get(&id).map(|h| h.info.conn_type) else {
+            tracing::debug!("peer={id} left the peer table before its handshake, closing");
+            self.private_broadcast_conn_ended(id);
+            return Ok(());
+        };
         // A survey connection runs a session of its own past the handshake
         // and never joins the connected peers (`survey_conn`).
-        if self.conn_type_of(id) == ConnType::Survey {
+        if conn_type == ConnType::Survey {
             return self.run_survey_connection(id, conn, connected_at).await;
+        }
+        // So does a private broadcast connection, from its own blank
+        // `version` on.
+        if conn_type == ConnType::PrivateBroadcast {
+            return self.run_private_broadcast_session(id, conn).await;
         }
 
         // Perform handshake with timeout
@@ -19334,6 +19365,18 @@ impl PeerManager {
                 }
                 self.send_feature_negotiation(conn, wtxid_relay_version)
                     .await?;
+                // An outbound onion peer answered our `version`: the onion
+                // proxy reaches Tor, which lets private broadcast reach
+                // clearnet peers through it (Core sets the same flag as it
+                // sends this `verack`).
+                if self
+                    .peers
+                    .read()
+                    .get(&id)
+                    .is_some_and(|h| h.info.onion_host.is_some())
+                {
+                    self.private_broadcast.note_tor_handshake();
+                }
                 conn.send(NetworkMessage::Verack)
                     .await
                     .map_err(|e| format!("send verack: {}", e))?;
@@ -19636,7 +19679,8 @@ fn nap_pull_via(conn_type: ConnType) -> Option<crate::nap::pull::Via> {
         | ConnType::AddrFetch
         | ConnType::Feeler
         | ConnType::Survey
-        | ConnType::Crawl => None,
+        | ConnType::Crawl
+        | ConnType::PrivateBroadcast => None,
     }
 }
 
@@ -19777,6 +19821,9 @@ pub use fingerprint_conn::{FingerprintRefused, MAX_FINGERPRINT_SESSIONS};
 
 #[path = "manager_altslots.rs"]
 mod altslot_conn;
+
+#[path = "manager_privbcast.rs"]
+mod privbcast_conn;
 pub use altslot_conn::AltSlotCounts;
 pub use crawl_conn::{CrawlHold, CrawlMetrics};
 pub use survey_conn::{SurveyConfig, SurveyMetrics};

@@ -157,6 +157,15 @@ pub enum ConnType {
     /// `getpeerinfo`, and carries no blocks, transactions or addresses. Not
     /// a Bitcoin Core type, so `addconnection` cannot open one.
     Crawl,
+    /// A private broadcast connection, Bitcoin Core's `PRIVATE_BROADCAST`
+    /// (PR #29415): dialled through Tor to hand one locally submitted
+    /// transaction to one random peer, then closed. It sends a blank
+    /// `version`, `verack`, one `inv`, the transaction and a `ping`, and
+    /// nothing else; it takes no slot of any budget (`-maxconnections`, the
+    /// outbound grants, network groups), and at most
+    /// [`crate::net::private_broadcast::MAX_CONNECTIONS`] are open at once.
+    /// Core opens one only of its own accord, so `addconnection` cannot.
+    PrivateBroadcast,
 }
 
 impl ConnType {
@@ -173,6 +182,7 @@ impl ConnType {
             ConnType::NapPull => "nap-pull",
             ConnType::Survey => "survey",
             ConnType::Crawl => "crawl",
+            ConnType::PrivateBroadcast => "private-broadcast",
         }
     }
 
@@ -194,11 +204,17 @@ impl ConnType {
     /// feeler connections (`CNode::IsBlockOnlyConn() || IsFeelerConn()`).
     /// A survey connection sets it as a full-relay outbound does, so that its
     /// `version` is a full-relay one's.
-    /// A crawl connection clears it: the connection closes in seconds.
+    /// A crawl connection clears it: the connection closes in seconds. A
+    /// private broadcast connection clears it, as Core's blank `version`
+    /// does.
     pub fn wants_tx_relay(self) -> bool {
         !matches!(
             self,
-            ConnType::BlockRelay | ConnType::Feeler | ConnType::NapPull | ConnType::Crawl
+            ConnType::BlockRelay
+                | ConnType::Feeler
+                | ConnType::NapPull
+                | ConnType::Crawl
+                | ConnType::PrivateBroadcast
         )
     }
 
@@ -207,7 +223,11 @@ impl ConnType {
     pub fn relays_addrs(self) -> bool {
         !matches!(
             self,
-            ConnType::BlockRelay | ConnType::NapPull | ConnType::Survey | ConnType::Crawl
+            ConnType::BlockRelay
+                | ConnType::NapPull
+                | ConnType::Survey
+                | ConnType::Crawl
+                | ConnType::PrivateBroadcast
         )
     }
 
@@ -524,7 +544,10 @@ impl PeerInfo {
     /// collect addresses and dropped straight afterwards. Nor does satd use
     /// a NAP pull connection for them.
     pub fn serves_blocks(&self) -> bool {
-        !matches!(self.conn_type, ConnType::AddrFetch | ConnType::NapPull)
+        !matches!(
+            self.conn_type,
+            ConnType::AddrFetch | ConnType::NapPull | ConnType::PrivateBroadcast
+        )
     }
 
     /// Whether the peer's services say it can serve blocks at all: Core's
