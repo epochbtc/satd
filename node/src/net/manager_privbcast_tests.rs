@@ -1,0 +1,928 @@
+//! Private broadcast connections against a live `PeerManager`, a fake
+//! SOCKS5 proxy standing in for Tor, and scripted peers on loopback.
+
+use super::super::survey_tests::mk_pm_proxies;
+use super::*;
+use bitcoin::p2p::Magic;
+use bitcoin::p2p::address::AddrV2;
+use bitcoin::{
+    OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness, absolute::LockTime, transaction,
+};
+use tokio::io::AsyncWriteExt as _;
+
+const ONION_A: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+const ONION_B: &str = "26jfbxrdnsbxlai7qonraijp3sa2sybizmx75ry6dyr3s3dampmwufyd.onion";
+const ONION_C: &str = "2bqghnldu6mcug4pikzprwhtjjnsyederctvci6klcwzepnjd46ikjyd.onion";
+
+/// A transaction with a witness, so that its txid and wtxid differ.
+fn witness_tx(id: u32) -> Transaction {
+    let mut witness = Witness::new();
+    witness.push([0xab; 20]);
+    Transaction {
+        version: transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence(id),
+            witness,
+        }],
+        output: vec![TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::new(),
+        }],
+    }
+}
+
+// ---- The fake proxy ----
+
+/// What the proxy was asked: the target, and the credentials (`None`
+/// without authentication).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    target: String,
+    cred: Option<(String, String)>,
+}
+
+/// A SOCKS5 proxy that takes username/password authentication when
+/// offered, records every CONNECT, and relays each to `backend` whatever
+/// the target: it stands for Tor, which alone can reach an onion.
+struct FakeTor {
+    addr: SocketAddr,
+    asked: Arc<parking_lot::Mutex<Vec<Asked>>>,
+}
+
+async fn fake_tor(backend: SocketAddr) -> FakeTor {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let asked: Arc<parking_lot::Mutex<Vec<Asked>>> = Default::default();
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                sock.read_exact(&mut head).await.ok()?;
+                let mut methods = vec![0u8; head[1] as usize];
+                sock.read_exact(&mut methods).await.ok()?;
+                let cred = if methods.contains(&0x02) {
+                    sock.write_all(&[0x05, 0x02]).await.ok()?;
+                    let mut ver_len = [0u8; 2];
+                    sock.read_exact(&mut ver_len).await.ok()?;
+                    let mut user = vec![0u8; ver_len[1] as usize];
+                    sock.read_exact(&mut user).await.ok()?;
+                    let mut plen = [0u8; 1];
+                    sock.read_exact(&mut plen).await.ok()?;
+                    let mut pass = vec![0u8; plen[0] as usize];
+                    sock.read_exact(&mut pass).await.ok()?;
+                    sock.write_all(&[0x01, 0x00]).await.ok()?;
+                    Some((
+                        String::from_utf8_lossy(&user).into_owned(),
+                        String::from_utf8_lossy(&pass).into_owned(),
+                    ))
+                } else {
+                    sock.write_all(&[0x05, 0x00]).await.ok()?;
+                    None
+                };
+                let mut req = [0u8; 4];
+                sock.read_exact(&mut req).await.ok()?;
+                let host = match req[3] {
+                    0x01 => {
+                        let mut a = [0u8; 4];
+                        sock.read_exact(&mut a).await.ok()?;
+                        IpAddr::from(a).to_string()
+                    }
+                    0x04 => {
+                        let mut a = [0u8; 16];
+                        sock.read_exact(&mut a).await.ok()?;
+                        format!("[{}]", IpAddr::from(a))
+                    }
+                    _ => {
+                        let mut len = [0u8; 1];
+                        sock.read_exact(&mut len).await.ok()?;
+                        let mut name = vec![0u8; len[0] as usize];
+                        sock.read_exact(&mut name).await.ok()?;
+                        String::from_utf8_lossy(&name).into_owned()
+                    }
+                };
+                let mut port = [0u8; 2];
+                sock.read_exact(&mut port).await.ok()?;
+                let target = format!("{host}:{}", u16::from_be_bytes(port));
+                seen.lock().push(Asked { target, cred });
+                let reply = |code: u8| [0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+                match TcpStream::connect(backend).await {
+                    Ok(mut out) => {
+                        sock.write_all(&reply(0x00)).await.ok()?;
+                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut out).await;
+                    }
+                    Err(_) => {
+                        let _ = sock.write_all(&reply(0x05)).await;
+                    }
+                }
+                None::<()>
+            });
+        }
+    });
+    FakeTor { addr, asked }
+}
+
+// ---- The scripted peer ----
+
+/// How the peer answers our `inv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// `getdata(MSG_TX, txid)`, as Core asks.
+    Tx,
+    /// `getdata(MSG_WITNESS_TX, txid)`.
+    WitnessTx,
+    /// `getdata(MSG_WTX, wtxid)`.
+    Wtx,
+    /// `getdata` for another txid.
+    OtherTxid,
+    /// `getdata` for the txid twice in one message.
+    Twice,
+    /// Nothing at all.
+    Nothing,
+}
+
+#[derive(Clone, Debug)]
+struct Script {
+    relay: bool,
+    services: ServiceFlags,
+    ask: Ask,
+    pong: bool,
+    /// Sent with our `verack`'s answer, and again after the `inv`: things
+    /// a private broadcast connection must not answer or act on.
+    chatter: bool,
+    /// Sends a `version` or `verack` at all.
+    handshake: bool,
+}
+
+impl Script {
+    fn core() -> Self {
+        Self {
+            relay: true,
+            services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+            ask: Ask::Tx,
+            pong: true,
+            chatter: false,
+            handshake: true,
+        }
+    }
+}
+
+type Log = Arc<parking_lot::Mutex<Vec<Vec<NetworkMessage>>>>;
+
+/// A listener serving every connection by the next script (the last one
+/// repeated), logging what each connection received.
+async fn scripted_peer(scripts: Vec<Script>) -> (SocketAddr, Log) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log: Log = Default::default();
+    let all = log.clone();
+    tokio::spawn(async move {
+        let mut n = 0usize;
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let script = scripts[n.min(scripts.len() - 1)].clone();
+            n += 1;
+            let index = {
+                let mut l = all.lock();
+                l.push(Vec::new());
+                l.len() - 1
+            };
+            let all = all.clone();
+            tokio::spawn(async move {
+                serve_one(stream, script, all, index).await;
+            });
+        }
+    });
+    (addr, log)
+}
+
+async fn serve_one(stream: TcpStream, script: Script, log: Log, index: usize) {
+    let mut conn = Connection::with_magic(stream, Magic::REGTEST);
+    let zero: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    loop {
+        let msg = match tokio::time::timeout(Duration::from_secs(30), conn.recv()).await {
+            Ok(Ok(m)) => m,
+            _ => return,
+        };
+        log.lock()[index].push(msg.clone());
+        match msg {
+            NetworkMessage::Version(_) if script.handshake => {
+                let _ = conn
+                    .send(NetworkMessage::Version(VersionMessage {
+                        version: 70016,
+                        services: script.services,
+                        timestamp: crate::time::now_secs() as i64,
+                        receiver: Address::new(&zero, ServiceFlags::NONE),
+                        sender: Address::new(&zero, script.services),
+                        nonce: 0x5eed,
+                        user_agent: "/Satoshi:30.0.0/".into(),
+                        start_height: 0,
+                        relay: script.relay,
+                    }))
+                    .await;
+                let _ = conn.send(NetworkMessage::WtxidRelay).await;
+                let _ = conn.send(NetworkMessage::SendAddrV2).await;
+                let _ = conn.send(NetworkMessage::Verack).await;
+            }
+            NetworkMessage::Verack if script.chatter => {
+                for m in chatter() {
+                    let _ = conn.send(m).await;
+                }
+            }
+            NetworkMessage::Inv(inv) => {
+                if script.chatter {
+                    for m in chatter() {
+                        let _ = conn.send(m).await;
+                    }
+                }
+                let Some(Inventory::Transaction(txid)) = inv.first().cloned() else {
+                    continue;
+                };
+                let other = bitcoin::Txid::from_byte_array([7; 32]);
+                let ask = match script.ask {
+                    Ask::Tx => vec![Inventory::Transaction(txid)],
+                    Ask::WitnessTx => vec![Inventory::WitnessTransaction(txid)],
+                    Ask::Wtx => vec![Inventory::WTx(bitcoin::Wtxid::from_byte_array(
+                        txid.to_byte_array(),
+                    ))],
+                    Ask::OtherTxid => vec![Inventory::Transaction(other)],
+                    Ask::Twice => vec![Inventory::Transaction(txid), Inventory::Transaction(txid)],
+                    Ask::Nothing => continue,
+                };
+                let _ = conn.send(NetworkMessage::GetData(ask)).await;
+            }
+            NetworkMessage::Ping(n) if script.pong => {
+                // A wrong pong first: it must not count.
+                let _ = conn.send(NetworkMessage::Pong(n ^ 1)).await;
+                let _ = conn.send(NetworkMessage::Pong(n)).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a normal peer sends unasked: none of it may be answered.
+fn chatter() -> Vec<NetworkMessage> {
+    vec![
+        NetworkMessage::Ping(42),
+        NetworkMessage::SendHeaders,
+        NetworkMessage::GetAddr,
+        NetworkMessage::FeeFilter(1_000),
+        NetworkMessage::AddrV2(vec![AddrV2Message {
+            time: 0,
+            services: ServiceFlags::NETWORK,
+            addr: AddrV2::Ipv4("203.0.113.9".parse().unwrap()),
+            port: 8333,
+        }]),
+        NetworkMessage::GetHeaders(bitcoin::p2p::message_blockdata::GetHeadersMessage {
+            version: 70016,
+            locator_hashes: vec![],
+            stop_hash: bitcoin::BlockHash::all_zeros(),
+        }),
+    ]
+}
+
+// ---- Fixtures ----
+
+struct Rig {
+    pm: Arc<PeerManager>,
+    tor: FakeTor,
+    log: Log,
+    _dir: tempfile::TempDir,
+    _shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+/// A manager whose onion proxy is a fake Tor relaying every connection to
+/// a peer scripted by `scripts`.
+async fn rig(scripts: Vec<Script>) -> Rig {
+    let (peer, log) = scripted_peer(scripts).await;
+    let tor = fake_tor(peer).await;
+    let (pm, dir, shutdown) = mk_pm_proxies(None, Some(&tor.addr.to_string()));
+    Rig {
+        pm,
+        tor,
+        log,
+        _dir: dir,
+        _shutdown: shutdown,
+    }
+}
+
+fn onion(host: &str) -> PeerAddr {
+    PeerAddr::Onion {
+        host: host.to_string(),
+        port: 8333,
+    }
+}
+
+fn book_add_peer(pm: &PeerManager, addr: &PeerAddr) {
+    assert!(pm.addrman.write().add(addr.clone(), now_unix_secs()));
+}
+
+async fn wait_for(cond: impl Fn() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn ends(pm: &PeerManager) -> Vec<SessionEnd> {
+    pm.private_broadcast
+        .ends
+        .lock()
+        .iter()
+        .map(|(_, e)| *e)
+        .collect()
+}
+
+/// Queue `tx` without starting the loop, and dial `target` once; wait for
+/// that one session to end.
+async fn one_session(r: &Rig, tx: &Transaction, target: &PeerAddr) -> SessionEnd {
+    r.pm.private_broadcast.queue.lock().add(tx.clone());
+    r.pm.spawn_private_broadcast_dial(target.clone());
+    wait_for(|| !ends(&r.pm).is_empty(), "the session ends").await;
+    wait_for(
+        || r.pm.private_broadcast_connections() == 0,
+        "the slot is freed",
+    )
+    .await;
+    ends(&r.pm)[0]
+}
+
+fn received(r: &Rig, conn: usize) -> Vec<NetworkMessage> {
+    r.log.lock()[conn].clone()
+}
+
+fn commands(msgs: &[NetworkMessage]) -> Vec<String> {
+    msgs.iter().map(|m| m.cmd().to_string()).collect()
+}
+
+// ---- The session ----
+
+/// The whole exchange with a Core-like peer that chatters: the peer gets
+/// exactly `version`, `verack`, `inv(MSG_TX, txid)`, `tx` with its witness
+/// and `ping`, nothing else, in that order; its `pong` (the right one, not
+/// the wrong one before it) confirms the transaction and the connection
+/// closes. The `version` is Core's blank one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_exchange_is_cores_message_for_message() {
+    let r = rig(vec![Script {
+        chatter: true,
+        ..Script::core()
+    }])
+    .await;
+    let tx = witness_tx(1);
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    assert_eq!(one_session(&r, &tx, &target).await, SessionEnd::Confirmed);
+
+    let got = received(&r, 0);
+    assert_eq!(
+        commands(&got),
+        ["version", "verack", "inv", "tx", "ping"],
+        "{got:?}"
+    );
+    let NetworkMessage::Version(v) = &got[0] else {
+        unreachable!()
+    };
+    assert_eq!(v.version, PROTOCOL_VERSION);
+    assert_eq!(v.services, ServiceFlags::NONE);
+    assert_eq!(v.timestamp, 0);
+    let empty = Address {
+        services: ServiceFlags::NONE,
+        address: [0; 8],
+        port: 0,
+    };
+    assert_eq!(v.receiver, empty);
+    assert_eq!(v.sender, empty);
+    assert_eq!(v.user_agent, "/pynode:0.0.1/");
+    assert_eq!(v.start_height, 0);
+    assert!(!v.relay);
+    assert_eq!(
+        got[2],
+        NetworkMessage::Inv(vec![Inventory::Transaction(tx.compute_txid())])
+    );
+    let NetworkMessage::Tx(sent) = &got[3] else {
+        unreachable!()
+    };
+    assert_eq!(sent, &tx);
+    assert_eq!(
+        sent.compute_wtxid(),
+        tx.compute_wtxid(),
+        "sent with its witness"
+    );
+
+    // The queue knows the peer has it.
+    let info = r.pm.private_broadcast_info();
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0].peers.len(), 1);
+    assert_eq!(info[0].peers[0].addr, target);
+    assert!(info[0].peers[0].received.is_some());
+    // The peer table no longer holds it.
+    assert!(r.pm.peers.read().is_empty());
+    // The address book learned the attempt and the services, no more: the
+    // address is still new, not tried.
+    let book = r.pm.addrman.read();
+    let e = book.get(&target).unwrap();
+    assert_eq!(
+        e.services,
+        (ServiceFlags::NETWORK | ServiceFlags::WITNESS).to_u64()
+    );
+    assert!(!e.tried, "no Good");
+    assert_eq!(e.last_success, 0, "no Connected");
+    assert_eq!(e.attempts, 1);
+    // The chatter's address was not taken.
+    assert!(
+        !book.contains(&PeerAddr::Socket("203.0.113.9:8333".parse().unwrap())),
+        "an address arrived on a private broadcast connection"
+    );
+}
+
+/// A `getdata` with the witness flag is answered as one without, unlike
+/// Core, which drops the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_witness_getdata_is_answered() {
+    let r = rig(vec![Script {
+        ask: Ask::WitnessTx,
+        ..Script::core()
+    }])
+    .await;
+    let tx = witness_tx(2);
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    assert_eq!(one_session(&r, &tx, &target).await, SessionEnd::Confirmed);
+    assert_eq!(
+        commands(&received(&r, 0)),
+        ["version", "verack", "inv", "tx", "ping"]
+    );
+}
+
+/// A `getdata` for anything but the one txid announced (another txid, the
+/// wtxid, two entries) drops the peer without the transaction, and its
+/// transaction needs another connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_getdata_drops_the_peer() {
+    for ask in [Ask::OtherTxid, Ask::Wtx, Ask::Twice] {
+        let r = rig(vec![Script {
+            ask,
+            ..Script::core()
+        }])
+        .await;
+        let tx = witness_tx(3);
+        let target = onion(ONION_A);
+        book_add_peer(&r.pm, &target);
+        assert_eq!(
+            one_session(&r, &tx, &target).await,
+            SessionEnd::UnexpectedGetData,
+            "{ask:?}"
+        );
+        wait_for(|| r.log.lock()[0].len() >= 3, "the peer's log").await;
+        assert_eq!(
+            commands(&received(&r, 0)),
+            ["version", "verack", "inv"],
+            "{ask:?}"
+        );
+        let q = r.pm.private_broadcast.queue.lock();
+        assert_eq!(
+            q.connections_needed(),
+            private_broadcast::CONNECTIONS_PER_TX
+        );
+    }
+}
+
+/// A peer whose `version` turns relay off gets no `verack` and is
+/// dropped; its connection is to be replaced (no transaction was picked
+/// for it, so all three are still needed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_off_peer_is_dropped() {
+    let r = rig(vec![Script {
+        relay: false,
+        ..Script::core()
+    }])
+    .await;
+    let tx = witness_tx(4);
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    assert_eq!(one_session(&r, &tx, &target).await, SessionEnd::NoRelay);
+    wait_for(|| !r.log.lock()[0].is_empty(), "the peer's log").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(commands(&received(&r, 0)), ["version"]);
+    assert_eq!(r.pm.private_broadcast_info()[0].peers.len(), 0);
+    assert_eq!(r.pm.private_broadcast.to_open(), 3);
+}
+
+/// A peer lacking the services an outbound peer must offer is dropped
+/// the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_without_the_services_is_dropped() {
+    let r = rig(vec![Script {
+        services: ServiceFlags::NONE,
+        ..Script::core()
+    }])
+    .await;
+    let tx = witness_tx(5);
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    assert_eq!(
+        one_session(&r, &tx, &target).await,
+        SessionEnd::MissingServices
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(commands(&received(&r, 0)), ["version"]);
+}
+
+/// A peer that never asks for the transaction is closed at the end of the
+/// connection's lifetime, and its transaction then needs another
+/// connection. While it is open, its `version` nonce is not one the
+/// self-connection check would match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_peer_is_closed_at_the_lifetime() {
+    let r = rig(vec![Script {
+        ask: Ask::Nothing,
+        ..Script::core()
+    }])
+    .await;
+    *r.pm.private_broadcast.lifetime.lock() = Some(Duration::from_secs(2));
+    let tx = witness_tx(6);
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    r.pm.private_broadcast.queue.lock().add(tx.clone());
+    r.pm.spawn_private_broadcast_dial(target.clone());
+    wait_for(
+        || r.pm.private_broadcast_info()[0].peers.len() == 1,
+        "the transaction is picked",
+    )
+    .await;
+    {
+        let peers = r.pm.peers.read();
+        let h = peers.values().next().expect("the connection is open");
+        assert_eq!(h.info.conn_type, ConnType::PrivateBroadcast);
+        assert_eq!(h.info.conn_type.as_str(), "private-broadcast");
+        assert_eq!(h.info.local_nonce, None, "the nonce is not recorded");
+    }
+    assert_eq!(
+        r.pm.private_broadcast.to_open(),
+        2,
+        "the open one covers one"
+    );
+    wait_for(|| !ends(&r.pm).is_empty(), "the session ends").await;
+    assert_eq!(ends(&r.pm), [SessionEnd::Timeout]);
+    wait_for(|| r.pm.private_broadcast_connections() == 0, "slot freed").await;
+    assert_eq!(r.pm.private_broadcast.to_open(), 3, "to be replaced");
+    assert_eq!(commands(&received(&r, 0)), ["version", "verack", "inv"]);
+}
+
+/// A peer that never finishes its handshake is closed at `-peertimeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_never_answers_is_closed_at_the_peer_timeout() {
+    let r = rig(vec![Script {
+        handshake: false,
+        ..Script::core()
+    }])
+    .await;
+    r.pm.set_peer_connect_timeout_secs(1);
+    let tx = witness_tx(7);
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    assert_eq!(
+        one_session(&r, &tx, &target).await,
+        SessionEnd::HandshakeTimeout
+    );
+}
+
+/// With the queue empty by the time the handshake ends, the connection
+/// was opened in vain: nothing is announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_with_nothing_to_send_closes() {
+    let r = rig(vec![Script::core()]).await;
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    r.pm.spawn_private_broadcast_dial(target.clone());
+    wait_for(|| !ends(&r.pm).is_empty(), "the session ends").await;
+    assert_eq!(ends(&r.pm), [SessionEnd::InVain]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(commands(&received(&r, 0)), ["version", "verack"]);
+}
+
+// ---- Dialling ----
+
+/// Every dial goes through the onion proxy, onion and clearnet target
+/// alike, each with SOCKS credentials of its own even with
+/// `-proxyrandomize=0`; `-proxy` is never asked and nothing is dialled
+/// directly (the clearnet target is a closed port, reachable only through
+/// the fake Tor, which relays to the scripted peer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_dial_goes_through_tor_with_fresh_credentials() {
+    let (peer, log) = scripted_peer(vec![Script::core()]).await;
+    let tor = fake_tor(peer).await;
+    let other = fake_tor(peer).await;
+    let (pm, _dir, _shutdown) =
+        mk_pm_proxies(Some(&other.addr.to_string()), Some(&tor.addr.to_string()));
+    pm.set_proxy_randomize(false);
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let targets = [onion(ONION_A), onion(ONION_B), PeerAddr::Socket(closed)];
+    for (i, t) in targets.iter().enumerate() {
+        book_add_peer(&pm, t);
+        pm.private_broadcast
+            .queue
+            .lock()
+            .add(witness_tx(10 + i as u32));
+        pm.spawn_private_broadcast_dial(t.clone());
+        wait_for(|| pm.private_broadcast.ends.lock().len() == i + 1, "ends").await;
+    }
+    assert_eq!(
+        ends(&pm),
+        [SessionEnd::Confirmed; 3],
+        "each reached through the fake Tor"
+    );
+    assert_eq!(log.lock().len(), 3);
+    assert!(other.asked.lock().is_empty(), "-proxy was asked");
+    let asked = tor.asked.lock().clone();
+    assert_eq!(
+        asked.iter().map(|a| a.target.clone()).collect::<Vec<_>>(),
+        vec![
+            format!("{ONION_A}:8333"),
+            format!("{ONION_B}:8333"),
+            closed.to_string()
+        ]
+    );
+    let creds: Vec<(String, String)> = asked
+        .iter()
+        .map(|a| a.cred.clone().expect("credentials on every dial"))
+        .collect();
+    let distinct: HashSet<&(String, String)> = creds.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        3,
+        "one fresh credential per dial: {creds:?}"
+    );
+}
+
+/// The network: none without a proxy that reaches Tor or under
+/// `-onion=0`; onion alone until an onion handshake has proven the proxy
+/// is Tor; then IPv4 and IPv6 as well, as `-onlynet` allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_network_is_onion_until_tor_is_proven() {
+    let (pm, _dir, _s) = mk_pm_proxies(None, None);
+    for _ in 0..50 {
+        assert_eq!(pm.private_broadcast_pick_network(), None, "no proxy");
+    }
+    let (pm, _dir, _s) = mk_pm_proxies(None, Some("127.0.0.1:9"));
+    let picks = |pm: &PeerManager| -> HashSet<Network> {
+        (0..200)
+            .filter_map(|_| pm.private_broadcast_pick_network())
+            .collect()
+    };
+    assert_eq!(picks(&pm), HashSet::from([Network::Onion]));
+    pm.private_broadcast.note_tor_handshake();
+    assert_eq!(
+        picks(&pm),
+        HashSet::from([Network::Onion, Network::Ipv4, Network::Ipv6])
+    );
+    pm.set_reachable(crate::net::reachable::ReachableNets {
+        ipv6: false,
+        ..Default::default()
+    });
+    assert_eq!(picks(&pm), HashSet::from([Network::Onion, Network::Ipv4]));
+    pm.set_onion_disabled(true);
+    assert!(picks(&pm).is_empty(), "-onion=0");
+}
+
+/// A session to an onion proves the proxy is Tor; one to a clearnet
+/// address through it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_onion_handshake_proves_tor() {
+    let r = rig(vec![Script::core()]).await;
+    let clear = PeerAddr::Socket("127.0.0.1:1".parse().unwrap());
+    book_add_peer(&r.pm, &clear);
+    assert_eq!(
+        one_session(&r, &witness_tx(20), &clear).await,
+        SessionEnd::Confirmed
+    );
+    assert!(!r.pm.private_broadcast_tor_proven());
+    let target = onion(ONION_A);
+    book_add_peer(&r.pm, &target);
+    r.pm.private_broadcast.ends.lock().clear();
+    assert_eq!(
+        one_session(&r, &witness_tx(21), &target).await,
+        SessionEnd::Confirmed
+    );
+    assert!(r.pm.private_broadcast_tor_proven());
+}
+
+/// The target is drawn from the book on the network asked for, never one
+/// connected, being dialled, banned, discouraged or ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_target_is_never_connected_banned_discouraged_or_ours() {
+    let (pm, _dir, _s) = mk_pm_proxies(None, Some("127.0.0.1:9"));
+    let fine = onion(ONION_A);
+    let banned = onion(ONION_B);
+    let ours = onion(ONION_C);
+    let v4 = PeerAddr::Socket("203.0.113.5:8333".parse().unwrap());
+    for a in [&fine, &banned, &ours, &v4] {
+        book_add_peer(&pm, a);
+    }
+    let now = crate::time::now_secs();
+    let _ = pm.ban_list.write().add(
+        &crate::net::ban::BanTarget::Onion(ONION_B.to_string()),
+        now,
+        now + 3_600,
+    );
+    pm.add_own_onions([ONION_C.to_string()]);
+    for _ in 0..100 {
+        assert_eq!(
+            pm.private_broadcast_draw_target(Network::Onion),
+            Some(fine.clone())
+        );
+        assert_eq!(
+            pm.private_broadcast_draw_target(Network::Ipv4),
+            Some(v4.clone())
+        );
+        assert_eq!(pm.private_broadcast_draw_target(Network::Ipv6), None);
+    }
+    // Being dialled.
+    pm.private_broadcast
+        .slots
+        .lock()
+        .dialing
+        .insert(0, fine.clone());
+    assert_eq!(pm.private_broadcast_draw_target(Network::Onion), None);
+    pm.private_broadcast.slots.lock().dialing.clear();
+    // Connected (by any connection).
+    let mut info = PeerInfo::new(
+        1,
+        SocketAddr::from(([0, 0, 0, 0], 8333)),
+        Direction::Outbound,
+    );
+    info.onion_host = Some(ONION_A.to_string());
+    info.state = PeerState::Connected;
+    add_peer(&pm, info);
+    assert_eq!(pm.private_broadcast_draw_target(Network::Onion), None);
+    // Discouraged.
+    pm.discouraged
+        .write()
+        .insert(crate::net::ban::DiscourageKey::ip(
+            "203.0.113.5".parse().unwrap(),
+        ));
+    assert_eq!(pm.private_broadcast_draw_target(Network::Ipv4), None);
+}
+
+fn add_peer(pm: &PeerManager, info: PeerInfo) {
+    let (tx, _rx) = mpsc::channel::<NetworkMessage>(8);
+    pm.peers.write().insert(
+        info.id,
+        PeerHandle {
+            info,
+            msg_tx: tx.into(),
+            disconnect: Arc::new(tokio::sync::Notify::new()),
+            flow: Arc::new(crate::net::flow::PeerFlow::new()),
+            last_getheaders_sent: None,
+            header_sync: Default::default(),
+            last_mempool_served: None,
+            tx_relay: Default::default(),
+            fee_filter_sent: None,
+            stats: PeerStats::new(NetTotals::new()),
+        },
+    );
+}
+
+// ---- The loop ----
+
+/// Queued, a transaction gets three connections, each to a different
+/// peer at once; once all three confirm, nothing more is dialled and the
+/// slots are free. A second submission of it is ignored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_transaction_reaches_three_peers() {
+    let r = rig(vec![Script::core()]).await;
+    for h in [ONION_A, ONION_B, ONION_C] {
+        book_add_peer(&r.pm, &onion(h));
+    }
+    let tx = witness_tx(30);
+    assert!(r.pm.private_broadcast_enqueue(tx.clone()));
+    assert!(!r.pm.private_broadcast_enqueue(tx.clone()));
+    wait_for(
+        || {
+            r.pm.private_broadcast_info()[0]
+                .peers
+                .iter()
+                .filter(|p| p.received.is_some())
+                .count()
+                == 3
+        },
+        "three confirmations",
+    )
+    .await;
+    wait_for(|| r.pm.private_broadcast_connections() == 0, "slots free").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ends(&r.pm), [SessionEnd::Confirmed; 3]);
+    assert_eq!(r.tor.asked.lock().len(), 3, "no fourth dial");
+    let peers: HashSet<PeerAddr> = r.pm.private_broadcast_info()[0]
+        .peers
+        .iter()
+        .map(|p| p.addr.clone())
+        .collect();
+    assert_eq!(peers.len(), 3, "three different peers");
+    // Removing it (as when it comes back from the network) reports the
+    // confirmations.
+    assert_eq!(r.pm.private_broadcast_remove(&tx.compute_wtxid()), Some(3));
+}
+
+/// A connection that ends without a confirmation is replaced: the first
+/// peer turns relay off, so a fourth connection is opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_connection_is_replaced() {
+    let r = rig(vec![
+        Script {
+            relay: false,
+            ..Script::core()
+        },
+        Script::core(),
+    ])
+    .await;
+    for h in [ONION_A, ONION_B, ONION_C] {
+        book_add_peer(&r.pm, &onion(h));
+    }
+    r.pm.private_broadcast_enqueue(witness_tx(31));
+    wait_for(
+        || {
+            r.pm.private_broadcast_info()[0]
+                .peers
+                .iter()
+                .filter(|p| p.received.is_some())
+                .count()
+                == 3
+        },
+        "three confirmations",
+    )
+    .await;
+    wait_for(|| r.pm.private_broadcast_connections() == 0, "slots free").await;
+    let mut got = ends(&r.pm);
+    got.sort_by_key(|e| *e as u8);
+    assert_eq!(
+        got,
+        [
+            SessionEnd::Confirmed,
+            SessionEnd::Confirmed,
+            SessionEnd::Confirmed,
+            SessionEnd::NoRelay
+        ]
+    );
+    // Retried for a stale transaction that is still valid: one more.
+    let wtxid = witness_tx(31).compute_wtxid();
+    assert!(r.pm.private_broadcast_want_another(&wtxid));
+    wait_for(
+        || {
+            r.pm.private_broadcast_info()[0]
+                .peers
+                .iter()
+                .filter(|p| p.received.is_some())
+                .count()
+                == 4
+        },
+        "a fourth confirmation",
+    )
+    .await;
+}
+
+// ---- Budgets ----
+
+/// A private broadcast connection takes no outbound slot or grant and does
+/// not count toward the automatic target, and `addconnection` cannot open
+/// one.
+#[test]
+fn a_private_broadcast_connection_takes_no_slot() {
+    let (pm, _dir, _s) = mk_pm_proxies(None, None);
+    let mut info = PeerInfo::new(
+        1,
+        SocketAddr::from(([203, 0, 113, 1], 8333)),
+        Direction::Outbound,
+    );
+    info.conn_type = ConnType::PrivateBroadcast;
+    info.state = PeerState::Connected;
+    add_peer(&pm, info);
+    let in_flight = DialsInFlight::default();
+    assert_eq!(pm.automatic_outbound_peers(), 0);
+    assert_eq!(pm.automatic_sockets_open(&in_flight), 0);
+    assert!(pm.outbound_netgroups().is_empty());
+    assert!(
+        pm.check_outbound_limit_for(ConnType::PrivateBroadcast, &[], &in_flight)
+            .is_err()
+    );
+    assert_eq!(ConnType::from_addconnection_str("private-broadcast"), None);
+    assert!(!ConnType::PrivateBroadcast.wants_tx_relay());
+    assert!(!ConnType::PrivateBroadcast.relays_addrs());
+}

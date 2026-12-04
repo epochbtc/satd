@@ -87,21 +87,26 @@ pub async fn connect_socks5_onion_classified(
     cred: SocksCred<'_>,
     timeouts: DialTimeouts,
 ) -> Result<TcpStream, Socks5Failure> {
+    connect_socks5_classified(proxy_addr, (onion_host, port), cred, timeouts).await
+}
+
+/// [`connect_socks5_onion_classified`] for any target the proxy takes: an
+/// onion or other name with its port, or a socket address.
+pub async fn connect_socks5_classified<'t>(
+    proxy_addr: &str,
+    target: impl IntoTargetAddr<'t>,
+    cred: SocksCred<'_>,
+    timeouts: DialTimeouts,
+) -> Result<TcpStream, Socks5Failure> {
     let socket = proxy_socket(proxy_addr, timeouts)
         .await
         .map_err(|_| Socks5Failure::Proxy("the onion proxy could not be reached".into()))?;
     let exchange = async {
         match cred {
             Some((user, pass)) => {
-                Socks5Stream::connect_with_password_and_socket(
-                    socket,
-                    (onion_host, port),
-                    user,
-                    pass,
-                )
-                .await
+                Socks5Stream::connect_with_password_and_socket(socket, target, user, pass).await
             }
-            None => Socks5Stream::connect_with_socket(socket, (onion_host, port)).await,
+            None => Socks5Stream::connect_with_socket(socket, target).await,
         }
     };
     match tokio::time::timeout(timeouts.exchange, exchange).await {
