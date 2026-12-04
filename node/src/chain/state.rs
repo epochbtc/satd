@@ -1040,6 +1040,14 @@ pub enum TemplateVerdict {
 /// mutator wedged mid-window cannot pin an RPC thread.
 const COHERENT_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long block-template assembly waits for a reorg's settling window to
+/// close (see [`ChainState::settled_read_within`]) before it falls back to a
+/// coinbase-only template (#1506). Far longer than [`COHERENT_READ_WAIT`]:
+/// giving up costs a miner every fee for as long as the reorg runs, and Core's
+/// template assembly holds `cs_main` through the whole reorg. Its callers run
+/// it on a blocking thread, never on an async runtime worker.
+pub const TEMPLATE_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ChainState {
     /// Create a new ChainState. If the store is empty, initializes with the genesis block.
     /// The store is wrapped in a CoinCache for in-memory UTXO batching.
@@ -2635,9 +2643,21 @@ impl ChainState {
     ///
     /// Only the settling window: a caller that pairs coins with the tip
     /// nests a [`Self::coherent_read`] inside `read`.
-    pub fn settled_read<T>(&self, mut read: impl FnMut() -> T) -> Option<T> {
+    pub fn settled_read<T>(&self, read: impl FnMut() -> T) -> Option<T> {
+        self.settled_read_within(COHERENT_READ_WAIT, read)
+    }
+
+    /// [`Self::settled_read`], waiting up to `wait` rather than
+    /// [`COHERENT_READ_WAIT`] for a window already open. It blocks the
+    /// calling thread for as long, so a long `wait` belongs on a blocking
+    /// thread, not on an async runtime worker.
+    pub fn settled_read_within<T>(
+        &self,
+        wait: std::time::Duration,
+        mut read: impl FnMut() -> T,
+    ) -> Option<T> {
         for _ in 0..COHERENT_READ_ATTEMPTS {
-            let before = self.wait_reorg_settled()?;
+            let before = self.wait_reorg_settled(wait)?;
             let value = read();
             if self.reorg_settles.load(Ordering::Acquire) == before {
                 return Some(value);
@@ -2646,15 +2666,15 @@ impl ChainState {
         None
     }
 
-    /// The settle count once no reorg is settling, waiting up to
-    /// [`COHERENT_READ_WAIT`] for one in its window. `None` if it stays.
-    fn wait_reorg_settled(&self) -> Option<u64> {
+    /// The settle count once no reorg is settling, waiting up to `wait` for
+    /// one in its window. `None` if it stays.
+    fn wait_reorg_settled(&self, wait: std::time::Duration) -> Option<u64> {
         let settles = self.reorg_settles.load(Ordering::Acquire);
         if settles.is_multiple_of(2) {
             return Some(settles);
         }
         self.settle_waiters.fetch_add(1, Ordering::AcqRel);
-        let deadline = std::time::Instant::now() + COHERENT_READ_WAIT;
+        let deadline = std::time::Instant::now() + wait;
         let settled = loop {
             // A reorg's window spans its script checks and the mempool
             // re-add, not one store commit: a millisecond's sleep, as the

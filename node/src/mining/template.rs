@@ -293,15 +293,41 @@ pub fn create_template_with_floor(
 /// [`create_template`] with an explicit `-blockmintxfee` floor and
 /// `-blockmaxweight` cap, so tests need not depend on, or disturb, the
 /// process-wide values.
+///
+/// Waits up to [`TEMPLATE_SETTLE_WAIT`] for a reorg in its settling window, so
+/// it blocks the calling thread for as long: call it from a blocking thread,
+/// never from an async runtime worker.
+///
+/// [`TEMPLATE_SETTLE_WAIT`]: crate::chain::state::TEMPLATE_SETTLE_WAIT
 pub fn create_template_with_limits(
     chain_state: &ChainState,
     mempool: &Mempool,
     block_min_tx_fee: u64,
     block_max_weight: usize,
 ) -> BlockTemplate {
+    create_template_settling_within(
+        chain_state,
+        mempool,
+        block_min_tx_fee,
+        block_max_weight,
+        crate::chain::state::TEMPLATE_SETTLE_WAIT,
+    )
+}
+
+/// [`create_template_with_limits`] waiting up to `settle_wait` for a reorg's
+/// settling window to close, so tests need not wait the full limit.
+pub(crate) fn create_template_settling_within(
+    chain_state: &ChainState,
+    mempool: &Mempool,
+    block_min_tx_fee: u64,
+    block_max_weight: usize,
+    settle_wait: std::time::Duration,
+) -> BlockTemplate {
     // Outside a reorg's settling window too: the transactions a reorg
     // disconnected are back in the mempool only once it closes, and a
-    // template assembled inside it would leave them out (#1455).
+    // template assembled inside it would leave them out (#1455). A long
+    // reorg is waited out for longer than other readers wait (#1506): giving
+    // up here hands out work without fees.
     let assemble = || {
         chain_state.coherent_read(|| {
             assemble_template(
@@ -313,13 +339,17 @@ pub fn create_template_with_limits(
             )
         })
     };
-    if let Some(template) = chain_state.settled_read(assemble).flatten() {
+    if let Some(template) = chain_state
+        .settled_read_within(settle_wait, assemble)
+        .flatten()
+    {
         return template;
     }
     tracing::warn!(
         target: "mining::template",
-        "chain moved during every template assembly attempt; \
-         emitting a coinbase-only template rather than one assembled across two chains"
+        "chain moved during every template assembly attempt, or a reorg stayed \
+         unsettled past the wait; emitting a coinbase-only template rather than \
+         one assembled across two chains"
     );
     assemble_template(
         chain_state,
