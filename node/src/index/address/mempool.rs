@@ -25,7 +25,7 @@ use parking_lot::RwLock;
 use crate::chain::state::ChainState;
 use crate::index::address::keys::{Scripthash, scripthash_of};
 use crate::mempool::events::MempoolEvent;
-use crate::mempool::pool::Mempool;
+use crate::mempool::pool::{Mempool, MempoolEntry};
 
 /// In-memory address-index of mempool transactions.
 #[derive(Default)]
@@ -141,21 +141,46 @@ impl MempoolAddrIndex {
         }
     }
 
-    /// Drop everything and rebuild from a mempool snapshot. Used after
-    /// a `RecvError::Lagged` so the index re-converges with the
-    /// canonical mempool state.
+    /// Drop everything and rebuild from a snapshot of the mempool's acting
+    /// entries. Used after a `RecvError::Lagged` so the index re-converges
+    /// with the canonical mempool state.
+    ///
+    /// The events it missed carried the spent output values, so it looks
+    /// them up, outside a reorg's settling window: inside it, a parent the
+    /// reorg disconnected is in neither the chain nor the mempool yet. The
+    /// rows are built before the index is locked, so readers are not held
+    /// for that wait.
     pub fn resync_from(
-        &mut self,
-        snapshot: &[(Txid, bitcoin::Transaction)],
+        index: &RwLock<Self>,
+        snapshot: &[(Txid, MempoolEntry)],
         chain_state: &ChainState,
         mempool: &Mempool,
     ) {
-        self.by_scripthash.clear();
-        self.by_txid.clear();
-        self.delta_sat.clear();
-        for (txid, tx) in snapshot {
-            let (funding, spending) = resolve_scripthashes(tx, chain_state, mempool);
-            self.add_tx(*txid, &funding, &spending);
+        let rows_of = || -> Vec<(Txid, TxRows)> {
+            snapshot
+                .iter()
+                .map(|(txid, entry)| {
+                    let rows = tx_rows(
+                        &entry.tx,
+                        &entry.prev_scripthashes,
+                        None,
+                        chain_state,
+                        mempool,
+                    );
+                    (*txid, rows)
+                })
+                .collect()
+        };
+        // A reorg stuck in its window past the wait: the lookups as they
+        // stand, rather than no resync. A scripthash still comes from the
+        // entry; only an amount can be missed.
+        let rows = chain_state.settled_read(rows_of).unwrap_or_else(rows_of);
+        let mut idx = index.write();
+        idx.by_scripthash.clear();
+        idx.by_txid.clear();
+        idx.delta_sat.clear();
+        for (txid, (funding, spending)) in rows {
+            idx.add_tx(txid, &funding, &spending);
         }
     }
 }
@@ -164,58 +189,125 @@ impl MempoolAddrIndex {
 /// for funding outputs and resolved spending inputs.
 pub type ScriptHashAmount = (Scripthash, u64);
 
-/// Resolve a transaction's input + output scripthashes. Outputs are
-/// trivial (hash the output's `script_pubkey`); inputs require looking
-/// up the prev_output's scriptPubKey from the chain UTXO set or, if
-/// the parent tx is itself in the mempool, from the mempool entry.
+/// A transaction's funding rows (its outputs) and spending rows (its
+/// inputs), as [`tx_rows`] builds them.
+type TxRows = (Vec<ScriptHashAmount>, Vec<ScriptHashAmount>);
+
+/// The index rows of mempool transaction `tx`. Outputs are trivial (hash
+/// the output's `script_pubkey`).
 ///
-/// Coinbase inputs are skipped (no prev_output). Inputs that fail to
-/// resolve are logged and dropped — the tx shouldn't have been
-/// admitted in that case, but we don't want to panic the index task
-/// over a transient race.
-pub fn resolve_scripthashes(
+/// An input's scripthash comes from `prev_scripthashes`, which admission
+/// records on the entry for every input, and its amount from
+/// `prev_amounts`, which the `Enter` event carries. Neither is looked up
+/// again: by the time the event is read, the parent may have confirmed and
+/// left the mempool, or been disconnected by a reorg and not yet returned
+/// to it, and an input that resolves nowhere would be left out of the index
+/// until the transaction leaves the mempool (#1459). Only a value the caller
+/// does not have (a lagged resync's amounts, an entry built outside
+/// admission) is looked up, by [`lookup_prevout`].
+///
+/// An input whose scripthash cannot be had is logged and dropped; one whose
+/// amount cannot be had keeps its row, counted at 0.
+fn tx_rows(
     tx: &Transaction,
+    prev_scripthashes: &[Scripthash],
+    prev_amounts: Option<&[u64]>,
     chain_state: &ChainState,
     mempool: &Mempool,
-) -> (Vec<ScriptHashAmount>, Vec<ScriptHashAmount>) {
+) -> TxRows {
     let mut funding = Vec::with_capacity(tx.output.len());
     for out in &tx.output {
         let sh = scripthash_of(&out.script_pubkey);
         funding.push((sh, out.value.to_sat()));
     }
 
+    // Parallel to the inputs, or not used at all.
+    let per_input = |v: usize| v == tx.input.len();
+    let prev_scripthashes = Some(prev_scripthashes).filter(|v| per_input(v.len()));
+    let prev_amounts = prev_amounts.filter(|v| per_input(v.len()));
+
     let mut spending = Vec::with_capacity(tx.input.len());
-    for input in &tx.input {
+    for (i, input) in tx.input.iter().enumerate() {
         if input.previous_output.is_null() {
             continue;
         }
-        if let Some(coin) = chain_state.get_coin(&input.previous_output) {
-            let sh = scripthash_of(&coin.script_pubkey);
-            spending.push((sh, coin.amount));
-            continue;
-        }
-        // Mempool ancestor: parent tx is already in the pool.
-        if let Some(parent) = mempool.get(&input.previous_output.txid) {
-            let vout = input.previous_output.vout as usize;
-            if let Some(parent_out) = parent.tx.output.get(vout) {
-                let sh = scripthash_of(&parent_out.script_pubkey);
-                spending.push((sh, parent_out.value.to_sat()));
-                continue;
+        let recorded = (prev_scripthashes.map(|v| v[i]), prev_amounts.map(|v| v[i]));
+        let (sh, amount) = match recorded {
+            (Some(sh), Some(amount)) => (Some(sh), Some(amount)),
+            (sh, amount) => {
+                let found = lookup_prevout(&input.previous_output, chain_state, mempool);
+                (
+                    sh.or(found.map(|(sh, _)| sh)),
+                    amount.or(found.map(|(_, amount)| amount)),
+                )
             }
+        };
+        let Some(sh) = sh else {
+            tracing::debug!(
+                "address-index: no scripthash for input prev_output {}:{}",
+                input.previous_output.txid,
+                input.previous_output.vout
+            );
+            continue;
+        };
+        if amount.is_none() {
+            tracing::debug!(
+                "address-index: no amount for input prev_output {}:{}; counted at 0",
+                input.previous_output.txid,
+                input.previous_output.vout
+            );
         }
-        // Could not resolve — log once at debug, skip the input. The
-        // mempool admission validator already enforced that prev_output
-        // was visible at acceptance time, so a miss here is a transient
-        // race (eg. block connected between Enter event emit and our
-        // resolve call).
-        tracing::debug!(
-            "address-index: failed to resolve input prev_output for {}:{}",
-            input.previous_output.txid,
-            input.previous_output.vout
-        );
+        spending.push((sh, amount.unwrap_or(0)));
     }
 
     (funding, spending)
+}
+
+/// The scripthash and value of the output `outpoint` names: from a parent
+/// in the mempool, else from the chain's coin set.
+///
+/// The mempool first. A connect commits a block's coins before it takes the
+/// block's transactions out of the mempool, so a parent that confirms
+/// between the two reads is in at least one of them; read the other way
+/// round, it could be in neither.
+fn lookup_prevout(
+    outpoint: &bitcoin::OutPoint,
+    chain_state: &ChainState,
+    mempool: &Mempool,
+) -> Option<ScriptHashAmount> {
+    if let Some(parent) = mempool.get(&outpoint.txid)
+        && let Some(out) = parent.tx.output.get(outpoint.vout as usize)
+    {
+        return Some((scripthash_of(&out.script_pubkey), out.value.to_sat()));
+    }
+    #[cfg(test)]
+    tests::between_lookups(outpoint);
+    chain_state
+        .get_coin(outpoint)
+        .map(|coin| (scripthash_of(&coin.script_pubkey), coin.amount))
+}
+
+/// Index mempool transaction `txid` on its `Enter`, with the spent output
+/// values the event carried, and return the scripthashes it touches. `None`
+/// if it has already left the mempool: its `Leave*` follows.
+fn index_entered(
+    index: &RwLock<MempoolAddrIndex>,
+    txid: Txid,
+    prev_amounts: Option<&[u64]>,
+    chain_state: &ChainState,
+    mempool: &Mempool,
+) -> Option<Vec<Scripthash>> {
+    let entry = mempool.get(&txid)?;
+    let (funding, spending) = tx_rows(
+        &entry.tx,
+        &entry.prev_scripthashes,
+        prev_amounts,
+        chain_state,
+        mempool,
+    );
+    let mut idx = index.write();
+    idx.add_tx(txid, &funding, &spending);
+    Some(idx.scripthashes_for(&txid))
 }
 
 /// Notification side-effects fired in lock-step with each mempool
@@ -257,23 +349,17 @@ pub async fn mempool_index_task(
             }
             event = rx.recv() => {
                 match event {
-                    Ok(MempoolEvent::Enter { txid, .. }) => {
-                        let entry = match mempool.get(&txid) {
-                            Some(e) => e,
-                            None => {
-                                // Tx was removed between Enter emit and
-                                // our lookup. The follow-up Leave* event
-                                // would be a no-op anyway; skip.
-                                continue;
-                            }
-                        };
-                        let (funding, spending) = resolve_scripthashes(
-                            &entry.tx, &chain_state, &mempool,
-                        );
-                        let touched: Vec<Scripthash> = {
-                            let mut idx = index.write();
-                            idx.add_tx(txid, &funding, &spending);
-                            idx.scripthashes_for(&txid)
+                    Ok(MempoolEvent::Enter { txid, prev_amounts, .. }) => {
+                        // Gone between the `Enter` and this read: the
+                        // follow-up `Leave*` would be a no-op anyway; skip.
+                        let Some(touched) = index_entered(
+                            &index,
+                            txid,
+                            prev_amounts.as_deref(),
+                            &chain_state,
+                            &mempool,
+                        ) else {
+                            continue;
                         };
                         if let Some(bundle) = &notify {
                             crate::index::address::notifier::recompute_for_off_thread(
@@ -324,13 +410,9 @@ pub async fn mempool_index_task(
                             notify.as_ref().map(|b| (b.index.clone(), b.registry.clone())),
                         );
                         let resync = tokio::task::spawn_blocking(move || {
-                            let snapshot: Vec<(Txid, bitcoin::Transaction)> = mempool
-                                .get_acting_entries()
-                                .into_iter()
-                                .map(|(txid, e)| (txid, e.tx))
-                                .collect();
-                            index.write().resync_from(
-                                &snapshot, &chain_state, &mempool,
+                            let snapshot = mempool.get_acting_entries();
+                            MempoolAddrIndex::resync_from(
+                                &index, &snapshot, &chain_state, &mempool,
                             );
                             // After resync, recompute every active subscriber
                             // so anyone who was waiting on a missed event
@@ -358,6 +440,210 @@ pub async fn mempool_index_task(
 mod tests {
     use super::*;
     use bitcoin::hashes::Hash;
+
+    use std::cell::RefCell;
+
+    use bitcoin::{Amount, OutPoint, ScriptBuf};
+
+    use crate::reorg_readd_fixture::{
+        HeldReorg, admit, anyone_can_spend, confirm, mature_chain, spend, spend_to,
+    };
+
+    type LookupHook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        /// Run once, between [`lookup_prevout`]'s two lookups of the
+        /// outpoint it names, on this thread.
+        static BETWEEN_LOOKUPS: RefCell<Option<(OutPoint, LookupHook)>> = RefCell::new(None);
+    }
+
+    /// The hook [`lookup_prevout`] runs between its lookups of `outpoint`.
+    pub(super) fn between_lookups(outpoint: &OutPoint) {
+        let hook = BETWEEN_LOOKUPS.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.as_ref().is_some_and(|(at, _)| at == outpoint) {
+                h.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+
+    /// Confirm `family`'s parent between the lookups of the child's input.
+    fn confirm_parent_mid_lookup(family: &Family) {
+        let (cs, parent) = (family.cs.clone(), family.parent.clone());
+        let at = OutPoint {
+            txid: parent.compute_txid(),
+            vout: 0,
+        };
+        let hook: Box<dyn FnOnce()> = Box::new(move || {
+            confirm(&cs, vec![parent]);
+        });
+        BETWEEN_LOOKUPS.with(|h| *h.borrow_mut() = Some((at, hook)));
+    }
+
+    /// A script other than [`anyone_can_spend`], for a child's output, so
+    /// that the parent's script is in the child's rows only by its input.
+    fn elsewhere() -> ScriptBuf {
+        ScriptBuf::new_p2wsh(&ScriptBuf::from_bytes(vec![0x52]).wscript_hash())
+    }
+
+    /// A parent spending a mature coin and a child spending the parent, both
+    /// admitted, with the spent output values the child's `Enter` carried.
+    struct Family {
+        cs: Arc<ChainState>,
+        mempool: Arc<Mempool>,
+        dir: std::path::PathBuf,
+        parent: Transaction,
+        child: Transaction,
+        child_amounts: Arc<[u64]>,
+    }
+
+    impl Family {
+        /// With the parent confirmed first when `parent_confirmed`.
+        fn new(parent_confirmed: bool) -> Self {
+            let (cs, mempool, dir, out, coin) = mature_chain();
+            let cs = Arc::new(cs);
+            let (events, mut rx) = tokio::sync::broadcast::channel(64);
+            mempool.set_event_sender(events);
+            let parent = spend(coin, out.value - Amount::from_sat(10_000));
+            admit(&cs, &mempool, parent.clone());
+            if parent_confirmed {
+                confirm(&cs, vec![parent.clone()]);
+            }
+            let child = spend_to(
+                OutPoint {
+                    txid: parent.compute_txid(),
+                    vout: 0,
+                },
+                parent.output[0].value - Amount::from_sat(10_000),
+                elsewhere(),
+            );
+            admit(&cs, &mempool, child.clone());
+            let child_txid = child.compute_txid();
+            let mut child_amounts = None;
+            while let Ok(event) = rx.try_recv() {
+                if let MempoolEvent::Enter {
+                    txid, prev_amounts, ..
+                } = event
+                    && txid == child_txid
+                {
+                    child_amounts = prev_amounts;
+                }
+            }
+            Self {
+                cs,
+                mempool,
+                dir,
+                parent,
+                child,
+                child_amounts: child_amounts.expect("the child's Enter carries its amounts"),
+            }
+        }
+
+        /// The child's `Enter`, as the index task takes it.
+        fn enter_child(&self, index: &RwLock<MempoolAddrIndex>) {
+            index_entered(
+                index,
+                self.child.compute_txid(),
+                Some(&self.child_amounts),
+                &self.cs,
+                &self.mempool,
+            )
+            .expect("the child is in the mempool");
+        }
+
+        /// The child's spending row is in `index`: the parent's script has
+        /// the child, at minus the parent's output.
+        fn assert_spending_row(&self, index: &RwLock<MempoolAddrIndex>) {
+            let sh = scripthash_of(&anyone_can_spend());
+            let child = self.child.compute_txid();
+            let idx = index.read();
+            assert!(
+                idx.entries_for(&sh).contains(&child),
+                "the child's spending row is indexed"
+            );
+            let spent = self.parent.output[0].value.to_sat() as i64;
+            assert_eq!(
+                idx.by_txid
+                    .get(&child)
+                    .and_then(|rows| rows.iter().find(|(s, _)| *s == sh)),
+                Some(&(sh, -spent)),
+                "recorded for its Leave, at the parent's output"
+            );
+        }
+    }
+
+    impl Drop for Family {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The parent confirms between the lookups of the child's input: the
+    /// spending row comes from the entry and the event, not the lookups.
+    #[test]
+    fn an_input_whose_parent_confirms_mid_lookup_is_indexed() {
+        let family = Family::new(false);
+        confirm_parent_mid_lookup(&family);
+        let index = RwLock::new(MempoolAddrIndex::new());
+        family.enter_child(&index);
+        family.assert_spending_row(&index);
+    }
+
+    /// The child's input spends a coin a reorg has disconnected and not yet
+    /// returned to the mempool: the spending row is indexed all the same.
+    #[test]
+    fn an_input_whose_coin_a_reorg_holds_is_indexed() {
+        let family = Family::new(true);
+        let held = HeldReorg::invalidate_tip(family.cs.clone());
+        let parent_out = OutPoint {
+            txid: family.parent.compute_txid(),
+            vout: 0,
+        };
+        assert!(family.cs.get_coin(&parent_out).is_none());
+        assert!(family.mempool.get(&parent_out.txid).is_none());
+        let index = RwLock::new(MempoolAddrIndex::new());
+        family.enter_child(&index);
+        drop(held);
+        family.assert_spending_row(&index);
+    }
+
+    /// A lagged resync takes the child's input scripthash from its entry,
+    /// and its amount from the parent where it is found first: the mempool.
+    #[test]
+    fn a_resync_indexes_an_input_whose_parent_confirms_mid_lookup() {
+        let family = Family::new(false);
+        let snapshot = family.mempool.get_acting_entries();
+        confirm_parent_mid_lookup(&family);
+        let index = RwLock::new(MempoolAddrIndex::new());
+        MempoolAddrIndex::resync_from(&index, &snapshot, &family.cs, &family.mempool);
+        family.assert_spending_row(&index);
+    }
+
+    /// A lagged resync during a reorg waits for the reorg to return its
+    /// spends to the mempool, and then finds the child's parent there.
+    #[test]
+    fn a_resync_waits_out_a_reorgs_mempool_readd() {
+        let family = Family::new(true);
+        let held = HeldReorg::invalidate_tip(family.cs.clone());
+        let snapshot = family.mempool.get_acting_entries();
+        assert_eq!(snapshot.len(), 1, "the child alone, until the re-add");
+        let index = Arc::new(RwLock::new(MempoolAddrIndex::new()));
+        let resync = {
+            let (index, cs, mempool) = (index.clone(), family.cs.clone(), family.mempool.clone());
+            std::thread::spawn(move || {
+                MempoolAddrIndex::resync_from(&index, &snapshot, &cs, &mempool);
+            })
+        };
+        held.release_once_awaited();
+        resync.join().unwrap();
+        assert!(family.mempool.get(&family.parent.compute_txid()).is_some());
+        family.assert_spending_row(&index);
+    }
 
     fn fixture_txid(byte: u8) -> Txid {
         Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::from_byte_array([byte; 32]))

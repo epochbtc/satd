@@ -158,6 +158,34 @@ fn answer(
         ));
     }
 
+    // Outside a reorg's settling window: a spend the reorg disconnected has
+    // left the index and is back in the mempool only once the window closes,
+    // so a read inside it would find no spender in either (#1455).
+    chain
+        .settled_read(|| {
+            spenders(
+                chain,
+                mempool,
+                index,
+                prevouts.clone(),
+                mempool_only,
+                return_spending_tx,
+                response_limit,
+            )
+        })
+        .unwrap_or_else(|| Err((-1, "the chain kept moving; ask again".to_string())))
+}
+
+/// [`answer`]'s lookups, for parsed `prevouts`.
+fn spenders(
+    chain: &ChainState,
+    mempool: &Mempool,
+    index: Option<&dyn SpendIndex>,
+    prevouts: Vec<(OutPoint, Map<String, Value>)>,
+    mempool_only: bool,
+    return_spending_tx: bool,
+    response_limit: usize,
+) -> Result<Value, (i32, String)> {
     // The mempool pass first, as one snapshot, then the index. A spender's
     // hex is encoded once, however many of the outputs it answers. satd
     // locates a confirmed transaction by its block only, so the block is

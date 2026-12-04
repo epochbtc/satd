@@ -232,8 +232,10 @@ fn parse_txid(s: &str) -> EsploraResult<Txid> {
 }
 
 /// Render a single outspend response, given the output's acting mempool
-/// spender if it has one. Used by `/outspends`, whose spenders come from
-/// one [`node::mempool::Mempool::acting_spenders_of_outputs`] read.
+/// spender if it has one, read before this reads the spend index. Used by
+/// `/outspends`, whose spenders come from one
+/// [`node::mempool::Mempool::acting_spenders_of_outputs`] read, and by
+/// [`build_outspend_one`].
 fn build_outspend(
     state: &EsploraState,
     pin: &Pin,
@@ -251,29 +253,32 @@ fn build_outspend(
 }
 
 /// Single-shot outspend lookup. No precomputation: confirmed via
-/// `SpendIndex` (O(log N) point lookup), mempool via the new cheap
-/// `Mempool::spending_tx` accessor (O(1) outer + O(input_count) inner).
-/// Replaces the former whole-mempool clone for `/tx/:txid/outspend/:vout`
-/// (review M4).
+/// `SpendIndex` (O(log N) point lookup), mempool via the cheap
+/// `Mempool::spending_tx_acting` accessor (O(1) outer + O(input_count)
+/// inner). Replaces the former whole-mempool clone for
+/// `/tx/:txid/outspend/:vout` (review M4).
+///
+/// The mempool is read first, as `/outspends` reads it. A connect commits
+/// the spend index before it takes the block's transactions out of the
+/// mempool, so a spend confirming between the two reads is in at least one
+/// of them. Read the other way round, it could be in neither, and the
+/// output would be answered unspent (#1429).
 fn build_outspend_one(
     state: &EsploraState,
     pin: &Pin,
     outpoint: &OutPoint,
 ) -> EsploraResult<OutspendJson> {
-    if let Some(sref) = state.spend_index.spend_of(outpoint)? {
-        return Ok(confirmed_outspend(state, pin, &sref));
-    }
     // Acting-only (design §6.1): a quarantined spender must not surface here,
     // matching the batched `/outspends` path (`acting_spenders_of_outputs`) and
     // `getrawmempool`. The single-output path previously used the unfiltered
     // `spending_tx`, so the two endpoints disagreed for the same outpoint.
-    if !pin.mempool {
-        return Ok(unspent_outspend());
-    }
-    if let Some((spend_txid, vin)) = state.mempool.spending_tx_acting(outpoint) {
-        return Ok(mempool_outspend(spend_txid, vin));
-    }
-    Ok(unspent_outspend())
+    // Empty as of a block (`?asof=`).
+    let mempool_spender = if pin.mempool {
+        state.mempool.spending_tx_acting(outpoint)
+    } else {
+        None
+    };
+    build_outspend(state, pin, outpoint, mempool_spender.as_ref())
 }
 
 /// A spend the spend index holds. One confirmed above the pinned tip
@@ -442,6 +447,10 @@ fn compute_merkle_branch(txids: &[Txid], pos: usize) -> Vec<TxMerkleNode> {
 #[cfg(test)]
 #[path = "outspend_batch_tests.rs"]
 mod batch_tests;
+
+#[cfg(test)]
+#[path = "outspend_race_tests.rs"]
+mod race_tests;
 
 #[cfg(test)]
 mod tests {
