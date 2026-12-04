@@ -1134,6 +1134,11 @@ silently returning an empty or wrong answer.
   outbound transport. With `-proxy` set, satd reaches its DNS seeds by name
   through the proxy, as `addr-fetch` connections, as Core does; it also
   adds its built-in `.onion` seeds, which Core has no list of.
+- **Address relay of I2P and CJDNS addresses** — satd relays a fresh,
+  unsolicited address on to one or two peers as Core's `RelayAddress` does,
+  but only an IPv4, IPv6 or Tor v3 address: it does not speak I2P or CJDNS,
+  and does not pass on addresses on those networks, which Core relays even
+  when it cannot reach them.
 - **RPC help text** — satd has no equivalent of Core's `RPCHelpMan`, so
   `help <command>` returns the command's name rather than a signature and
   argument descriptions. Two things follow from that, both deliberate:
