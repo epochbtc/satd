@@ -4125,6 +4125,27 @@ impl PeerManager {
         }
     }
 
+    /// Every address in our `addr` / `addrv2` message to `id` is known to
+    /// it, as Core's `PushAddress` marks what it sends: our own
+    /// self-advertisements are never relayed back to a peer we told.
+    fn note_addrs_known(&self, id: PeerId, msg: &NetworkMessage) {
+        match msg {
+            NetworkMessage::Addr(a) => {
+                for (time, a) in a {
+                    if let Ok(sa) = a.socket_addr() {
+                        self.note_addr_known(id, &socket_addrv2(*time, a.services, sa));
+                    }
+                }
+            }
+            NetworkMessage::AddrV2(a) => {
+                for m in a {
+                    self.note_addr_known(id, m);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Core's relay test in `ProcessAddrs` and `RelayAddress`: an address
     /// dated within ten minutes (after the clamp of [`gossip_seen`]) and
     /// routable is queued for one or two other peers that relay addresses
@@ -4158,6 +4179,18 @@ impl PeerManager {
             // Networks satd does not speak are not passed on.
             _ => return,
         };
+        // Core skips an entry that is neither a full nor a pruned node
+        // (`!MayHaveUsefulAddressDB && !HasAllDesirableServiceFlags`), and
+        // one banned or discouraged, before `RelayAddress`. Here at the one
+        // choke point, so an onion the node cannot reach is held to it too.
+        if !addr.services.has(ServiceFlags::NETWORK)
+            && !addr.services.has(ServiceFlags::NETWORK_LIMITED)
+        {
+            return;
+        }
+        if self.is_peer_addr_banned_or_discouraged(&peer_addr) {
+            return;
+        }
         let reachable = self.reachable.read().contains_peer(&peer_addr);
         let v1 = addr_relay::v1_compatible(&addr.addr);
         let key = addr_relay::addr_key(&addr.addr, addr.port);
@@ -9090,15 +9123,7 @@ impl PeerManager {
                     // A mapped IPv4 address is the IPv4 address, as Core's
                     // `CNetAddr` reads it: one book entry per host.
                     let sock_addr = addr.socket_addr().ok().map(canonical_socket_addr);
-                    let relayed = sock_addr.map(|sa| AddrV2Message {
-                        time: *n_time,
-                        services: addr.services,
-                        addr: match sa.ip() {
-                            IpAddr::V4(v4) => AddrV2::Ipv4(v4),
-                            IpAddr::V6(v6) => AddrV2::Ipv6(v6),
-                        },
-                        port: sa.port(),
-                    });
+                    let relayed = sock_addr.map(|sa| socket_addrv2(*n_time, addr.services, sa));
                     if let Some(m) = &relayed {
                         self.note_addr_known(id, m);
                     }
@@ -18536,6 +18561,7 @@ impl PeerManager {
                 NetworkMessage::AddrV2(a) => a.len(),
                 _ => 0,
             };
+            self.note_addrs_known(id, &msg);
             match writer.send(msg).await {
                 Ok(()) => self.note_addrs_sent(id, count),
                 Err(e) => tracing::debug!(id, "self-advertise addr send failed: {}", e),
@@ -18552,7 +18578,9 @@ impl PeerManager {
                 let host = crate::net::peer::torv3_to_onion_host(pubkey);
                 tracing::debug!("Advertising address {host}:{} to peer={id}", addr_msg.port);
             }
-            match writer.send(NetworkMessage::AddrV2(vec![addr_msg])).await {
+            let msg = NetworkMessage::AddrV2(vec![addr_msg]);
+            self.note_addrs_known(id, &msg);
+            match writer.send(msg).await {
                 Ok(()) => self.note_addrs_sent(id, 1),
                 Err(e) => tracing::debug!(id, "self-advertise addrv2 send failed: {}", e),
             }
@@ -19613,6 +19641,19 @@ fn nap_pull_via(conn_type: ConnType) -> Option<crate::nap::pull::Via> {
         | ConnType::Feeler
         | ConnType::Survey
         | ConnType::Crawl => None,
+    }
+}
+
+/// `sa` as an `addrv2` entry, an IPv4-mapped address as IPv4.
+fn socket_addrv2(time: u32, services: ServiceFlags, sa: SocketAddr) -> AddrV2Message {
+    AddrV2Message {
+        time,
+        services,
+        addr: match sa.ip().to_canonical() {
+            IpAddr::V4(v4) => AddrV2::Ipv4(v4),
+            IpAddr::V6(v6) => AddrV2::Ipv6(v6),
+        },
+        port: sa.port(),
     }
 }
 

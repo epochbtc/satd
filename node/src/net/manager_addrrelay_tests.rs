@@ -192,3 +192,74 @@ fn relay_waits_for_the_timer_and_skips_block_relay_links() {
     assert_eq!(relayed(&mut b), vec![announced]);
     assert!(relayed(&mut blocks_only).is_empty());
 }
+
+/// An address without `NODE_NETWORK` or `NODE_NETWORK_LIMITED` is not
+/// relayed (Core's `MayHaveUsefulAddressDB` test in `ProcessAddrs`), and a
+/// discouraged onion is not relayed even by a node that cannot reach onions.
+/// Perturbation: drop either test from `maybe_relay_address` and its half
+/// fails.
+#[test]
+fn useless_and_discouraged_addresses_are_not_relayed() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message};
+    let (pm, _dir) = mk_pm();
+    let _a = add_peer(&pm, 1);
+    let mut b = add_peer(&pm, 2);
+    pm.peers.write().get_mut(&2).unwrap().info.wants_addrv2 = true;
+
+    let useless = SocketAddr::from(([1, 2, 3, 4], 8333));
+    pm.handle_message(
+        1,
+        NetworkMessage::Addr(vec![(
+            now32(),
+            Address::new(&useless, ServiceFlags::WITNESS),
+        )]),
+        InFlight::adopt(None),
+    );
+    flush(&pm);
+    assert!(relayed(&mut b).is_empty(), "no useful services");
+
+    let key = [7u8; 32];
+    let host = crate::net::peer::torv3_to_onion_host(&key);
+    pm.discouraged
+        .write()
+        .insert(crate::net::ban::DiscourageKey::Onion(host));
+    let onion = |key: [u8; 32]| {
+        NetworkMessage::AddrV2(vec![AddrV2Message {
+            time: now32(),
+            services: ServiceFlags::NETWORK,
+            addr: AddrV2::TorV3(key),
+            port: 8333,
+        }])
+    };
+    pm.handle_message(1, onion(key), InFlight::adopt(None));
+    flush(&pm);
+    let got = |rx: &mut mpsc::Receiver<NetworkMessage>| -> usize {
+        let mut n = 0;
+        while let Ok(m) = rx.try_recv() {
+            if let NetworkMessage::AddrV2(a) = m {
+                n += a.len();
+            }
+        }
+        n
+    };
+    assert_eq!(got(&mut b), 0, "a discouraged onion");
+    // The must-relay half: another onion goes.
+    pm.handle_message(1, onion([8u8; 32]), InFlight::adopt(None));
+    flush(&pm);
+    assert_eq!(got(&mut b), 1, "an onion that is not discouraged");
+}
+
+/// What we send a peer in our own `addr` / `addrv2` is known to it, so our
+/// self-advertisement coming back as gossip is not relayed to it again.
+/// Perturbation: make `note_addrs_known` do nothing and it is.
+#[test]
+fn our_own_advertisement_is_not_relayed_back_to_a_peer_we_told() {
+    let (pm, _dir) = mk_pm();
+    let _a = add_peer(&pm, 1);
+    let mut b = add_peer(&pm, 2);
+    let ours = SocketAddr::from(([1, 2, 3, 4], 8333));
+    pm.note_addrs_known(2, &addr_msg(&[(now32(), ours)]));
+    pm.handle_message(1, addr_msg(&[(now32(), ours)]), InFlight::adopt(None));
+    flush(&pm);
+    assert!(relayed(&mut b).is_empty());
+}
