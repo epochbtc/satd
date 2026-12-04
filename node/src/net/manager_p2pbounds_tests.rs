@@ -166,6 +166,8 @@ fn headers_past_max_headers_results_are_misbehaviour() {
             let mut h = genesis;
             h.prev_blockhash = parent;
             h.time = genesis.time + 1 + i;
+            // Past the BIP 34/65/66 heights a version-1 header is invalid.
+            h.version = bitcoin::block::Version::from_consensus(4);
             while crate::validation::pow::check_proof_of_work(&h).is_err() {
                 h.nonce += 1;
             }
@@ -1038,15 +1040,47 @@ mod bip157 {
         assert!(!connected(&pm, 2), "1001 filters disconnect");
     }
 
+    /// Filters on the active chain are `[1]` with header `[1; 32]`; one block
+    /// off it, `stale`, has filter `[2]` and header `[2; 32]` under its hash.
+    struct StaleFilters {
+        stale: bitcoin::BlockHash,
+    }
+
+    impl FilterIndex for StaleFilters {
+        fn filter_at(&self, _: u8, _: u32) -> Result<Vec<u8>, IndexError> {
+            Ok(vec![1])
+        }
+        fn header_at(&self, _: u8, _: u32) -> Result<[u8; 32], IndexError> {
+            Ok([1; 32])
+        }
+        fn headers_range(&self, _: u8, _: u32, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn checkpoints_to(&self, _: u8, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn stale_filter(
+            &self,
+            _: u8,
+            hash: &[u8; 32],
+        ) -> Result<Option<node_filter_index::FilterAndHeader>, IndexError> {
+            Ok((*hash == self.stale.to_byte_array()).then(|| (vec![2], [2; 32])))
+        }
+        fn is_complete(&self) -> bool {
+            true
+        }
+    }
+
     /// A stop hash off the active chain: Core serves one it would relay (a
     /// block it validated, no more than a month older than the best header,
-    /// `BlockRequestAllowed`) and disconnects for anything else. satd keeps
-    /// filters for the active chain only, so it cannot serve the first kind;
-    /// it ignores the request and keeps the peer. A header it has not
-    /// validated is the second kind.
-    #[test]
-    fn an_off_chain_stop_hash() {
-        let (pm, _dir) = serving_pm();
+    /// `BlockRequestAllowed`) and disconnects for anything else. The stop
+    /// block's ancestors on the active chain are read by height, the rest
+    /// from the rows a reorg kept under their hashes (Core's `LookupRange`).
+    /// A header it has not validated is the second kind.
+    #[tokio::test]
+    async fn an_off_chain_stop_hash() {
+        // The index is set once the stale block is known.
+        let (pm, _dir) = mk_pm();
         let chain = mine_big(&pm, 3, 10);
         // A heavier branch from height 2, built on a second node and handed
         // over, so the block at height 3 is connected and then reorged out:
@@ -1072,13 +1106,34 @@ mod bip157 {
         let stale = pm.chain_state.get_block_index(&chain[2]).unwrap();
         assert_eq!(stale.status, crate::storage::blockindex::BlockStatus::Valid);
 
+        pm.set_filter_index(Arc::new(StaleFilters { stale: chain[2] }), true);
         let mut rx = add_peer(&pm, 1, addr(1), 8);
         deliver(&pm, 1, cfheaders(1, chain[2]));
         assert!(
             connected(&pm, 1),
             "a recent, validated stale block is not grounds to disconnect"
         );
-        assert!(rx.try_recv().is_err(), "but satd has no filter for it");
+        let hash = |f: &[u8]| bitcoin::hashes::sha256d::Hash::hash(f).to_byte_array();
+        match reply(&mut rx).await {
+            NetworkMessage::CFHeaders(h) => {
+                assert_eq!(h.stop_hash, chain[2]);
+                assert_eq!(h.previous_filter_header.to_byte_array(), [1; 32]);
+                let got: Vec<[u8; 32]> =
+                    h.filter_hashes.iter().map(|f| f.to_byte_array()).collect();
+                assert_eq!(got, vec![hash(&[1]), hash(&[1]), hash(&[2])]);
+            }
+            other => panic!("expected cfheaders, got {other:?}"),
+        }
+        deliver(&pm, 1, cfilters(2, chain[2]));
+        for (want_hash, want_filter) in [(chain[1], vec![1u8]), (chain[2], vec![2])] {
+            match reply(&mut rx).await {
+                NetworkMessage::CFilter(f) => {
+                    assert_eq!((f.block_hash, f.filter), (want_hash, want_filter));
+                }
+                other => panic!("expected cfilter, got {other:?}"),
+            }
+        }
+        assert!(connected(&pm, 1));
 
         // A header with no block behind it.
         let tip = pm.chain_state.tip_hash();

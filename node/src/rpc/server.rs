@@ -2355,16 +2355,10 @@ pub async fn start(
         // Optional maxfeerate (AMOUNT: numeric or string, BTC/kvB, default 0.10).
         let maxfeerate_raw: Option<serde_json::Value> = args.raw("maxfeerate")?;
         args.check()?;
-        // Core's `ParseFeeRate`. The old parser silently substituted the
-        // default for anything it could not read, so a negative rate, a rate
-        // above Core's 1 BTC/kvB ceiling, and a typo all became 0.10 —
-        // exactly the values a caller passes `maxfeerate` to be protected
-        // from.
-        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
-
-        // Core (`rpc/mempool.cpp`) bounds the array before decoding anything:
-        // an empty array was accepted and answered with `[]`, and 26 became a
-        // package-level error instead of an argument error.
+        // Core (`rpc/mempool.cpp`) bounds the array before decoding anything,
+        // and before parsing `maxfeerate`: an empty array was accepted and
+        // answered with `[]`, and 26 became a package-level error instead of
+        // an argument error.
         if rawtxs.is_empty() || rawtxs.len() > crate::mempool::pool::MAX_PACKAGE_COUNT {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -2375,6 +2369,12 @@ pub async fn start(
                 None::<()>,
             ));
         }
+        // Core's `ParseFeeRate`. The old parser silently substituted the
+        // default for anything it could not read, so a negative rate, a rate
+        // above Core's 1 BTC/kvB ceiling, and a typo all became 0.10 —
+        // exactly the values a caller passes `maxfeerate` to be protected
+        // from.
+        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
 
         let mut decoded: Vec<bitcoin::Transaction> = Vec::with_capacity(rawtxs.len());
         for hex_tx in &rawtxs {
@@ -2533,10 +2533,8 @@ pub async fn start(
         let maxfeerate_raw: Option<serde_json::Value> = args.raw("maxfeerate")?;
         let maxburnamount_raw: Option<serde_json::Value> = args.raw("maxburnamount")?;
         args.check()?;
-        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
-        let maxburnamount_sat = parse_btc_amount_arg(maxburnamount_raw.as_ref(), 0)?;
-
-        // Core bounds the array before decoding anything.
+        // Core bounds the array before decoding anything, and before parsing
+        // `maxfeerate` and `maxburnamount`.
         if rawtxs.is_empty() || rawtxs.len() > crate::mempool::pool::MAX_PACKAGE_COUNT {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -2547,6 +2545,8 @@ pub async fn start(
                 None::<()>,
             ));
         }
+        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
+        let maxburnamount_sat = parse_btc_amount_arg(maxburnamount_raw.as_ref(), 0)?;
 
         // Decode all transactions, applying `maxburnamount` per output as
         // Core does at decode time — an unspendable output above the ceiling

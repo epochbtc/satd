@@ -243,6 +243,29 @@ pub struct AddrEntry {
     source_group: Vec<u8>,
 }
 
+/// Core's `time_penalty` for a gossiped address (`ProcessAddrs` adds with
+/// two hours): an address heard of from someone else is dated that much
+/// older than announced.
+pub const GOSSIP_TIME_PENALTY_SECS: u64 = 2 * 60 * 60;
+/// An address announced as seen within this long is online (Core's
+/// `currently_online` in `AddrManImpl::AddSingle`)...
+const ADDR_ONLINE_SECS: u64 = 24 * 60 * 60;
+/// ...and a known entry's time is moved forward only when the announced
+/// time is this much newer: an hour for an online address...
+const ADDR_UPDATE_ONLINE_SECS: u64 = 60 * 60;
+/// ...and a day otherwise.
+const ADDR_UPDATE_OFFLINE_SECS: u64 = 24 * 60 * 60;
+
+/// Whether two addresses name the same host, an IPv4-mapped IPv6 address
+/// the same as its IPv4 form (Core compares `CNetAddr`s, which hold a
+/// mapped address as IPv4).
+fn same_host(a: &NetAddr, b: &NetAddr) -> bool {
+    match (a, b) {
+        (NetAddr::Ip(x), NetAddr::Ip(y)) => x.to_canonical() == y.to_canonical(),
+        _ => a == b,
+    }
+}
+
 /// Core's `ADDRMAN_HORIZON`: an address not seen for this long is terrible.
 const ADDRMAN_HORIZON_SECS: u64 = 30 * 24 * 60 * 60;
 /// Core's `ADDRMAN_RETRIES`: failed attempts, with no success ever, that
@@ -531,15 +554,21 @@ impl AddrMan {
     /// days back. Whether an entry is terrible, and so replaceable, is still
     /// judged at `now`: judged at `seen`, every entry seen since would read
     /// as seen in the future, and terrible.
+    ///
+    /// `penalty` is Core's `time_penalty` (`AddrManImpl::AddSingle`): the
+    /// time is taken back by it unless the address is its own source, a
+    /// peer's self-announcement. Gossip takes two hours
+    /// ([`GOSSIP_TIME_PENALTY_SECS`]); a seed's answer none.
     pub fn add_seen_replacing(
         &mut self,
         addr: impl Into<PeerAddr>,
         seen: u64,
+        penalty: u64,
         now: u64,
         services: u64,
         source: impl Into<NetAddr>,
     ) -> (bool, Option<PeerAddr>) {
-        self.add_dated(addr.into(), seen, now, services, source.into())
+        self.add_dated(addr.into(), seen, penalty, now, services, source.into())
     }
 
     /// [`add_from`](Self::add_from), and when the book or the address's
@@ -574,13 +603,14 @@ impl AddrMan {
         services: u64,
         source: impl Into<NetAddr>,
     ) -> (bool, Option<PeerAddr>) {
-        self.add_dated(addr.into(), now, now, services, source.into())
+        self.add_dated(addr.into(), now, 0, now, services, source.into())
     }
 
     fn add_dated(
         &mut self,
         addr: PeerAddr,
         seen: u64,
+        penalty: u64,
         now: u64,
         services: u64,
         source: NetAddr,
@@ -589,9 +619,27 @@ impl AddrMan {
         if !self.admits(&addr) {
             return (false, None);
         }
+        // Core's `AddSingle`: no penalty for a source's self-announcement.
+        let penalty = if NetAddr::of(&addr).is_some_and(|a| same_host(&a, &source)) {
+            0
+        } else {
+            penalty
+        };
         if let Some(e) = self.entries.get_mut(&addr) {
-            // Never back in time: a seed's answer is dated days ago.
-            e.last_seen = e.last_seen.max(seen);
+            // Core's `AddSingle` "periodically update nTime": the time moves
+            // forward, never back, and only once the announced time is past
+            // the update interval: an hour for an address seen in the last
+            // day, a day otherwise. A peer gossiping an address over and
+            // over does not keep it fresh.
+            let online = now.saturating_sub(seen) < ADDR_ONLINE_SECS;
+            let interval = if online {
+                ADDR_UPDATE_ONLINE_SECS
+            } else {
+                ADDR_UPDATE_OFFLINE_SECS
+            };
+            if e.last_seen < seen.saturating_sub(interval + penalty) {
+                e.last_seen = seen.saturating_sub(penalty);
+            }
             // Core's `AddSingle`: gossiped services are only ever added, never
             // replace what is known. Without it an address first heard of
             // without a service never gained it.
@@ -658,7 +706,7 @@ impl AddrMan {
                 last_success: 0,
                 attempts: 0,
                 last_try: 0,
-                last_seen: seen,
+                last_seen: seen.saturating_sub(penalty),
                 services,
                 source,
                 group,
@@ -1439,7 +1487,7 @@ mod tests {
         let seed = sa("44.1.9.9:8333");
         let five_days = 5 * 24 * 60 * 60;
         assert_eq!(
-            a.add_seen_replacing(seed, now - five_days, now, DEFAULT_SERVICES, seed.ip()),
+            a.add_seen_replacing(seed, now - five_days, 0, now, DEFAULT_SERVICES, seed.ip()),
             (false, None)
         );
         assert_eq!(a.len(), MAX_NEW_PER_GROUP);
@@ -1449,12 +1497,12 @@ mod tests {
         // a known address never moves its date back.
         let other = sa("45.1.1.1:8333");
         assert!(
-            a.add_seen_replacing(other, now - five_days, now, DEFAULT_SERVICES, other.ip())
+            a.add_seen_replacing(other, now - five_days, 0, now, DEFAULT_SERVICES, other.ip())
                 .0
         );
         assert_eq!(a.entries[&other.into()].last_seen, now - five_days);
         let known = sa("44.1.0.1:8333");
-        a.add_seen_replacing(known, now - five_days, now, DEFAULT_SERVICES, known.ip());
+        a.add_seen_replacing(known, now - five_days, 0, now, DEFAULT_SERVICES, known.ip());
         assert_eq!(a.entries[&known.into()].last_seen, now);
     }
 

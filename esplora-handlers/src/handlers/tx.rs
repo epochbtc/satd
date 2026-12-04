@@ -63,15 +63,13 @@ pub async fn tx_status(
             },
             None => unconfirmed_status(),
         }))
-    } else if pin.mempool && lookup_mempool(&state, &txid).is_some() {
-        // As of a block (`?asof=`), a transaction only in the mempool is
-        // unknown.
-        Ok(Json(TxStatusJson {
-            confirmed: false,
-            block_height: None,
-            block_hash: None,
-            block_time: None,
-        }))
+    } else if pin.mempool {
+        // In the mempool, or not known at all: unconfirmed either way, as
+        // Blockstream's electrs and mempool.space answer for any txid they do
+        // not know (`esplora-client`'s `get_tx_status` treats a 404 as an
+        // error). As of a block (`?asof=`), a transaction only in the mempool
+        // is unknown, and so is any other txid not confirmed by then: 404.
+        Ok(Json(unconfirmed_status()))
     } else {
         Err(EsploraError::NotFound)
     }

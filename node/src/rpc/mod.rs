@@ -74,6 +74,8 @@ pub mod warmup;
 pub mod whitelist;
 
 #[cfg(test)]
+mod reorg_readd_tests;
+#[cfg(test)]
 mod rpcparity_tests;
 #[cfg(test)]
 mod txoutsetinfo_tests;

@@ -9,7 +9,7 @@
 //! filter data would let a downstream client miss outputs and treat
 //! addresses as silent on-chain.
 
-use crate::types::IndexError;
+use crate::types::{FilterAndHeader, IndexError};
 
 pub trait FilterIndex: Send + Sync {
     /// Get the filter blob for a block at `height`. `filter_type` must
@@ -37,6 +37,20 @@ pub trait FilterIndex: Send + Sync {
         filter_type: u8,
         stop_height: u32,
     ) -> Result<Vec<[u8; 32]>, IndexError>;
+
+    /// The filter and filter header of a block that was connected and then
+    /// disconnected, kept under its hash (Core's hash index). `Ok(None)`
+    /// when there is no such row: the block is on the active chain (read it
+    /// by height), was never connected, or was disconnected while the index
+    /// was off. The completeness gate applies as for the height reads.
+    fn stale_filter(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Result<Option<FilterAndHeader>, IndexError> {
+        let _ = (filter_type, block_hash);
+        Ok(None)
+    }
 
     /// Completeness gate. Both the RPC and the P2P handler arms check
     /// this before serving. Reads `block_filter_index.complete` from

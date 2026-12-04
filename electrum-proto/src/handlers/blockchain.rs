@@ -820,11 +820,11 @@ pub fn transaction_get(
                 confirmations: pin.height.saturating_sub(c.height).saturating_add(1),
             });
             if location.is_none() && !pin.mempool {
-                return Err(JsonRpcError::bad_request(format!("tx not found: {txid}")));
+                return Err(JsonRpcError::tx_not_found());
             }
             (stored, location)
         } else {
-            return Err(JsonRpcError::bad_request(format!("tx not found: {txid}")));
+            return Err(JsonRpcError::tx_not_found());
         };
 
     if verbose {

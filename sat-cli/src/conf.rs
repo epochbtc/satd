@@ -131,10 +131,17 @@ impl ConfFile {
                 section = Some(line[1..line.len() - 1].trim().to_string());
                 continue;
             }
-            let (key, value) = match line.split_once('=') {
-                Some((k, v)) => (trim(k), trim(v)),
-                None => (line.clone(), "1".to_string()),
+            // A line without `=` is a parse error, as in Core (and satd).
+            let Some((key, value)) = line.split_once('=') else {
+                let mut err = format!("parse error on line {}: {line}", idx + 1);
+                if let Some(base) = line.strip_prefix("no").filter(|b| !b.is_empty()) {
+                    err.push_str(&format!(
+                        ", if you intended to specify a negated option, use {base}=0 instead"
+                    ));
+                }
+                return Err(err);
             };
+            let (key, value) = (trim(key), trim(value));
             if used_hash && key.contains("rpcpassword") {
                 return Err(format!(
                     "parse error on line {}, using # in rpcpassword can be ambiguous and \
@@ -142,8 +149,21 @@ impl ConfFile {
                     idx + 1
                 ));
             }
-            let map = match &section {
-                Some(s) => file.sections.entry(s.clone()).or_default(),
+            // `regtest.rpcport=` outside a section is `rpcport=` in
+            // `[regtest]`, as Core's `InterpretKey` reads it. Inside a
+            // section, or with a prefix that names no network (as satd), the
+            // key keeps its dot and, being unknown, is ignored.
+            const NETWORKS: &[&str] =
+                &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
+            let (scope, key) = match (&section, key.split_once('.')) {
+                (None, Some((prefix, rest))) if NETWORKS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
+                }
+                (None, Some(("", rest))) => (None, rest.to_string()),
+                _ => (section.clone(), key),
+            };
+            let map = match scope {
+                Some(s) => file.sections.entry(s).or_default(),
                 None => &mut file.global,
             };
             map.entry(key).or_default().push(value);
@@ -655,8 +675,8 @@ signetchallenge=51
     }
 
     #[test]
-    fn comments_and_bare_keys() {
-        let body = "# a comment\nregtest\nrpcport=9\nrpcpassword=ab\n";
+    fn comments_are_skipped() {
+        let body = "# a comment\nregtest=1\nrpcport=9\nrpcpassword=ab\n";
         let c = resolve_str(&CliConn::default(), body).unwrap();
         assert_eq!((c.chain, c.port), (Chain::Regtest, 9));
         assert_eq!(c.creds, Creds::UserPass(String::new(), "ab".into()));
@@ -701,5 +721,32 @@ signetchallenge=51
             conf_path(Some(Path::new("/e/x.conf")), d),
             PathBuf::from("/e/x.conf")
         );
+    }
+
+    #[test]
+    fn a_line_without_equals_is_a_parse_error() {
+        let err = ConfFile::parse("regtest=1\nserver\n").unwrap_err();
+        assert_eq!(err, "parse error on line 2: server");
+        let err = ConfFile::parse("nolisten\n").unwrap_err();
+        assert_eq!(
+            err,
+            "parse error on line 1: nolisten, if you intended to specify a negated \
+             option, use listen=0 instead"
+        );
+    }
+
+    #[test]
+    fn a_network_qualified_key_applies_on_its_network_only() {
+        let body = "regtest=1\nregtest.rpcport=19005\nmain.rpcport=19006\n";
+        let c = resolve_str(&CliConn::default(), body).unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Regtest, 19005));
+        let c = resolve_str(&CliConn::default(), "main.rpcport=19006\n").unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Main, 19006));
+        // Inside a section the prefix is not split off; the key is unknown.
+        let c = resolve_str(&CliConn::default(), "[main]\nregtest.rpcport=19007\n").unwrap();
+        assert_eq!(c.port, 8332);
+        // A prefix that names no network is not split off either.
+        let c = resolve_str(&CliConn::default(), "regetst.rpcport=19008\n").unwrap();
+        assert_eq!(c.port, 8332);
     }
 }

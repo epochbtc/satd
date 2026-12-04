@@ -1001,29 +1001,36 @@ pub fn get_tx_out_view(
     // transaction counts only while every coin it rests on is still a coin
     // at this tip; otherwise the block at the tip has confirmed or conflicted
     // it, and the chain answers.
-    let Some((tip_hash, tip_height, found)) = chain_state.coherent_read(|| {
-        let (tip_hash, tip_height) = chain_state.tip_snapshot();
-        if let Some(mempool) = mempool {
-            use crate::mempool::pool::ActingOutpointView;
-            // Core: `if (!mempool.isSpent(out)) coin = view.GetCoin(out);`,
-            // and a pool transaction with this txid answers for every one
-            // of its outputs. One pool read answers both.
-            match mempool.acting_view_of(&outpoint) {
-                ActingOutpointView::Spent => return (tip_hash, tip_height, Found::Spent),
-                ActingOutpointView::Created { output, rests_on }
-                    if rests_on.iter().all(|op| chain_state.has_coin(op)) =>
-                {
-                    return (tip_hash, tip_height, Found::Pool(output));
+    //
+    // All of it outside a reorg's settling window (`settled_read`): a spend
+    // the reorg disconnected is back in the mempool only once the window
+    // closes, and until then the coin it spent would read as unspent (#1455).
+    let read = || {
+        chain_state.coherent_read(|| {
+            let (tip_hash, tip_height) = chain_state.tip_snapshot();
+            if let Some(mempool) = mempool {
+                use crate::mempool::pool::ActingOutpointView;
+                // Core: `if (!mempool.isSpent(out)) coin = view.GetCoin(out);`,
+                // and a pool transaction with this txid answers for every one
+                // of its outputs. One pool read answers both.
+                match mempool.acting_view_of(&outpoint) {
+                    ActingOutpointView::Spent => return (tip_hash, tip_height, Found::Spent),
+                    ActingOutpointView::Created { output, rests_on }
+                        if rests_on.iter().all(|op| chain_state.has_coin(op)) =>
+                    {
+                        return (tip_hash, tip_height, Found::Pool(output));
+                    }
+                    ActingOutpointView::Created { .. } | ActingOutpointView::NotInPool => {}
                 }
-                ActingOutpointView::Created { .. } | ActingOutpointView::NotInPool => {}
             }
-        }
-        (
-            tip_hash,
-            tip_height,
-            Found::Chain(chain_state.get_coin(&outpoint)),
-        )
-    }) else {
+            (
+                tip_hash,
+                tip_height,
+                Found::Chain(chain_state.get_coin(&outpoint)),
+            )
+        })
+    };
+    let Some((tip_hash, tip_height, found)) = chain_state.settled_read(read).flatten() else {
         // -32603 (internal error), NOT -5: -5 is what a permanently absent
         // key returns, and a client that special-cases it would misread a
         // retryable half-second window as "no such output". Same code

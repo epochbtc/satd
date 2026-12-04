@@ -28,6 +28,33 @@ pub const FILTER_TYPE_BASIC: u8 = 0x00;
 const TYPE_LEN: usize = 1;
 const HEIGHT_LEN: usize = 4;
 
+/// First byte of a hash-keyed row, `HASH_KEY_TAG || filter_type[1] ||
+/// block_hash[32]`, in the same column families as the height-keyed rows.
+/// Core's `CopyHeightIndexToHashIndex` (`src/index/db_key.h`):
+/// when a block is disconnected, its filter and header are copied to a row
+/// keyed by the block's hash, so `getblockfilter` and BIP 157 requests can
+/// still answer for any block that was once connected. A filter and its
+/// header are fixed by the block and its ancestry, so a hash-keyed row never
+/// goes stale and is never removed (Core keeps them too).
+///
+/// The tag is no filter type (BIP 158 defines `0x00` only), so the two key
+/// shapes never interleave in byte order, and a height key is 5 bytes where
+/// a hash key is 34.
+pub const HASH_KEY_TAG: u8 = b'H';
+
+/// Encoded length of a hash-keyed row's key.
+pub const FILTER_HASH_KEY_LEN: usize = 2 + 32;
+
+/// The key of `block_hash`'s hash-keyed row for `filter_type`.
+#[inline]
+pub fn encode_filter_hash_key(filter_type: u8, block_hash: &[u8; 32]) -> [u8; FILTER_HASH_KEY_LEN] {
+    let mut out = [0u8; FILTER_HASH_KEY_LEN];
+    out[0] = HASH_KEY_TAG;
+    out[1] = filter_type;
+    out[2..].copy_from_slice(block_hash);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FilterKey {
     pub filter_type: u8,
@@ -115,6 +142,23 @@ mod tests {
         for k in &all[3..] {
             assert_eq!(k[0], 1);
         }
+    }
+
+    #[test]
+    fn hash_keys_never_meet_height_keys() {
+        let hash = [0xabu8; 32];
+        let k = encode_filter_hash_key(FILTER_TYPE_BASIC, &hash);
+        assert_eq!(k.len(), FILTER_HASH_KEY_LEN);
+        assert_eq!(k[0], HASH_KEY_TAG);
+        assert_eq!(k[1], FILTER_TYPE_BASIC);
+        assert_eq!(&k[2..], &hash);
+        // Not decodable as a height key, and after every basic height key.
+        assert!(decode_filter_key(&k).is_none());
+        let top = encode_filter_key(&FilterKey {
+            filter_type: FILTER_TYPE_BASIC,
+            height: u32::MAX,
+        });
+        assert!(k.as_slice() > top.as_slice());
     }
 
     #[test]
