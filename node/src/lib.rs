@@ -28,6 +28,9 @@ pub mod validation;
 pub mod warn_budget;
 pub mod warnings;
 
+#[cfg(test)]
+mod reorg_readd_fixture;
+
 /// BIP 14 user agent string with no `-uacomment` comments, derived from
 /// Cargo.toml version at compile time. This is what a node reports unless
 /// [`set_user_agent`] has installed a commented form.

@@ -83,6 +83,14 @@ pub enum MempoolEvent {
         /// is on, which a `-zmqpubrawtx` publisher turns on.
         #[serde(skip)]
         raw_tx: Option<Arc<Transaction>>,
+        /// The value of the output each input spends, in input order,
+        /// captured at admission, where the spent outputs are in hand. The
+        /// address index takes them from here: looking the outputs up again
+        /// once the event is read can miss a parent that confirmed or was
+        /// reorged out in between (#1459). In-process only, like `raw_tx`.
+        /// `None` from an emitter without them; the index then looks them up.
+        #[serde(skip)]
+        prev_amounts: Option<Arc<[u64]>>,
     },
     /// Transaction confirmed in a block and removed from the mempool.
     LeaveConfirmed {
@@ -133,14 +141,20 @@ impl MempoolEvent {
         }
     }
 
-    /// This event without the captured transaction, for buffers that keep
-    /// events around after they are published: a ring of `Enter`s must not
-    /// pin a few hundred transactions in memory for a reader that only wants
-    /// their txids.
+    /// This event without the captured transaction and spent output values,
+    /// for buffers that keep events around after they are published: a ring
+    /// of `Enter`s must not pin a few hundred transactions in memory for a
+    /// reader that only wants their txids.
     pub fn without_raw_tx(&self) -> Self {
         let mut ev = self.clone();
-        if let Self::Enter { raw_tx, .. } = &mut ev {
+        if let Self::Enter {
+            raw_tx,
+            prev_amounts,
+            ..
+        } = &mut ev
+        {
             *raw_tx = None;
+            *prev_amounts = None;
         }
         ev
     }
@@ -226,6 +240,7 @@ mod tests {
             time: 1_700_000_000,
             mempool_sequence: 1,
             raw_tx: None,
+            prev_amounts: None,
         };
         let j = serde_json::to_value(&ev).unwrap();
         assert_eq!(j["kind"], "enter");
@@ -253,6 +268,7 @@ mod tests {
                 time: 1_700_000_000,
                 mempool_sequence: 7,
                 raw_tx: Some(Arc::new(raw)),
+                prev_amounts: None,
             },
             MempoolEvent::LeaveConfirmed {
                 txid: tx(2),

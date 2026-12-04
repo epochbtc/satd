@@ -671,6 +671,7 @@ mod tests {
             time: 0,
             mempool_sequence,
             raw_tx: raw.then(|| Arc::new(t.clone())),
+            prev_amounts: None,
         }
     }
 

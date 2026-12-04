@@ -212,3 +212,55 @@ pub fn extend_tip(chain: &ChainState, salt: u32) -> BlockHash {
     assert_eq!(chain.tip_snapshot().0, block.block_hash(), "the block became the tip");
     block.block_hash()
 }
+
+/// A spend of a mature coinbase paying [`anyone_can_spend`], in the mempool
+/// of `state`, whose chain is grown to 101 blocks for it. The spend pays
+/// [`anyone_can_spend`] too, so one script funds and spends. Returns the
+/// coin and the spend.
+pub fn spend_in_mempool(state: &EsploraState) -> (OutPoint, Transaction) {
+    let chain = &state.chain;
+    chain.set_mempool(state.mempool.clone());
+    let first = spendable_block(chain.tip_hash(), 1, 0, Vec::new());
+    chain.accept_block(&first).unwrap();
+    for salt in 0..100 {
+        extend_tip(chain, salt);
+    }
+    let coin = OutPoint {
+        txid: first.txdata[0].compute_txid(),
+        vout: 0,
+    };
+    let spend = Transaction {
+        version: transaction::Version(2),
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: coin,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: anyone_can_spend_witness(),
+        }],
+        output: vec![TxOut {
+            value: first.txdata[0].output[0].value - Amount::from_sat(10_000),
+            script_pubkey: anyone_can_spend(),
+        }],
+    };
+    state
+        .mempool
+        .accept_transaction(
+            spend.clone(),
+            chain,
+            &NoopVerifier,
+            node::mempool::pool::TxSource::Rpc,
+            false,
+        )
+        .expect("into the mempool");
+    (coin, spend)
+}
+
+/// Connect a block holding `txs` on the tip. With the mempool wired, as
+/// [`spend_in_mempool`] wires it, the connect takes them out of it.
+pub fn confirm(chain: &ChainState, txs: Vec<Transaction>) -> Block {
+    let (tip, height) = chain.tip_snapshot();
+    let block = spendable_block(tip, height + 1, 7, txs);
+    chain.accept_block(&block).expect("connect test block");
+    block
+}

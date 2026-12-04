@@ -72,6 +72,8 @@ pub mod server;
 pub mod util;
 
 #[cfg(test)]
+mod reorg_readd_tests;
+#[cfg(test)]
 mod rpcparity_tests;
 #[cfg(test)]
 mod txparity_tests;

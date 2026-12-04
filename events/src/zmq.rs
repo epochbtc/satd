@@ -407,6 +407,7 @@ mod tests {
             time: 1_700_000_000,
             mempool_sequence: 1,
             raw_tx: None,
+            prev_amounts: None,
         }
     }
 
@@ -433,6 +434,7 @@ mod tests {
             time: 1_700_000_000,
             mempool_sequence: 1,
             raw_tx: None,
+            prev_amounts: None,
         }
     }
 
