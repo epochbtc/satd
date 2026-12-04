@@ -201,12 +201,40 @@ fn bind() -> (TcpListener, u16) {
     (l, port)
 }
 
-/// A port nothing listens on.
-fn closed_port() -> u16 {
-    bind().1
+/// A loopback port that refuses every connection, reserved for as long as
+/// the returned socket lives: a TCP socket bound to it and never put to
+/// `listen()`, so a dial gets a reset (connection refused) and no other
+/// socket, in this process or another, can bind the port meanwhile. Hold the
+/// socket for the whole test; ports taken while the earlier sockets are
+/// still held are distinct.
+fn closed_port() -> (socket2::Socket, u16) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket
+        .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    (socket, port)
 }
 
 const ADDR: &str = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+
+/// The fixture the tests below rely on: ports taken while the earlier ones
+/// are held differ, a dial to each is refused, and nothing else can bind
+/// one until its socket is dropped.
+#[test]
+fn closed_ports_are_distinct_refused_and_reserved() {
+    let held: Vec<_> = (0..8).map(|_| closed_port()).collect();
+    let mut ports: Vec<u16> = held.iter().map(|(_, p)| *p).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    assert_eq!(ports.len(), held.len(), "distinct: {ports:?}");
+    for (_, port) in &held {
+        let err = TcpStream::connect(("127.0.0.1", *port)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{port}");
+        let err = TcpListener::bind(("127.0.0.1", *port)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{port}");
+    }
+}
 
 fn peer(port: u16) -> PeerAddr {
     PeerAddr::Socket(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -266,7 +294,7 @@ fn a_regtest_cluster_is_crawled_to_completion() {
     let mut x = TestNode::start(&[]);
     let mut y = TestNode::start(&[]);
     let (xp, yp) = (x.p2p_port.unwrap(), y.p2p_port.unwrap());
-    let dead = closed_port();
+    let (_dead, dead) = closed_port();
     let (l2, s2) = bind();
     let s2_accepts = scripted(l2, btcd(vec![(yp, true), (dead, false)]));
     let (l1, s1) = bind();
@@ -618,9 +646,10 @@ fn check_reports(c: &TestNode, metrics_port: u16, ports: &[u16]) {
 /// only the crawl dials.
 #[test]
 fn peers_dat_is_unchanged_by_a_crawl() {
-    let dead = closed_port();
+    let (_dead, dead) = closed_port();
+    let (_other, other) = closed_port();
     let (l, port) = bind();
-    let accepts = scripted(l, core(vec![(dead, false), (closed_port(), false)]));
+    let accepts = scripted(l, core(vec![(dead, false), (other, false)]));
     let mut node = TestNode::start(&["--maxconnections=0"]);
     node.rpc_ok("generatetoaddress", vec![json!(1), json!(ADDR)]);
     let r = node.rpc_ok("addpeeraddress", vec![json!("127.0.0.1"), json!(port)]);
@@ -659,11 +688,10 @@ fn peers_dat_is_unchanged_by_a_crawl() {
 /// own dialer never uses, so every connection is the crawl's.
 #[test]
 fn nothing_is_dialled_in_initial_block_download() {
+    let (_c1, c1) = closed_port();
+    let (_c2, c2) = closed_port();
     let (l, port) = bind();
-    let accepts = scripted(
-        l,
-        core(vec![(closed_port(), false), (closed_port(), false)]),
-    );
+    let accepts = scripted(l, core(vec![(c1, false), (c2, false)]));
     let seed = format!("--crawlseed=127.0.0.1:{port}");
     let mut node = TestNode::start(&["--maxconnections=0", "--crawl=1", &seed, "--loglevel=info"]);
     std::thread::sleep(test_timeout(12));
@@ -1220,7 +1248,7 @@ fn checkcrawlnode_answers_an_id_only_for_the_own_address() {
     let xp = x.p2p_port.unwrap();
     let (l1, s1) = bind();
     scripted(l1, core(vec![]));
-    let dead = closed_port();
+    let (_dead, dead) = closed_port();
     let fixture = common::write_authfile(&[
         common::TokenSpec {
             id: "ro",

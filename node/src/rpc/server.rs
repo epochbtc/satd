@@ -5846,8 +5846,62 @@ pub async fn spawn_plain_surface(
             format!("failed to bind RPC server on {bind_addr}: {e}").into()
         },
     )?;
+    Ok(serve_plain_listener(
+        tcp,
+        server_cfg,
+        auth,
+        allowip,
+        methods,
+        shutdown_rx,
+        max_connections,
+        admission,
+        bearer,
+        rpc_filter,
+        warmup,
+        header_read_timeout,
+    ))
+}
 
+/// [`spawn_plain_surface`] on a listener that is already bound.
+///
+/// The startup listener (the one with a `warmup` layer) is stopped while the
+/// node keeps running, on the hand-off to the full server, so a client may
+/// have just connected to it and be about to send its request: Core's
+/// functional-test framework, for one, polls with a new connection each try.
+/// Closing such a connection unanswered makes the client's write fail with a
+/// broken pipe, which Core's `wait_for_rpc_connection` does not retry; Core
+/// never closes one, since its HTTP server outlives the warmup. So a stop
+/// does not close the startup listener's connections: each answers its next
+/// request, `-28` as before, with `Connection: close`, and a connection that
+/// sends nothing is closed by `-rpcservertimeout`. Every other listener
+/// closes idle connections as soon as it stops.
+#[allow(clippy::too_many_arguments)]
+fn serve_plain_listener(
+    tcp: tokio::net::TcpListener,
+    server_cfg: ServerConfig,
+    auth: Arc<RpcAuth>,
+    allowip: Arc<Vec<crate::rpc::allowip::IpAllowEntry>>,
+    methods: Methods,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    max_connections: usize,
+    admission: Arc<AdmissionState>,
+    bearer: Option<Arc<satd_auth::TokenStore>>,
+    rpc_filter: Option<ReadOnlyLayer>,
+    warmup: Option<crate::rpc::warmup::WarmupLayer>,
+    header_read_timeout: Option<Duration>,
+) -> ServerHandle {
     let (stop_handle, server_handle) = stop_channel();
+    // Set once the startup listener is stopped; see above.
+    let answer_then_close = warmup.is_some();
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if answer_then_close {
+        let stopped = stopped.clone();
+        let on_stop = stop_handle.clone();
+        tokio::spawn(async move {
+            on_stop.shutdown().await;
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 
     let capability_filter = bearer.as_ref().map(|_| CapabilityLayer::new());
     // Charges a batch per call against the token's rate limit; must sit
@@ -5987,6 +6041,7 @@ pub async fn spawn_plain_surface(
 
             let rpc_svc = rpc_svc.clone();
             let conn_stop = accept_stop.clone();
+            let conn_stopped = stopped.clone();
             // `service_fn` returns an explicitly boxed future so the
             // spawn site sees a `Send + 'static` future (sidesteps the
             // HRTB-inference quirk the TLS path documents).
@@ -5997,11 +6052,23 @@ pub async fn spawn_plain_surface(
                     req.extensions_mut()
                         .insert(crate::rpc::auth::RpcPeerAddr(peer));
                     let mut rpc_svc = rpc_svc.clone();
+                    let conn_stopped = conn_stopped.clone();
                     Box::pin(async move {
-                        tower::Service::<
+                        let mut resp = tower::Service::<
                             jsonrpsee::server::HttpRequest<hyper::body::Incoming>,
                         >::call(&mut rpc_svc, req)
-                        .await
+                        .await?;
+                        // Only ever set on the startup listener: the answer
+                        // to a request made after the stop ends the
+                        // connection, so the client's next one reaches the
+                        // full server.
+                        if conn_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                            resp.headers_mut().insert(
+                                hyper::header::CONNECTION,
+                                hyper::header::HeaderValue::from_static("close"),
+                            );
+                        }
+                        Ok(resp)
                     })
                         as std::pin::Pin<
                             Box<
@@ -6025,19 +6092,29 @@ pub async fn spawn_plain_surface(
             // (`http_serve::Permitted`), so it is held until the socket
             // closes, including after a WebSocket upgrade, when this serve
             // future has already completed.
-            tokio::spawn(serve_http_connection(
-                crate::http_serve::Permitted::new(
-                    crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
-                    permit,
-                ),
-                svc,
-                conn_stop.shutdown(),
-                header_read_timeout,
-            ));
+            let io = crate::http_serve::Permitted::new(
+                crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
+                permit,
+            );
+            if answer_then_close {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    std::future::pending::<()>(),
+                    header_read_timeout,
+                ));
+            } else {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    conn_stop.shutdown(),
+                    header_read_timeout,
+                ));
+            }
         }
     });
 
-    Ok(server_handle)
+    server_handle
 }
 
 /// Core's `getblocktemplate` long poll: hold the call until the tip moves
@@ -6646,5 +6723,113 @@ mod tls_surface_tests {
 
         let _ = shutdown_tx.send(true);
         let _ = handle.stop();
+    }
+}
+
+#[cfg(test)]
+mod startup_handoff_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct Loading;
+    impl crate::rpc::warmup::WarmupStatus for Loading {
+        fn message(&self) -> String {
+            "Loading block index...".to_string()
+        }
+    }
+
+    /// `getblockcount` as Core's framework sends it, credentials `u:p`.
+    async fn send_request(stream: &mut TcpStream) {
+        let body = r#"{"version":"1.1","method":"getblockcount","params":[],"id":0}"#;
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+    }
+
+    /// One reply: its lower-cased head and its body.
+    async fn read_reply(stream: &mut TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("a reply within 5s")
+                .expect("a reply, not a reset");
+            assert!(n > 0, "the connection was closed without a reply");
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
+                return (head, body);
+            }
+        }
+    }
+
+    /// A client that has connected to the startup listener when it is stopped
+    /// for the hand-off to the full server is answered, not cut off: Core's
+    /// functional-test framework polls with a new connection each try and
+    /// does not retry a broken pipe. Both a fresh connection and an idle one
+    /// that has already been answered get the `-28` for their next request,
+    /// with `Connection: close`, and then the server closes them.
+    #[tokio::test]
+    async fn the_startup_listener_answers_its_connections_after_it_stops() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let handle = serve_plain_listener(
+            tcp,
+            ServerConfig::default(),
+            Arc::new(RpcAuth::from_user_pass("u".into(), "p".into())),
+            Arc::new(Vec::new()),
+            Methods::new(),
+            None,
+            8,
+            AdmissionState::new(4, 16),
+            None,
+            None,
+            Some(crate::rpc::warmup::WarmupLayer::new(Arc::new(Loading))),
+            Some(Duration::from_secs(30)),
+        );
+
+        // Answered once, then idle on keep-alive.
+        let mut used = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut used).await;
+        let (head, body) = read_reply(&mut used).await;
+        assert!(body.contains("-28"), "{head}\n{body}");
+        assert!(!head.contains("connection: close"), "{head}");
+        // Connected, nothing sent yet. The accept loop is running (it took
+        // `used`); give it a moment to take this one too.
+        let mut fresh = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        handle.stop().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for (name, stream) in [("fresh", &mut fresh), ("used", &mut used)] {
+            send_request(stream).await;
+            let (head, body) = read_reply(stream).await;
+            assert!(body.contains("-28"), "{name}: {head}\n{body}");
+            assert!(head.contains("connection: close"), "{name}: {head}");
+            let mut rest = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest))
+                .await
+                .expect("closed within 5s")
+                .unwrap_or(0);
+            assert_eq!(n, 0, "{name}: closed after the reply");
+        }
+        // The listener itself is gone.
+        assert!(TcpStream::connect(addr).await.is_err());
     }
 }
