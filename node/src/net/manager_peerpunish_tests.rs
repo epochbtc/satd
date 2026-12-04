@@ -864,6 +864,17 @@ fn an_invalid_header_discourages_its_sender_at_once() {
             .is_none()
     );
     assert_eq!(outcome(&pm, 1), Outcome::Discouraged, "bad-prevblk");
+    // The single-header path (a `cmpctblock`, an unrequested block) refuses
+    // it too, so it never becomes the best header.
+    assert!(matches!(
+        pm.chain_state.accept_header(&child.header),
+        Err(crate::chain::state::ChainError::BadPrevBlock)
+    ));
+    assert!(
+        pm.chain_state
+            .get_block_index(&child.block_hash())
+            .is_none()
+    );
 
     // time-too-new: not the peer's fault.
     let (pm, _dir) = mk_pm();

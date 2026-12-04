@@ -969,3 +969,30 @@ fn a_known_address_is_refreshed_only_past_the_update_interval() {
     gossip(&pm, 3, src_b, &[((now - 8 * D) as u32, b)]);
     assert_eq!(book_seen(&pm, b), now - 8 * D);
 }
+
+/// A gossiped IPv4-mapped IPv6 address is the IPv4 address, one book entry
+/// per host, as Core's `CNetAddr` holds it. rust-bitcoin reads a legacy
+/// `addr` entry so already; an `addrv2` `IPv6` entry it does not.
+/// Perturbation: drop the normalization and the mapped form gets an entry
+/// of its own.
+#[test]
+fn a_gossiped_mapped_address_is_its_ipv4_address() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message};
+    let (pm, _dir) = mk_pm();
+    gossip(&pm, 1, [9, 9, 9, 9], &[]);
+    let v4 = std::net::Ipv4Addr::new(1, 2, 3, 4);
+    let msg = NetworkMessage::AddrV2(vec![AddrV2Message {
+        time: now_unix_secs() as u32,
+        services: bitcoin::p2p::ServiceFlags::NETWORK,
+        addr: AddrV2::Ipv6(v4.to_ipv6_mapped()),
+        port: 8333,
+    }]);
+    pm.handle_message(1, msg, InFlight::adopt(None));
+    let book = pm.addrman.read();
+    assert!(
+        book.get(&PeerAddr::Socket(SocketAddr::from((v4, 8333))))
+            .is_some()
+    );
+    let mapped = SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), 8333);
+    assert!(book.get(&PeerAddr::Socket(mapped)).is_none());
+}

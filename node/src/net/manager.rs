@@ -8933,7 +8933,9 @@ impl PeerManager {
                 let source = self.peer_ip(id);
                 let mut processed = 0u64;
                 for (n_time, addr) in &admitted {
-                    let sock_addr = addr.socket_addr().ok();
+                    // A mapped IPv4 address is the IPv4 address, as Core's
+                    // `CNetAddr` reads it: one book entry per host.
+                    let sock_addr = addr.socket_addr().ok().map(canonical_socket_addr);
                     // Core looks no further at a banned address, and does
                     // not count it processed.
                     if sock_addr.is_some_and(|sa| self.is_addr_banned_or_discouraged(&sa)) {
@@ -9088,7 +9090,7 @@ impl PeerManager {
                         // IPv4 / IPv6 (and, under a proxy, anything else with a
                         // socket form) flow through the clearnet address book.
                         _ => {
-                            let sock_addr = addr_msg.socket_addr().ok();
+                            let sock_addr = addr_msg.socket_addr().ok().map(canonical_socket_addr);
                             // As for `addr`.
                             if sock_addr.is_some_and(|sa| self.is_addr_banned_or_discouraged(&sa)) {
                                 continue;

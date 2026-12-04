@@ -3260,6 +3260,11 @@ impl ChainState {
             .store
             .get_block_index(&header.prev_blockhash)
             .ok_or(ChainError::PrevBlockNotFound)?;
+        // Core's `AcceptBlockHeader`: not on a block marked invalid
+        // (`bad-prevblk`, `BLOCK_INVALID_PREV`), as in `accept_headers`.
+        if parent.status == BlockStatus::Invalid {
+            return Err(ChainError::BadPrevBlock);
+        }
 
         let new_height = parent.height + 1;
 
