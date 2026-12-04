@@ -145,11 +145,12 @@ impl MempoolAddrIndex {
     /// entries. Used after a `RecvError::Lagged` so the index re-converges
     /// with the canonical mempool state.
     ///
-    /// The events it missed carried the spent output values, so it looks
-    /// them up, outside a reorg's settling window: inside it, a parent the
-    /// reorg disconnected is in neither the chain nor the mempool yet. The
-    /// rows are built before the index is locked, so readers are not held
-    /// for that wait.
+    /// The events it missed carried the spent output values. The entry keeps
+    /// them too under `streamprevoutmeta` `amount` (the default) or `full`;
+    /// otherwise it looks them up, outside a reorg's settling window: inside
+    /// it, a parent the reorg disconnected is in neither the chain nor the
+    /// mempool yet. The rows are built before the index is locked, so
+    /// readers are not held for that wait.
     pub fn resync_from(
         index: &RwLock<Self>,
         snapshot: &[(Txid, MempoolEntry)],
@@ -163,7 +164,7 @@ impl MempoolAddrIndex {
                     let rows = tx_rows(
                         &entry.tx,
                         &entry.prev_scripthashes,
-                        None,
+                        Some(&entry.prev_amounts),
                         chain_state,
                         mempool,
                     );
@@ -621,6 +622,21 @@ mod tests {
         confirm_parent_mid_lookup(&family);
         let index = RwLock::new(MempoolAddrIndex::new());
         MempoolAddrIndex::resync_from(&index, &snapshot, &family.cs, &family.mempool);
+        family.assert_spending_row(&index);
+    }
+
+    /// A lagged resync during a reorg that outlasts its wait takes the
+    /// amounts the entries keep (`streamprevoutmeta` `amount`, the default)
+    /// rather than counting a disconnected parent's output at 0.
+    #[test]
+    fn a_resync_past_a_reorgs_wait_takes_the_entries_amounts() {
+        let family = Family::new(true);
+        let held = HeldReorg::invalidate_tip(family.cs.clone());
+        let snapshot = family.mempool.get_acting_entries();
+        assert!(!snapshot[0].1.prev_amounts.is_empty(), "kept by default");
+        let index = RwLock::new(MempoolAddrIndex::new());
+        MempoolAddrIndex::resync_from(&index, &snapshot, &family.cs, &family.mempool);
+        drop(held);
         family.assert_spending_row(&index);
     }
 
