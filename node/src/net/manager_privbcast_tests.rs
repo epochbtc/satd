@@ -53,9 +53,19 @@ struct FakeTor {
 }
 
 async fn fake_tor(backend: SocketAddr) -> FakeTor {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
+    fake_tor_with(backend, None).await
+}
+
+/// [`fake_tor`]; with `stall_after`, it forwards only that many bytes from
+/// the node to the peer and then stops reading from the node altogether
+/// (with a small receive buffer), as a peer that stops reading does.
+async fn fake_tor_with(backend: SocketAddr, stall_after: Option<usize>) -> FakeTor {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if stall_after.is_some() {
+        socket.set_recv_buffer_size(4096).unwrap();
+    }
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(16).unwrap();
     let addr = listener.local_addr().unwrap();
     let asked: Arc<parking_lot::Mutex<Vec<Asked>>> = Default::default();
     let seen = asked.clone();
@@ -118,7 +128,28 @@ async fn fake_tor(backend: SocketAddr) -> FakeTor {
                 match TcpStream::connect(backend).await {
                     Ok(mut out) => {
                         sock.write_all(&reply(0x00)).await.ok()?;
-                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut out).await;
+                        let Some(budget) = stall_after else {
+                            let _ = tokio::io::copy_bidirectional(&mut sock, &mut out).await;
+                            return None;
+                        };
+                        let (mut from_node, mut to_node) = sock.into_split();
+                        let (mut from_peer, mut to_peer) = out.into_split();
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut from_peer, &mut to_node).await;
+                        });
+                        let mut left = budget;
+                        let mut buf = [0u8; 512];
+                        while left > 0 {
+                            let n = from_node.read(&mut buf[..left.min(512)]).await.ok()?;
+                            if n == 0 {
+                                return None;
+                            }
+                            to_peer.write_all(&buf[..n]).await.ok()?;
+                            left -= n;
+                        }
+                        // Read nothing more, and hold the connection open.
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                        drop((from_node, to_peer));
                     }
                     Err(_) => {
                         let _ = sock.write_all(&reply(0x05)).await;
@@ -925,4 +956,129 @@ fn a_private_broadcast_connection_takes_no_slot() {
     assert_eq!(ConnType::from_addconnection_str("private-broadcast"), None);
     assert!(!ConnType::PrivateBroadcast.wants_tx_relay());
     assert!(!ConnType::PrivateBroadcast.relays_addrs());
+}
+
+// ---- Review fixes ----
+
+/// A peer that stops reading (here: the path to it stops taking bytes
+/// once the handshake and the `inv` are through, so the large transaction
+/// cannot be written) does not hold the session past its lifetime: the
+/// send is cut off at the deadline and the slot is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_stops_reading_is_closed_at_the_lifetime() {
+    let (peer, log) = scripted_peer(vec![Script::core()]).await;
+    // Our version, verack and inv get through, byte for byte.
+    let wire = |m: NetworkMessage| {
+        bitcoin::consensus::serialize(&bitcoin::p2p::message::RawNetworkMessage::new(
+            Magic::REGTEST,
+            m,
+        ))
+        .len()
+    };
+    let budget = wire(NetworkMessage::Version(
+        PeerManager::private_broadcast_version(),
+    )) + wire(NetworkMessage::Verack)
+        + wire(NetworkMessage::Inv(vec![Inventory::Transaction(
+            bitcoin::Txid::from_byte_array([0; 32]),
+        )]));
+    let tor = fake_tor_with(peer, Some(budget)).await;
+    let (pm, _dir, _shutdown) = mk_pm_proxies(None, Some(&tor.addr.to_string()));
+    *pm.private_broadcast.lifetime.lock() = Some(Duration::from_secs(2));
+    // A transaction far larger than any socket buffer on the way.
+    let mut tx = witness_tx(40);
+    let mut w = Witness::new();
+    w.push(vec![0u8; 3_500_000]);
+    tx.input[0].witness = w;
+    let target = onion(ONION_A);
+    book_add_peer(&pm, &target);
+    pm.private_broadcast.queue.lock().add(tx);
+    pm.spawn_private_broadcast_dial(target);
+    wait_for(
+        || !log.lock().is_empty() && log.lock()[0].len() >= 3,
+        "the inv",
+    )
+    .await;
+    let started = Instant::now();
+    wait_for(|| !ends(&pm).is_empty(), "the session ends").await;
+    assert_eq!(ends(&pm), [SessionEnd::Timeout]);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    wait_for(
+        || pm.private_broadcast_connections() == 0,
+        "the slot is freed",
+    )
+    .await;
+    assert_eq!(commands(&log.lock()[0]), ["version", "verack", "inv"]);
+}
+
+/// A private broadcast connection whose peer left the table before its
+/// task ran (networking turned off, shutdown) sends nothing, not even our
+/// real `version`, and frees its slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_gone_before_its_task_sends_nothing() {
+    let (peer, log) = scripted_peer(vec![Script::core()]).await;
+    let (pm, _dir, _shutdown) = mk_pm_proxies(None, None);
+    let id = 77;
+    pm.private_broadcast.slots.lock().open.insert(
+        id,
+        OpenSlot {
+            picked: false,
+            target: onion(ONION_A),
+        },
+    );
+    assert_eq!(pm.private_broadcast_connections(), 1);
+    let stream = TcpStream::connect(peer).await.unwrap();
+    let conn = Connection::with_magic(stream, Magic::REGTEST);
+    let (_tx, rx) = mpsc::channel::<NetworkMessage>(8);
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        pm.peer_task(
+            id,
+            IncomingTransport::Established(Box::new(conn)),
+            Direction::Outbound,
+            rx,
+        ),
+    )
+    .await;
+    assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        log.lock().iter().all(|c| c.is_empty()),
+        "something was sent: {:?}",
+        log.lock()
+    );
+    assert_eq!(pm.private_broadcast_connections(), 0, "the slot leaked");
+}
+
+/// Between its dial ending and its peer joining the table, a connection
+/// still holds its target: no second private broadcast connection is
+/// drawn to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_slot_holds_its_target_before_the_peer_is_registered() {
+    let (pm, _dir, _s) = mk_pm_proxies(None, Some("127.0.0.1:9"));
+    let target = onion(ONION_A);
+    book_add_peer(&pm, &target);
+    assert_eq!(
+        pm.private_broadcast_draw_target(Network::Onion),
+        Some(target.clone())
+    );
+    // The dial's hand-over, with the peer not in the table yet.
+    {
+        let mut slots = pm.private_broadcast.slots.lock();
+        slots.dialing.insert(0, target.clone());
+        slots.dialing.remove(&0);
+        slots.open.insert(
+            5,
+            OpenSlot {
+                picked: false,
+                target: target.clone(),
+            },
+        );
+    }
+    assert!(pm.peers.read().is_empty());
+    assert_eq!(pm.private_broadcast_draw_target(Network::Onion), None);
+    pm.private_broadcast_conn_ended(5);
+    assert_eq!(
+        pm.private_broadcast_draw_target(Network::Onion),
+        Some(target)
+    );
 }

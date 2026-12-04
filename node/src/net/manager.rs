@@ -18395,14 +18395,25 @@ impl PeerManager {
             conn.set_counters(stats);
         }
 
+        // The peer may already be gone: `setnetworkactive false` or shutdown
+        // cleared the table between its registration and here. Its type is
+        // then unknown, and guessing (`conn_type_of`'s full-relay default)
+        // would send our real `version` over a connection that may have
+        // been a private broadcast or survey one. Close it unused, and free
+        // a private broadcast slot it held.
+        let Some(conn_type) = self.peers.read().get(&id).map(|h| h.info.conn_type) else {
+            tracing::debug!("peer={id} left the peer table before its handshake, closing");
+            self.private_broadcast_conn_ended(id);
+            return Ok(());
+        };
         // A survey connection runs a session of its own past the handshake
         // and never joins the connected peers (`survey_conn`).
-        if self.conn_type_of(id) == ConnType::Survey {
+        if conn_type == ConnType::Survey {
             return self.run_survey_connection(id, conn, connected_at).await;
         }
         // So does a private broadcast connection, from its own blank
         // `version` on.
-        if self.conn_type_of(id) == ConnType::PrivateBroadcast {
+        if conn_type == ConnType::PrivateBroadcast {
             return self.run_private_broadcast_session(id, conn).await;
         }
 

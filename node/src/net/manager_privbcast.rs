@@ -79,8 +79,17 @@ struct Slots {
     /// Dials under way, by a token of their own, with their targets.
     dialing: HashMap<u64, PeerAddr>,
     next_token: u64,
-    /// Open connections, and whether each has picked its transaction.
-    open: HashMap<PeerId, bool>,
+    /// Open connections: whether each has picked its transaction, and the
+    /// target it was dialled at. The target stays reserved here from the
+    /// moment the dial ends until the connection closes, so no second
+    /// connection goes to it while the peer is not yet registered.
+    open: HashMap<PeerId, OpenSlot>,
+}
+
+#[derive(Debug)]
+struct OpenSlot {
+    picked: bool,
+    target: PeerAddr,
 }
 
 impl Slots {
@@ -91,7 +100,13 @@ impl Slots {
     /// Dials and connections that have not picked a transaction yet: each
     /// stands for one of the connections the queue needs.
     fn unassigned(&self) -> usize {
-        self.dialing.len() + self.open.values().filter(|picked| !**picked).count()
+        self.dialing.len() + self.open.values().filter(|s| !s.picked).count()
+    }
+
+    /// Whether a dial or an open connection holds `target`.
+    fn holds(&self, target: &PeerAddr) -> bool {
+        self.dialing.values().any(|a| a == target)
+            || self.open.values().any(|s| &s.target == target)
     }
 }
 
@@ -323,7 +338,9 @@ impl PeerManager {
 
     /// Whether a private broadcast connection may go to `target`: a valid
     /// address, not connected or being dialled (by any connection), not
-    /// banned or discouraged, and not one of ours.
+    /// held by another private broadcast connection (dialling, or open and
+    /// not yet in the peer table), not banned or discouraged, and not one
+    /// of ours.
     fn private_broadcast_may_target(&self, target: &PeerAddr) -> bool {
         let valid = match target {
             PeerAddr::Socket(sa) => crate::net::is_valid(sa.ip()),
@@ -332,13 +349,7 @@ impl PeerManager {
         valid
             && !self.is_book_addr_connected(target)
             && !self.is_dial_in_flight(target)
-            && !self
-                .private_broadcast
-                .slots
-                .lock()
-                .dialing
-                .values()
-                .any(|a| a == target)
+            && !self.private_broadcast.slots.lock().holds(target)
             && !self.is_peer_addr_banned_or_discouraged(target)
             && !self.is_own_address(target)
     }
@@ -380,8 +391,15 @@ impl PeerManager {
         };
         {
             let mut slots = self.private_broadcast.slots.lock();
+            // One step, so the target is never unreserved in between.
             slots.dialing.remove(&token);
-            slots.open.insert(id, false);
+            slots.open.insert(
+                id,
+                OpenSlot {
+                    picked: false,
+                    target: target.clone(),
+                },
+            );
         }
         if !self.is_network_active() {
             self.private_broadcast_conn_ended(id);
@@ -497,7 +515,7 @@ impl PeerManager {
     /// A private broadcast connection ended (or never started): it no
     /// longer holds its transaction or its slot, and the loop replaces it
     /// if its transaction still needs a peer. Safe to call twice.
-    fn private_broadcast_conn_ended(&self, id: PeerId) {
+    pub(super) fn private_broadcast_conn_ended(&self, id: PeerId) {
         let state = &self.private_broadcast;
         if state.slots.lock().open.remove(&id).is_none() {
             return;
@@ -616,12 +634,16 @@ impl PeerManager {
             Next::Closed => SessionEnd::PeerClosed,
             Next::Aborted => SessionEnd::Aborted,
         };
-        if writer
-            .send(NetworkMessage::Version(Self::private_broadcast_version()))
-            .await
-            .is_err()
+        if let Err(end) = send_bounded(
+            writer,
+            NetworkMessage::Version(Self::private_broadcast_version()),
+            handshake_by,
+            SessionEnd::HandshakeTimeout,
+            abort,
+        )
+        .await
         {
-            return SessionEnd::PeerClosed;
+            return end;
         }
 
         // The peer's `version`; anything before it is ignored.
@@ -667,8 +689,16 @@ impl PeerManager {
             );
             return SessionEnd::NoRelay;
         }
-        if writer.send(NetworkMessage::Verack).await.is_err() {
-            return SessionEnd::PeerClosed;
+        if let Err(end) = send_bounded(
+            writer,
+            NetworkMessage::Verack,
+            handshake_by,
+            SessionEnd::HandshakeTimeout,
+            abort,
+        )
+        .await
+        {
+            return end;
         }
         if onion {
             self.private_broadcast.note_tor_handshake();
@@ -691,7 +721,7 @@ impl PeerManager {
                 crate::time::now_micros(),
             );
             if let Some(slot) = self.private_broadcast.slots.lock().open.get_mut(&id) {
-                *slot = true;
+                slot.picked = true;
             }
             match picked {
                 Some(tx) => tx,
@@ -710,12 +740,16 @@ impl PeerManager {
             "P2P handshake completed, sending INV for txid={txid}, wtxid={}, peer={id}",
             crate::validation::decode::wtxid(&tx)
         );
-        if writer
-            .send(NetworkMessage::Inv(vec![Inventory::Transaction(txid)]))
-            .await
-            .is_err()
+        if let Err(end) = send_bounded(
+            writer,
+            NetworkMessage::Inv(vec![Inventory::Transaction(txid)]),
+            lifetime,
+            SessionEnd::Timeout,
+            abort,
+        )
+        .await
         {
-            return SessionEnd::PeerClosed;
+            return end;
         }
 
         // Only `getdata` and `pong` count from here; everything else is
@@ -750,12 +784,16 @@ impl PeerManager {
                         );
                         return SessionEnd::UnexpectedGetData;
                     }
-                    if writer
-                        .send(NetworkMessage::Tx(tx.as_ref().clone()))
-                        .await
-                        .is_err()
+                    if let Err(end) = send_bounded(
+                        writer,
+                        NetworkMessage::Tx(tx.as_ref().clone()),
+                        lifetime,
+                        SessionEnd::Timeout,
+                        abort,
+                    )
+                    .await
                     {
-                        return SessionEnd::PeerClosed;
+                        return end;
                     }
                     if ping.is_none() {
                         let nonce = loop {
@@ -764,8 +802,16 @@ impl PeerManager {
                                 break n;
                             }
                         };
-                        if writer.send(NetworkMessage::Ping(nonce)).await.is_err() {
-                            return SessionEnd::PeerClosed;
+                        if let Err(end) = send_bounded(
+                            writer,
+                            NetworkMessage::Ping(nonce),
+                            lifetime,
+                            SessionEnd::Timeout,
+                            abort,
+                        )
+                        .await
+                        {
+                            return end;
                         }
                         ping = Some(nonce);
                     }
@@ -788,6 +834,32 @@ impl PeerManager {
                 ),
             }
         }
+    }
+}
+
+/// Send `msg`, bounded as the session is: by `deadline` (ending the
+/// session as `timeout`) and by the node closing the connection (`abort`).
+/// A peer that stops reading would otherwise hold the session, and its
+/// slot, past its lifetime, and out of reach of `disconnectnode`, a ban or
+/// shutdown. A send cut short leaves the stream mid-message; the session
+/// ends and the connection closes, so nothing else is written to it.
+async fn send_bounded(
+    writer: &mut crate::net::connection::ConnectionWriter,
+    msg: NetworkMessage,
+    deadline: tokio::time::Instant,
+    timeout: SessionEnd,
+    abort: &tokio::sync::Notify,
+) -> Result<(), SessionEnd> {
+    tokio::select! {
+        r = tokio::time::timeout_at(deadline, writer.send(msg)) => match r {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(SessionEnd::PeerClosed),
+            Err(_) => {
+                tracing::debug!(target: LOG, "Disconnecting: a send did not finish by the session's deadline");
+                Err(timeout)
+            }
+        },
+        _ = abort.notified() => Err(SessionEnd::Aborted),
     }
 }
 
