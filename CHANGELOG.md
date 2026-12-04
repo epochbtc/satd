@@ -16,6 +16,8 @@ written up in full in the in-development
 [`docs/release-notes/0.8.0-pre.md`](docs/release-notes/0.8.0-pre.md).
 It includes every fix shipped in 0.7.1:
 
+- P2P: gossiped addresses are relayed on to one or two peers, as Core's `RelayAddress` (#1423).
+- P2P: Core parity: addr times kept (#1421); no witness for `MSG_TX`/`MSG_BLOCK` (#1422); `MSG_TX` invs, `getblocks` continuation, mapped-IPv4 normalization and `IPV6_V6ONLY`, invalid headers disconnect (#1424).
 - Config: `bitcoin.conf` refuses a line without `=` (#1466) and a value that does not parse (#1464), and reads `regtest.key=` as Core does (#1465).
 - sat-cli: `-rpcwait` retries a node in warmup, `-rpcwaittimeout` added, `-rpcclienttimeout` applied (#1425).
 - sat-tui: the High fee tier shows the next block's median beside the default (`5.0 / 6.0`), the median being the `conservative` estimate and what mempool.space quotes as high priority.
@@ -151,6 +153,7 @@ It includes every fix shipped in 0.7.1:
 - IBD: header sync no longer downloads the header chain many times over (5.6 GB of `headers` for a 78 MB chain) (#1229).
 - IBD: testnet4 and testnet3 get Core's default `-assumevalid`, and the stall watchdog counts verified script inputs, so a fresh testnet4 sync gets past block 51,540 (#1216).
 - Electrum and Esplora: `blockchain.transaction.broadcast` and `POST /tx` refuse a fee above 0.10 BTC/kvB and any value sent to an unspendable output, `sendrawtransaction`'s defaults; `broadcast_package` refuses the burn too (#1416).
+- RPC, Esplora, address index: `gettxout`, `gettxspendingprevout` and `getblocktemplate` wait out a reorg's mempool re-add; Esplora's single `/outspend` and `/utxo` no longer miss a spend or output confirming between their reads; the mempool address index keeps an input whose parent confirms or is reorged out (#1429, #1455, #1459).
 - Esplora, Electrum: during a reorg, a coin spent by a disconnected transaction no longer reads as unspent while the transaction is being returned to the mempool; pinned requests wait, or answer `chain view moved` (#1418). Also in 0.7.3.
 - Esplora: `/`, `/mempool`, `/mempool/txids`, `/mempool/recent` and `/tx/:txid/outspends` no longer copy the whole mempool on every request; any client that could reach Esplora could make the node do so at will. Also in 0.7.2.
 - Esplora: `GET /block/:hash/txs/summary` lists a block as one `[txid, fee, weight, value]` row per transaction, coinbase first, in the shape rbitcoin's Esplora serves, so the rbitcoin-space explorer lists a block without `getblock` verbosity 2.

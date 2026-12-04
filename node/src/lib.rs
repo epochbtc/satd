@@ -32,6 +32,9 @@ pub mod validation;
 pub mod warn_budget;
 pub mod warnings;
 
+#[cfg(test)]
+mod reorg_readd_fixture;
+
 /// The version this build reports: the Cargo.toml version, and for a
 /// development version (`-pre`) the commit it was built from, abbreviated
 /// to 7 hex digits (`0.8.0-pre-abcd123`). Set by `build.rs`.

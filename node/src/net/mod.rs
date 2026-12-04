@@ -1,4 +1,5 @@
 pub mod addr_rate;
+pub mod addr_relay;
 pub mod addrman;
 pub mod addrv2;
 pub mod altslots;
@@ -37,6 +38,7 @@ pub mod permissions;
 pub mod proxy;
 pub mod reachable;
 pub mod recent_rejects;
+pub mod rolling_bloom;
 pub mod seeding;
 pub mod send_queue;
 pub mod stats;
