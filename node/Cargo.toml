@@ -10,6 +10,8 @@ repository.workspace = true
 bitcoin = { workspace = true, features = ["secp-recovery"] }
 jsonrpsee = { workspace = true }
 tokio = { workspace = true }
+# `IPV6_V6ONLY` on the P2P listener (`PeerManager::bind_listener`).
+socket2 = "0.6"
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
