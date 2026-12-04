@@ -16,6 +16,8 @@ written up in full in the in-development
 [`docs/release-notes/0.8.0-pre.md`](docs/release-notes/0.8.0-pre.md).
 It includes every fix shipped in 0.7.1:
 
+- Config: `bitcoin.conf` refuses a line without `=` (#1466) and a value that does not parse (#1464), and reads `regtest.key=` as Core does (#1465).
+- sat-cli: `-rpcwait` retries a node in warmup, `-rpcwaittimeout` added, `-rpcclienttimeout` applied (#1425).
 - sat-tui: the High fee tier shows the next block's median beside the default (`5.0 / 6.0`), the median being the `conservative` estimate and what mempool.space quotes as high priority.
 - Consensus: `-consensus` defaults to `cpp-shadow`, the Rust engine deciding and Core's interpreter checking it; `rust-shadow` keeps the old order.
 - Network: testnet5 (BIP 95): `-testnet5`, `-chain=testnet5` or `testnet5=1`; data in `testnet5/`, ports 18353 (P2P) and 18352 (RPC); no seeds yet, so give it `-connect` or `-addnode`.

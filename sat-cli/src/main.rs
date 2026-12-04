@@ -131,8 +131,21 @@ struct Cli {
     )]
     datadir: Option<PathBuf>,
 
+    /// Bitcoin Core's `-rpcwait`: retry until the server answers, while it
+    /// cannot be reached and while it answers -28 (warming up).
     #[arg(long, help = "Wait for server to start", global = true)]
     rpcwait: bool,
+
+    /// Bitcoin Core's `-rpcwaittimeout=<n>`: under `-rpcwait`, give up after
+    /// n seconds; 0 (the default) or less waits forever.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Timeout in seconds to wait for the RPC server to start, or 0 for no timeout (default: 0)",
+        global = true,
+        allow_hyphen_values = true
+    )]
+    rpcwaittimeout: Option<i64>,
 
     /// Bitcoin Core's `-generate` mines to a wallet address. satd has no
     /// wallet, so this is refused with a pointer to the keyless RPCs.
@@ -171,10 +184,16 @@ struct Cli {
     #[arg(long, global = true)]
     stdinrpcpass: bool,
 
-    /// Bitcoin Core compat: RPC client timeout in seconds (accepted and
-    /// ignored; sat-cli uses a fixed internal timeout).
-    #[arg(long, global = true)]
-    rpcclienttimeout: Option<u64>,
+    /// Bitcoin Core's `-rpcclienttimeout=<n>`: the timeout of each HTTP
+    /// request in seconds; 0 or less means none.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Timeout in seconds during HTTP requests, or 0 for no timeout (default: 900)",
+        global = true,
+        allow_hyphen_values = true
+    )]
+    rpcclienttimeout: Option<i64>,
 
     #[command(subcommand)]
     command: Cmd,
@@ -381,6 +400,7 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         "rpcclientkey",
         "datadir",
         "rpcwait",
+        "rpcwaittimeout",
         "output",
         "named",
         "nonamed",
@@ -1064,12 +1084,49 @@ async fn main() {
     // A bad flag combination or unreadable PEM is fatal here rather than
     // per-request: every retry would fail identically, and `-rpcwait` would
     // spin forever on a typo in a path.
-    let client = match tls.build(reqwest::Client::builder()) {
+    let mut builder = reqwest::Client::builder();
+    let client_timeout = cli
+        .rpcclienttimeout
+        .unwrap_or(DEFAULT_HTTP_CLIENT_TIMEOUT_SECS);
+    if client_timeout > 0 {
+        builder = builder.timeout(std::time::Duration::from_secs(client_timeout as u64));
+    }
+    let client = match tls.build(builder) {
         Ok(client) => client,
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
+    };
+
+    // Core's `ConnectAndCallRPC` (src/bitcoin-cli.cpp): under `-rpcwait`, a
+    // server that cannot be reached or answers -28 (RPC_IN_WARMUP) is retried
+    // once a second until `-rpcwaittimeout` runs out (never, at 0 or less);
+    // then, or at once without `-rpcwait`, the last transient error is
+    // reported as Core reports it.
+    let wait_timeout = cli.rpcwaittimeout.unwrap_or(0);
+    let deadline = (wait_timeout > 0)
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(wait_timeout as u64));
+    let transient = |what: String| {
+        if cli.rpcwait && deadline.is_none_or(|d| std::time::Instant::now() < d) {
+            return;
+        }
+        eprintln!("error: timeout on transient error: {what}");
+        std::process::exit(1);
+    };
+    let cannot_connect = |e: &reqwest::Error| {
+        // Core puts libevent's reason in parentheses; the innermost source
+        // is the useful one here (`Connection refused`, a TLS failure).
+        let mut cause: &dyn std::error::Error = e;
+        while let Some(next) = cause.source() {
+            cause = next;
+        }
+        format!(
+            "Could not connect to the server {}:{} ({cause})\n\n\
+             Make sure the satd server is running and that you are connecting to the correct RPC port.\n\
+             Use \"sat-cli -help\" for more info.",
+            conn.host, conn.port
+        )
     };
 
     loop {
@@ -1078,6 +1135,11 @@ async fn main() {
         }
         // Only `-rpcwait` gets here without credentials: no cookie yet.
         let Some((auth_user, auth_pass)) = auth.clone() else {
+            transient(format!(
+                "Could not locate RPC credentials. No authentication cookie could be found, \
+                 and RPC password is not set.\nConfiguration file: {}",
+                conn.conf_path.display()
+            ));
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             continue;
         };
@@ -1117,6 +1179,11 @@ async fn main() {
                         .and_then(|m| m.as_str())
                         .unwrap_or("Unknown error");
                     let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+                    if cli.rpcwait && code == RPC_IN_WARMUP {
+                        transient("server in warmup".to_string());
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        continue;
+                    }
                     eprintln!("error code: {}\nerror message:\n{}", code, msg);
                     std::process::exit(1);
                 }
@@ -1127,7 +1194,8 @@ async fn main() {
                 break;
             }
             Err(e) => {
-                if cli.rpcwait && is_connection_error(&e) {
+                if is_connection_error(&e) {
+                    transient(cannot_connect(&e));
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     continue;
                 }
@@ -1138,8 +1206,14 @@ async fn main() {
     }
 }
 
+/// Core's `RPC_IN_WARMUP`: the server is up but still loading.
+const RPC_IN_WARMUP: i64 = -28;
+
+/// Core's `DEFAULT_HTTP_CLIENT_TIMEOUT` (src/bitcoin-cli.cpp), seconds.
+const DEFAULT_HTTP_CLIENT_TIMEOUT_SECS: i64 = 900;
+
 fn is_connection_error(e: &reqwest::Error) -> bool {
-    e.is_connect() || e.is_request()
+    e.is_connect() || e.is_request() || e.is_timeout()
 }
 
 /// Read one or more private keys. When stdin is a terminal, prompt without echo
