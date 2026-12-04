@@ -6819,13 +6819,31 @@ mod startup_handoff_tests {
         drop(later);
 
         handle.stop().unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
+        // The stop reaches the connections through a task of its own, so
+        // `used` may be answered once more without the close first; every
+        // answer is `-28`, and one with the close ends it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            send_request(&mut used).await;
+            let (head, body) = read_reply(&mut used).await;
+            assert!(body.contains("-28"), "used: {head}\n{body}");
+            if head.contains("connection: close") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "used: no close 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // From here on the stop is seen, so `fresh` is answered with the
+        // close on its first request.
+        send_request(&mut fresh).await;
+        let (head, body) = read_reply(&mut fresh).await;
+        assert!(body.contains("-28"), "fresh: {head}\n{body}");
+        assert!(head.contains("connection: close"), "fresh: {head}");
         for (name, stream) in [("fresh", &mut fresh), ("used", &mut used)] {
-            send_request(stream).await;
-            let (head, body) = read_reply(stream).await;
-            assert!(body.contains("-28"), "{name}: {head}\n{body}");
-            assert!(head.contains("connection: close"), "{name}: {head}");
             let mut rest = [0u8; 16];
             let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest))
                 .await
@@ -6833,7 +6851,14 @@ mod startup_handoff_tests {
                 .unwrap_or(0);
             assert_eq!(n, 0, "{name}: closed after the reply");
         }
-        // The listener itself is gone.
-        assert!(TcpStream::connect(addr).await.is_err());
+        // The listener itself goes once the accept loop sees the stop.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(addr).await.is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the listener still accepts 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
