@@ -337,6 +337,9 @@ pub struct PeerInfo {
     /// lazily, on the first addr-related message the peer sends, so a peer
     /// that never participates in addr relay is never counted as doing so.
     pub addr_relay_enabled: bool,
+    /// What the peer is known to have and what is queued for it: Core's
+    /// `m_addr_known`, `m_addrs_to_send` and `m_next_addr_send`.
+    pub addr_relay: crate::net::addr_relay::AddrRelay,
     /// The rate limit on the addresses this peer announces, and its
     /// `getpeerinfo` counters: Core's address token bucket.
     pub addr_rate: crate::net::addr_rate::AddrTokenBucket,
@@ -454,6 +457,7 @@ impl PeerInfo {
             wants_addrv2: false,
             wtxid_relay: false,
             addr_relay_enabled: false,
+            addr_relay: Default::default(),
             addr_rate: crate::net::addr_rate::AddrTokenBucket::new(crate::time::now_micros()),
             fee_filter: 0,
             conn_time: std::time::UNIX_EPOCH
