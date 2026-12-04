@@ -543,6 +543,76 @@ mod construction {
         assert!(json["error"].is_string());
     }
 
+    /// A transaction spending block 1's coinbase (mature at height 101)
+    /// into `outputs`. Signatures are not checked (`NoopVerifier`).
+    fn spend_first_coinbase(ctx: &McpContext, outputs: Vec<bitcoin::TxOut>) -> String {
+        let hash = ctx.chain_state.get_block_hash_by_height(1).unwrap();
+        let coinbase = ctx.chain_state.get_block(&hash).unwrap().txdata[0].clone();
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(coinbase.compute_txid(), 0),
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: bitcoin::Witness::new(),
+            }],
+            output: outputs,
+        };
+        hex::encode(bitcoin::consensus::serialize(&tx))
+    }
+
+    /// `send_transaction` applies `sendrawtransaction`'s default
+    /// `maxburnamount` (0) and `maxfeerate` (0.10 BTC/kvB), with its codes
+    /// and messages, as the Electrum and Esplora broadcasts do (#1456).
+    #[test]
+    fn test_send_transaction_applies_the_default_burn_and_fee_caps() {
+        let (ctx, _dir) = make_test_ctx_with_blocks(101);
+        let payout = ctx
+            .chain_state
+            .get_block(&ctx.chain_state.get_block_hash_by_height(1).unwrap())
+            .unwrap()
+            .txdata[0]
+            .output[0]
+            .clone();
+        let pay = |sats: u64| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(sats),
+            script_pubkey: payout.script_pubkey.clone(),
+        };
+        let total = payout.value.to_sat();
+
+        // Burns 1000 sat into an OP_RETURN.
+        let burn = bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::new_op_return([1u8, 2, 3]),
+        };
+        let raw = spend_first_coinbase(&ctx, vec![burn, pay(total - 11_000)]);
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -25, "{json}");
+        assert_eq!(json["error"], node::rpc::rawtx::MAX_BURN_EXCEEDED, "{json}");
+
+        // Pays all but one coin in fees.
+        let raw = spend_first_coinbase(&ctx, vec![pay(100_000_000)]);
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -25, "{json}");
+        assert_eq!(
+            json["error"], "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+            "{json}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 0);
+
+        // Within both, it goes out.
+        let raw = spend_first_coinbase(&ctx, vec![pay(total - 10_000)]);
+        let result = cst::send_transaction(&ctx, &raw, false);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()["error"].is_null(),
+            "{result}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 1);
+    }
+
     #[test]
     fn test_psbt_create() {
         let (ctx, _dir) = make_test_ctx();

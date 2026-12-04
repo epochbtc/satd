@@ -603,6 +603,14 @@ impl Store for ControllableStore {
         self.inner.get_filter_header(filter_type, height)
     }
     #[cfg(feature = "block-filter-index")]
+    fn get_filter_by_hash(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Option<(Vec<u8>, [u8; 32])> {
+        self.inner.get_filter_by_hash(filter_type, block_hash)
+    }
+    #[cfg(feature = "block-filter-index")]
     fn block_filter_index_complete(&self) -> bool {
         self.inner.block_filter_index_complete()
     }

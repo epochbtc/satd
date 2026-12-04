@@ -15556,9 +15556,8 @@ impl PeerManager {
     /// `max_height_diff` heights or more. satd used to ignore them all.
     ///
     /// A stop hash off the active chain that Core would still serve (a block
-    /// its `BlockRequestAllowed` admits) is ignored without a disconnect:
-    /// satd keeps filters for the active chain only, so it has nothing to
-    /// send, but the request is not one Core would hold against the peer.
+    /// its `BlockRequestAllowed` admits) is served as Core serves it, from the
+    /// filters a reorg kept under each disconnected block's hash.
     #[cfg(feature = "block-filter-index")]
     fn prepare_block_filter_request(
         &self,
@@ -15577,10 +15576,7 @@ impl PeerManager {
         }
         let stop_height = match self.chain_state.get_block_index(&stop_hash) {
             Some(e) if self.chain_state.active_chain_contains(&stop_hash, e.height) => e.height,
-            Some(e) if self.stale_block_request_allowed(&e) => {
-                tracing::debug!("no filters for block {stop_hash} off the active chain, peer={id}");
-                return None;
-            }
+            Some(e) if self.stale_block_request_allowed(&e) => e.height,
             _ => {
                 tracing::debug!(
                     "peer requested invalid block hash: {stop_hash}, disconnecting peer={id}"

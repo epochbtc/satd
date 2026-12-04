@@ -152,7 +152,9 @@ pub fn get_raw_transaction(
 
         let stored = chain_state
             .get_stored_block(&block_hash)
-            .ok_or((-1, "Block not available (pruned data)".to_string()))?;
+            // Core's `getrawtransaction`: `Block not available`, without the
+            // `(pruned data)` that `getblock` adds.
+            .ok_or((-1, "Block not available".to_string()))?;
 
         // Stored txids: a stripped transaction's are in its strip record.
         for (tx_idx, stored_txid) in stored.txids().into_iter().enumerate() {
@@ -372,7 +374,7 @@ pub(crate) fn decode_tx(
 /// `fundrawtransaction` reads a transaction this way, so a transaction only
 /// the legacy reading makes sense of, such as `createrawtransaction`'s
 /// answer with no inputs and an output, is a decode failure there.
-pub(crate) fn decode_hex_tx(tx_bytes: &[u8]) -> Option<bitcoin::Transaction> {
+pub fn decode_hex_tx(tx_bytes: &[u8]) -> Option<bitcoin::Transaction> {
     decode_tx(tx_bytes, false, true)
 }
 
@@ -384,7 +386,7 @@ pub(crate) const AT_LEAST_ONE_INPUT: &str = "Make sure the tx has at least one i
 
 /// Core's decode-failure message for `sendrawtransaction` and
 /// `signrawtransactionwithkey`.
-pub(crate) fn send_decode_failed() -> String {
+pub fn send_decode_failed() -> String {
     format!("TX decode failed. {AT_LEAST_ONE_INPUT}")
 }
 

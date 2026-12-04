@@ -597,7 +597,7 @@ status = "run"
 file = "p2p_blockfilters.py"
 status = "skip"
 reason = "feature-missing"
-note = "measured 2026-09-16: the L60 999-block sync now completes; the test runs to the filter checks and fails 'filter not found for non-active block'. IBD throughput is one fsync per block (#539), which left the sync a few seconds inside the 60s wait. Follow-up: hash-keyed block filters, then #539"
+note = "measured 2026-12-03: every filter check passes, the stale-block requests included (hash-keyed filters, #1428); fails at L270, where -peerblockfilters without -blockfilterindex must refuse to start ('Cannot set -peerblockfilters without -blockfilterindex.') and satd starts. Follow-up: that startup check"
 
 [[test]]
 file = "p2p_blocksonly.py"
@@ -926,9 +926,7 @@ status = "run"
 
 [[test]]
 file = "rpc_getblockfilter.py"
-status = "skip"
-reason = "feature-missing"
-note = "measured 2026-09-15: L46 getblockfilter answers -5 'filter not found for non-active block': the filter index is keyed by height, not hash. Follow-up: hash-keyed block filters"
+status = "run"
 
 [[test]]
 file = "rpc_getblockfrompeer.py"

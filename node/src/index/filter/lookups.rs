@@ -173,9 +173,57 @@ impl FilterIndex for RocksFilterIndex {
         Ok(out)
     }
 
+    fn stale_filter(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Result<Option<node_filter_index::FilterAndHeader>, IndexError> {
+        if !self.config.enabled {
+            return Err(IndexError::Disabled);
+        }
+        if filter_type != FILTER_TYPE_BASIC {
+            return Ok(None);
+        }
+        if !self.serving() {
+            return Err(IndexError::Incomplete);
+        }
+        Ok(self.store.get_filter_by_hash(filter_type, block_hash))
+    }
+
     fn is_complete(&self) -> bool {
         self.config.enabled && self.serving()
     }
+}
+
+/// The filter and filter header of `block_hash` at `height`, whether the
+/// block is on the active chain or was once and has been disconnected: Core's
+/// `LookupOne` (`index/blockfilterindex.cpp`), which reads the height row if
+/// it belongs to the block and the hash row otherwise.
+///
+/// An active block is read by height and then checked again, so a reorg
+/// that displaces it mid-read is answered from the hash row its disconnect
+/// wrote, never with another block's filter. `Ok(None)` when neither row
+/// exists.
+pub fn block_filter(
+    chain: &crate::chain::state::ChainState,
+    index: &dyn FilterIndex,
+    filter_type: u8,
+    block_hash: &bitcoin::BlockHash,
+    height: u32,
+) -> Result<Option<node_filter_index::FilterAndHeader>, IndexError> {
+    if chain.active_chain_contains(block_hash, height) {
+        let rows = index
+            .filter_at(filter_type, height)
+            .and_then(|f| index.header_at(filter_type, height).map(|h| (f, h)));
+        if chain.active_chain_contains(block_hash, height) {
+            return match rows {
+                Ok(rows) => Ok(Some(rows)),
+                Err(IndexError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+    }
+    index.stale_filter(filter_type, &block_hash.to_byte_array())
 }
 
 /// Compute the BIP 158 filter hash (`sha256d(filter_bytes)`) used to

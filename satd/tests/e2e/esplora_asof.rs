@@ -175,6 +175,17 @@ fn test_e2e_esplora_asof_answers_as_of_an_ancestor() {
         get(&esplora, &format!("/tx/{pending}/status?{asof}")).0,
         404
     );
+    // A txid known nowhere is unconfirmed at the tip, unknown as of a block.
+    let nowhere = "11".repeat(32);
+    let (status, _, _, body) = get(&esplora, &format!("/tx/{nowhere}/status"));
+    assert_eq!(
+        (status, json(&body)),
+        (200, serde_json::json!({"confirmed": false}))
+    );
+    assert_eq!(
+        get(&esplora, &format!("/tx/{nowhere}/status?{asof}")).0,
+        404
+    );
     // As of a block, the mempool is not part of the answer.
     let (_, _, _, body) = get(&esplora, &format!("/address/{dest}/txs?asof={h103}"));
     assert_eq!(

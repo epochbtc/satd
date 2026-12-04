@@ -3557,6 +3557,17 @@ fn the_package_rpcs_bound_their_array_and_check_topology() {
             "{method}"
         );
 
+        // The array is bounded before `maxfeerate` is parsed, as Core does:
+        // an empty array with a bad fee rate is still the array error.
+        let empty_bad_rate = node
+            .rpc_call_with_params(method, vec![json!([]), json!(-1)])
+            .unwrap();
+        assert_eq!(
+            empty_bad_rate["error"]["message"].as_str(),
+            Some("Array must contain between 1 and 25 transactions."),
+            "{method}: {empty_bad_rate}"
+        );
+
         let too_many: Vec<serde_json::Value> = (0..26).map(|_| json!(TX_WITHOUT_SIGDATA)).collect();
         let over = node
             .rpc_call_with_params(method, vec![json!(too_many)])
@@ -7143,6 +7154,71 @@ fn test_getblockfilter_rejects_non_active_hash() {
         response["error"].is_object(),
         "getblockfilter on unknown hash must error, got {:?}",
         response
+    );
+    node.stop();
+}
+
+/// A block a reorg took off the active chain keeps its filter under its hash,
+/// as Core's `CopyHeightIndexToHashIndex` does, so `getblockfilter` still
+/// answers for it with the filter and header it had; a block never
+/// connected is refused with Core's text (#1428).
+#[test]
+fn getblockfilter_answers_for_a_block_reorged_out() {
+    use serde_json::json;
+    let mut node = TestNode::start(&["--blockfilterindex=basic"]);
+    let addr = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+    let other = "bcrt1q6rhpng9evdsfnn833a4f4vej0asu6dk5srld6x";
+    let mined = node.rpc_ok("generatetoaddress", vec![json!(2), json!(addr)]);
+    let stale = mined[1].as_str().unwrap().to_string();
+    let filter = |node: &TestNode, hash: &str| {
+        node.rpc_call_with_params("getblockfilter", vec![json!(hash)])
+            .unwrap()
+    };
+    let before = filter(&node, &stale)["result"].clone();
+    assert!(before["filter"].is_string(), "{before}");
+
+    // Reorg it out: a heavier branch from height 1 replaces it.
+    node.rpc_ok("invalidateblock", vec![json!(stale)]);
+    let branch = node.rpc_ok("generatetoaddress", vec![json!(2), json!(other)]);
+    node.rpc_ok("reconsiderblock", vec![json!(stale)]);
+    assert_eq!(
+        node.rpc_ok("getbestblockhash", vec![]),
+        branch[1],
+        "the heavier branch stays active"
+    );
+    let replaced = branch[0].as_str().unwrap();
+    assert_ne!(replaced, stale);
+
+    let after = filter(&node, &stale);
+    assert_eq!(after["result"], before, "{after}");
+    // The block that replaced it at height 2 has its own.
+    let active = filter(&node, replaced)["result"].clone();
+    assert!(active["filter"].is_string(), "{active}");
+    assert_ne!(active["header"], before["header"]);
+
+    // A header-only block was never connected.
+    let tip = node.rpc_ok("getbestblockhash", vec![]);
+    let header_hex = node
+        .rpc_ok("getblockheader", vec![tip.clone(), json!(false)])
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut header: bitcoin::block::Header =
+        bitcoin::consensus::encode::deserialize(&hex::decode(header_hex).unwrap()).unwrap();
+    header.prev_blockhash = tip.as_str().unwrap().parse().unwrap();
+    header.time += 1;
+    while header.validate_pow(header.target()).is_err() {
+        header.nonce += 1;
+    }
+    node.rpc_ok(
+        "submitheader",
+        vec![json!(hex::encode(bitcoin::consensus::serialize(&header)))],
+    );
+    let refused = filter(&node, &header.block_hash().to_string());
+    assert_eq!(refused["error"]["code"], -5, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "Filter not found. Block was not connected to active chain."
     );
     node.stop();
 }
@@ -14489,16 +14565,22 @@ fn test_esplora_tx_hex_roundtrip() {
     node.stop();
 }
 
-/// Unknown txid → 404 across all `/tx/:txid` shapes.
+/// Unknown txid → 404 across the `/tx/:txid` shapes, except `/status`, which
+/// answers unconfirmed as Blockstream's electrs and mempool.space do.
 #[test]
 fn test_esplora_tx_unknown_returns_404() {
     let esplora_port = find_available_port();
     let bind = format!("--esplorabind=127.0.0.1:{}", esplora_port);
     let mut node = TestNode::start(&["--esplora=1", &bind, "--txindex"]);
     let zero = "0".repeat(64);
+    let r = esplora_get(esplora_port, &format!("/tx/{}/status", zero));
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().unwrap(),
+        serde_json::json!({"confirmed": false})
+    );
     for path in [
         format!("/tx/{}", zero),
-        format!("/tx/{}/status", zero),
         format!("/tx/{}/hex", zero),
         format!("/tx/{}/raw", zero),
     ] {

@@ -20,6 +20,10 @@ It includes every fix shipped in 0.7.1:
 - P2P: Core parity: addr times kept (#1421); no witness for `MSG_TX`/`MSG_BLOCK` (#1422); `MSG_TX` invs, `getblocks` continuation, mapped-IPv4 normalization and `IPV6_V6ONLY`, invalid headers disconnect (#1424).
 - Config: `bitcoin.conf` refuses a line without `=` (#1466) and a value that does not parse (#1464), and reads `regtest.key=` as Core does (#1465).
 - sat-cli: `-rpcwait` retries a node in warmup, `-rpcwaittimeout` added, `-rpcclienttimeout` applied (#1425).
+- RPC: `getblockfilter` answers for a block reorged off the active chain (its filter kept by hash, as Core), with Core's `Filter not found.` errors; BIP 157 `getcfilters`/`getcfheaders`/`getcfcheckpt` serve such a stop block as Core does (#1428).
+- RPC/mempool: Core's texts and order: a loose coinbase is `coinbase`, standardness before `non-final`, `getrawtransaction` `Block not available`, the package array size before `maxfeerate`; Electrum `blockchain.transaction.get` of an unknown txid is code 2 with Core's message (#1427).
+- Esplora: `/tx/:txid/status` of an unknown txid is `{"confirmed":false}` (404 under `?asof=`), as electrs and mempool.space (#1426).
+- MCP: `send_transaction` applies `sendrawtransaction`'s default `maxfeerate` and `maxburnamount` (#1456).
 - sat-tui: the High fee tier shows the next block's median beside the default (`5.0 / 6.0`), the median being the `conservative` estimate and what mempool.space quotes as high priority.
 - Consensus: `-consensus` defaults to `cpp-shadow`, the Rust engine deciding and Core's interpreter checking it; `rust-shadow` keeps the old order.
 - Network: testnet5 (BIP 95): `-testnet5`, `-chain=testnet5` or `testnet5=1`; data in `testnet5/`, ports 18353 (P2P) and 18352 (RPC); no seeds yet, so give it `-connect` or `-addnode`.
