@@ -4517,7 +4517,10 @@ impl Config {
             let parse = |raw: &str| {
                 raw.parse::<node::storage::profile::StorageProfile>()
                     .map_err(|_| {
-                        format!("invalid value {raw:?} for storageprofile: expected `ssd` or `hdd`")
+                        format!(
+                            "invalid value {raw:?} for storageprofile: expected `ssd` \
+                             (or `nvme`, `fast`) or `hdd` (or `rotational`, `slow`)"
+                        )
                     })
             };
             let from_file = file_get("storageprofile")
@@ -4934,7 +4937,22 @@ impl Config {
             noonion,
             blockmaxweight,
             blockmintxfee,
-            blockversion: cli.blockversion.or(file_value("blockversion", &file_get)?),
+            // Core reads `-blockversion` as an `int` (`GetIntArg`), so a value
+            // past its range saturates rather than wrapping.
+            blockversion: match cli.blockversion {
+                Some(v) => Some(v),
+                None => file_get("blockversion")
+                    .map(|v| {
+                        saturating_int_arg(&v).ok_or_else(|| {
+                            format!(
+                                "Error reading configuration file: invalid value {v:?} \
+                                 for blockversion"
+                            )
+                        })
+                    })
+                    .transpose()?,
+            }
+            .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX))),
             pid: cli.pid.or_else(|| file_get("pid")),
             mcp: cli
                 .mcp
@@ -20474,6 +20492,24 @@ notarealkey=1
         assert_eq!(cfg.unwrap().blockversion, Some(536_870_913));
         let (_d, cfg) = load_with_files("blockversion=high\n", &[]);
         assert!(cfg.unwrap_err().contains("for blockversion"));
+        // Out of `int` range saturates, as Core's `GetIntArg<int>` does.
+        let (_d, cfg) = load_with_files("blockversion=4294967296\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(i64::from(i32::MAX)));
+        let (_d, cfg) = load_with_files("blockversion=-99999999999999999999\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(i64::from(i32::MIN)));
+        let tmpdir = tempfile::tempdir().unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=4294967296",
+        ])
+        .unwrap();
+        assert_eq!(
+            Config::from_cli(cli).unwrap().blockversion,
+            Some(i64::from(i32::MAX))
+        );
     }
 
     #[test]
