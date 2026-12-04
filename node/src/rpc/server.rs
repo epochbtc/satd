@@ -6809,10 +6809,14 @@ mod startup_handoff_tests {
         let (head, body) = read_reply(&mut used).await;
         assert!(body.contains("-28"), "{head}\n{body}");
         assert!(!head.contains("connection: close"), "{head}");
-        // Connected, nothing sent yet. The accept loop is running (it took
-        // `used`); give it a moment to take this one too.
+        // Connected, nothing sent yet. One accept loop takes connections off
+        // the listen backlog in order, so once a connection made after this
+        // one is answered, this one has been accepted too.
         let mut fresh = TcpStream::connect(addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut later = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut later).await;
+        read_reply(&mut later).await;
+        drop(later);
 
         handle.stop().unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
