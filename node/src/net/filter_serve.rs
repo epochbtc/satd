@@ -286,16 +286,36 @@ impl Charge {
     /// Take `n` more bytes, waiting while the budget is spent. Never more
     /// than the budget leaves beside what this worker already holds, so a
     /// worker never waits on itself.
-    async fn take(&mut self, n: usize) {
+    ///
+    /// While it waits it keeps settling against `queue`, of which
+    /// `unqueued` bytes of what it holds are not yet part: a worker parked
+    /// here still gives back what its peer drains. Otherwise, with every
+    /// worker parked and the budget spent, peers that read again freed
+    /// nothing, and serving stopped until one disconnected.
+    async fn take(&mut self, n: usize, queue: &SendQueue, unqueued: usize) {
         let n = n.min(self.budget.total.saturating_sub(self.held));
         if n == 0 {
             return;
         }
+        let budget = Arc::clone(&self.budget);
         // `n` fits: the total is clamped to `u32::MAX`. The semaphore is
-        // never closed.
-        if let Ok(permits) = self.budget.bytes.acquire_many(n as u32).await {
-            permits.forget();
-            self.held += n;
+        // never closed. Kept across the polls below, so the wait keeps its
+        // place in the semaphore's queue.
+        let acquire = budget.bytes.acquire_many(n as u32);
+        tokio::pin!(acquire);
+        loop {
+            tokio::select! {
+                permits = &mut acquire => {
+                    if let Ok(permits) = permits {
+                        permits.forget();
+                        self.held += n;
+                    }
+                    return;
+                }
+                () = tokio::time::sleep(SEND_BUFFER_POLL) => {
+                    self.settle_beside(queue, unqueued);
+                }
+            }
         }
     }
 
@@ -313,9 +333,15 @@ impl Charge {
     /// counted in `queued` until written, so what it still has queued is
     /// at most the smaller of the two.
     fn settle(&mut self, queue: &SendQueue) {
-        let queued = queue.queued_bytes();
-        if self.held > queued {
-            self.give_back(self.held - queued);
+        self.settle_beside(queue, 0);
+    }
+
+    /// [`Self::settle`], when `unqueued` of the bytes held are replies read
+    /// and not yet queued.
+    fn settle_beside(&mut self, queue: &SendQueue, unqueued: usize) {
+        let bound = queue.queued_bytes().saturating_add(unqueued);
+        if self.held > bound {
+            self.give_back(self.held - bound);
         }
     }
 }
@@ -412,7 +438,10 @@ impl Worker {
             // Counted at the size the peer's queue counts them at.
             let size: usize = read.msgs.iter().map(queued_size).sum();
             if size > reserve {
-                charge.take(size - reserve).await;
+                // The reserve held is these replies, not yet queued.
+                charge
+                    .take(size - reserve, self.msg_tx.queue(), reserve)
+                    .await;
             } else {
                 charge.give_back(reserve - size);
             }
@@ -448,7 +477,7 @@ impl Worker {
         charge.settle(queue);
         // Taken before the read slot, so a read waiting for the budget holds
         // no slot.
-        charge.take(reserve).await;
+        charge.take(reserve, queue, 0).await;
         // Never closed, so this cannot fail.
         let Ok(permit) = Arc::clone(&self.reads).acquire_owned().await else {
             return Read::ended();

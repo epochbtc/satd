@@ -1055,6 +1055,70 @@ mod bip157 {
         .await;
     }
 
+    /// Peers spend the budget while each is still under its send-buffer
+    /// limit, so every worker parks waiting for more with part of the
+    /// budget in hand; then the peers read again. What they drain goes back
+    /// to the budget while the workers wait, and every reply completes
+    /// without a peer leaving. Parked workers never gave back what drained,
+    /// so serving stopped until a peer disconnected.
+    #[tokio::test]
+    async fn parked_workers_give_back_what_their_peers_drain() {
+        use crate::net::filter_serve::{FilterQueues, MIN_FILTER_REPLY_BUDGET};
+        let (pm, _dir) = mk_pm();
+        let chain = mine_big(&pm, 200, 1);
+        let queues = FilterQueues::with_limits(4, MIN_FILTER_REPLY_BUDGET);
+        let mut peers = Vec::new();
+        for id in 1..=4 as PeerId {
+            let (tx, rx) = mpsc::channel::<NetworkMessage>(256);
+            let sender = crate::net::send_queue::PeerSender::from(tx);
+            let queue = sender.queue().clone();
+            let job = crate::net::filter_serve::FilterJob {
+                request: crate::net::filter_serve::FilterRequest {
+                    kind: crate::net::filter_serve::FilterRequestKind::CFilters,
+                    filter_type: 0,
+                    start_height: 1,
+                    stop_height: 200,
+                    stop_hash: chain[199],
+                },
+                index: Arc::new(SizedFilters(25_000)),
+                ticket: crate::net::filter_serve::Ticket {
+                    in_flight: InFlight::adopt(None),
+                    hold: crate::net::filter_serve::ReadHold::adopt(None),
+                },
+            };
+            queues
+                .push(id, job, &pm.chain_state, || Some(sender))
+                .unwrap();
+            peers.push((rx, queue));
+        }
+        until("the budget is spent", || {
+            queues.budget_in_use() + 256 * 1024 > queues.budget_total()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            peers.iter().all(|(_, q)| !q.over_limit()),
+            "every peer is under its own limit: the workers wait on the budget"
+        );
+
+        // Every peer reads again: each gets all 200 filters.
+        let readers: Vec<_> = peers
+            .into_iter()
+            .map(|(mut rx, queue)| {
+                tokio::spawn(async move {
+                    for _ in 0..200 {
+                        let msg = reply(&mut rx).await;
+                        queue.sent(queued_size(&msg));
+                    }
+                })
+            })
+            .collect();
+        for r in readers {
+            r.await.expect("every reply completes");
+        }
+        until("the budget is given back", || queues.budget_in_use() == 0).await;
+    }
+
     /// A peer that reads its replies gives its part of the budget back as
     /// they are written, so one peer can be served far more than the budget
     /// over time.
