@@ -92,8 +92,16 @@ no progress for `-rpcservertimeout` closes a JSON-RPC connection, as
 libevent's write timeout does in Core, and 60 s does on Esplora and streamws
 and on JSON-RPC with `-rpcservertimeout=0`. The clock runs only while a write
 is stuck, so a large response to a slow reader, or an SSE stream or
-WebSocket waiting for its next event, is not cut off. Timeouts above a year
-are treated as a year.
+WebSocket waiting for its next event, is not cut off. On Esplora and streamws
+a reader must also take at least 1 KiB a second of that time: one that reads
+a byte at a time finishes a write with each read, and would otherwise keep
+its slot for good. Timeouts above a year are treated as a year.
+
+An Esplora request body (`POST /tx`) is read before the request takes an
+`-esploramaxconns` slot, and must arrive within `-esplorarequesttimeout`,
+else `408` and the connection is closed; bodies being read are capped at the
+same count as `-esploramaxconns`. An Electrum connection that sends no
+complete request for `-electrumidletimeout` (600 s) is closed.
 
 At shutdown the listeners stop accepting and close their connections: idle
 ones at once, a request in flight once it is answered, an SSE stream with

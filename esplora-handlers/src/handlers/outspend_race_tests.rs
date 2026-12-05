@@ -8,7 +8,7 @@ use bitcoin::{OutPoint, Transaction, Txid};
 use node::chain::state::ChainState;
 use node_index::{IndexError, SpendIndex, SpendingRef};
 
-use super::build_outspend_one;
+use super::{BlockStamps, build_outspend_one};
 use crate::chain_tip::Pin;
 use crate::test_support::{confirm, regtest_state, spend_in_mempool};
 
@@ -61,7 +61,7 @@ fn a_spend_confirming_mid_outspend_is_found() {
         confirmed_at: Mutex::new(None),
     });
 
-    let got = build_outspend_one(&state, &pin, &coin).unwrap();
+    let got = build_outspend_one(&state, &pin, &coin, &mut BlockStamps::default()).unwrap();
 
     assert!(
         state.mempool.get(&spend.compute_txid()).is_none(),

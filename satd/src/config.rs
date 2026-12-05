@@ -975,6 +975,9 @@ pub struct Config {
     /// connection slot indefinitely. A timed-out dispatch returns
     /// `bad_request("request timed out after Ns")` on the wire.
     pub electrum_request_timeout: u64,
+    /// `-electrumidletimeout` (seconds): close a connection that completes
+    /// no request line for this long. `0` leaves idle connections open.
+    pub electrum_idle_timeout: u64,
     /// Max requests in a single JSON-RPC batch line. Excess batches
     /// are rejected with `bad_request`.
     pub electrum_max_batch_requests: usize,
@@ -4089,6 +4092,10 @@ impl Config {
             .electrumrequesttimeout
             .or(file_value("electrumrequesttimeout", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_REQUEST_TIMEOUT_SECS);
+        let electrum_idle_timeout = cli
+            .electrumidletimeout
+            .or(file_value("electrumidletimeout", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_IDLE_TIMEOUT_SECS);
         let electrum_max_batch_requests = cli
             .electrummaxbatchrequests
             .or(file_value("electrummaxbatchrequests", &file_get)?)
@@ -4790,6 +4797,7 @@ impl Config {
             electrum_max_conns,
             electrum_max_subs_per_conn,
             electrum_request_timeout,
+            electrum_idle_timeout,
             electrum_max_batch_requests,
             electrum_max_reply_bytes,
             electrum_max_broadcast_package_txs,
@@ -6539,6 +6547,13 @@ pub struct CliArgs {
         help = "Per-request handler timeout for Electrum (default: 30)"
     )]
     pub electrumrequesttimeout: Option<u64>,
+
+    #[arg(
+        long,
+        value_name = "SECS",
+        help = "Close an Electrum connection that sends no request for this long; 0 never closes one (default: 600)"
+    )]
+    pub electrumidletimeout: Option<u64>,
 
     #[arg(
         long,
@@ -10695,6 +10710,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummaxconns",
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
+        "electrumidletimeout",
         "electrummaxbatchrequests",
         "electrummaxreplybytes",
         "electrummaxbroadcastpackagetxs",
@@ -11599,6 +11615,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummaxconns",
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
+    "electrumidletimeout",
     "electrummaxbatchrequests",
     "electrummaxreplybytes",
     "electrummaxbroadcastpackagetxs",
@@ -15898,6 +15915,7 @@ testactivationheight=bip34@2
             electrummaxconns: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
             electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
@@ -16229,6 +16247,7 @@ testactivationheight=bip34@2
             electrummaxconns: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
             electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
@@ -20423,6 +20442,7 @@ notarealkey=1
             "compactionl0at",
             "datacarriersize",
             "electrumfeehistogramttl",
+            "electrumidletimeout",
             "electrummaxbatchrequests",
             "electrummaxbroadcastpackagetxs",
             "electrummaxconns",

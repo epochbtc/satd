@@ -138,16 +138,13 @@ pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
         .layer(pinned(crate::chain_tip::AsOf::Refused));
 
     let routes = Router::new()
-        // Body cap for broadcast. `MAX_STANDARD_TX_WEIGHT` is 400_000
-        // weight units; a witness-heavy standard tx can serialize to
-        // around 400 KB, so hex-encoded the body can approach 800 KB.
-        // 1 MB covers that with margin and stays well under the 4 MB
-        // consensus block limit. Per-route layer so the cap doesn't
-        // apply to GET endpoints that don't accept bodies. (Review M4
-        // round 1 + round 2.)
+        // Body cap for broadcast (see `MAX_REQUEST_BODY`). The body has
+        // already been read, to the same cap, by `read_body_first`.
         .route(
             "/tx",
-            post(tx::tx_broadcast).layer(DefaultBodyLimit::max(1024 * 1024)),
+            post(tx::tx_broadcast).layer(DefaultBodyLimit::max(
+                crate::body_deadline::MAX_REQUEST_BODY,
+            )),
         )
         .route(
             "/address/{addr}/txs/mempool",
@@ -171,6 +168,34 @@ pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
         .merge(chain_routes)
         .with_state(state);
 
+    // Outermost to innermost: CORS, auth, the body read, the concurrency
+    // limit, the timeout, then the routes. Auth runs before anything reads a
+    // body, and the body is read before the request takes a concurrency
+    // slot (see `crate::body_deadline`), so a client that trickles a body
+    // holds none of the slots every other request needs (#1433).
+    let routes = routes
+        .layer(TraceLayer::new_for_http())
+        .layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            cfg.request_timeout,
+        ));
+
+    let routes = if cfg.max_concurrency > 0 {
+        routes.layer(ConcurrencyLimitLayer::new(node::http_serve::clamp_cap(
+            cfg.max_concurrency,
+        )))
+    } else {
+        routes
+    };
+
+    let routes = routes.layer(axum::middleware::from_fn_with_state(
+        Arc::new(crate::body_deadline::BodyBudget::new(
+            cfg.max_concurrency,
+            cfg.request_timeout,
+        )),
+        crate::body_deadline::read_body_first,
+    ));
+
     // Auth is active when either the legacy operator credential (cookie /
     // userpass) is configured OR bearer tokens are enabled (`-esploraauthbearer`).
     let expected = AuthExpectation::build(&cfg.auth, cfg.auth_bearer.clone())
@@ -185,25 +210,8 @@ pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
         routes
     };
 
-    // Apply the trace + timeout middleware unconditionally; CORS only
-    // when origins are configured.
-    let routes = routes
-        .layer(TraceLayer::new_for_http())
-        .layer(TimeoutLayer::with_status_code(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            cfg.request_timeout,
-        ));
-
     let routes = if !cfg.cors_origins.is_empty() {
         routes.layer(build_cors_layer(&cfg)?)
-    } else {
-        routes
-    };
-
-    let routes = if cfg.max_concurrency > 0 {
-        routes.layer(ConcurrencyLimitLayer::new(node::http_serve::clamp_cap(
-            cfg.max_concurrency,
-        )))
     } else {
         routes
     };
