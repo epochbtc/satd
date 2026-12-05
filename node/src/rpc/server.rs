@@ -634,9 +634,13 @@ fn parse_btc_amount_arg(
 pub const PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST: &str = "Package submission is not available with -privatebroadcast: satd broadcasts single transactions privately but has no private package broadcast, and does not announce a package to every peer instead. Submit the transactions one at a time, or restart without -privatebroadcast.";
 
 /// `getprivatebroadcastinfo` and `abortprivatebroadcast` with
-/// `-privatebroadcast` off: method not found, as Core answers (#35267).
+/// `-privatebroadcast` off: Core v32.1's method-not-found error, its text
+/// naming satd in place of Bitcoin Core.
+pub const PRIVATE_BROADCAST_NOT_ENABLED: &str =
+    "Private broadcast is not enabled. Ensure you're running satd with -privatebroadcast=1.";
+
 fn private_broadcast_method_not_found() -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(-32601, "Method not found", None::<()>)
+    ErrorObjectOwned::owned(-32601, PRIVATE_BROADCAST_NOT_ENABLED, None::<()>)
 }
 
 /// Core's `ParseFeeRate` (`rpc/util.cpp`): `AmountFromValue`, then a hard
@@ -2160,10 +2164,12 @@ pub async fn start(
         }))
     })?;
 
-    // Core's `getprivatebroadcastinfo` (`src/rpc/mempool.cpp`): the
-    // transactions being broadcast privately, and the peers each went to.
-    // Method not found with `-privatebroadcast` off, as Core answers since
-    // #35267.
+    // Core v32.1's `getprivatebroadcastinfo` (`src/rpc/mempool.cpp`): the
+    // transactions tracked for private broadcast that have not come back
+    // from the network, when each was added, the send attempts it has
+    // left, and the peers it went to. One that has used up its attempts
+    // stays listed with none left. Method not found with
+    // `-privatebroadcast` off.
     module.register_method("getprivatebroadcastinfo", |params, ctx, _extensions| {
         if !ctx.peer_manager.private_broadcast_enabled() {
             return Err(private_broadcast_method_not_found());
@@ -2193,6 +2199,8 @@ pub async fn start(
                     "txid": info.txid.to_string(),
                     "wtxid": info.wtxid.to_string(),
                     "hex": bitcoin::consensus::encode::serialize_hex(info.tx.as_ref()),
+                    "time_added": info.time_added / 1_000_000,
+                    "attempts_remaining": info.attempts_remaining,
                     "peers": peers,
                 })
             })

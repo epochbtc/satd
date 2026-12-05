@@ -1,20 +1,30 @@
 //! Private broadcast: the queue of locally submitted transactions that
 //! leave this node only over short-lived connections of their own through
-//! Tor, as Bitcoin Core's `-privatebroadcast` (PR #29415,
-//! `src/private_broadcast.{h,cpp}`).
+//! Tor, as Bitcoin Core v32.1's `-privatebroadcast`
+//! (`src/private_broadcast.{h,cpp}`).
 //!
-//! A transaction waits here, keyed by wtxid, until the network sends it
-//! back. Each one wants [`CONNECTIONS_PER_TX`] peers to confirm it (a
-//! `pong` after the transaction): a connection that picks it and closes
-//! without that confirmation leaves the want open, so another connection
-//! replaces it. Core counts the connections to open in one counter shared
-//! by every transaction, which its own comments say can overshoot; here
-//! each transaction keeps its own count ([`Queue::connections_needed`]),
-//! so a transaction that leaves the queue takes exactly its own
-//! connections with it. What a peer sees is the same.
+//! A transaction is planned [`INITIAL_CONNECTION_COUNT`] sends. A send is
+//! a connection that completed its handshake and was handed the
+//! transaction ([`Queue::pick_tx_for_send`]), whether or not the peer then
+//! confirms it; a connection that ends before that is no send, and another
+//! is opened in its place. Each retry the timer grants
+//! ([`Queue::try_grant_retry`]) plans one more, up to [`MAX_SEND_ATTEMPTS`].
+//! A transaction that comes back from the network is resolved: it is no
+//! longer listed or retried, but the sends already planned for it still go
+//! out. It leaves the queue once resolved, fully sent and with every
+//! connection closed (at the next [`Queue::add`]), or when aborted.
+//!
+//! Core opens connections against one counter shared by every
+//! transaction, which its own comments say can overshoot. Here the
+//! connections to open are worked out from each transaction's planned and
+//! picked sends ([`Queue::connections_needed`]), so a transaction that is
+//! aborted takes exactly its own pending connections with it. What a peer
+//! sees is the same.
 //!
 //! The connections and their sessions are the peer manager's
-//! (`manager_privbcast.rs`); nothing here touches the network.
+//! (`manager_privbcast.rs`); nothing here touches the network. Times are
+//! microseconds since the epoch on the node clock
+//! (`crate::time::now_micros`), passed in so tests can move them.
 
 use crate::net::peer::{PeerAddr, PeerId};
 use crate::net::reachable::Network;
@@ -23,32 +33,31 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How many transactions the queue holds at most: Core v32.1's
+/// How many transactions the queue holds at most: Core's
 /// `PrivateBroadcast::MAX_TRANSACTIONS`. A submission past it is refused,
 /// and nothing queued is evicted for it.
 pub const MAX_TRANSACTIONS: usize = 10_000;
 
-/// What [`Queue::add`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddResult {
-    Added,
-    /// A transaction with the same wtxid was already queued; nothing changed.
-    AlreadyPresent,
-    /// The queue holds [`MAX_TRANSACTIONS`]; nothing changed.
-    QueueFull,
-}
+/// How many sends a transaction gets at most, retries included: Core's
+/// `PrivateBroadcast::MAX_SEND_ATTEMPTS`. Past it the transaction stays
+/// listed with no attempts remaining until it is submitted again.
+pub const MAX_SEND_ATTEMPTS: usize = 1_000;
 
-/// How many peers each transaction is sent to: Core's
-/// `NUM_PRIVATE_BROADCAST_PER_TX`.
-pub const CONNECTIONS_PER_TX: usize = 3;
+/// The sends planned for a new transaction: Core's
+/// `PrivateBroadcast::INITIAL_CONNECTION_COUNT`.
+pub const INITIAL_CONNECTION_COUNT: usize = 3;
+
+/// A transaction confirmed by some peer, but by none for this long, is
+/// stale, due another send if it is still valid: Core's `STALE_DURATION`.
+pub const STALE_AFTER: Duration = Duration::from_secs(60);
+
+/// A transaction no peer has confirmed is stale this long after it was
+/// added: Core's `INITIAL_STALE_DURATION`.
+pub const INITIAL_STALE_AFTER: Duration = Duration::from_secs(300);
 
 /// How many private broadcast connections may be open or being dialled at
 /// once: Core's `MAX_PRIVATE_BROADCAST_CONNECTIONS`.
 pub const MAX_CONNECTIONS: usize = 64;
-
-/// A transaction no peer has confirmed for this long is stale, due another
-/// connection if it is still valid: Core's `STALE_DURATION`.
-pub const STALE_AFTER: Duration = Duration::from_secs(60);
 
 /// How long a private broadcast connection may stay open: Core's
 /// `PRIVATE_BROADCAST_MAX_CONNECTION_LIFETIME`.
@@ -58,13 +67,23 @@ pub const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(180);
 /// other than the node's own, as Core sends.
 pub const USER_AGENT: &str = "/pynode:0.0.1/";
 
+/// What [`Queue::add`] did: Core's `PrivateBroadcast::AddResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddResult {
+    /// Newly added, or reset after it had used up its send attempts.
+    Added,
+    /// Already queued with send attempts remaining; nothing changed.
+    AlreadyPresent,
+    /// The queue holds [`MAX_TRANSACTIONS`]; nothing changed.
+    QueueFull,
+}
+
 /// One peer a transaction was handed to, for `getprivatebroadcastinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerSendInfo {
     /// The address the connection was dialled at.
     pub addr: PeerAddr,
-    /// When the transaction was picked for this peer (microseconds since
-    /// the epoch, on the node clock).
+    /// When the transaction was picked for this peer.
     pub sent: u64,
     /// When the peer confirmed it with a `pong`, if it has.
     pub received: Option<u64>,
@@ -76,6 +95,10 @@ pub struct TxBroadcastInfo {
     pub tx: Arc<Transaction>,
     pub txid: Txid,
     pub wtxid: Wtxid,
+    /// When it was added (or last reset).
+    pub time_added: u64,
+    /// Sends it may still get: [`MAX_SEND_ATTEMPTS`] less those made.
+    pub attempts_remaining: usize,
     pub peers: Vec<PeerSendInfo>,
 }
 
@@ -86,59 +109,41 @@ struct SendStatus {
     addr: PeerAddr,
     picked: u64,
     confirmed: Option<u64>,
-    /// The connection is still open. An open, unconfirmed send still
-    /// counts toward its transaction's peers; a closed one no longer does.
-    open: bool,
+    disconnected: bool,
 }
 
+/// Core's `TxSendStatus`, with the transaction.
 #[derive(Debug, Clone)]
 struct Entry {
     tx: Arc<Transaction>,
     txid: Txid,
+    time_added: u64,
     sends: Vec<SendStatus>,
-    /// How many confirmations the transaction is after: starts at
-    /// [`CONNECTIONS_PER_TX`], one more each time it is found stale and
-    /// still valid ([`Queue::want_another`]).
-    wanted: usize,
+    /// Sends granted so far, the initial ones included.
+    planned: usize,
+    /// It came back from the network, or is no longer valid: it is not
+    /// listed or retried, but its planned sends still go out.
+    resolved: bool,
     /// Order of insertion, which breaks a priority tie.
     seq: u64,
 }
 
 impl Entry {
-    fn confirmed(&self) -> usize {
-        self.sends.iter().filter(|s| s.confirmed.is_some()).count()
-    }
-
-    /// Connections still to open for this transaction: what it wants, less
-    /// the peers that confirmed it and those still holding it on an open
-    /// connection.
-    fn needed(&self) -> usize {
-        let covered = self
-            .sends
-            .iter()
-            .filter(|s| s.confirmed.is_some() || s.open)
-            .count();
-        self.wanted.saturating_sub(covered)
-    }
-
     /// Core's `DerivePriority`, as a key whose smallest value is the most
     /// urgent: fewest picks, fewest confirmations, oldest last pick, oldest
     /// last confirmation. Insertion order breaks a tie.
     fn priority(&self) -> (usize, usize, u64, u64, u64) {
-        let last_picked = self.sends.iter().map(|s| s.picked).max().unwrap_or(0);
-        let last_confirmed = self
-            .sends
-            .iter()
-            .filter_map(|s| s.confirmed)
-            .max()
-            .unwrap_or(0);
         (
             self.sends.len(),
             self.confirmed(),
-            last_picked,
-            last_confirmed,
+            self.sends.iter().map(|s| s.picked).max().unwrap_or(0),
+            self.last_confirmed(),
             self.seq,
         )
+    }
+
+    fn confirmed(&self) -> usize {
+        self.sends.iter().filter(|s| s.confirmed.is_some()).count()
     }
 
     fn last_confirmed(&self) -> u64 {
@@ -151,12 +156,19 @@ impl Entry {
 }
 
 /// The transactions waiting for private broadcast: Core's
-/// `PrivateBroadcast`. Times are microseconds since the epoch on the node
-/// clock (`crate::time::now_micros`), passed in so tests can move them.
-#[derive(Debug, Default)]
+/// `PrivateBroadcast`.
+#[derive(Debug)]
 pub struct Queue {
     entries: HashMap<Wtxid, Entry>,
     next_seq: u64,
+    max_transactions: usize,
+    max_send_attempts: usize,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self::with_limits(MAX_TRANSACTIONS, MAX_SEND_ATTEMPTS)
+    }
 }
 
 impl Queue {
@@ -164,21 +176,47 @@ impl Queue {
         Self::default()
     }
 
-    /// Add a transaction. One with the same wtxid already here is left as
-    /// it is ([`AddResult::AlreadyPresent`]); past [`MAX_TRANSACTIONS`] the
-    /// queue refuses it ([`AddResult::QueueFull`]). A transaction with the
-    /// same txid and another witness is a transaction of its own.
-    pub fn add(&mut self, tx: Transaction) -> AddResult {
-        self.add_capped(tx, MAX_TRANSACTIONS)
+    /// A queue with its caps given, as Core's constructor takes them.
+    pub fn with_limits(max_transactions: usize, max_send_attempts: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 0,
+            max_transactions,
+            max_send_attempts,
+        }
     }
 
-    /// [`Self::add`] with the cap given, for tests.
-    pub fn add_capped(&mut self, tx: Transaction, cap: usize) -> AddResult {
+    /// Core's `IsPending`: sends planned and not yet made. Resolution is
+    /// deliberately ignored, so the planned sends complete.
+    fn is_pending(&self, e: &Entry) -> bool {
+        e.sends.len() < e.planned.min(self.max_send_attempts)
+    }
+
+    /// Add a transaction: Core's `Add`. Entries resolved, fully sent and
+    /// with every connection closed are dropped first. One with the same
+    /// wtxid already here is left as it is ([`AddResult::AlreadyPresent`])
+    /// unless it has used up its send attempts, when it starts over
+    /// ([`AddResult::Added`]). Past the cap the queue refuses it
+    /// ([`AddResult::QueueFull`]). A transaction with the same txid and
+    /// another witness is a transaction of its own.
+    pub fn add(&mut self, tx: Transaction, now: u64) -> AddResult {
+        let max = self.max_send_attempts;
+        self.entries.retain(|_, e| {
+            let pending = e.sends.len() < e.planned.min(max);
+            !(e.resolved && !pending && e.sends.iter().all(|s| s.disconnected))
+        });
         let wtxid = crate::validation::decode::wtxid(&tx);
-        if self.entries.contains_key(&wtxid) {
-            return AddResult::AlreadyPresent;
+        if let Some(e) = self.entries.get_mut(&wtxid) {
+            if e.sends.len() < max {
+                return AddResult::AlreadyPresent;
+            }
+            e.time_added = now;
+            e.sends.clear();
+            e.planned = INITIAL_CONNECTION_COUNT;
+            e.resolved = false;
+            return AddResult::Added;
         }
-        if self.entries.len() >= cap {
+        if self.entries.len() >= self.max_transactions {
             return AddResult::QueueFull;
         }
         let seq = self.next_seq;
@@ -189,52 +227,85 @@ impl Queue {
             Entry {
                 tx: Arc::new(tx),
                 txid,
+                time_added: now,
                 sends: Vec::new(),
-                wanted: CONNECTIONS_PER_TX,
+                planned: INITIAL_CONNECTION_COUNT,
+                resolved: false,
                 seq,
             },
         );
         AddResult::Added
     }
 
-    /// Forget a transaction: it came back from the network, it is no
-    /// longer valid, or the operator aborted it. Returns how many peers
-    /// had confirmed it, or `None` if it was not here.
+    /// Forget a transaction (an abort): Core's `Remove`. Returns the
+    /// planned sends it had not made, or `None` if it was not here.
     pub fn remove(&mut self, wtxid: &Wtxid) -> Option<usize> {
-        self.entries.remove(wtxid).map(|e| e.confirmed())
+        let max = self.max_send_attempts;
+        self.entries
+            .remove(wtxid)
+            .map(|e| e.planned.min(max).saturating_sub(e.sends.len()))
+    }
+
+    /// The transaction came back from the network, or is no longer valid:
+    /// Core's `MarkResolved`. Returns whether it was here.
+    pub fn mark_resolved(&mut self, wtxid: &Wtxid) -> bool {
+        match self.entries.get_mut(wtxid) {
+            Some(e) => {
+                e.resolved = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The connection to `peer` closed: Core's `NodeDisconnected`.
+    pub fn peer_disconnected(&mut self, peer: PeerId) {
+        if let Some(s) = self.send_of_mut(peer) {
+            s.disconnected = true;
+        }
+    }
+
+    /// Grant a stale transaction one more send, if it is unresolved, has no
+    /// planned send left and has not reached its attempt limit: Core's
+    /// `TryGrantRetry`.
+    pub fn try_grant_retry(&mut self, wtxid: &Wtxid) -> bool {
+        let max = self.max_send_attempts;
+        match self.entries.get_mut(wtxid) {
+            Some(e) if !e.resolved && e.sends.len() >= e.planned.min(max) && e.planned < max => {
+                e.planned += 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The transaction to send to `peer`, newly through its handshake,
-    /// remembered as picked for it: Core's `PickTxForSend`. Among the
-    /// transactions that still need a connection, the most urgent by
-    /// Core's priority; when none needs one (the connection was opened
-    /// for a transaction that has since left, or been covered), the most
-    /// urgent of all, as Core picks. `None` when the queue is empty.
+    /// remembered as picked for it: Core's `PickTxForSend`. The most
+    /// urgent by Core's priority among those with a planned send left;
+    /// `None` when there is none, or when `peer` already has one (a second
+    /// transaction to one peer would link them).
     pub fn pick_tx_for_send(
         &mut self,
         peer: PeerId,
         addr: &PeerAddr,
         now: u64,
     ) -> Option<Arc<Transaction>> {
-        let needy = self
+        if self.send_of(peer).is_some() {
+            return None;
+        }
+        let wtxid = self
             .entries
             .iter()
-            .filter(|(_, e)| e.needed() > 0)
+            .filter(|(_, e)| self.is_pending(e))
             .min_by_key(|(_, e)| e.priority())
-            .map(|(w, _)| *w);
-        let wtxid = needy.or_else(|| {
-            self.entries
-                .iter()
-                .min_by_key(|(_, e)| e.priority())
-                .map(|(w, _)| *w)
-        })?;
+            .map(|(w, _)| *w)?;
         let entry = self.entries.get_mut(&wtxid)?;
         entry.sends.push(SendStatus {
             peer,
             addr: addr.clone(),
             picked: now,
             confirmed: None,
-            open: true,
+            disconnected: false,
         });
         Some(entry.tx.clone())
     }
@@ -270,32 +341,13 @@ impl Queue {
         }
     }
 
-    /// Whether `peer` confirmed its transaction: Core's
-    /// `DidNodeConfirmReception`.
-    pub fn did_peer_confirm(&self, peer: PeerId) -> bool {
-        self.send_of(peer)
-            .is_some_and(|(_, s)| s.confirmed.is_some())
-    }
-
-    /// The connection to `peer` closed. An unconfirmed send no longer
-    /// covers its transaction, which then needs another connection.
-    /// Returns whether it closed unconfirmed.
-    pub fn peer_closed(&mut self, peer: PeerId) -> bool {
-        match self.send_of_mut(peer) {
-            Some(s) => {
-                s.open = false;
-                s.confirmed.is_none()
-            }
-            None => false,
-        }
-    }
-
-    /// Whether any transaction is waiting: Core's
+    /// Whether any transaction has a planned send left: Core's
     /// `HavePendingTransactions`.
     pub fn has_pending(&self) -> bool {
-        !self.entries.is_empty()
+        self.entries.values().any(|e| self.is_pending(e))
     }
 
+    /// Entries held, resolved ones not yet dropped included.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -304,65 +356,44 @@ impl Queue {
         self.entries.is_empty()
     }
 
-    /// The transactions no peer has confirmed within [`STALE_AFTER`] of
-    /// `now`, never-confirmed ones included: Core's `GetStale`.
+    /// Core's `GetStale`: the unresolved transactions with attempts left
+    /// that no peer has confirmed within [`STALE_AFTER`] of `now`, or, never
+    /// confirmed, that were added more than [`INITIAL_STALE_AFTER`] ago.
     pub fn stale(&self, now: u64) -> Vec<Arc<Transaction>> {
-        let cutoff = now.saturating_sub(STALE_AFTER.as_micros() as u64);
+        let initial = now.saturating_sub(INITIAL_STALE_AFTER.as_micros() as u64);
+        let later = now.saturating_sub(STALE_AFTER.as_micros() as u64);
         let mut stale: Vec<&Entry> = self
             .entries
             .values()
-            .filter(|e| e.last_confirmed() < cutoff)
+            .filter(|e| !e.resolved && e.planned < self.max_send_attempts)
+            .filter(|e| {
+                if e.confirmed() == 0 {
+                    e.time_added < initial
+                } else {
+                    e.last_confirmed() < later
+                }
+            })
             .collect();
         stale.sort_by_key(|e| e.seq);
         stale.into_iter().map(|e| e.tx.clone()).collect()
     }
 
-    /// A stale transaction that is still valid wants one more peer: one
-    /// more connection is due for it, unless one already is (a connection
-    /// that closed unconfirmed and is being replaced), so a retry never
-    /// stacks on a pending one. `false` if it is not here.
-    pub fn want_another(&mut self, wtxid: &Wtxid) -> bool {
-        match self.entries.get_mut(wtxid) {
-            Some(e) => {
-                if e.needed() == 0 {
-                    e.wanted += 1;
-                }
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Remove every transaction whose txid or wtxid is `id` (bytes in
-    /// internal order), as Core's `AbortPrivateBroadcast` matches: a txid
-    /// can stand for several transactions with different witnesses.
-    /// Returns those removed, oldest first.
-    pub fn remove_matching(&mut self, id: &[u8; 32]) -> Vec<Arc<Transaction>> {
-        let mut hits: Vec<(u64, Wtxid)> = self
-            .entries
-            .iter()
-            .filter(|(w, e)| {
-                use bitcoin::hashes::Hash as _;
-                w.as_byte_array() == id || e.txid.as_byte_array() == id
-            })
-            .map(|(w, e)| (e.seq, *w))
-            .collect();
-        hits.sort_unstable();
-        hits.into_iter()
-            .filter_map(|(_, w)| self.entries.remove(&w).map(|e| e.tx))
-            .collect()
-    }
-
     /// Connections still to open for every transaction together: each
-    /// one's want less its confirmations and its open connections.
+    /// one's planned sends not yet made. Resolved transactions count too,
+    /// as their planned sends still go out.
     pub fn connections_needed(&self) -> usize {
-        self.entries.values().map(Entry::needed).sum()
+        let max = self.max_send_attempts;
+        self.entries
+            .values()
+            .map(|e| e.planned.min(max).saturating_sub(e.sends.len()))
+            .sum()
     }
 
-    /// Every queued transaction and the peers it went to, oldest first:
+    /// Every unresolved transaction and the peers it went to, oldest first:
     /// Core's `GetBroadcastInfo`.
     pub fn info(&self) -> Vec<TxBroadcastInfo> {
-        let mut entries: Vec<(&Wtxid, &Entry)> = self.entries.iter().collect();
+        let mut entries: Vec<(&Wtxid, &Entry)> =
+            self.entries.iter().filter(|(_, e)| !e.resolved).collect();
         entries.sort_by_key(|(_, e)| e.seq);
         entries
             .into_iter()
@@ -370,6 +401,10 @@ impl Queue {
                 tx: e.tx.clone(),
                 txid: e.txid,
                 wtxid: *wtxid,
+                time_added: e.time_added,
+                attempts_remaining: self
+                    .max_send_attempts
+                    .saturating_sub(e.sends.len().min(self.max_send_attempts)),
                 peers: e
                     .sends
                     .iter()
@@ -380,6 +415,26 @@ impl Queue {
                     })
                     .collect(),
             })
+            .collect()
+    }
+
+    /// Core's `AbortPrivateBroadcast`: remove every listed (unresolved)
+    /// transaction whose txid or wtxid is `id` (bytes in internal order); a
+    /// txid can stand for several with different witnesses. Returns those
+    /// removed, oldest first.
+    pub fn remove_matching(&mut self, id: &[u8; 32]) -> Vec<Arc<Transaction>> {
+        use bitcoin::hashes::Hash as _;
+        let mut hits: Vec<(u64, Wtxid)> = self
+            .entries
+            .iter()
+            .filter(|(w, e)| {
+                !e.resolved && (w.as_byte_array() == id || e.txid.as_byte_array() == id)
+            })
+            .map(|(w, e)| (e.seq, *w))
+            .collect();
+        hits.sort_unstable();
+        hits.into_iter()
+            .filter_map(|(_, w)| self.entries.remove(&w).map(|e| e.tx))
             .collect()
     }
 }

@@ -380,7 +380,10 @@ fn ends(pm: &PeerManager) -> Vec<SessionEnd> {
 /// Queue `tx` without starting the loop, and dial `target` once; wait for
 /// that one session to end.
 async fn one_session(r: &Rig, tx: &Transaction, target: &PeerAddr) -> SessionEnd {
-    r.pm.private_broadcast.queue.lock().add(tx.clone());
+    r.pm.private_broadcast
+        .queue
+        .lock()
+        .add(tx.clone(), crate::time::now_micros());
     r.pm.spawn_private_broadcast_dial(target.clone());
     wait_for(|| !ends(&r.pm).is_empty(), "the session ends").await;
     wait_for(
@@ -500,8 +503,9 @@ async fn a_witness_getdata_is_answered() {
 }
 
 /// A `getdata` for anything but the one txid announced (another txid, the
-/// wtxid, two entries) drops the peer without the transaction, and its
-/// transaction needs another connection.
+/// wtxid, two entries) drops the peer without the transaction. The
+/// transaction was picked for it and announced, so, as in Core v32.1, the
+/// connection counts as one of its sends and is not replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bad_getdata_drops_the_peer() {
     for ask in [Ask::OtherTxid, Ask::Wtx, Ask::Twice] {
@@ -527,7 +531,7 @@ async fn a_bad_getdata_drops_the_peer() {
         let q = r.pm.private_broadcast.queue.lock();
         assert_eq!(
             q.connections_needed(),
-            private_broadcast::CONNECTIONS_PER_TX
+            private_broadcast::INITIAL_CONNECTION_COUNT - 1
         );
     }
 }
@@ -574,8 +578,9 @@ async fn a_peer_without_the_services_is_dropped() {
 }
 
 /// A peer that never asks for the transaction is closed at the end of the
-/// connection's lifetime, and its transaction then needs another
-/// connection. While it is open, its `version` nonce is not one the
+/// connection's lifetime. The transaction was announced to it, so the
+/// connection was one of its sends and is not replaced (Core v32.1 opens a
+/// replacement only for a connection that never completed its handshake). While it is open, its `version` nonce is not one the
 /// self-connection check would match.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_peer_is_closed_at_the_lifetime() {
@@ -588,7 +593,10 @@ async fn a_silent_peer_is_closed_at_the_lifetime() {
     let tx = witness_tx(6);
     let target = onion(ONION_A);
     book_add_peer(&r.pm, &target);
-    r.pm.private_broadcast.queue.lock().add(tx.clone());
+    r.pm.private_broadcast
+        .queue
+        .lock()
+        .add(tx.clone(), crate::time::now_micros());
     r.pm.spawn_private_broadcast_dial(target.clone());
     wait_for(
         || r.pm.private_broadcast_info()[0].peers.len() == 1,
@@ -610,7 +618,7 @@ async fn a_silent_peer_is_closed_at_the_lifetime() {
     wait_for(|| !ends(&r.pm).is_empty(), "the session ends").await;
     assert_eq!(ends(&r.pm), [SessionEnd::Timeout]);
     wait_for(|| r.pm.private_broadcast_connections() == 0, "slot freed").await;
-    assert_eq!(r.pm.private_broadcast.to_open(), 3, "to be replaced");
+    assert_eq!(r.pm.private_broadcast.to_open(), 2, "a send, not replaced");
     assert_eq!(commands(&received(&r, 0)), ["version", "verack", "inv"]);
 }
 
@@ -671,7 +679,7 @@ async fn every_dial_goes_through_tor_with_fresh_credentials() {
         pm.private_broadcast
             .queue
             .lock()
-            .add(witness_tx(10 + i as u32));
+            .add(witness_tx(10 + i as u32), crate::time::now_micros());
         pm.spawn_private_broadcast_dial(t.clone());
         wait_for(|| pm.private_broadcast.ends.lock().len() == i + 1, "ends").await;
     }
@@ -871,9 +879,8 @@ async fn a_queued_transaction_reaches_three_peers() {
         .map(|p| p.addr.clone())
         .collect();
     assert_eq!(peers.len(), 3, "three different peers");
-    // Removing it (as when it comes back from the network) reports the
-    // confirmations.
-    assert_eq!(r.pm.private_broadcast_remove(&tx.compute_wtxid()), Some(3));
+    // Removing it (an abort) reports the planned sends it had not made.
+    assert_eq!(r.pm.private_broadcast_remove(&tx.compute_wtxid()), Some(0));
 }
 
 /// A connection that ends without a confirmation is replaced: the first
@@ -917,9 +924,10 @@ async fn a_failed_connection_is_replaced() {
             SessionEnd::NoRelay
         ]
     );
-    // Retried for a stale transaction that is still valid: one more.
+    // A retry granted to a stale transaction that is still valid: one more.
     let wtxid = witness_tx(31).compute_wtxid();
-    assert!(r.pm.private_broadcast_want_another(&wtxid));
+    assert!(r.pm.private_broadcast.queue.lock().try_grant_retry(&wtxid));
+    r.pm.private_broadcast.wake.notify_one();
     wait_for(
         || {
             r.pm.private_broadcast_info()[0]
@@ -996,7 +1004,10 @@ async fn a_peer_that_stops_reading_is_closed_at_the_lifetime() {
     tx.input[0].witness = w;
     let target = onion(ONION_A);
     book_add_peer(&pm, &target);
-    pm.private_broadcast.queue.lock().add(tx);
+    pm.private_broadcast
+        .queue
+        .lock()
+        .add(tx, crate::time::now_micros());
     pm.spawn_private_broadcast_dial(target);
     wait_for(
         || !log.lock().is_empty() && log.lock()[0].len() >= 3,
@@ -1269,9 +1280,10 @@ async fn a_full_queue_refuses() {
     );
 }
 
-/// When an ordinary peer sends a queued transaction, private broadcast of
-/// it ends and it is processed as any transaction from a peer: into the
-/// pool.
+/// When an ordinary peer sends a queued transaction, it is resolved and
+/// processed as any transaction from a peer: into the pool. As in Core
+/// v32.1 it is no longer listed or retried, but the sends planned for it
+/// still go out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transaction_coming_back_leaves_the_queue_for_the_pool() {
     let (pm, _dir, _s) = mk_pb(true);
@@ -1286,18 +1298,31 @@ async fn a_transaction_coming_back_leaves_the_queue_for_the_pool() {
     info.state = PeerState::Connected;
     add_peer(&pm, info);
     pm.handle_tx(7, tx.clone());
-    assert!(pm.private_broadcast_info().is_empty(), "left the queue");
+    assert!(pm.private_broadcast_info().is_empty(), "no longer listed");
+    assert_eq!(
+        pm.private_broadcast.queue.lock().connections_needed(),
+        3,
+        "its planned sends still go out"
+    );
+    let later = crate::time::now_micros() + 3600 * 1_000_000;
+    assert!(
+        pm.private_broadcast_stale_at(later).is_empty(),
+        "never retried"
+    );
     assert!(
         pm.mempool.get(&tx.compute_txid()).is_some(),
         "into the pool"
     );
 }
 
-/// The retry: a stale transaction still valid wants another connection;
-/// one no longer valid (now in the pool, or spending what is not there)
-/// leaves the queue.
+/// The retry, Core v32.1's: a transaction is first stale five minutes
+/// after it was added. A stale one still valid is granted one more send
+/// once its planned sends are made; one no longer valid (now in the pool,
+/// or spending what is not there) is resolved: no longer listed or
+/// retried, though its initial sends still go out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_retry_keeps_the_valid_and_drops_the_rest() {
+async fn the_retry_keeps_the_valid_and_resolves_the_rest() {
+    const MIN: u64 = 60 * 1_000_000;
     let (pm, _dir, _s) = mk_pb(true);
     let valid = spend_coinbase(&pm, 1, 1_000);
     let pooled = spend_coinbase(&pm, 2, 1_000);
@@ -1320,16 +1345,18 @@ async fn the_retry_keeps_the_valid_and_drops_the_rest() {
             false,
         )
         .unwrap();
-    // All three are stale: none was ever confirmed.
-    assert_eq!(pm.private_broadcast_stale().len(), 3);
-    pm.private_broadcast_reattempt();
+    let now = crate::time::now_micros();
+    // Not stale before five minutes.
+    assert!(pm.private_broadcast_stale_at(now + 4 * MIN).is_empty());
+    // All three are then: none was ever confirmed.
+    assert_eq!(pm.private_broadcast_stale_at(now + 6 * MIN).len(), 3);
+    pm.private_broadcast_reattempt_at(now + 6 * MIN);
     let left: Vec<bitcoin::Txid> = pm.private_broadcast_info().iter().map(|i| i.txid).collect();
     assert_eq!(left, vec![valid.compute_txid()]);
-    // Its three first connections are still due: the retry adds none on
-    // top of them.
-    assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 3);
-    // With all three open and none confirmed, the next retry adds one.
-    for p in 1..=3 {
+    // The valid one's three initial sends are still due, so the retry adds
+    // none on top; the resolved two keep theirs too.
+    assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 9);
+    for p in 1..=9 {
         pm.private_broadcast.queue.lock().pick_tx_for_send(
             p,
             &onion(ONION_A),
@@ -1337,6 +1364,9 @@ async fn the_retry_keeps_the_valid_and_drops_the_rest() {
         );
     }
     assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 0);
-    pm.private_broadcast_reattempt();
+    // With its sends made and none confirmed, the next retry grants the
+    // valid one a fourth; the resolved ones get none.
+    pm.private_broadcast_reattempt_at(now + 9 * MIN);
     assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 1);
+    assert_eq!(pm.private_broadcast_info()[0].attempts_remaining, 1_000 - 3);
 }

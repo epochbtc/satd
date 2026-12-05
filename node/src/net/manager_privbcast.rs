@@ -126,8 +126,8 @@ pub(super) struct PrivateBroadcastState {
     enabled: AtomicBool,
     /// The loop has been started.
     running: AtomicBool,
-    /// Wakes the loop: a transaction was queued or wants another
-    /// connection, or a connection or dial ended.
+    /// Wakes the loop: a transaction was queued, granted a retry or
+    /// aborted, or a connection or dial ended.
     wake: tokio::sync::Notify,
     /// How each session ended, for tests.
     #[cfg(test)]
@@ -251,7 +251,11 @@ impl PeerManager {
     pub fn private_broadcast_enqueue(&self, tx: Transaction) -> AddResult {
         let txid = tx.compute_txid();
         let wtxid = crate::validation::decode::wtxid(&tx);
-        let added = self.private_broadcast.queue.lock().add(tx);
+        let added = self
+            .private_broadcast
+            .queue
+            .lock()
+            .add(tx, crate::time::now_micros());
         match added {
             AddResult::Added => {}
             AddResult::AlreadyPresent => {
@@ -273,71 +277,72 @@ impl PeerManager {
         tracing::debug!(
             target: LOG,
             "Requesting {} new connections due to txid={txid}, wtxid={wtxid}",
-            private_broadcast::CONNECTIONS_PER_TX
+            private_broadcast::INITIAL_CONNECTION_COUNT
         );
         self.private_broadcast.wake.notify_one();
         AddResult::Added
     }
 
-    /// Take a transaction out of the queue: it came back from the network,
-    /// is no longer valid, or was aborted. Its connections not yet opened
-    /// are no longer needed. Returns how many peers had confirmed it, or
-    /// `None` if it was not queued.
+    /// Take a transaction out of the queue at once, as an abort does.
+    /// Returns the planned sends it had not made, or `None` if it was not
+    /// queued.
     pub fn private_broadcast_remove(&self, wtxid: &Wtxid) -> Option<usize> {
         self.private_broadcast.queue.lock().remove(wtxid)
     }
 
-    /// `abortprivatebroadcast`: take out every queued transaction whose
+    /// `abortprivatebroadcast`: take out every listed transaction whose
     /// txid or wtxid is `id` (bytes in internal order). Returns them.
     pub fn private_broadcast_abort(&self, id: &[u8; 32]) -> Vec<Arc<Transaction>> {
-        self.private_broadcast.queue.lock().remove_matching(id)
+        let removed = self.private_broadcast.queue.lock().remove_matching(id);
+        // Their connections not yet opened are no longer needed; the loop
+        // reads the count afresh.
+        self.private_broadcast.wake.notify_one();
+        removed
     }
 
-    /// A normal peer sent us `wtxid`: if it was queued, it reached the
-    /// network, and private broadcast of it stops. Returns whether it was.
+    /// An ordinary peer sent us `wtxid`: if it was queued, it reached the
+    /// network and is resolved (Core's `MarkResolved`): it is no longer
+    /// listed or retried, though its planned sends still go out. Returns
+    /// whether it was queued.
     pub(super) fn private_broadcast_received(
         &self,
         id: PeerId,
         txid: bitcoin::Txid,
         wtxid: &Wtxid,
     ) -> bool {
-        match self.private_broadcast_remove(wtxid) {
-            Some(_) => {
-                tracing::debug!(
-                    target: LOG,
-                    "Received our privately broadcast transaction (txid={txid}) from the network from peer={id}; stopping private broadcast attempts"
-                );
-                true
-            }
-            None => false,
+        let resolved = self.private_broadcast.queue.lock().mark_resolved(wtxid);
+        if resolved {
+            tracing::debug!(
+                target: LOG,
+                "Received our privately broadcast transaction (txid={txid}) from the network from peer={id}"
+            );
         }
+        resolved
     }
 
-    /// The queued transactions no peer has confirmed in the last minute:
-    /// the retry's candidates.
+    /// The transactions due a retry: Core's `GetStale` (no confirmation in
+    /// the last minute, or none ever and added more than five minutes ago).
     pub fn private_broadcast_stale(&self) -> Vec<Arc<Transaction>> {
-        self.private_broadcast
-            .queue
-            .lock()
-            .stale(crate::time::now_micros())
+        self.private_broadcast_stale_at(crate::time::now_micros())
     }
 
-    /// A stale transaction that is still valid: open one more connection
-    /// for it, unless one is already due. `false` if it is not queued.
-    pub fn private_broadcast_want_another(&self, wtxid: &Wtxid) -> bool {
-        let wanted = self.private_broadcast.queue.lock().want_another(wtxid);
-        if wanted {
-            self.private_broadcast.wake.notify_one();
-        }
-        wanted
+    fn private_broadcast_stale_at(&self, now: u64) -> Vec<Arc<Transaction>> {
+        self.private_broadcast.queue.lock().stale(now)
     }
 
     /// Core's `ReattemptPrivateBroadcast`: each stale transaction is checked
-    /// again as `testmempoolaccept` would; one still valid gets another
-    /// connection, one no longer valid (mined, conflicted, already in the
-    /// pool) is dropped from the queue.
+    /// again as `testmempoolaccept` would; one still valid is granted one
+    /// more send if it has none left and attempts remain (`TryGrantRetry`),
+    /// one no longer valid (mined, conflicted, already in the pool) is
+    /// resolved.
     pub fn private_broadcast_reattempt(&self) {
-        for tx in self.private_broadcast_stale() {
+        self.private_broadcast_reattempt_at(crate::time::now_micros());
+    }
+
+    /// [`Self::private_broadcast_reattempt`] as of `now` (microseconds on
+    /// the node clock).
+    pub(super) fn private_broadcast_reattempt_at(&self, now: u64) {
+        for tx in self.private_broadcast_stale_at(now) {
             let txid = tx.compute_txid();
             let wtxid = crate::validation::decode::wtxid(&tx);
             match self.mempool.test_accept(
@@ -346,11 +351,14 @@ impl PeerManager {
                 self.chain_state.script_verifier(),
             ) {
                 Ok(_) => {
+                    if !self.private_broadcast.queue.lock().try_grant_retry(&wtxid) {
+                        continue;
+                    }
                     tracing::debug!(
                         target: LOG,
                         "Reattempting broadcast of stale txid={txid} wtxid={wtxid}"
                     );
-                    self.private_broadcast_want_another(&wtxid);
+                    self.private_broadcast.wake.notify_one();
                 }
                 Err(e) => {
                     tracing::debug!(
@@ -358,7 +366,7 @@ impl PeerManager {
                         "Giving up broadcast attempts for txid={txid} wtxid={wtxid}: {}",
                         e.reject_reason()
                     );
-                    self.private_broadcast_remove(&wtxid);
+                    self.private_broadcast.queue.lock().mark_resolved(&wtxid);
                 }
             }
         }
@@ -367,7 +375,9 @@ impl PeerManager {
     /// The retry timer: [`Self::private_broadcast_reattempt`] every 2 to 3
     /// minutes, as Core schedules it. Core's first pass runs at startup,
     /// when the queue (memory only) is always empty, so the first pass
-    /// here waits one interval.
+    /// here waits one interval. A transaction is first stale five minutes
+    /// after it is added (the queue's initial stale duration), so its
+    /// first retry comes at the first pass after that.
     async fn private_broadcast_retry_loop(self: Arc<Self>) {
         use rand::Rng as _;
         let mut shutdown = self.shutdown.clone();
@@ -696,17 +706,18 @@ impl PeerManager {
         Ok((Connection::with_magic(stream, magic), id))
     }
 
-    /// A private broadcast connection ended (or never started): it no
-    /// longer holds its transaction or its slot, and the loop replaces it
-    /// if its transaction still needs a peer. Safe to call twice.
+    /// A private broadcast connection ended (or never started): it gives up
+    /// its slot, and its send, if it made one, is closed (Core's
+    /// `NodeDisconnected`). Safe to call twice.
     pub(super) fn private_broadcast_conn_ended(&self, id: PeerId) {
         let state = &self.private_broadcast;
         if state.slots.lock().open.remove(&id).is_none() {
             return;
         }
-        if state.queue.lock().peer_closed(id) {
-            tracing::debug!(target: LOG, "Connection closed without a confirmation, peer={id}");
-        }
+        // A connection that picked its transaction made its send, confirmed
+        // or not; one that never picked one stood for nothing, and the loop
+        // opens another in its place if sends are still planned.
+        state.queue.lock().peer_disconnected(id);
         state.wake.notify_one();
     }
 

@@ -334,9 +334,10 @@ fn test_e2e_private_broadcast_by_each_submission_path() {
     assert_dials_private(&r.tor);
 }
 
-/// The queue's view while a transaction is being broadcast: Core's shape,
-/// with each peer it went to and when (seconds), and `received` once that
-/// peer confirmed it. B is not linked to A, so nothing comes back.
+/// The queue's view while a transaction is being broadcast: Core v32.1's
+/// shape, with when it was added, the send attempts it has left (1,000
+/// less those made), each peer it went to and when (seconds), and
+/// `received` once that peer confirmed it. B is not linked to A, so nothing comes back.
 #[test]
 fn test_e2e_private_broadcast_info_shape() {
     let r = rig(Tor::Relay, false);
@@ -359,6 +360,11 @@ fn test_e2e_private_broadcast_info_shape() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let added = t["time_added"].as_u64().unwrap();
+    assert!(added <= now && added + 600 > now, "seconds: {t}");
+    let peers = t["peers"].as_array().unwrap().len() as u64;
+    assert!(peers >= 1, "{t}");
+    assert_eq!(t["attempts_remaining"], 1_000 - peers, "{t}");
     for p in t["peers"].as_array().unwrap() {
         let host = p["address"].as_str().unwrap().rsplit_once(':').unwrap().0;
         assert!(ONIONS.contains(&host), "{p}");
@@ -512,7 +518,8 @@ fn test_e2e_private_broadcast_start_refusals() {
     assert!(log.contains("but -connect is also configured"), "{log}");
 }
 
-/// With the option off, both RPCs answer method-not-found, and a
+/// With the option off, both RPCs answer method-not-found with Core
+/// v32.1's text, and a
 /// submission is an ordinary one.
 #[test]
 fn test_e2e_private_broadcast_rpcs_absent_when_off() {
@@ -523,5 +530,10 @@ fn test_e2e_private_broadcast_rpcs_absent_when_off() {
     ] {
         let v = node.rpc_call_with_params(method, params).unwrap();
         assert_eq!(v["error"]["code"], -32601, "{method}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "Private broadcast is not enabled. Ensure you're running satd with -privatebroadcast=1.",
+            "{method}: {v}"
+        );
     }
 }
