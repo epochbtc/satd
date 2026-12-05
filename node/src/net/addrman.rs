@@ -64,7 +64,7 @@
 //! own bucket formulas; those slots are not where anything is stored.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -1254,8 +1254,8 @@ impl AddrMan {
         Ok(())
     }
 
-    /// Atomically write the address book to `path` (temp file + fsync +
-    /// rename), mirroring the mempool.dat durability path.
+    /// Atomically and durably write the address book to `path`
+    /// ([`crate::durable::write_atomic`]).
     pub fn dump(&self, path: &Path) -> Result<(), String> {
         let tmp = path.with_extension("dat.tmp");
         let mut buf: Vec<u8> = Vec::new();
@@ -1271,17 +1271,8 @@ impl AddrMan {
         buf.extend_from_slice(KEY_TRAILER);
         buf.extend_from_slice(&self.slot_key.0.to_le_bytes());
         buf.extend_from_slice(&self.slot_key.1.to_le_bytes());
-        {
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| format!("creating {}: {e}", tmp.display()))?;
-            f.write_all(&buf)
-                .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-            f.sync_all()
-                .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, path)
-            .map_err(|e| format!("renaming {} -> {}: {e}", tmp.display(), path.display()))?;
-        Ok(())
+        crate::durable::write_atomic(path, &tmp, &buf)
+            .map_err(|e| format!("writing {}: {e}", path.display()))
     }
 }
 

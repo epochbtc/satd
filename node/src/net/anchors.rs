@@ -14,7 +14,6 @@
 //! datadir moved between Core and satd keeps its anchors, and Core's
 //! `feature_anchors.py` reads and edits the file.
 
-use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -114,8 +113,8 @@ fn decode(bytes: &[u8], magic: [u8; 4]) -> Result<Vec<Anchor>, String> {
     Ok(entries.iter().filter_map(Anchor::from_addrv2).collect())
 }
 
-/// Write `anchors` to `path` atomically (temp file, fsync, rename), as
-/// `peers.dat` is written.
+/// Write `anchors` to `path` atomically and durably
+/// ([`crate::durable::write_atomic`]), as `peers.dat` is written.
 pub fn write(path: &Path, magic: [u8; 4], anchors: &[Anchor]) -> Result<(), String> {
     let time = u32::try_from(crate::time::now_secs()).unwrap_or(u32::MAX);
     let entries: Vec<AddrV2Message> = anchors.iter().filter_map(|a| a.to_addrv2(time)).collect();
@@ -124,16 +123,8 @@ pub fn write(path: &Path, magic: [u8; 4], anchors: &[Anchor]) -> Result<(), Stri
     let checksum = sha256d::Hash::hash(&buf);
     buf.extend_from_slice(checksum.as_byte_array());
     let tmp = path.with_extension("dat.tmp");
-    {
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| format!("creating {}: {e}", tmp.display()))?;
-        f.write_all(&buf)
-            .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("renaming {} -> {}: {e}", tmp.display(), path.display()))
+    crate::durable::write_atomic(path, &tmp, &buf)
+        .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 #[cfg(test)]

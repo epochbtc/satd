@@ -216,6 +216,12 @@ impl BackfillRunner {
             )));
         }
 
+        // The cursor, persisted Running or Paused, already holds this run's
+        // prune lock; refuse a run whose blocks went before it did (#1432).
+        self.chain
+            .check_backfill_not_pruned(crate::chain::state::PRUNE_LOCK_ADDRESS)
+            .map_err(BackfillError::Chain)?;
+
         // Verify the temp CF exists (created by the RPC handler) and
         // build the active-chain snapshot from the persisted anchor.
         // A reorg that invalidated the anchor between RPC dispatch and

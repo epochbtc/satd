@@ -17,6 +17,7 @@ written up in full in the in-development
 It includes every fix shipped in 0.7.1:
 
 - P2P/RPC: `-privatebroadcast`, as Core v32.1's: local submissions leave only over short-lived Tor connections; `getprivatebroadcastinfo`, `abortprivatebroadcast`; packages refused while on (#1509).
+- Hardening: randomly keyed mempool hashing (#1434); state files fsync their directory, `banlist.json` included (#1431); P2P accept backs off on error and budgets the per-IP refusal log (#1430); pruning respects a backfilling index's prune lock (#1432).
 - P2P: gossiped addresses are relayed on to one or two peers, as Core's `RelayAddress` (#1423).
 - P2P: Core parity: addr times kept (#1421); no witness for `MSG_TX`/`MSG_BLOCK` (#1422); `MSG_TX` invs, `getblocks` continuation, mapped-IPv4 normalization and `IPV6_V6ONLY`, invalid headers disconnect (#1424).
 - Config: `bitcoin.conf` refuses a line without `=` (#1466) and a value that does not parse (#1464), and reads `regtest.key=` as Core does (#1465).

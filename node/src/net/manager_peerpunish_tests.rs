@@ -888,3 +888,68 @@ fn an_invalid_header_discourages_its_sender_at_once() {
     );
     assert_eq!(outcome(&pm, 1), Outcome::Kept, "time-too-new");
 }
+
+/// Log capture for one thread, as text.
+#[derive(Clone, Default)]
+struct Captured(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// One host reconnecting past `-maxinboundperip` warns only within a
+/// budget; the rest of its refusals are logged at debug, as Core logs its
+/// connection drops, so it cannot fill the log at warn (#1430).
+/// Perturbation: warn on every refusal and this counts 20.
+#[tokio::test]
+async fn per_ip_refusals_warn_within_a_budget() {
+    use crate::net::permissions::NetPermissions;
+    let cap = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(cap.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (pm, _dir) = mk_pm();
+    pm.set_max_inbound_per_ip(1);
+    // Every socket is presented as the one remote host.
+    let host = |port: u16| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 7, 7, 7)), port);
+    let mut keep = Vec::new();
+    for _ in 0..21 {
+        let dialer = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (dialed, accepted) = tokio::join!(dialer, listener.accept());
+        let (accepted, peer_addr) = accepted.unwrap();
+        pm.accept_inbound_with_perms(
+            accepted,
+            host(peer_addr.port()),
+            NetPermissions::NONE,
+            false,
+        );
+        keep.push(dialed.unwrap());
+    }
+    let text = String::from_utf8_lossy(&cap.0.lock()).into_owned();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("Per-IP inbound limit reached"))
+        .collect();
+    assert_eq!(lines.len(), 20, "every refusal is logged: {text}");
+    let warned = lines.iter().filter(|l| l.contains("WARN")).count();
+    assert_eq!(warned, 5, "{text}");
+}

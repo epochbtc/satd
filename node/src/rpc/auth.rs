@@ -121,6 +121,7 @@ impl RpcAuth {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(perms))?;
             std::fs::rename(&tmp, &path)?;
+            crate::durable::sync_parent_dir(&path);
         }
         #[cfg(not(unix))]
         {

@@ -35,6 +35,7 @@ use crate::net::proxy;
 use crate::net::stats::{NetTotals, PeerStats};
 use crate::net::sync;
 use crate::net::txrequest::{AnnouncerInfo, GETDATA_TX_INTERVAL, GenTxid, MAX_GETDATA_SZ};
+use crate::warn_budget::WarnBudget;
 
 /// The full-relay outbound target's default, `-maxoutboundfullrelay`'s:
 /// Core's `MAX_OUTBOUND_FULL_RELAY_CONNECTIONS`.
@@ -1813,6 +1814,10 @@ pub struct PeerManager {
     /// Maximum simultaneous inbound peers from the same source IP
     /// (Core-style flood guard). Atomic for live SIGHUP reload.
     max_inbound_per_ip: AtomicUsize,
+    /// The warning budget for refusals at `max_inbound_per_ip`, shared by
+    /// every listener: the flood it bounds comes from one host, whichever
+    /// listener it dials.
+    per_ip_refusals: WarnBudget,
     /// `-inboundrelaypercent`, 0 to 100: the share of the inbound slots
     /// transaction-relaying peers may hold (Core's
     /// `m_full_relay_inbound_percent`). Atomic for live SIGHUP reload.
@@ -2247,6 +2252,7 @@ impl PeerManager {
             prune_target_mb,
             max_connections: AtomicUsize::new(max_connections),
             max_inbound_per_ip: AtomicUsize::new(max_inbound_per_ip),
+            per_ip_refusals: WarnBudget::new(5, Duration::from_secs(60)),
             inbound_relay_percent: AtomicUsize::new(DEFAULT_INBOUND_RELAY_PERCENT),
             netgroup_key: (rand::random(), rand::random()),
             pending_connections: RwLock::new(HashSet::new()),
@@ -5696,12 +5702,26 @@ impl PeerManager {
                 if !ip.is_loopback()
                     && same_ip_count >= self.max_inbound_per_ip.load(Ordering::Relaxed)
                 {
-                    tracing::warn!(
-                        %addr,
-                        same_ip_count,
-                        limit = self.max_inbound_per_ip.load(Ordering::Relaxed),
-                        "Per-IP inbound limit reached, dropping connection",
-                    );
+                    // Any host can reach this line once per socket, so it is
+                    // a warning only within a budget, and a debug line past
+                    // it, where Core logs its own connection drops (#1430).
+                    let limit = self.max_inbound_per_ip.load(Ordering::Relaxed);
+                    if let Some(suppressed) = self.per_ip_refusals.tick() {
+                        tracing::warn!(
+                            %addr,
+                            same_ip_count,
+                            limit,
+                            suppressed,
+                            "Per-IP inbound limit reached, dropping connection",
+                        );
+                    } else {
+                        tracing::debug!(
+                            %addr,
+                            same_ip_count,
+                            limit,
+                            "Per-IP inbound limit reached, dropping connection",
+                        );
+                    }
                     return;
                 }
                 // Core's `CreateNodeFromAcceptedSocket` (v32.1
@@ -5834,16 +5854,16 @@ impl PeerManager {
         let bind_addr = listener.local_addr().ok();
         tracing::info!(?bind_addr, whitebind = bind_perms.any(), "P2P listening");
 
-        loop {
-            match listener.accept().await {
-                Ok((stream, addr)) => {
-                    self.accept_inbound_with_perms(stream, addr, bind_perms, inbound_onion);
-                }
-                Err(e) => {
-                    tracing::warn!("Accept error: {}", e);
-                }
-            }
-        }
+        // One budget per listener, so a flood on one does not silence
+        // another's report. A failed accept waits before the next (#1430).
+        let accept_errors = WarnBudget::new(5, Duration::from_secs(60));
+        crate::warn_budget::serve_accepts(
+            "p2p",
+            &accept_errors,
+            || listener.accept(),
+            |stream, addr| self.accept_inbound_with_perms(stream, addr, bind_perms, inbound_onion),
+        )
+        .await
     }
 
     /// Bind and serve inbound connections in one call. Convenience wrapper over

@@ -2015,7 +2015,7 @@ async fn accept_http_limited(
                         }
                         // Back off so a persistent error (fd exhaustion)
                         // does not busy-loop a runtime worker.
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(crate::warn_budget::ACCEPT_ERROR_BACKOFF).await;
                         continue;
                     }
                 };
@@ -2186,7 +2186,7 @@ async fn accept_https(
                         if let Some(suppressed) = accept_errors.tick() {
                             tracing::warn!(error = %e, suppressed, "Metrics HTTPS accept error");
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(crate::warn_budget::ACCEPT_ERROR_BACKOFF).await;
                         continue;
                     }
                 };
