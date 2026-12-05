@@ -1139,6 +1139,72 @@ silently returning an empty or wrong answer.
   but only an IPv4, IPv6 or Tor v3 address: it does not speak I2P or CJDNS,
   and does not pass on addresses on those networks, which Core relays even
   when it cannot reach them.
+- **Private broadcast (`-privatebroadcast`)** — Core's design (PR #29415):
+  a local transaction is checked, kept out of the mempool and sent only over
+  short-lived connections through Tor until it comes back from the network.
+  satd follows it as Core v32.1 has it: a transaction that comes back is
+  resolved (no longer listed or retried) while its three initial sends,
+  those already under way included, still complete; the first retry comes
+  five minutes after it was added, later ones a minute after its last
+  confirmation, on a 2 to 3 minute timer; it gets at most 1,000 send
+  attempts, after which it stays listed with `attempts_remaining` 0 until
+  submitted again, which starts it over; `getprivatebroadcastinfo` has
+  `time_added` and `attempts_remaining`; the queue holds at most 10,000
+  transactions, refusing more with `-37` "Private broadcast queue is full";
+  and both RPCs answer `-32601` with the option off. Where satd differs:
+
+  - **Every local single-transaction path uses it**, not only
+    `sendrawtransaction`: Esplora `POST /tx`, Electrum
+    `blockchain.transaction.broadcast` and MCP `send_transaction` too. Core
+    has no Esplora or Electrum server; leaving them out would let them
+    announce a transaction the option promised to keep private.
+  - **Packages are refused** while it is on (`submitpackage` with `-1`,
+    Electrum `broadcast_package` with an error), naming the option. Core
+    announces a package to every peer even then.
+  - **Tor only.** satd has no I2P. Core also accepts `-listenonion` alone,
+    since its Tor controller can supply the proxy later; satd's cannot, so
+    it refuses to start unless `-proxy` or `-onion` reaches onion.
+  - **Stream isolation is forced**: every private broadcast connection gets
+    SOCKS credentials of its own whatever `-proxyrandomize` says, so satd
+    gives no warning where Core warns about `-proxyrandomize=0`.
+  - **A `getdata` with the witness flag** (`MSG_WITNESS_TX`) for the
+    announced txid is answered. Core answers only `MSG_TX` and drops a peer
+    that asks the other way, though it sends the witness form either way.
+  - **Connections are counted per transaction**: the connections to open
+    are each transaction's planned sends not yet made, less the dials and
+    connections not yet handed one. An aborted transaction takes exactly
+    its own pending connections with it. Core v32.1 still keeps one shared
+    counter, raised by each add, retry and failed handshake and lowered by
+    an abort, which its comments say can overshoot. What a peer sees is the
+    same.
+  - **The v2 fallback**: after a failed BIP 324 handshake satd dials the same
+    peer once more over v1, on a fresh circuit. Core reconnects later
+    through its reconnection list.
+  - **The target draw** weighs each address-book entry by Core's
+    `GetChance` (recent tries and failures count against it), over the
+    whole book on the chosen network, not through `addrman.Select`'s
+    buckets.
+  - **The retry timer's first pass** waits one interval; Core's runs at
+    startup, when the queue (memory only in both) is always empty.
+  - **Counts**: a private broadcast connection is listed in `getpeerinfo`
+    (`private-broadcast`) and counted by `getconnectioncount` and
+    `getnetworkinfo`'s `connections` and `connections_out`, as Core counts
+    it, but never joins the node's connected peers, so the status page and
+    the health check's outbound count leave it out.
+  - **Access**: `getprivatebroadcastinfo` and `abortprivatebroadcast` are
+    kept off the read-only listener and need `rpc:write`: the queue names
+    the node's own transactions and the peers they went to.
+  - **Policy quarantine holds**: a transaction drawing a relay-scope
+    quarantine verdict, or already pooled under one, is refused with the
+    rule named and never broadcast; `allowquarantined` does not apply, as
+    nothing is pooled to hold. Core has no quarantine.
+  - **The method-not-found text** with the option off names satd
+    ("Ensure you're running satd with -privatebroadcast=1.") where Core's
+    names Bitcoin Core.
+  - **Errors**: when no private network is reachable at the moment of a
+    submission, `sendrawtransaction` and MCP fail with Core's `-1` and its
+    text; Esplora answers 400 and Electrum an error, each `mempool reject:`
+    and the same text. Nothing falls back to clearnet.
 - **RPC help text** — satd has no equivalent of Core's `RPCHelpMan`, so
   `help <command>` returns the command's name rather than a signature and
   argument descriptions. Two things follow from that, both deliberate:

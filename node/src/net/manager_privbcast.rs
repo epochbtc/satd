@@ -40,7 +40,7 @@
 //! ([`PeerManager::private_broadcast_enqueue`]).
 
 use super::*;
-use crate::net::private_broadcast::{self, Queue, TxBroadcastInfo};
+use crate::net::private_broadcast::{self, AddResult, Queue, TxBroadcastInfo};
 use crate::net::reachable::Network;
 use bitcoin::{Transaction, Wtxid};
 use rand::seq::SliceRandom as _;
@@ -122,10 +122,12 @@ pub(super) struct PrivateBroadcastState {
     /// SOCKS5 proxy: clearnet targets may then be reached through it, out
     /// of a Tor exit. Core's `m_outbound_tor_ok_at_least_once`.
     tor_proven: AtomicBool,
+    /// `-privatebroadcast`: local submissions go through the queue.
+    enabled: AtomicBool,
     /// The loop has been started.
     running: AtomicBool,
-    /// Wakes the loop: a transaction was queued or wants another
-    /// connection, or a connection or dial ended.
+    /// Wakes the loop: a transaction was queued, granted a retry or
+    /// aborted, or a connection or dial ended.
     wake: tokio::sync::Notify,
     /// How each session ended, for tests.
     #[cfg(test)]
@@ -134,6 +136,9 @@ pub(super) struct PrivateBroadcastState {
     /// [`private_broadcast::MAX_CONNECTION_LIFETIME`], for tests.
     #[cfg(test)]
     pub(super) lifetime: parking_lot::Mutex<Option<Duration>>,
+    /// A retry interval in place of the 2 to 3 minutes, for tests.
+    #[cfg(test)]
+    pub(super) retry_every: parking_lot::Mutex<Option<Duration>>,
 }
 
 impl PrivateBroadcastState {
@@ -170,55 +175,255 @@ enum DialError {
     Target(String),
 }
 
+/// Core's `-privatebroadcast` refusal when no private network is reachable
+/// at the moment of a submission (`sendrawtransaction`, `src/rpc/mempool.cpp`).
+pub const UNREACHABLE: &str = "-privatebroadcast is enabled, but none of the Tor or I2P networks is \
+     reachable. Maybe the location of the Tor proxy couldn't be retrieved from the Tor daemon at \
+     startup. Check whether the Tor daemon is running and that -torcontrol, -torpassword and \
+     -i2psam are configured properly.";
+
 impl PeerManager {
+    /// `-privatebroadcast`: from now on local single-transaction
+    /// submissions are broadcast privately ([`Self::submit_and_announce`]).
+    /// Set once at startup, before [`Self::spawn_private_broadcast`].
+    pub fn enable_private_broadcast(&self) {
+        self.private_broadcast
+            .enabled
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `-privatebroadcast` is on.
+    pub fn private_broadcast_enabled(&self) -> bool {
+        self.private_broadcast.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether a private broadcast connection can be made now: onion is
+    /// reachable through a proxy. Without it a submission is refused
+    /// ([`UNREACHABLE`]); nothing falls back to clearnet.
+    pub fn private_broadcast_reachable(&self) -> bool {
+        self.network_reachable(Network::Onion) && self.onion_proxy_addr().is_some()
+    }
+
+    /// Start private broadcast's tasks: the connection loop and the retry
+    /// timer. Both end at shutdown. Called once at startup with the option
+    /// on; a second call does nothing.
+    pub fn spawn_private_broadcast(self: &Arc<Self>) {
+        if self.private_broadcast.running.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let pm = Arc::clone(self);
+        tokio::spawn(async move { pm.private_broadcast_loop().await });
+        let pm = Arc::clone(self);
+        tokio::spawn(async move { pm.private_broadcast_retry_loop().await });
+    }
+
+    /// The private submission of a local transaction, Core's
+    /// `BroadcastTransaction` with `NO_MEMPOOL_PRIVATE_BROADCAST`: refused
+    /// when no private network is reachable; otherwise checked as
+    /// `testmempoolaccept` would check it, unless a transaction with its
+    /// txid is already in the pool (Core skips the check then; one the
+    /// pool holds back from relay is refused as `Quarantined`), and queued.
+    /// It is not put in the mempool, not marked unbroadcast and not
+    /// announced. A second submission of a queued wtxid is ignored.
+    ///
+    /// `allow_quarantined` does not apply here: it admits a relay-quarantined
+    /// transaction into the pool and holds it there, but under private
+    /// broadcast nothing is pooled, so there is nothing to admit and hold,
+    /// and broadcasting it would release what the policy withholds. A
+    /// relay-quarantined transaction is refused with or without it.
+    pub(super) fn private_broadcast_submit(
+        &self,
+        tx: Transaction,
+        allow_quarantined: bool,
+    ) -> Result<bitcoin::Txid, MempoolError> {
+        // Deliberately unused; see above.
+        let _ = allow_quarantined;
+        if !self.private_broadcast_reachable() {
+            return Err(MempoolError::PrivateBroadcastUnreachable);
+        }
+        let txid = tx.compute_txid();
+        match self.mempool.get(&txid) {
+            // Already pooled (from a peer, or from before the option was
+            // on): Core skips the check then. But an entry the policy holds
+            // back from relay must not go on the wire this way either:
+            // refused as a fresh local submission drawing that verdict is.
+            Some(entry) if !entry.scope.assists_relay() => {
+                return Err(MempoolError::Quarantined(
+                    entry
+                        .quarantine_rule
+                        .unwrap_or_else(|| "(policy)".to_string()),
+                ));
+            }
+            Some(_) => {}
+            // `test_accept` checks as a local submission, so a fresh
+            // relay-quarantined transaction is refused there.
+            None => {
+                self.mempool.test_accept(
+                    &tx,
+                    &self.chain_state,
+                    self.chain_state.script_verifier(),
+                )?;
+            }
+        }
+        match self.private_broadcast_enqueue(tx) {
+            AddResult::Added | AddResult::AlreadyPresent => Ok(txid),
+            AddResult::QueueFull => Err(MempoolError::PrivateBroadcastFull),
+        }
+    }
+
     /// Queue `tx` for private broadcast and have connections opened for it:
-    /// three, each through Tor to a random peer. `false` if a transaction
-    /// with the same wtxid is already queued (it is ignored). The caller
+    /// three, each through Tor to a random peer. A transaction with the same
+    /// wtxid already queued is ignored, and a full queue refuses it. The caller
     /// has already checked the transaction; it is not added to the
-    /// mempool. Starts the connection loop on first use.
-    pub fn private_broadcast_enqueue(self: &Arc<Self>, tx: Transaction) -> bool {
+    /// mempool. The connections open once [`Self::spawn_private_broadcast`]
+    /// has run.
+    pub fn private_broadcast_enqueue(&self, tx: Transaction) -> AddResult {
         let txid = tx.compute_txid();
         let wtxid = crate::validation::decode::wtxid(&tx);
-        if !self.private_broadcast.queue.lock().add(tx) {
-            tracing::debug!(target: LOG, %txid, %wtxid, "Already queued for private broadcast");
-            return false;
+        let added = self
+            .private_broadcast
+            .queue
+            .lock()
+            .add(tx, crate::time::now_micros());
+        match added {
+            AddResult::Added => {}
+            AddResult::AlreadyPresent => {
+                tracing::debug!(
+                    target: LOG,
+                    "Ignoring unnecessary request to schedule an already scheduled transaction: txid={txid}, wtxid={wtxid}"
+                );
+                return added;
+            }
+            AddResult::QueueFull => {
+                tracing::debug!(
+                    target: LOG,
+                    "Rejecting private broadcast, queue full (cap={}): txid={txid}, wtxid={wtxid}",
+                    private_broadcast::MAX_TRANSACTIONS
+                );
+                return added;
+            }
         }
         tracing::debug!(
             target: LOG,
             "Requesting {} new connections due to txid={txid}, wtxid={wtxid}",
-            private_broadcast::CONNECTIONS_PER_TX
+            private_broadcast::INITIAL_CONNECTION_COUNT
         );
-        self.start_private_broadcast();
         self.private_broadcast.wake.notify_one();
-        true
+        AddResult::Added
     }
 
-    /// Take a transaction out of the queue: it came back from the network,
-    /// is no longer valid, or was aborted. Its connections not yet opened
-    /// are no longer needed. Returns how many peers had confirmed it, or
-    /// `None` if it was not queued.
+    /// Take a transaction out of the queue at once, as an abort does.
+    /// Returns the planned sends it had not made, or `None` if it was not
+    /// queued.
     pub fn private_broadcast_remove(&self, wtxid: &Wtxid) -> Option<usize> {
         self.private_broadcast.queue.lock().remove(wtxid)
     }
 
-    /// The queued transactions no peer has confirmed in the last minute:
-    /// the retry's candidates.
-    pub fn private_broadcast_stale(&self) -> Vec<Arc<Transaction>> {
-        self.private_broadcast
-            .queue
-            .lock()
-            .stale(crate::time::now_micros())
+    /// `abortprivatebroadcast`: take out every listed transaction whose
+    /// txid or wtxid is `id` (bytes in internal order). Returns them.
+    pub fn private_broadcast_abort(&self, id: &[u8; 32]) -> Vec<Arc<Transaction>> {
+        let removed = self.private_broadcast.queue.lock().remove_matching(id);
+        // Their connections not yet opened are no longer needed; the loop
+        // reads the count afresh.
+        self.private_broadcast.wake.notify_one();
+        removed
     }
 
-    /// A stale transaction that is still valid: open one more connection
-    /// for it. `false` if it is not queued.
-    pub fn private_broadcast_want_another(self: &Arc<Self>, wtxid: &Wtxid) -> bool {
-        let wanted = self.private_broadcast.queue.lock().want_another(wtxid);
-        if wanted {
-            self.start_private_broadcast();
-            self.private_broadcast.wake.notify_one();
+    /// An ordinary peer sent us `wtxid`: if it was queued, it reached the
+    /// network and is resolved (Core's `MarkResolved`): it is no longer
+    /// listed or retried, though its planned sends still go out. Returns
+    /// whether it was queued.
+    pub(super) fn private_broadcast_received(
+        &self,
+        id: PeerId,
+        txid: bitcoin::Txid,
+        wtxid: &Wtxid,
+    ) -> bool {
+        let resolved = self.private_broadcast.queue.lock().mark_resolved(wtxid);
+        if resolved {
+            tracing::debug!(
+                target: LOG,
+                "Received our privately broadcast transaction (txid={txid}) from the network from peer={id}"
+            );
         }
-        wanted
+        resolved
+    }
+
+    /// The transactions due a retry: Core's `GetStale` (no confirmation in
+    /// the last minute, or none ever and added more than five minutes ago).
+    pub fn private_broadcast_stale(&self) -> Vec<Arc<Transaction>> {
+        self.private_broadcast_stale_at(crate::time::now_micros())
+    }
+
+    fn private_broadcast_stale_at(&self, now: u64) -> Vec<Arc<Transaction>> {
+        self.private_broadcast.queue.lock().stale(now)
+    }
+
+    /// Core's `ReattemptPrivateBroadcast`: each stale transaction is checked
+    /// again as `testmempoolaccept` would; one still valid is granted one
+    /// more send if it has none left and attempts remain (`TryGrantRetry`),
+    /// one no longer valid (mined, conflicted, already in the pool) is
+    /// resolved.
+    pub fn private_broadcast_reattempt(&self) {
+        self.private_broadcast_reattempt_at(crate::time::now_micros());
+    }
+
+    /// [`Self::private_broadcast_reattempt`] as of `now` (microseconds on
+    /// the node clock).
+    pub(super) fn private_broadcast_reattempt_at(&self, now: u64) {
+        for tx in self.private_broadcast_stale_at(now) {
+            let txid = tx.compute_txid();
+            let wtxid = crate::validation::decode::wtxid(&tx);
+            match self.mempool.test_accept(
+                &tx,
+                &self.chain_state,
+                self.chain_state.script_verifier(),
+            ) {
+                Ok(_) => {
+                    if !self.private_broadcast.queue.lock().try_grant_retry(&wtxid) {
+                        continue;
+                    }
+                    tracing::debug!(
+                        target: LOG,
+                        "Reattempting broadcast of stale txid={txid} wtxid={wtxid}"
+                    );
+                    self.private_broadcast.wake.notify_one();
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        target: LOG,
+                        "Giving up broadcast attempts for txid={txid} wtxid={wtxid}: {}",
+                        e.reject_reason()
+                    );
+                    self.private_broadcast.queue.lock().mark_resolved(&wtxid);
+                }
+            }
+        }
+    }
+
+    /// The retry timer: [`Self::private_broadcast_reattempt`] every 2 to 3
+    /// minutes, as Core schedules it. Core's first pass runs at startup,
+    /// when the queue (memory only) is always empty, so the first pass
+    /// here waits one interval. A transaction is first stale five minutes
+    /// after it is added (the queue's initial stale duration), so its
+    /// first retry comes at the first pass after that.
+    async fn private_broadcast_retry_loop(self: Arc<Self>) {
+        use rand::Rng as _;
+        let mut shutdown = self.shutdown.clone();
+        loop {
+            let every = Duration::from_secs(120)
+                + Duration::from_millis(rand::thread_rng().gen_range(0..60_000));
+            #[cfg(test)]
+            let every = self.private_broadcast.retry_every.lock().unwrap_or(every);
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                r = shutdown.changed() => if r.is_err() { return },
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            self.private_broadcast_reattempt();
+        }
     }
 
     /// Every queued transaction and the peers it went to.
@@ -235,15 +440,6 @@ impl PeerManager {
     /// Private broadcast connections open or being dialled.
     pub fn private_broadcast_connections(&self) -> usize {
         self.private_broadcast.slots.lock().total()
-    }
-
-    /// Start the connection loop, once. It ends at shutdown.
-    fn start_private_broadcast(self: &Arc<Self>) {
-        if self.private_broadcast.running.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let pm = Arc::clone(self);
-        tokio::spawn(async move { pm.private_broadcast_loop().await });
     }
 
     /// Core's `ThreadPrivateBroadcast`: while connections are needed and
@@ -539,17 +735,18 @@ impl PeerManager {
         Ok((Connection::with_magic(stream, magic), id))
     }
 
-    /// A private broadcast connection ended (or never started): it no
-    /// longer holds its transaction or its slot, and the loop replaces it
-    /// if its transaction still needs a peer. Safe to call twice.
+    /// A private broadcast connection ended (or never started): it gives up
+    /// its slot, and its send, if it made one, is closed (Core's
+    /// `NodeDisconnected`). Safe to call twice.
     pub(super) fn private_broadcast_conn_ended(&self, id: PeerId) {
         let state = &self.private_broadcast;
         if state.slots.lock().open.remove(&id).is_none() {
             return;
         }
-        if state.queue.lock().peer_closed(id) {
-            tracing::debug!(target: LOG, "Connection closed without a confirmation, peer={id}");
-        }
+        // A connection that picked its transaction made its send, confirmed
+        // or not; one that never picked one stood for nothing, and the loop
+        // opens another in its place if sends are still planned.
+        state.queue.lock().peer_disconnected(id);
         state.wake.notify_one();
     }
 

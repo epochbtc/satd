@@ -20,6 +20,7 @@
 //!          + 8                                  -addnode peers (MAX_ADDNODE_CONNECTIONS)
 //!          + max(1, bind + whitebind)           P2P listeners
 //!          + 1 with -listenonion                Tor control (the onion listener is a bind)
+//!          + 64 with -privatebroadcast           private broadcast connections
 //!          + 2 with -nap                        attestation pulls
 //!          + 1 with -peersurvey                 the survey connection (not
 //!                                               with -crawl, which supersedes it)
@@ -310,6 +311,14 @@ pub fn needs(config: &Config) -> Vec<(&'static str, Need)> {
     ));
     if config.listenonion {
         items.push(("tor control", fixed(1)));
+    }
+    // Core: `MAX_PRIVATE_BROADCAST_CONNECTIONS` with `-privatebroadcast`,
+    // outside `-maxconnections`.
+    if config.privatebroadcast {
+        items.push((
+            "private broadcast",
+            fixed(node::net::private_broadcast::MAX_CONNECTIONS as u64),
+        ));
     }
     if config.nap {
         items.push((

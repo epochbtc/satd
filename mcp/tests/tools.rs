@@ -613,6 +613,91 @@ mod construction {
         assert_eq!(ctx.mempool.acting_count(), 1);
     }
 
+    /// Under `-privatebroadcast`, `send_transaction` (the shared broadcast
+    /// core `sendrawtransaction` uses too) never touches the mempool. With
+    /// no proxy that reaches Tor it is refused with Core's text and `-1`;
+    /// with one, the transaction is checked, queued for private broadcast
+    /// and its txid returned, and the pool stays empty.
+    #[test]
+    fn test_send_transaction_under_private_broadcast() {
+        let (mut ctx, _dir) = make_test_ctx_with_blocks(101);
+        let payout = ctx
+            .chain_state
+            .get_block(&ctx.chain_state.get_block_hash_by_height(1).unwrap())
+            .unwrap()
+            .txdata[0]
+            .output[0]
+            .clone();
+        let total = payout.value.to_sat();
+        let raw = spend_first_coinbase(
+            &ctx,
+            vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(total - 10_000),
+                script_pubkey: payout.script_pubkey.clone(),
+            }],
+        );
+
+        ctx.peer_manager.enable_private_broadcast();
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -1, "{json}");
+        assert_eq!(
+            json["error"],
+            node::net::manager::PRIVATE_BROADCAST_UNREACHABLE,
+            "{json}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 0);
+        assert!(ctx.peer_manager.private_broadcast_info().is_empty());
+
+        // A node whose onion proxy is set (never dialled here: the
+        // connection loop is not started).
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        ctx.peer_manager = PeerManager::with_config(
+            ctx.chain_state.clone(),
+            ctx.mempool.clone(),
+            ctx.fee_estimator.clone(),
+            shutdown_rx,
+            0,
+            125,
+            3,
+            86400,
+            None,
+            Some("127.0.0.1:9".to_string()),
+            1,
+            50_000,
+            0,
+            None,
+        );
+        ctx.peer_manager.enable_private_broadcast();
+        let result = cst::send_transaction(&ctx, &raw, false);
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let tx: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&hex::decode(&raw).unwrap()).unwrap();
+        assert_eq!(json, tx.compute_txid().to_string(), "{result}");
+        assert_eq!(ctx.mempool.acting_count(), 0, "not in the pool");
+        let info = ctx.peer_manager.private_broadcast_info();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].txid, tx.compute_txid());
+        // A second submission of the same transaction is ignored.
+        cst::send_transaction(&ctx, &raw, false);
+        assert_eq!(ctx.peer_manager.private_broadcast_info().len(), 1);
+
+        // An invalid one is refused as testmempoolaccept refuses it, and
+        // not queued: this spends more than the coinbase holds.
+        let bad = spend_first_coinbase(
+            &ctx,
+            vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(total + 1),
+                script_pubkey: payout.script_pubkey.clone(),
+            }],
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &bad, false)).unwrap();
+        assert!(json["error"].is_string(), "{json}");
+        assert_eq!(ctx.peer_manager.private_broadcast_info().len(), 1);
+        assert_eq!(ctx.mempool.acting_count(), 0);
+    }
+
     #[test]
     fn test_psbt_create() {
         let (ctx, _dir) = make_test_ctx();

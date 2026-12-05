@@ -189,6 +189,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("setban", "Network"),
     ("setnetworkactive", "Network"),
     // == Rawtransactions ==
+    ("abortprivatebroadcast", "Rawtransactions"),
     ("analyzepsbt", "Rawtransactions"),
     ("combinepsbt", "Rawtransactions"),
     ("combinerawtransaction", "Rawtransactions"),
@@ -199,6 +200,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("decoderawtransaction", "Rawtransactions"),
     ("decodescript", "Rawtransactions"),
     ("finalizepsbt", "Rawtransactions"),
+    ("getprivatebroadcastinfo", "Rawtransactions"),
     ("getrawtransaction", "Rawtransactions"),
     ("joinpsbts", "Rawtransactions"),
     ("policytest", "Rawtransactions"),
@@ -626,6 +628,19 @@ fn parse_btc_amount_arg(
         ));
     }
     Ok(sat as u64)
+}
+
+/// `submitpackage`'s refusal under `-privatebroadcast`, naming the option.
+pub const PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST: &str = "Package submission is not available with -privatebroadcast: satd broadcasts single transactions privately but has no private package broadcast, and does not announce a package to every peer instead. Submit the transactions one at a time, or restart without -privatebroadcast.";
+
+/// `getprivatebroadcastinfo` and `abortprivatebroadcast` with
+/// `-privatebroadcast` off: Core v32.1's method-not-found error, its text
+/// naming satd in place of Bitcoin Core.
+pub const PRIVATE_BROADCAST_NOT_ENABLED: &str =
+    "Private broadcast is not enabled. Ensure you're running satd with -privatebroadcast=1.";
+
+fn private_broadcast_method_not_found() -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32601, PRIVATE_BROADCAST_NOT_ENABLED, None::<()>)
 }
 
 /// Core's `ParseFeeRate` (`rpc/util.cpp`): `AmountFromValue`, then a hard
@@ -2078,6 +2093,18 @@ pub async fn start(
             )?,
         };
 
+        // `-privatebroadcast` with no private network to send through: Core
+        // refuses here, after reading the fee rate and before its checks.
+        if ctx.peer_manager.private_broadcast_enabled()
+            && !ctx.peer_manager.private_broadcast_reachable()
+        {
+            return Err(ErrorObjectOwned::owned(
+                -1,
+                crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE,
+                None::<()>,
+            ));
+        }
+
         // Already confirmed (`-27`), and the `maxfeerate` cap.
         rawtx::send_raw_transaction_preflight(
             &ctx.chain_state,
@@ -2135,6 +2162,83 @@ pub async fn start(
             "weight": orphanage.weight(),
             "max_weight": orphanage.max_weight(),
         }))
+    })?;
+
+    // Core v32.1's `getprivatebroadcastinfo` (`src/rpc/mempool.cpp`): the
+    // transactions tracked for private broadcast that have not come back
+    // from the network, when each was added, the send attempts it has
+    // left, and the peers it went to. One that has used up its attempts
+    // stays listed with none left. Method not found with
+    // `-privatebroadcast` off.
+    module.register_method("getprivatebroadcastinfo", |params, ctx, _extensions| {
+        if !ctx.peer_manager.private_broadcast_enabled() {
+            return Err(private_broadcast_method_not_found());
+        }
+        let mut args = Args::new(&params);
+        args.check()?;
+        let transactions: Vec<serde_json::Value> = ctx
+            .peer_manager
+            .private_broadcast_info()
+            .into_iter()
+            .map(|info| {
+                let peers: Vec<serde_json::Value> = info
+                    .peers
+                    .iter()
+                    .map(|p| {
+                        let mut o = serde_json::json!({
+                            "address": p.addr.to_string(),
+                            "sent": p.sent / 1_000_000,
+                        });
+                        if let Some(received) = p.received {
+                            o["received"] = serde_json::json!(received / 1_000_000);
+                        }
+                        o
+                    })
+                    .collect();
+                serde_json::json!({
+                    "txid": info.txid.to_string(),
+                    "wtxid": info.wtxid.to_string(),
+                    "hex": bitcoin::consensus::encode::serialize_hex(info.tx.as_ref()),
+                    "time_added": info.time_added / 1_000_000,
+                    "attempts_remaining": info.attempts_remaining,
+                    "peers": peers,
+                })
+            })
+            .collect();
+        Ok::<_, ErrorObjectOwned>(serde_json::json!({ "transactions": transactions }))
+    })?;
+
+    // Core's `abortprivatebroadcast`: stop broadcasting every queued
+    // transaction whose txid or wtxid is `id`.
+    module.register_method("abortprivatebroadcast", |params, ctx, _extensions| {
+        if !ctx.peer_manager.private_broadcast_enabled() {
+            return Err(private_broadcast_method_not_found());
+        }
+        let mut args = Args::new(&params);
+        let id: String = args.required("id")?;
+        args.check()?;
+        let id: bitcoin::Txid = crate::rpc::util::parse_hash_v(&id, "id")
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?;
+        use bitcoin::hashes::Hash as _;
+        let removed = ctx.peer_manager.private_broadcast_abort(id.as_byte_array());
+        if removed.is_empty() {
+            return Err(ErrorObjectOwned::owned(
+                -5,
+                "Transaction not in private broadcast queue. Check getprivatebroadcastinfo.",
+                None::<()>,
+            ));
+        }
+        let removed: Vec<serde_json::Value> = removed
+            .iter()
+            .map(|tx| {
+                serde_json::json!({
+                    "txid": tx.compute_txid().to_string(),
+                    "wtxid": crate::validation::decode::wtxid(tx).to_string(),
+                    "hex": bitcoin::consensus::encode::serialize_hex(tx.as_ref()),
+                })
+            })
+            .collect();
+        Ok::<_, ErrorObjectOwned>(serde_json::json!({ "removed_transactions": removed }))
     })?;
 
     // Core's hidden `getorphantxs` (`src/rpc/mempool.cpp`): the orphanage,
@@ -2549,6 +2653,15 @@ pub async fn start(
         let maxfeerate_raw: Option<serde_json::Value> = args.raw("maxfeerate")?;
         let maxburnamount_raw: Option<serde_json::Value> = args.raw("maxburnamount")?;
         args.check()?;
+        // satd has no private package broadcast, and a node that promised
+        // private broadcast does not announce a package to every peer.
+        if ctx.peer_manager.private_broadcast_enabled() {
+            return Err(ErrorObjectOwned::owned(
+                -1,
+                PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST,
+                None::<()>,
+            ));
+        }
         // Core bounds the array before decoding anything, and before parsing
         // `maxfeerate` and `maxburnamount`.
         if rawtxs.is_empty() || rawtxs.len() > crate::mempool::pool::MAX_PACKAGE_COUNT {
