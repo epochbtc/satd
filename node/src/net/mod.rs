@@ -10,6 +10,7 @@ pub mod behavior;
 pub mod bg_catchup;
 pub mod block_source;
 pub mod compact;
+pub mod connecting;
 pub mod connection;
 pub mod country;
 pub mod crawl;
