@@ -115,6 +115,7 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
     // them line by line, so rustfmt must not reflow them.
     #[rustfmt::skip]
     let args: &'static [ArgSpec] = match method {
+        "abortprivatebroadcast" => &[("id", false)],
         "addconnection" => &[("address", false), ("connection_type", false), ("v2transport", false)],
         "addnode" => &[("node", false), ("command", false), ("v2transport", false)],
         "addpeeraddress" => &[("address", false), ("port", false), ("tried", false)],
@@ -216,6 +217,7 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         "getpeersurveyuseragents" => &[("count", false)],
         "getpolicyinfo" => &[],
         "getprioritisedtransactions" => &[],
+        "getprivatebroadcastinfo" => &[],
         "getquarantineentry" => &[("txid", false)],
         "getquarantineinfo" => &[],
         "getrawaddrman" => &[],
@@ -368,6 +370,7 @@ fn count_slots(body: &str) -> Option<usize> {
 /// `match` arm above. Used by the `help("dump_all_command_conversions")` RPC
 /// to build the conversion table that Core's `rpc_help.py` test validates.
 pub(crate) const ALL_METHODS: &[&str] = &[
+    "abortprivatebroadcast",
     "addconnection",
     "addnode",
     "addpeeraddress",
@@ -455,6 +458,7 @@ pub(crate) const ALL_METHODS: &[&str] = &[
     "getpeersurveyuseragents",
     "getpolicyinfo",
     "getprioritisedtransactions",
+    "getprivatebroadcastinfo",
     "getquarantineentry",
     "getquarantineinfo",
     "getrawaddrman",

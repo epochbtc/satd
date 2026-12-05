@@ -55,14 +55,14 @@ fn basic() {
 
     // Make a transaction and add it.
     let tx1 = dummy_tx(1, 0);
-    assert!(pb.add(tx1.clone()));
-    assert!(!pb.add(tx1.clone()));
+    assert_eq!(pb.add(tx1.clone()), AddResult::Added);
+    assert_eq!(pb.add(tx1.clone()), AddResult::AlreadyPresent);
 
     // Another transaction with the same txid and a different wtxid.
     let tx2 = dummy_tx(1, 1);
     assert_eq!(tx1.compute_txid(), tx2.compute_txid());
     assert_ne!(tx1.compute_wtxid(), tx2.compute_wtxid());
-    assert!(pb.add(tx2.clone()));
+    assert_eq!(pb.add(tx2.clone()), AddResult::Added);
 
     let check_peer_counts = |pb: &Queue, n1: usize, n2: usize| {
         assert_eq!(pb.info().len(), 2);
@@ -144,7 +144,7 @@ fn the_least_sent_transaction_is_picked_first() {
     let mut pb = Queue::new();
     let (a, b, c) = (dummy_tx(1, 0), dummy_tx(2, 0), dummy_tx(3, 0));
     for tx in [&a, &b, &c] {
-        assert!(pb.add(tx.clone()));
+        assert_eq!(pb.add(tx.clone()), AddResult::Added);
     }
     // Three picks reach each transaction once.
     let mut picked: Vec<Txid> = (1..=3)
@@ -191,7 +191,11 @@ fn connections_are_counted_per_transaction() {
     assert_eq!(pb.connections_needed(), CONNECTIONS_PER_TX);
     pb.add(b.clone());
     assert_eq!(pb.connections_needed(), 2 * CONNECTIONS_PER_TX);
-    assert!(!pb.add(a.clone()), "a second submission is ignored");
+    assert_eq!(
+        pb.add(a.clone()),
+        AddResult::AlreadyPresent,
+        "a second submission is ignored"
+    );
     assert_eq!(pb.connections_needed(), 2 * CONNECTIONS_PER_TX);
 
     // Three connections reach their handshake: with every count equal the
@@ -285,4 +289,71 @@ fn networks_are_onion_then_clearnet_through_tor() {
     let no_onion = |n: Network| n != Network::Onion;
     assert!(candidate_networks(no_onion, true).is_empty());
     assert!(candidate_networks(no_onion, false).is_empty());
+}
+
+/// A retry asks for one more connection only when none is already due: a
+/// transaction whose connection closed unconfirmed (and is being
+/// replaced) is not given a second one on top.
+#[test]
+fn a_retry_does_not_stack_on_a_pending_connection() {
+    let mut pb = Queue::new();
+    let a = dummy_tx(1, 0);
+    let wtxid = crate::validation::decode::wtxid(&a);
+    pb.add(a.clone());
+    // Three still to open: a retry adds none.
+    assert!(pb.want_another(&wtxid));
+    assert_eq!(pb.connections_needed(), 3);
+    for p in 1..=3 {
+        pb.pick_tx_for_send(p, &addr(p as u16), T0);
+    }
+    // All three open: one more.
+    assert!(pb.want_another(&wtxid));
+    assert_eq!(pb.connections_needed(), 1);
+    // That one is still due: no second.
+    assert!(pb.want_another(&wtxid));
+    assert_eq!(pb.connections_needed(), 1);
+}
+
+/// Abort matches a txid or a wtxid; a txid takes every witness of it.
+#[test]
+fn remove_matching_takes_a_txid_or_a_wtxid() {
+    use bitcoin::hashes::Hash as _;
+    let mut pb = Queue::new();
+    let plain = dummy_tx(1, 0);
+    let witnessed = dummy_tx(1, 1);
+    let other = dummy_tx(2, 1);
+    for tx in [&plain, &witnessed, &other] {
+        pb.add(tx.clone());
+    }
+    assert!(pb.remove_matching(&[9; 32]).is_empty());
+    let by_wtxid = pb.remove_matching(crate::validation::decode::wtxid(&other).as_byte_array());
+    assert_eq!(by_wtxid.len(), 1);
+    assert_eq!(*by_wtxid[0], other);
+    let by_txid = pb.remove_matching(plain.compute_txid().as_byte_array());
+    assert_eq!(by_txid.len(), 2);
+    assert_eq!(*by_txid[0], plain);
+    assert_eq!(*by_txid[1], witnessed);
+    assert!(pb.is_empty());
+}
+
+/// The queue holds at most its cap: past it a submission is refused and
+/// nothing queued is evicted; a resubmission of a queued wtxid is still
+/// "already present"; a removal frees a place. Core v32.1's cap test,
+/// in small.
+#[test]
+fn the_queue_is_capped() {
+    let mut pb = Queue::new();
+    for i in 0..3 {
+        assert_eq!(pb.add_capped(dummy_tx(i, 0), 3), AddResult::Added);
+    }
+    assert_eq!(pb.add_capped(dummy_tx(9, 0), 3), AddResult::QueueFull);
+    assert_eq!(pb.len(), 3);
+    assert_eq!(pb.add_capped(dummy_tx(0, 0), 3), AddResult::AlreadyPresent);
+    pb.remove(&crate::validation::decode::wtxid(&dummy_tx(1, 0)));
+    assert_eq!(pb.add_capped(dummy_tx(9, 0), 3), AddResult::Added);
+    assert_eq!(
+        pb.add(dummy_tx(10, 0)),
+        AddResult::Added,
+        "the real cap is far off"
+    );
 }

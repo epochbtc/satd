@@ -1116,6 +1116,14 @@ pub fn transaction_broadcast_package(
     })?;
     let verbose = arr.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
 
+    // `-privatebroadcast`: single transactions go out privately; a package
+    // is refused rather than announced to every peer.
+    if state.tx_broadcaster.private_broadcast() {
+        return Err(JsonRpcError::bad_request(
+            node::rpc::server::PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST,
+        ));
+    }
+
     let max_pkg = state.config.max_broadcast_package_txs;
     if txs_array.len() > max_pkg {
         return Err(JsonRpcError::bad_request(format!(

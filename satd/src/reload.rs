@@ -943,6 +943,7 @@ fn field_specs() -> Vec<FieldSpec> {
         // ---- Proxy / Tor ----
         restart!("proxy", proxy),
         restart!("proxyrandomize", proxyrandomize),
+        restart!("privatebroadcast", privatebroadcast),
         restart!("onion", onion),
         restart!("torcontrol", torcontrol),
         restart_secret!("torpassword", torpassword),

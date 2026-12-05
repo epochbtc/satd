@@ -23,6 +23,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How many transactions the queue holds at most: Core v32.1's
+/// `PrivateBroadcast::MAX_TRANSACTIONS`. A submission past it is refused,
+/// and nothing queued is evicted for it.
+pub const MAX_TRANSACTIONS: usize = 10_000;
+
+/// What [`Queue::add`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddResult {
+    Added,
+    /// A transaction with the same wtxid was already queued; nothing changed.
+    AlreadyPresent,
+    /// The queue holds [`MAX_TRANSACTIONS`]; nothing changed.
+    QueueFull,
+}
+
 /// How many peers each transaction is sent to: Core's
 /// `NUM_PRIVATE_BROADCAST_PER_TX`.
 pub const CONNECTIONS_PER_TX: usize = 3;
@@ -149,13 +164,22 @@ impl Queue {
         Self::default()
     }
 
-    /// Add a transaction. `false` if one with the same wtxid is already
-    /// here; the second is ignored. A transaction with the same txid and
-    /// another witness is a transaction of its own.
-    pub fn add(&mut self, tx: Transaction) -> bool {
+    /// Add a transaction. One with the same wtxid already here is left as
+    /// it is ([`AddResult::AlreadyPresent`]); past [`MAX_TRANSACTIONS`] the
+    /// queue refuses it ([`AddResult::QueueFull`]). A transaction with the
+    /// same txid and another witness is a transaction of its own.
+    pub fn add(&mut self, tx: Transaction) -> AddResult {
+        self.add_capped(tx, MAX_TRANSACTIONS)
+    }
+
+    /// [`Self::add`] with the cap given, for tests.
+    pub fn add_capped(&mut self, tx: Transaction, cap: usize) -> AddResult {
         let wtxid = crate::validation::decode::wtxid(&tx);
         if self.entries.contains_key(&wtxid) {
-            return false;
+            return AddResult::AlreadyPresent;
+        }
+        if self.entries.len() >= cap {
+            return AddResult::QueueFull;
         }
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -170,7 +194,7 @@ impl Queue {
                 seq,
             },
         );
-        true
+        AddResult::Added
     }
 
     /// Forget a transaction: it came back from the network, it is no
@@ -294,15 +318,39 @@ impl Queue {
     }
 
     /// A stale transaction that is still valid wants one more peer: one
-    /// more connection is due for it. `false` if it is not here.
+    /// more connection is due for it, unless one already is (a connection
+    /// that closed unconfirmed and is being replaced), so a retry never
+    /// stacks on a pending one. `false` if it is not here.
     pub fn want_another(&mut self, wtxid: &Wtxid) -> bool {
         match self.entries.get_mut(wtxid) {
             Some(e) => {
-                e.wanted += 1;
+                if e.needed() == 0 {
+                    e.wanted += 1;
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// Remove every transaction whose txid or wtxid is `id` (bytes in
+    /// internal order), as Core's `AbortPrivateBroadcast` matches: a txid
+    /// can stand for several transactions with different witnesses.
+    /// Returns those removed, oldest first.
+    pub fn remove_matching(&mut self, id: &[u8; 32]) -> Vec<Arc<Transaction>> {
+        let mut hits: Vec<(u64, Wtxid)> = self
+            .entries
+            .iter()
+            .filter(|(w, e)| {
+                use bitcoin::hashes::Hash as _;
+                w.as_byte_array() == id || e.txid.as_byte_array() == id
+            })
+            .map(|(w, e)| (e.seq, *w))
+            .collect();
+        hits.sort_unstable();
+        hits.into_iter()
+            .filter_map(|(_, w)| self.entries.remove(&w).map(|e| e.tx))
+            .collect()
     }
 
     /// Connections still to open for every transaction together: each

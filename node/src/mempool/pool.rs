@@ -267,6 +267,17 @@ pub enum MempoolError {
     /// the reason (`validation.cpp`, `ReplacementChecks`).
     #[error("{0} (including sibling eviction)")]
     SiblingEviction(Box<MempoolError>),
+    /// Not a verdict about the transaction: `-privatebroadcast` is on and no
+    /// private network is reachable, so the submission is refused rather
+    /// than announced in the clear. Core's `sendrawtransaction` text, with
+    /// `RPC_MISC_ERROR`.
+    #[error("{}", crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE)]
+    PrivateBroadcastUnreachable,
+    /// Not a verdict about the transaction: the private broadcast queue
+    /// holds its cap. Core v32.1's `PRIVATE_BROADCAST_FULL`, with
+    /// `RPC_LIMIT_EXCEEDED`.
+    #[error("Private broadcast queue is full")]
+    PrivateBroadcastFull,
 }
 
 impl MempoolError {
@@ -330,6 +341,8 @@ impl MempoolError {
             | Self::ReplacementDisallowed
             | Self::TooLongMempoolChain => -26,
             Self::SiblingEviction(inner) => inner.rpc_code(),
+            Self::PrivateBroadcastUnreachable => -1,
+            Self::PrivateBroadcastFull => -37,
         }
     }
 
@@ -397,6 +410,10 @@ impl MempoolError {
             MempoolError::Quarantined(rule) => {
                 format!("txn-policy-quarantined: held by policy rule '{rule}'")
             }
+            MempoolError::PrivateBroadcastUnreachable => {
+                crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE.to_string()
+            }
+            MempoolError::PrivateBroadcastFull => "Private broadcast queue is full".to_string(),
         }
     }
 

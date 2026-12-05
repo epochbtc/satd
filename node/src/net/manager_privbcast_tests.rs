@@ -843,8 +843,12 @@ async fn a_queued_transaction_reaches_three_peers() {
         book_add_peer(&r.pm, &onion(h));
     }
     let tx = witness_tx(30);
-    assert!(r.pm.private_broadcast_enqueue(tx.clone()));
-    assert!(!r.pm.private_broadcast_enqueue(tx.clone()));
+    r.pm.spawn_private_broadcast();
+    assert_eq!(r.pm.private_broadcast_enqueue(tx.clone()), AddResult::Added);
+    assert_eq!(
+        r.pm.private_broadcast_enqueue(tx.clone()),
+        AddResult::AlreadyPresent
+    );
     wait_for(
         || {
             r.pm.private_broadcast_info()[0]
@@ -887,6 +891,7 @@ async fn a_failed_connection_is_replaced() {
     for h in [ONION_A, ONION_B, ONION_C] {
         book_add_peer(&r.pm, &onion(h));
     }
+    r.pm.spawn_private_broadcast();
     r.pm.private_broadcast_enqueue(witness_tx(31));
     wait_for(
         || {
@@ -1121,4 +1126,217 @@ async fn a_recently_failed_address_is_drawn_rarely() {
         pm.private_broadcast_draw_target_with(Network::Onion, &mut rng),
         Some(failed)
     );
+}
+
+// ---- The option: submission, completion, retry ----
+
+const REGTEST_ADDR: &str = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+
+/// A regtest manager with a mature coinbase at height 1 and, with
+/// `onion`, an onion proxy (never dialled: no loop is started). With
+/// `-privatebroadcast` on.
+fn mk_pb(
+    onion: bool,
+) -> (
+    Arc<PeerManager>,
+    tempfile::TempDir,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (pm, dir, shutdown) = mk_pm_proxies(None, onion.then_some("127.0.0.1:9"));
+    crate::mining::miner::mine_blocks(
+        &pm.chain_state,
+        &pm.mempool,
+        REGTEST_ADDR,
+        101,
+        crate::mining::miner::DEFAULT_MAX_TRIES,
+    )
+    .unwrap();
+    pm.enable_private_broadcast();
+    (pm, dir, shutdown)
+}
+
+/// A spend of the coinbase at `height` (signatures are not checked), paying
+/// `fee`.
+fn spend_coinbase(pm: &PeerManager, height: u32, fee: u64) -> Transaction {
+    let block = pm
+        .chain_state
+        .get_block(&pm.chain_state.get_block_hash_by_height(height).unwrap())
+        .unwrap();
+    let cb = &block.txdata[0];
+    Transaction {
+        version: transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(cb.compute_txid(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: bitcoin::Amount::from_sat(cb.output[0].value.to_sat() - fee),
+            script_pubkey: cb.output[0].script_pubkey.clone(),
+        }],
+    }
+}
+
+/// With the option on, the shared submission core (every local path)
+/// checks the transaction, queues it and returns its txid, without the
+/// mempool, the unbroadcast set or an announcement. A second submission is
+/// ignored. An invalid transaction is refused as `testmempoolaccept`
+/// refuses it, and not queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_submission_is_queued_not_pooled() {
+    let (pm, _dir, _s) = mk_pb(true);
+    let tx = spend_coinbase(&pm, 1, 1_000);
+    let txid = tx.compute_txid();
+    let got = pm
+        .submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, false)
+        .unwrap();
+    assert_eq!(got, txid);
+    assert!(pm.mempool.get(&txid).is_none(), "not in the pool");
+    assert!(!pm.mempool.is_unbroadcast(&txid), "not unbroadcast");
+    assert_eq!(pm.private_broadcast_info().len(), 1);
+    pm.submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Esplora, false)
+        .unwrap();
+    assert_eq!(pm.private_broadcast_info().len(), 1, "a second is ignored");
+
+    let mut bad = spend_coinbase(&pm, 2, 0);
+    bad.output[0].value = bitcoin::Amount::from_sat(bad.output[0].value.to_sat() + 1);
+    let e = pm
+        .submit_and_announce(bad, crate::mempool::pool::TxSource::Electrum, false)
+        .unwrap_err();
+    assert!(matches!(e, MempoolError::BadAmounts), "{e:?}");
+    assert_eq!(pm.private_broadcast_info().len(), 1);
+}
+
+/// A transaction whose txid is already in the pool is queued without the
+/// check, as Core skips it (the check would refuse it as already there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_txid_already_pooled_skips_the_check() {
+    let (pm, _dir, _s) = mk_pb(true);
+    let tx = spend_coinbase(&pm, 1, 1_000);
+    pm.mempool
+        .accept_transaction(
+            tx.clone(),
+            &pm.chain_state,
+            pm.chain_state.script_verifier(),
+            crate::mempool::pool::TxSource::P2p,
+            false,
+        )
+        .unwrap();
+    assert!(
+        pm.mempool
+            .test_accept(&tx, &pm.chain_state, pm.chain_state.script_verifier())
+            .is_err()
+    );
+    pm.submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, false)
+        .unwrap();
+    assert_eq!(pm.private_broadcast_info()[0].txid, tx.compute_txid());
+}
+
+/// With no proxy that reaches Tor, a submission is refused with Core's
+/// text and `-1`, and nothing is queued or pooled: nothing falls back to
+/// clearnet. Packages are refused by the RPC and Electrum layers, which
+/// read `private_broadcast` from the broadcaster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_tor_refuses_the_submission() {
+    let (pm, _dir, _s) = mk_pb(false);
+    let tx = spend_coinbase(&pm, 1, 1_000);
+    let e = pm
+        .submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, false)
+        .unwrap_err();
+    assert!(
+        matches!(e, MempoolError::PrivateBroadcastUnreachable),
+        "{e:?}"
+    );
+    assert_eq!(e.rpc_code(), -1);
+    assert_eq!(e.sendrawtransaction_msg(), UNREACHABLE);
+    assert!(UNREACHABLE.starts_with(
+        "-privatebroadcast is enabled, but none of the Tor or I2P networks is reachable."
+    ));
+    assert!(pm.private_broadcast_info().is_empty());
+    assert!(pm.mempool.get(&tx.compute_txid()).is_none());
+    assert!(TxBroadcaster::private_broadcast(&*pm));
+}
+
+/// A full queue refuses a new transaction with Core v32.1's `-37`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_queue_refuses() {
+    assert_eq!(MempoolError::PrivateBroadcastFull.rpc_code(), -37);
+    assert_eq!(
+        MempoolError::PrivateBroadcastFull.sendrawtransaction_msg(),
+        "Private broadcast queue is full"
+    );
+}
+
+/// When an ordinary peer sends a queued transaction, private broadcast of
+/// it ends and it is processed as any transaction from a peer: into the
+/// pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_coming_back_leaves_the_queue_for_the_pool() {
+    let (pm, _dir, _s) = mk_pb(true);
+    let tx = spend_coinbase(&pm, 1, 1_000);
+    pm.submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, false)
+        .unwrap();
+    let mut info = PeerInfo::new(
+        7,
+        SocketAddr::from(([203, 0, 113, 7], 8333)),
+        Direction::Outbound,
+    );
+    info.state = PeerState::Connected;
+    add_peer(&pm, info);
+    pm.handle_tx(7, tx.clone());
+    assert!(pm.private_broadcast_info().is_empty(), "left the queue");
+    assert!(
+        pm.mempool.get(&tx.compute_txid()).is_some(),
+        "into the pool"
+    );
+}
+
+/// The retry: a stale transaction still valid wants another connection;
+/// one no longer valid (now in the pool, or spending what is not there)
+/// leaves the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_retry_keeps_the_valid_and_drops_the_rest() {
+    let (pm, _dir, _s) = mk_pb(true);
+    let valid = spend_coinbase(&pm, 1, 1_000);
+    let pooled = spend_coinbase(&pm, 2, 1_000);
+    for tx in [&valid, &pooled] {
+        pm.submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, false)
+            .unwrap();
+    }
+    let mut orphan = spend_coinbase(&pm, 3, 1_000);
+    orphan.input[0].previous_output.txid = bitcoin::Txid::from_byte_array([3; 32]);
+    assert_eq!(
+        pm.private_broadcast_enqueue(orphan.clone()),
+        AddResult::Added
+    );
+    pm.mempool
+        .accept_transaction(
+            pooled.clone(),
+            &pm.chain_state,
+            pm.chain_state.script_verifier(),
+            crate::mempool::pool::TxSource::P2p,
+            false,
+        )
+        .unwrap();
+    // All three are stale: none was ever confirmed.
+    assert_eq!(pm.private_broadcast_stale().len(), 3);
+    pm.private_broadcast_reattempt();
+    let left: Vec<bitcoin::Txid> = pm.private_broadcast_info().iter().map(|i| i.txid).collect();
+    assert_eq!(left, vec![valid.compute_txid()]);
+    // Its three first connections are still due: the retry adds none on
+    // top of them.
+    assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 3);
+    // With all three open and none confirmed, the next retry adds one.
+    for p in 1..=3 {
+        pm.private_broadcast.queue.lock().pick_tx_for_send(
+            p,
+            &onion(ONION_A),
+            crate::time::now_micros(),
+        );
+    }
+    assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 0);
+    pm.private_broadcast_reattempt();
+    assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 1);
 }

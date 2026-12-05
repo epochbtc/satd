@@ -4021,6 +4021,23 @@ impl PeerManager {
             .count()
     }
 
+    /// Private broadcast connections in the peer table: `getnetworkinfo`
+    /// counts them among the outbound connections, as Core counts every
+    /// node it holds (`GetNodeCount`). They never reach the connected state,
+    /// which would hand them an ordinary peer's work, so
+    /// [`Self::outbound_count`] (which the health check reads) leaves them
+    /// out.
+    pub fn private_broadcast_peer_count(&self) -> usize {
+        self.peers
+            .read()
+            .values()
+            .filter(|h| {
+                h.info.conn_type == ConnType::PrivateBroadcast
+                    && h.info.state != PeerState::Disconnected
+            })
+            .count()
+    }
+
     /// Full-relay outbound peers past the handshake: Core's
     /// `GetFullOutboundConnCount`. Manual, block-relay-only, feeler and
     /// addr-fetch connections are not counted.
@@ -14525,6 +14542,11 @@ impl PeerManager {
             };
             h.tx_relay.add_known(&hash);
         }
+        // Our own privately broadcast transaction, back from the network:
+        // private broadcast of it ends, and it is processed below as any
+        // transaction from a peer, into the pool and relayed. Core's
+        // `TX` handler, after `AddKnownTx`.
+        self.private_broadcast_received(id, txid, &wtxid);
         // Core's `TxDownloadManagerImpl::ReceivedTx`: the peer answered, by
         // txid and by wtxid.
         {
@@ -15291,6 +15313,11 @@ impl PeerManager {
         source: crate::mempool::pool::TxSource,
         allow_quarantined: bool,
     ) -> Result<bitcoin::Txid, MempoolError> {
+        // `-privatebroadcast`: checked, queued and sent only over private
+        // connections; never into the pool, never announced to our peers.
+        if self.private_broadcast_enabled() {
+            return self.private_broadcast_submit(tx);
+        }
         let resubmit_txid = tx.compute_txid();
         let txid = match self.mempool.accept_transaction(
             tx,
@@ -19826,6 +19853,7 @@ mod altslot_conn;
 mod privbcast_conn;
 pub use altslot_conn::AltSlotCounts;
 pub use crawl_conn::{CrawlHold, CrawlMetrics};
+pub use privbcast_conn::UNREACHABLE as PRIVATE_BROADCAST_UNREACHABLE;
 pub use survey_conn::{SurveyConfig, SurveyMetrics};
 
 #[cfg(test)]
@@ -19989,6 +20017,12 @@ pub trait TxBroadcaster: Send + Sync {
     /// Announce `txid`, already accepted into the mempool by the caller (a
     /// package accept), to peers.
     fn announce(&self, txid: bitcoin::Txid);
+
+    /// Whether `-privatebroadcast` is on: single transactions are then
+    /// broadcast privately, and packages are refused.
+    fn private_broadcast(&self) -> bool {
+        false
+    }
 }
 
 impl TxBroadcaster for PeerManager {
@@ -20003,6 +20037,10 @@ impl TxBroadcaster for PeerManager {
 
     fn announce(&self, txid: bitcoin::Txid) {
         self.announce_tx(txid);
+    }
+
+    fn private_broadcast(&self) -> bool {
+        self.private_broadcast_enabled()
     }
 }
 

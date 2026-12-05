@@ -1185,6 +1185,10 @@ pub struct Config {
     /// per outbound connection so Tor isolates each peer on its own circuit.
     /// Default true; only has effect when `-proxy`/`-onion` is set.
     pub proxyrandomize: bool,
+    /// Bitcoin Core's `-privatebroadcast`: a locally submitted transaction
+    /// is checked, kept out of the mempool and sent only over short-lived
+    /// connections through Tor, each to one random peer. Default false.
+    pub privatebroadcast: bool,
     pub onion: Option<String>,
     pub torcontrol: Option<String>,
     pub torpassword: Option<String>,
@@ -3096,6 +3100,18 @@ impl Config {
             noonion,
             listenonion,
         })?;
+        let privatebroadcast = cli
+            .privatebroadcast
+            .or_else(|| file_get("privatebroadcast").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        check_private_broadcast(&PrivateBroadcastInputs {
+            privatebroadcast,
+            reachable: &reachable,
+            proxy: proxy.is_some(),
+            onion: onion.is_some(),
+            noonion,
+            automatic_outbound,
+        })?;
         // DNS seeds answer with IPv4/IPv6 only. Core soft-sets `-dnsseed=0`
         // when `-onlynet` excludes both, and refuses an explicit
         // `-dnsseed=1` (`InitParameterInteraction`, `AppInitMain`).
@@ -4949,6 +4965,7 @@ impl Config {
                 .proxyrandomize
                 .or_else(|| file_get("proxyrandomize").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
+            privatebroadcast,
             onion,
             torcontrol,
             torpassword: cli.torpassword.or_else(|| file_get("torpassword")),
@@ -5419,6 +5436,7 @@ impl Config {
             "tor": {
                 "proxy": self.proxy,
                 "proxyrandomize": self.proxyrandomize,
+                "privatebroadcast": self.privatebroadcast,
                 "onion": self.onion,
                 "control": self.torcontrol,
                 "password": if self.torpassword.is_some() { "(set)" } else { "(none)" },
@@ -6924,6 +6942,16 @@ pub struct CliArgs {
         help = "Randomize SOCKS5 credentials per connection so Tor isolates each peer on its own circuit (default: true)"
     )]
     pub proxyrandomize: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Broadcast transactions submitted locally (sendrawtransaction, Esplora POST /tx, Electrum broadcast, MCP send_transaction) only over short-lived connections through Tor, without putting them in the mempool first (default: false)"
+    )]
+    pub privatebroadcast: Option<bool>,
 
     #[arg(
         long,
@@ -10298,6 +10326,7 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "fixedseeds",
     "listenonion",
     "proxyrandomize",
+    "privatebroadcast",
     "txannouncedelay",
     "txindex",
     "addressindex",
@@ -10380,6 +10409,53 @@ fn parse_minimum_chain_work(value: &str) -> Result<[u8; 32], String> {
     let mut work = [0u8; 32];
     hex::decode_to_slice(&padded, &mut work).map_err(|_| err())?;
     Ok(work)
+}
+
+/// What [`check_private_broadcast`] reads.
+struct PrivateBroadcastInputs<'a> {
+    privatebroadcast: bool,
+    reachable: &'a node::net::reachable::ReachableNets,
+    proxy: bool,
+    onion: bool,
+    noonion: bool,
+    automatic_outbound: bool,
+}
+
+/// Core's startup refusals for `-privatebroadcast` (`AppInitMain`,
+/// `src/init.cpp`), in Core's words.
+///
+/// - Onion must be reachable: allowed by `-onlynet` and with a proxy that
+///   reaches it (`-onion`, or `-proxy` without `-onion=0`). Core also
+///   accepts `-listenonion` alone, since its Tor controller can supply the
+///   proxy later; satd's does not, so `-listenonion` alone is refused here
+///   too. satd has no I2P, so Tor is the only private network.
+/// - `-connect` is refused: private broadcast opens its own connections.
+///
+/// With `-proxyrandomize=0` Core warns that the circuits may be correlated;
+/// satd does not, because it gives every private broadcast connection
+/// credentials of its own whatever `-proxyrandomize` says.
+fn check_private_broadcast(i: &PrivateBroadcastInputs<'_>) -> Result<(), String> {
+    if !i.privatebroadcast {
+        return Ok(());
+    }
+    let onion_proxy = i.onion || (i.proxy && !i.noonion);
+    if !(i.reachable.onion && onion_proxy) {
+        return Err(
+            "Private broadcast of own transactions requested (-privatebroadcast), but none of Tor \
+             or I2P networks is reachable"
+                .to_string(),
+        );
+    }
+    if !i.automatic_outbound {
+        return Err(
+            "Private broadcast of own transactions requested (-privatebroadcast), but -connect is \
+             also configured. They are incompatible because the private broadcast needs to open \
+             new connections to randomly chosen Tor or I2P peers. Consider using \
+             -maxconnections=0 -addnode=... instead"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// What [`resolve_reachable`] reads.
@@ -10682,6 +10758,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "txannouncedelay",
         "proxy",
         "proxyrandomize",
+        "privatebroadcast",
         "onion",
         "torcontrol",
         "torpassword",
@@ -11413,6 +11490,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     // Proxy / Tor
     "proxy",
     "proxyrandomize",
+    "privatebroadcast",
     "onion",
     "torcontrol",
     "torpassword",
@@ -11685,10 +11763,6 @@ const FATAL_UNSUPPORTED_KEYS: &[(&str, &str)] = &[
     (
         "i2pacceptincoming",
         "I2P is out of scope (see i2psam); Tor is satd's supported anonymity network.",
-    ),
-    (
-        "privatebroadcast",
-        "satd does not implement Bitcoin Core's private broadcast. Leaving this in place would announce transactions submitted by sendrawtransaction to every peer instead of only through short-lived Tor or I2P connections.",
     ),
 ];
 
@@ -12010,6 +12084,7 @@ pub const DEBUG_CATEGORIES: &[&str] = &[
     "mempool",
     "mempoolrej",
     "net",
+    "privatebroadcast",
     "proxy",
     "prune",
     "reindex",
@@ -12035,6 +12110,9 @@ pub(crate) fn debug_category_target(category: &str) -> Option<&'static str> {
         "stratum" => Some("node::stratum"),
         // Both ZMQ publishers: Core's `-zmqpub*` and satd's `-eventszmqbind`.
         "zmq" => Some("events::zmq"),
+        // `-privatebroadcast`'s connections and queue, as Core's
+        // `privatebroadcast` category.
+        "privatebroadcast" => Some("privatebroadcast"),
         _ => None,
     }
 }
@@ -15868,6 +15946,7 @@ testactivationheight=bip34@2
             par: None,
             proxy: None,
             proxyrandomize: None,
+            privatebroadcast: None,
             onion: None,
             torcontrol: None,
             torpassword: None,
@@ -16198,6 +16277,7 @@ testactivationheight=bip34@2
             par: None,
             proxy: None,
             proxyrandomize: None,
+            privatebroadcast: None,
             onion: None,
             torcontrol: None,
             torpassword: None,
@@ -20068,8 +20148,8 @@ notarealkey=1
 
     /// Core v32.1's own test framework writes `prevoutfetchthreads=1` into
     /// every node's `bitcoin.conf`, so a Core v31/v32.1 key must load (warned
-    /// and skipped), not be refused as a typo. `privatebroadcast` is the
-    /// exception: skipping it would broadcast publicly, so it is fatal.
+    /// and skipped), not be refused as a typo. `privatebroadcast` is
+    /// implemented: it loads and is honoured, not skipped.
     #[test]
     fn core_v32_keys_load_with_a_warning() {
         for k in ["prevoutfetchthreads", "rpcmaxconnections", "txsendrate"] {
@@ -20081,10 +20161,18 @@ notarealkey=1
                 cf.ignored
             );
         }
-        let err = ConfigFile::parse("privatebroadcast=1\n").unwrap_err();
+        let cf = ConfigFile::parse("privatebroadcast=1\n").expect("privatebroadcast loads");
+        assert_eq!(
+            cf.global
+                .get("privatebroadcast")
+                .and_then(|v| v.last())
+                .map(String::as_str),
+            Some("1")
+        );
         assert!(
-            err.contains("privatebroadcast") && err.contains("Remove this line"),
-            "{err}"
+            !cf.ignored.iter().any(|m| m.contains("privatebroadcast")),
+            "honoured, not skipped: {:?}",
+            cf.ignored
         );
     }
 
@@ -20616,6 +20704,69 @@ notarealkey=1
 
     // ---- config-migration completeness: listenonion / seeds / debug /
     //      persistmempool ----
+
+    /// `-privatebroadcast` loads only where it can work: onion reachable
+    /// through a proxy (`-proxy`, or `-onion`), and no `-connect`. Refused,
+    /// in Core's words, without a proxy, with `-listenonion` alone (satd
+    /// cannot take the proxy from the control port), with `-onion=0`, with
+    /// `-onlynet` excluding onion, and with `-connect`. `-proxyrandomize=0`
+    /// is accepted without a warning: isolation is forced for these
+    /// connections.
+    #[test]
+    fn privatebroadcast_needs_tor_and_no_connect() {
+        let load = |extra: &[&str]| {
+            let mut args = vec!["satd", "--regtest", "--datadir=/tmp/satd-pb-cfg"];
+            args.extend_from_slice(extra);
+            Config::from_cli(parse_cli(args).unwrap())
+        };
+        assert!(!load(&[]).unwrap().privatebroadcast, "off by default");
+        for ok in [
+            &["--privatebroadcast", "--proxy=127.0.0.1:9050"][..],
+            &["--privatebroadcast=1", "--onion=127.0.0.1:9050"],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--onlynet=onion",
+            ],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--proxyrandomize=0",
+            ],
+        ] {
+            let c = load(ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            assert!(c.privatebroadcast, "{ok:?}");
+        }
+        let unreachable = "Private broadcast of own transactions requested (-privatebroadcast), but none of Tor or I2P networks is reachable";
+        for bad in [
+            &["--privatebroadcast"][..],
+            &["--privatebroadcast", "--listenonion=1"],
+            &["--privatebroadcast", "--proxy=127.0.0.1:9050", "--onion=0"],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--onlynet=ipv4",
+            ],
+        ] {
+            let e = load(bad).map(|_| ()).unwrap_err();
+            assert_eq!(e, unreachable, "{bad:?}");
+        }
+        let e = load(&[
+            "--privatebroadcast",
+            "--proxy=127.0.0.1:9050",
+            "--connect=127.0.0.1:18444",
+        ])
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            e.starts_with(
+                "Private broadcast of own transactions requested (-privatebroadcast), but -connect is also configured."
+            ),
+            "{e}"
+        );
+        // Off, none of it is checked.
+        assert!(load(&["--privatebroadcast=0", "--connect=127.0.0.1:18444"]).is_ok());
+    }
 
     #[test]
     fn listenonion_defaults_off() {

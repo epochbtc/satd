@@ -3006,6 +3006,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     peer_manager.set_prune_manual(config.prune_manual);
     // Per-connection SOCKS credential randomization (Tor stream isolation).
     peer_manager.set_proxy_randomize(config.proxyrandomize);
+    // -privatebroadcast: set before any submission surface starts, so no
+    // local transaction is ever announced in the clear.
+    if config.privatebroadcast {
+        peer_manager.enable_private_broadcast();
+    }
     peer_manager.set_dns_enabled(config.dns);
     // -inboundrelaypercent: the share of inbound slots tx-relaying peers hold.
     peer_manager.set_inbound_relay_percent(config.inboundrelaypercent);
@@ -5128,6 +5133,15 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     peer_manager.set_reachable(config.reachable);
     peer_manager.set_onion_disabled(config.noonion);
+    // -privatebroadcast (enabled at construction, above): the connection
+    // loop and the retry timer start here. `Config::load` has refused the
+    // option where onion is unreachable or with -connect.
+    if config.privatebroadcast {
+        peer_manager.spawn_private_broadcast();
+        tracing::info!(
+            "Private broadcast of locally submitted transactions is on (-privatebroadcast)"
+        );
+    }
 
     // Connect to configured peers (and register for auto-reconnect).
     //
