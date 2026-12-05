@@ -475,6 +475,19 @@ impl AddrMan {
 
     /// Run `f` with the book's random source: the seeded one of a
     /// deterministic book, the thread RNG otherwise.
+    /// The entry to evict among those `pred` accepts. Normally the first
+    /// one met; under `-test=addrman` the lowest address, so the choice
+    /// does not follow the map's per-process iteration order.
+    fn pick_victim(&self, pred: impl Fn(&AddrEntry) -> bool) -> Option<PeerAddr> {
+        let mut matching = self.entries.values().filter(|e| pred(e));
+        let victim = if self.det_rng.is_some() {
+            matching.min_by(|a, b| a.addr.cmp(&b.addr))
+        } else {
+            matching.next()
+        };
+        victim.map(|e| e.addr.clone())
+    }
+
     fn with_rng<T>(&self, f: impl FnOnce(&mut dyn rand::RngCore) -> T) -> T {
         match &self.det_rng {
             Some(rng) => f(&mut *rng.lock()),
@@ -702,19 +715,13 @@ impl AddrMan {
             // A share or the group is full: make room in it, or refuse. The
             // entry dropped must be in every one that is full, or one of
             // them would pass its cap.
-            let Some(victim) = self
-                .entries
-                .values()
-                .find(|e| {
-                    !e.tried
-                        && (!onion_share_full || e.addr.is_onion())
-                        && (!(onion_share_full || source_share_full)
-                            || e.source_group == source_group)
-                        && (!group_full || e.group == group)
-                        && e.is_terrible(now)
-                })
-                .map(|e| e.addr.clone())
-            else {
+            let Some(victim) = self.pick_victim(|e| {
+                !e.tried
+                    && (!onion_share_full || e.addr.is_onion())
+                    && (!(onion_share_full || source_share_full) || e.source_group == source_group)
+                    && (!group_full || e.group == group)
+                    && e.is_terrible(now)
+            }) else {
                 return (false, None);
             };
             self.remove_entry(&victim);
@@ -723,12 +730,8 @@ impl AddrMan {
             // A terrible new entry first, then a terrible tried one: Core
             // keeps the two tables apart, so a full tried table never shuts
             // new addresses out there; one shared cap must not either.
-            let terrible = |tried: bool| {
-                self.entries
-                    .values()
-                    .find(|e| e.tried == tried && e.is_terrible(now))
-                    .map(|e| e.addr.clone())
-            };
+            let terrible =
+                |tried: bool| self.pick_victim(|e| e.tried == tried && e.is_terrible(now));
             let Some(victim) = terrible(false).or_else(|| terrible(true)) else {
                 return (false, None);
             };
@@ -863,16 +866,14 @@ impl AddrMan {
                 self.new_count_from_source_group(&source_group) > MAX_NEW_PER_SOURCE_GROUP;
             if group_over || source_over {
                 let victim = self
-                    .entries
-                    .values()
-                    .find(|e| {
+                    .pick_victim(|e| {
                         !e.tried
                             && (!group_over || e.group == group)
                             && (!source_over || e.source_group == source_group)
                             && e.addr != old
                             && e.is_terrible(now)
                     })
-                    .map_or(old, |e| e.addr.clone());
+                    .unwrap_or(old);
                 self.remove_entry(&victim);
                 dropped = Some(victim);
             }
@@ -1497,6 +1498,33 @@ mod tests {
     /// place them in the same slots and make the same random choices, in
     /// whatever order the addresses arrived. Two normal books do not share
     /// a slot key.
+    /// Under `-test=addrman` the terrible entry evicted for room is the
+    /// same in every run, whatever order the book was filled in.
+    #[test]
+    fn a_deterministic_book_evicts_the_same_entry_every_time() {
+        let then = 1_000;
+        let now = then + 40 * 24 * 60 * 60;
+        let evict = |rev: bool| {
+            let mut a = AddrMan::new();
+            a.set_deterministic();
+            let mut ids: Vec<usize> = (0..MAX_NEW_PER_GROUP).collect();
+            if rev {
+                ids.reverse();
+            }
+            for i in ids {
+                assert!(a.add(sa(&format!("44.1.{}.{}:8333", i / 250, i % 250 + 1)), then));
+            }
+            let fresh = sa("44.1.9.9:8333");
+            let (added, evicted) =
+                a.add_seen_replacing(fresh, now, 0, now, DEFAULT_SERVICES, fresh.ip());
+            assert!(added);
+            evicted.expect("a terrible entry makes room")
+        };
+        let lowest: PeerAddr = sa("44.1.0.1:8333").into();
+        assert_eq!(evict(false), lowest);
+        assert_eq!(evict(true), lowest);
+    }
+
     #[test]
     fn a_deterministic_book_places_and_chooses_alike_every_time() {
         let fill = |rev: bool| {
