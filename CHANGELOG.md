@@ -16,6 +16,7 @@ written up in full in the in-development
 [`docs/release-notes/0.8.0-pre.md`](docs/release-notes/0.8.0-pre.md).
 It includes every fix shipped in 0.7.1:
 
+- Config/P2P: `-test=addrman` (regtest), as Core's: a deterministic address book; a peer's IP address goes to a SOCKS5 proxy as text, as Core sends it; `addnode`'s `v2transport` now holds for an onion; Core's `p2p_private_broadcast_retry_v1.py` now runs.
 - P2P/RPC: `-privatebroadcast`, as Core v32.1's: local submissions leave only over short-lived Tor connections; `getprivatebroadcastinfo`, `abortprivatebroadcast`; packages refused while on (#1509).
 - Hardening: randomly keyed mempool hashing (#1434); state files fsync their directory, `banlist.json` included (#1431); P2P accept backs off on error and budgets the per-IP refusal log (#1430); pruning respects a backfilling index's prune lock (#1432).
 - P2P: gossiped addresses are relayed on to one or two peers, as Core's `RelayAddress` (#1423).

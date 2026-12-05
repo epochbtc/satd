@@ -804,9 +804,7 @@ status = "run"
 
 [[test]]
 file = "p2p_private_broadcast_retry_v1.py"
-status = "skip"
-reason = "feature-missing"
-note = "measured 2026-12-04: startup refuses -test=addrman (satd supports -test=bip94 and -test=bip54 only), which the test needs to fill the address book with its addresses. The v1 redial it checks is implemented (CORE_DIFFERENCES.md, private broadcast). Follow-up: -test=addrman"
+status = "run"
 
 [[test]]
 file = "p2p_seednode.py"

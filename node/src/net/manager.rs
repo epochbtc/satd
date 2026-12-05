@@ -3497,6 +3497,13 @@ impl PeerManager {
         NetAddr::of(&PeerAddr::Onion { host, port: 0 })
     }
 
+    /// Core's `-test=addrman`: make the address book deterministic (a fixed
+    /// slot key and seeded randomness). Call before [`Self::load_addrman`]
+    /// and before anything is added, as Core builds its addrman so.
+    pub fn set_addrman_deterministic(&self) {
+        self.addrman.write().set_deterministic();
+    }
+
     /// Load the persistent address book from `path` (peers.dat). No-op if
     /// the file is absent. The automatic dials draw from the whole book, as
     /// Core's `ThreadOpenConnections` does; satd put only 256 of its entries
@@ -5530,8 +5537,11 @@ impl PeerManager {
                 self.connect_outbound_as(*sa, Some(ConnType::Manual), use_v2)
                     .await
             }
+            // `addnode`'s `v2transport` holds for an onion as for an IP
+            // address, as in Core: it was dropped here, so an onion dial
+            // asked for v1 tried v2 first.
             PeerAddr::Onion { host, port } => {
-                self.connect_outbound_onion(host, *port, Some(ConnType::Manual))
+                self.connect_outbound_onion_inner(host, *port, Some(ConnType::Manual), use_v2, true)
                     .await
             }
         }
@@ -5562,8 +5572,14 @@ impl PeerManager {
                     .await
             }
             PeerAddr::Onion { host, port } => {
-                self.connect_outbound_onion_inner(host, *port, Some(ConnType::Manual), None, false)
-                    .await
+                self.connect_outbound_onion_inner(
+                    host,
+                    *port,
+                    Some(ConnType::Manual),
+                    use_v2,
+                    false,
+                )
+                .await
             }
         }
     }

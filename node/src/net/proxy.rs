@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio_socks::IntoTargetAddr;
 use tokio_socks::tcp::Socks5Stream;
+use tokio_socks::{IntoTargetAddr, TargetAddr};
 
 /// Per-connection SOCKS5 username/password. Tor treats the auth pair as a
 /// stream-isolation token (`IsolateSOCKSAuth`, on by default): connections that
@@ -29,15 +29,27 @@ pub struct DialTimeouts {
     pub exchange: Duration,
 }
 
-/// Connect to a target address through a SOCKS5 proxy.
-/// Returns a TcpStream tunneled through the proxy.
+/// An IP target as Core's `Socks5` sends it: a domain-name CONNECT
+/// (address type 0x03) carrying the address as text, `ToStringAddr`'s form
+/// (an IPv4-mapped address as its IPv4, an IPv6 one bare, without
+/// brackets), never the binary IPv4 or IPv6 types. Proxies take either;
+/// Core's functional-test proxy reads only the text form.
+pub fn core_target(target: SocketAddr) -> TargetAddr<'static> {
+    TargetAddr::Domain(
+        crate::net::addrman::addr_string(target.ip()).into(),
+        target.port(),
+    )
+}
+
+/// Connect to a target address through a SOCKS5 proxy, sent as Core sends
+/// it ([`core_target`]). Returns a TcpStream tunneled through the proxy.
 pub async fn connect_socks5(
     proxy_addr: &str,
     target: SocketAddr,
     cred: SocksCred<'_>,
     timeouts: DialTimeouts,
 ) -> Result<TcpStream, String> {
-    socks5_connect(proxy_addr, target, cred, timeouts)
+    socks5_connect(proxy_addr, core_target(target), cred, timeouts)
         .await
         .map_err(|e| format!("SOCKS5 connect to {} failed: {}", target, e))
 }
@@ -354,9 +366,13 @@ mod tests {
         let mut methods = vec![0u8; head[1] as usize];
         sock.read_exact(&mut methods).await.expect("methods");
         sock.write_all(&[0x05, 0x00]).await.expect("select no-auth");
-        // VER CMD RSV ATYP=IPv4, 4 address bytes, 2 port bytes.
-        let mut req = [0u8; 10];
-        sock.read_exact(&mut req).await.expect("request");
+        // VER CMD RSV ATYP=domain name, its length, the address as text,
+        // 2 port bytes: an IP target goes as Core sends it.
+        let mut req = [0u8; 5];
+        sock.read_exact(&mut req).await.expect("request head");
+        assert_eq!(req[3], 0x03, "an IP target goes as text");
+        let mut rest = vec![0u8; usize::from(req[4]) + 2];
+        sock.read_exact(&mut rest).await.expect("request");
         tokio::time::sleep(delay).await;
         let _ = sock
             .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -540,6 +556,35 @@ mod tests {
         assert_eq!(atyp, 0x03);
         assert_eq!(host_bytes, b"seed.example.org");
         assert_eq!(port, 8333);
+    }
+
+    /// An IP target goes as Core's `Socks5` sends it: a domain-name CONNECT
+    /// (0x03) carrying the address as text, IPv6 bare and an IPv4-mapped
+    /// address as its IPv4. Core's functional-test proxy reads only that
+    /// form. Perturbation: hand `tokio_socks` the `SocketAddr` itself and
+    /// the address type is 0x01 or 0x04.
+    #[tokio::test]
+    async fn an_ip_dial_sends_the_address_as_text_as_core_does() {
+        for (target, text) in [
+            ("203.0.113.7:8333", "203.0.113.7"),
+            ("[2001:db8::1]:18444", "2001:db8::1"),
+            ("[::ffff:198.51.100.9]:8333", "198.51.100.9"),
+        ] {
+            let target: SocketAddr = target.parse().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let proxy_addr = listener.local_addr().expect("addr").to_string();
+            let server = tokio::spawn(fake_socks5_capture(listener));
+            let dial = connect_socks5(&proxy_addr, target, None, roomy()).await;
+            assert!(dial.is_ok(), "ip dial should succeed: {dial:?}");
+            let (atyp, host_bytes, port) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                    .await
+                    .expect("server did not finish")
+                    .expect("server task panicked");
+            assert_eq!(atyp, 0x03, "{target}");
+            assert_eq!(host_bytes, text.as_bytes(), "{target}");
+            assert_eq!(port, target.port());
+        }
     }
 
     /// A fake SOCKS5 server that *requires* username/password auth (method
