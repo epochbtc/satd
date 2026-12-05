@@ -1194,6 +1194,10 @@ silently returning an empty or wrong answer.
   - **Access**: `getprivatebroadcastinfo` and `abortprivatebroadcast` are
     kept off the read-only listener and need `rpc:write`: the queue names
     the node's own transactions and the peers they went to.
+  - **Policy quarantine holds**: a transaction drawing a relay-scope
+    quarantine verdict, or already pooled under one, is refused with the
+    rule named and never broadcast; `allowquarantined` does not apply, as
+    nothing is pooled to hold. Core has no quarantine.
   - **The method-not-found text** with the option off names satd
     ("Ensure you're running satd with -privatebroadcast=1.") where Core's
     names Bitcoin Core.

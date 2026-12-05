@@ -221,20 +221,49 @@ impl PeerManager {
     /// `BroadcastTransaction` with `NO_MEMPOOL_PRIVATE_BROADCAST`: refused
     /// when no private network is reachable; otherwise checked as
     /// `testmempoolaccept` would check it, unless a transaction with its
-    /// txid is already in the pool (Core skips the check then), and queued.
+    /// txid is already in the pool (Core skips the check then; one the
+    /// pool holds back from relay is refused as `Quarantined`), and queued.
     /// It is not put in the mempool, not marked unbroadcast and not
     /// announced. A second submission of a queued wtxid is ignored.
+    ///
+    /// `allow_quarantined` does not apply here: it admits a relay-quarantined
+    /// transaction into the pool and holds it there, but under private
+    /// broadcast nothing is pooled, so there is nothing to admit and hold,
+    /// and broadcasting it would release what the policy withholds. A
+    /// relay-quarantined transaction is refused with or without it.
     pub(super) fn private_broadcast_submit(
         &self,
         tx: Transaction,
+        allow_quarantined: bool,
     ) -> Result<bitcoin::Txid, MempoolError> {
+        // Deliberately unused; see above.
+        let _ = allow_quarantined;
         if !self.private_broadcast_reachable() {
             return Err(MempoolError::PrivateBroadcastUnreachable);
         }
         let txid = tx.compute_txid();
-        if self.mempool.get(&txid).is_none() {
-            self.mempool
-                .test_accept(&tx, &self.chain_state, self.chain_state.script_verifier())?;
+        match self.mempool.get(&txid) {
+            // Already pooled (from a peer, or from before the option was
+            // on): Core skips the check then. But an entry the policy holds
+            // back from relay must not go on the wire this way either:
+            // refused as a fresh local submission drawing that verdict is.
+            Some(entry) if !entry.scope.assists_relay() => {
+                return Err(MempoolError::Quarantined(
+                    entry
+                        .quarantine_rule
+                        .unwrap_or_else(|| "(policy)".to_string()),
+                ));
+            }
+            Some(_) => {}
+            // `test_accept` checks as a local submission, so a fresh
+            // relay-quarantined transaction is refused there.
+            None => {
+                self.mempool.test_accept(
+                    &tx,
+                    &self.chain_state,
+                    self.chain_state.script_verifier(),
+                )?;
+            }
         }
         match self.private_broadcast_enqueue(tx) {
             AddResult::Added | AddResult::AlreadyPresent => Ok(txid),

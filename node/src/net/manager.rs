@@ -15316,7 +15316,7 @@ impl PeerManager {
         // `-privatebroadcast`: checked, queued and sent only over private
         // connections; never into the pool, never announced to our peers.
         if self.private_broadcast_enabled() {
-            return self.private_broadcast_submit(tx);
+            return self.private_broadcast_submit(tx, allow_quarantined);
         }
         let resubmit_txid = tx.compute_txid();
         let txid = match self.mempool.accept_transaction(

@@ -1370,3 +1370,61 @@ async fn the_retry_keeps_the_valid_and_resolves_the_rest() {
     assert_eq!(pm.private_broadcast.queue.lock().connections_needed(), 1);
     assert_eq!(pm.private_broadcast_info()[0].attempts_remaining, 1_000 - 3);
 }
+
+/// A transaction the pool holds back from relay (here admitted from a peer
+/// under a relay quarantine) is refused when submitted again under private
+/// broadcast, with the rule named, and not queued: private broadcast must
+/// not put on the wire what the node's own policy withholds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_quarantined_pool_entry_is_refused_not_queued() {
+    let (pm, _dir, _s) = mk_pb(true);
+    pm.mempool.set_policy(Arc::new(
+        satd_policy::parse_ruleset("version 1\nquarantine catch on relay when tx.version == 2")
+            .unwrap(),
+    ));
+    let tx = spend_coinbase(&pm, 1, 1_000);
+    pm.mempool
+        .accept_transaction(
+            tx.clone(),
+            &pm.chain_state,
+            pm.chain_state.script_verifier(),
+            crate::mempool::pool::TxSource::P2p,
+            false,
+        )
+        .unwrap();
+    let entry = pm.mempool.get(&tx.compute_txid()).expect("pooled");
+    assert!(!entry.scope.assists_relay(), "held back from relay");
+    for allow in [false, true] {
+        let e = pm
+            .submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, allow)
+            .unwrap_err();
+        assert!(
+            matches!(&e, MempoolError::Quarantined(rule) if rule == "catch"),
+            "allowquarantined={allow}: {e:?}"
+        );
+        assert!(pm.private_broadcast_info().is_empty(), "not queued");
+        assert_eq!(pm.private_broadcast.queue.lock().len(), 0);
+    }
+}
+
+/// `allowquarantined` has no effect under private broadcast: a fresh local
+/// submission drawing a relay quarantine is refused with it as without it,
+/// since nothing is pooled to admit and hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowquarantined_is_refused_under_private_broadcast() {
+    let (pm, _dir, _s) = mk_pb(true);
+    pm.mempool.set_policy(Arc::new(
+        satd_policy::parse_ruleset("version 1\nquarantine catch on relay when tx.version == 2")
+            .unwrap(),
+    ));
+    let tx = spend_coinbase(&pm, 1, 1_000);
+    let e = pm
+        .submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, true)
+        .unwrap_err();
+    assert!(
+        matches!(&e, MempoolError::Quarantined(rule) if rule == "catch"),
+        "{e:?}"
+    );
+    assert!(pm.private_broadcast_info().is_empty(), "not queued");
+    assert!(pm.mempool.get(&tx.compute_txid()).is_none(), "not pooled");
+}
