@@ -261,3 +261,158 @@ async fn an_oversized_connection_cap_is_clamped_not_panicking() {
     drop(conn);
     let _ = join.await;
 }
+
+// ---- The idle timeout (#1433) ----
+
+/// `config` with `idle` as the idle timeout.
+fn idle_config(idle: Duration, max_conns: usize) -> ElectrumConfig {
+    ElectrumConfig {
+        idle_timeout: Some(idle),
+        ..config(Duration::from_secs(30), max_conns)
+    }
+}
+
+/// Every notification line the server sends until it closes the connection,
+/// and how long that took; `None` if it is still open 10 s on.
+async fn lines_until_closed(stream: &mut BufReader<TcpStream>) -> Option<(usize, Duration)> {
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut lines = 0;
+    loop {
+        let mut line = String::new();
+        match tokio::time::timeout_at(deadline, stream.read_line(&mut line)).await {
+            Err(_) => return None,
+            Ok(Ok(0)) | Ok(Err(_)) => return Some((lines, started.elapsed())),
+            Ok(Ok(_)) => lines += 1,
+        }
+    }
+}
+
+/// A connection that sends nothing, and one that sends a request a byte at a
+/// time without ever finishing it, are closed once the idle timeout passes,
+/// and the one slot they held serves the next client. Without the timeout
+/// both held their slot for as long as they kept the socket.
+#[tokio::test]
+async fn silent_and_trickling_connections_are_closed_and_free_their_slot() {
+    let idle = Duration::from_millis(400);
+    let server = ElectrumServer::bind_with_factory(idle_config(idle, 1), slow_factory())
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let join = tokio::spawn(server.serve(sd_rx));
+
+    let mut silent = connect(addr).await;
+    let (_, took) = lines_until_closed(&mut silent)
+        .await
+        .expect("a silent connection must be closed");
+    assert!(took >= idle && took < idle * 4, "closed after {took:?}");
+
+    // The slot is free again. Retry while the server's side of the closed
+    // connection lets go of it.
+    let mut trickler = None;
+    for _ in 0..50 {
+        let mut c = connect(addr).await;
+        send(&mut c, 1, "server.ping").await;
+        let mut line = String::new();
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(2), c.read_line(&mut line)).await,
+            Ok(Ok(n)) if n > 0 && line.contains("\"result\":\"server.ping\"")
+        ) {
+            trickler = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut trickler = trickler.expect("the closed connection's slot serves the next client");
+    // That request moved the deadline on; bytes of an unfinished line do not.
+    let started = Instant::now();
+    let dripping = tokio::spawn(async move {
+        for b in br#"{"jsonrpc":"2.0","id":2,"method":"server.ping","params":[]}"#.iter() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if trickler.get_mut().write_all(&[*b]).await.is_err() {
+                break;
+            }
+        }
+        lines_until_closed(&mut trickler).await
+    });
+    let (lines, _) = dripping
+        .await
+        .unwrap()
+        .expect("a trickling connection must be closed");
+    let took = started.elapsed();
+    assert_eq!(lines, 0, "the unfinished request is not answered");
+    assert!(took >= idle && took < idle * 4, "closed after {took:?}");
+
+    sd_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+}
+
+/// Notifications pushed to a client do not count as activity: a client that
+/// only listens is closed at the idle timeout, as ElectrumX closes it. One
+/// that keeps sending requests stays open past it.
+#[tokio::test]
+async fn notifications_do_not_keep_a_connection_open() {
+    let notifying: ConnectionFactory = Arc::new(|_max_subs: usize| {
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let notif = serde_json::to_string(&Notification::new(
+                "blockchain.headers.subscribe",
+                json!([{"height": 1, "hex": ""}]),
+            ))
+            .unwrap();
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if tx.send(notif.clone()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let dispatch: BoxedDispatch = Box::new(|req: Request| {
+            Response::success(req.id.clone().unwrap_or(Value::Null), json!(req.method))
+        });
+        (dispatch, rx)
+    });
+    let idle = Duration::from_millis(400);
+    let server = ElectrumServer::bind_with_factory(idle_config(idle, 4), notifying)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let join = tokio::spawn(server.serve(sd_rx));
+
+    let mut listener = connect(addr).await;
+    let (lines, took) = lines_until_closed(&mut listener)
+        .await
+        .expect("a client that only listens must be closed");
+    assert!(lines > 2, "it was sent notifications ({lines})");
+    assert!(took >= idle && took < idle * 4, "closed after {took:?}");
+
+    let mut active = connect(addr).await;
+    let started = Instant::now();
+    let mut id = 0;
+    while started.elapsed() < idle * 3 {
+        id += 1;
+        send(&mut active, id, "server.ping").await;
+        // Answers and notifications interleave; wait for this answer.
+        loop {
+            let v = recv(&mut active).await.expect("the connection stays open");
+            if v["id"] == id {
+                break;
+            }
+        }
+        tokio::time::sleep(idle / 4).await;
+    }
+
+    sd_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+}
+
+/// The default is ElectrumX's ten minutes.
+#[test]
+fn the_default_idle_timeout_is_electrumx_s() {
+    assert_eq!(
+        ElectrumConfig::default().idle_timeout,
+        Some(Duration::from_secs(600))
+    );
+}

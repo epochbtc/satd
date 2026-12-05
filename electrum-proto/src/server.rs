@@ -452,11 +452,25 @@ where
     let max_reply = config.max_reply_bytes;
     // Out only while a request runs on the blocking pool.
     let mut dispatch = Some(dispatch);
+    // Moved on by each complete request line only: a notification written
+    // to the client, or part of a line, leaves it where it is.
+    let idle_timeout = config.idle_timeout.map(node::http_serve::clamp_timeout);
+    let idle = tokio::time::sleep(idle_timeout.unwrap_or_default());
+    tokio::pin!(idle);
 
     loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
+            () = &mut idle, if idle_timeout.is_some() => {
+                tracing::debug!(
+                    target = "electrum::server",
+                    timeout_secs = idle_timeout.unwrap_or_default().as_secs(),
+                    "no request within the idle timeout — closing connection",
+                );
+                let _ = tokio::time::timeout(request_timeout, write_half.shutdown()).await;
+                return Ok(());
+            }
             Some(notif_json) = notify_rx.recv() => {
                 // Bound the write so a stuck reader can't pin the
                 // task indefinitely (review-round-1 M2).
@@ -476,12 +490,9 @@ where
                 }
             }
             line = read_line_bounded(&mut reader, &mut buf, MAX_LINE_BYTES) => {
-                // The read itself isn't deadlined here — slowloris
-                // protection rides on `request_timeout` bounding the
-                // dispatch path below; an idle connection that never
-                // writes a newline is harmless except for occupying
-                // a connection slot, which the total-conn semaphore
-                // already bounds.
+                // The read has no deadline of its own: the idle timeout
+                // above closes a connection that completes no line in time,
+                // however many bytes of one it sends (#1433).
                 let line = match line {
                     Ok(s) => s.to_string(),
                     Err(FramingError::Closed) => return Ok(()),
@@ -551,6 +562,9 @@ where
                         }
                     }
                 };
+                if let Some(timeout) = idle_timeout {
+                    idle.as_mut().reset(tokio::time::Instant::now() + timeout);
+                }
                 let Processed { reply, close } = response;
                 if let Some(resp_json) = reply {
                     match tokio::time::timeout(
