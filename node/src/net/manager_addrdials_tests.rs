@@ -2657,6 +2657,112 @@ fn an_onion_anchor_keeps_its_port() {
     );
 }
 
+/// [`mk_pm`] with the sending end of its shutdown watch.
+fn mk_pm_with_shutdown() -> (
+    Arc<PeerManager>,
+    tempfile::TempDir,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (pm, dir) = mk_pm();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let pm = PeerManager::new(
+        Arc::clone(&pm.chain_state),
+        Arc::new(Mempool::new(1_000_000, 0)),
+        Arc::new(FeeEstimator::new()),
+        shutdown_rx,
+    );
+    (pm, dir, shutdown_tx)
+}
+
+/// Run the manager's loop on a shutdown that has been signalled, to its end.
+async fn run_to_the_stop(pm: &Arc<PeerManager>, shutdown: &tokio::sync::watch::Sender<bool>) {
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), pm.run())
+        .await
+        .expect("the loop stops");
+    assert!(pm.peers.read().is_empty(), "every peer dropped");
+}
+
+/// The run loop drops every peer at the stop, well before the file is
+/// written: the anchors are those it held then (#1463). The file used to be
+/// written empty unless the write won that race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_anchors_are_taken_before_the_stop_drops_the_peers() {
+    let (pm, dir, shutdown) = mk_pm_with_shutdown();
+    let path = dir.path().join(ANCHORS_FILE);
+    fill_automatic(&pm, 2);
+    fill_block_relay(&pm, 2);
+    let held = PeerManager::held_anchors(&pm.peers.read());
+    assert_eq!(held.len(), 2, "fixture");
+    run_to_the_stop(&pm, &shutdown).await;
+    assert!(!path.exists(), "written by the shutdown, not by the loop");
+
+    // A dial that was under way when the loop stopped is no anchor.
+    let mut late = peer(
+        5000,
+        SocketAddr::from(([84, 1, 0, 1], 8333)),
+        Direction::Outbound,
+    );
+    late.conn_type = ConnType::BlockRelay;
+    add_peer(&pm, late);
+    pm.dump_anchors(&path);
+    assert_eq!(
+        anchors::read(&path, pm.chain_state.p2p_magic().to_bytes()).unwrap(),
+        held
+    );
+}
+
+/// Peers that had gone before the stop are no anchors, whether one by one or
+/// by `setnetworkactive false`: Core writes those it is connected to when it
+/// stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_gone_before_the_stop_are_not_anchors() {
+    for network_off in [false, true] {
+        let (pm, dir, shutdown) = mk_pm_with_shutdown();
+        let path = dir.path().join(ANCHORS_FILE);
+        pm.set_network_active(true);
+        fill_block_relay(&pm, 2);
+        let held = PeerManager::held_anchors(&pm.peers.read());
+        let first = pm
+            .peers
+            .read()
+            .values()
+            .filter(|h| h.info.conn_type == ConnType::BlockRelay)
+            .map(|h| h.info.id)
+            .min()
+            .unwrap();
+        if network_off {
+            pm.set_network_active(false);
+        } else {
+            pm.disconnect_by_id(first);
+        }
+        run_to_the_stop(&pm, &shutdown).await;
+        pm.dump_anchors(&path);
+        let want = if network_off {
+            Vec::new()
+        } else {
+            held[1..].to_vec()
+        };
+        assert_eq!(
+            anchors::read(&path, pm.chain_state.p2p_magic().to_bytes()).unwrap(),
+            want,
+            "network_off={network_off}"
+        );
+    }
+}
+
+/// Under `-connect` nothing is written after the loop has stopped either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_writes_no_anchors_after_the_stop() {
+    let (pm, dir, shutdown) = mk_pm_with_shutdown();
+    let path = dir.path().join(ANCHORS_FILE);
+    pm.set_automatic_outbound(false);
+    fill_block_relay(&pm, 2);
+    run_to_the_stop(&pm, &shutdown).await;
+    pm.dump_anchors(&path);
+    assert!(!path.exists());
+}
+
 /// `-connect` neither reads the file nor writes it: Core loads and dumps
 /// anchors only with `m_use_addrman_outgoing`.
 #[test]
