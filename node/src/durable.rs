@@ -20,16 +20,35 @@ use std::path::Path;
 /// directory as `path`. On failure the temporary is removed and `path` is
 /// left as it was.
 pub fn write_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic_mode(path, tmp, bytes, None)
+    write_atomic_inner(path, tmp, bytes, None, false)
 }
 
-/// [`write_atomic`], with the file's permission bits set to `mode` (Unix
-/// only) before the rename publishes it, whatever the umask.
-pub fn write_atomic_mode(
+/// [`write_atomic`], creating the temporary with `mode` (Unix only, less
+/// the umask, which only takes bits away). On a filesystem that has no
+/// permission bits the mode is ignored and the write still succeeds, as
+/// `open(2)` ignores it there.
+pub fn write_atomic_mode(path: &Path, tmp: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    write_atomic_inner(path, tmp, bytes, Some(mode), false)
+}
+
+/// [`write_atomic`], with the file's permission bits set to exactly `mode`
+/// (Unix only) before the rename publishes it, whatever the umask. Fails
+/// where the mode cannot be set.
+pub fn write_atomic_exact_mode(
     path: &Path,
     tmp: &Path,
     bytes: &[u8],
     mode: Option<u32>,
+) -> io::Result<()> {
+    write_atomic_inner(path, tmp, bytes, mode, true)
+}
+
+fn write_atomic_inner(
+    path: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    exact: bool,
 ) -> io::Result<()> {
     let written = (|| {
         let mut opts = std::fs::OpenOptions::new();
@@ -41,12 +60,12 @@ pub fn write_atomic_mode(
         }
         let mut f = opts.open(tmp)?;
         #[cfg(unix)]
-        if let Some(mode) = mode {
+        if let Some(mode) = mode.filter(|_| exact) {
             use std::os::unix::fs::PermissionsExt as _;
             f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         #[cfg(not(unix))]
-        let _ = mode;
+        let _ = (mode, exact);
         f.write_all(bytes)?;
         sync_file(&f, tmp)?;
         drop(f);
@@ -224,13 +243,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_atomic_mode_sets_the_exact_mode() {
+    fn the_modes_are_set() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("key");
-        let tmp = dir.path().join("key.tmp");
-        write_atomic_mode(&path, &tmp, b"secret", Some(0o600)).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let key = dir.path().join("key");
+        write_atomic_mode(&key, &dir.path().join("key.tmp"), b"secret", 0o600).unwrap();
+        // Created 0600; the umask can only take bits away.
+        assert_eq!(mode_of(&key) & !0o600, 0);
+        // Exact: bits the umask would strip are set all the same.
+        let open = dir.path().join("open");
+        write_atomic_exact_mode(&open, &dir.path().join("open.tmp"), b"x", Some(0o666)).unwrap();
+        assert_eq!(mode_of(&open), 0o666);
     }
 }

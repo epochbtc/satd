@@ -998,7 +998,7 @@ pub(crate) fn write_private_file(path: &Path, buf: &[u8]) -> Result<(), String> 
     };
     #[cfg(not(unix))]
     let mode = None;
-    crate::durable::write_atomic_mode(path, &tmp, buf, mode)
+    crate::durable::write_atomic_exact_mode(path, &tmp, buf, mode)
         .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 

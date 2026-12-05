@@ -563,7 +563,7 @@ pub fn load_onion_key(net_datadir: &std::path::Path) -> Option<String> {
 pub fn save_onion_key(net_datadir: &std::path::Path, key: &str) -> std::io::Result<()> {
     let path = onion_key_path(net_datadir);
     let tmp = path.with_extension("tmp");
-    crate::durable::write_atomic_mode(&path, &tmp, key.as_bytes(), Some(0o600))
+    crate::durable::write_atomic_mode(&path, &tmp, key.as_bytes(), 0o600)
 }
 
 /// The first wait before reconnecting to the control port, and the wait's
