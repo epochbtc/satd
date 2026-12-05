@@ -3084,7 +3084,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     // Load the persistent address book (peers.dat), which the automatic
     // dials draw from, so we don't have to re-bootstrap from DNS seeds on
-    // every restart.
+    // every restart. `-test=addrman` makes the book deterministic first, as
+    // Core builds its addrman deterministic before reading the file.
+    if config.test_addrman {
+        peer_manager.set_addrman_deterministic();
+    }
     peer_manager.load_addrman(&net_datadir.join("peers.dat"));
 
     // `-connect` (any form) means: dial these and nothing else. Recorded on

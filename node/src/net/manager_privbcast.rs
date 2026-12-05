@@ -678,7 +678,14 @@ impl PeerManager {
                 .await
             }
             PeerAddr::Socket(sa) => {
-                proxy::connect_socks5_classified(&proxy_addr, *sa, cred, timeouts).await
+                // As Core's `Socks5` sends it: the address as text.
+                proxy::connect_socks5_classified(
+                    &proxy_addr,
+                    proxy::core_target(*sa),
+                    cred,
+                    timeouts,
+                )
+                .await
             }
         };
         result.map_err(|e| match e {

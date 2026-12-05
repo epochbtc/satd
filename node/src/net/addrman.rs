@@ -361,7 +361,15 @@ pub struct AddrMan {
     /// Whether the book takes addresses that are valid but not publicly
     /// routable: private ranges, loopback, link-local. See the module docs.
     admit_private: bool,
+    /// Core's `-test=addrman` (`AddrManImpl` built `deterministic`): the
+    /// book's randomness, seeded, in place of the thread RNG; the pools it
+    /// draws from are taken in address order. `None` for a normal book.
+    det_rng: Option<parking_lot::Mutex<rand::rngs::StdRng>>,
 }
+
+/// The slot key of a deterministic book ([`AddrMan::set_deterministic`]),
+/// as Core's is `uint256{1}`.
+const DETERMINISTIC_SLOT_KEY: (u64, u64) = (1, 0);
 
 /// Where [`AddrMan::positions`] places an entry: its table and its derived
 /// `bucket/position` slot.
@@ -442,6 +450,35 @@ impl AddrMan {
             group_fn: Box::new(default_group),
             slot_key: (rand::random(), rand::random()),
             admit_private: true,
+            det_rng: None,
+        }
+    }
+
+    /// Core's `-test=addrman`: make the book deterministic, as Core builds
+    /// `AddrManImpl` with `deterministic` set. The slot key is fixed
+    /// (Core's `nKey` is `uint256{1}`) and every random choice the book
+    /// makes comes from a seeded generator (Core's `insecure_rand`), over
+    /// its entries in address order. Call on an empty book, before
+    /// [`load`](Self::load): a key read from `peers.dat` still replaces the
+    /// fixed one, as Core's `Unserialize` replaces `nKey`.
+    pub fn set_deterministic(&mut self) {
+        use rand::SeedableRng as _;
+        debug_assert!(
+            self.entries.is_empty(),
+            "set_deterministic on a filled book"
+        );
+        self.slot_key = DETERMINISTIC_SLOT_KEY;
+        self.det_rng = Some(parking_lot::Mutex::new(rand::rngs::StdRng::seed_from_u64(
+            0,
+        )));
+    }
+
+    /// Run `f` with the book's random source: the seeded one of a
+    /// deterministic book, the thread RNG otherwise.
+    fn with_rng<T>(&self, f: impl FnOnce(&mut dyn rand::RngCore) -> T) -> T {
+        match &self.det_rng {
+            Some(rng) => f(&mut *rng.lock()),
+            None => f(&mut rand::thread_rng()),
         }
     }
 
@@ -909,10 +946,8 @@ impl AddrMan {
     /// promotion, for the node to test by connecting to it.
     pub fn select_tried_collision(&self) -> Option<PeerAddr> {
         use rand::seq::IteratorRandom as _;
-        let new = self
-            .tried_collisions
-            .iter()
-            .choose(&mut rand::thread_rng())?;
+        // A `BTreeSet`, so already in address order.
+        let new = self.with_rng(|rng| self.tried_collisions.iter().choose(rng))?;
         self.tried_slots.get(&self.tried_slot(new)).cloned()
     }
 
@@ -990,6 +1025,9 @@ impl AddrMan {
     pub fn get_addr(&self, max_addresses: usize, max_pct: usize, now: u64) -> Vec<AddrEntry> {
         use rand::seq::SliceRandom as _;
         let mut all: Vec<&AddrEntry> = self.iter().collect();
+        if self.det_rng.is_some() {
+            all.sort_by(|a, b| a.addr.cmp(&b.addr));
+        }
         let mut wanted = all.len();
         if max_pct != 0 {
             wanted = max_pct * wanted / 100;
@@ -997,7 +1035,7 @@ impl AddrMan {
         if max_addresses != 0 {
             wanted = wanted.min(max_addresses);
         }
-        all.shuffle(&mut rand::thread_rng());
+        self.with_rng(|rng| all.shuffle(rng));
         all.into_iter()
             .filter(|e| !e.is_terrible(now))
             .take(wanted)
@@ -1006,14 +1044,20 @@ impl AddrMan {
     }
 
     pub fn select(&self) -> Option<PeerAddr> {
-        let (tried, new): (Vec<&AddrEntry>, Vec<&AddrEntry>) =
+        use rand::Rng as _;
+        let (mut tried, mut new): (Vec<&AddrEntry>, Vec<&AddrEntry>) =
             self.entries.values().partition(|e| e.tried);
-        let prefer_tried = !tried.is_empty() && (new.is_empty() || rand::random::<bool>());
+        if self.det_rng.is_some() {
+            tried.sort_by(|a, b| a.addr.cmp(&b.addr));
+            new.sort_by(|a, b| a.addr.cmp(&b.addr));
+        }
+        let prefer_tried =
+            !tried.is_empty() && (new.is_empty() || self.with_rng(|rng| rng.r#gen::<bool>()));
         let pool = if prefer_tried { &tried } else { &new };
         if pool.is_empty() {
             return None;
         }
-        let idx = (rand::random::<u64>() as usize) % pool.len();
+        let idx = (self.with_rng(|rng| rng.next_u64()) as usize) % pool.len();
         Some(pool[idx].addr.clone())
     }
 
@@ -1447,6 +1491,53 @@ mod tests {
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    /// `-test=addrman`: two deterministic books given the same addresses
+    /// place them in the same slots and make the same random choices, in
+    /// whatever order the addresses arrived. Two normal books do not share
+    /// a slot key.
+    #[test]
+    fn a_deterministic_book_places_and_chooses_alike_every_time() {
+        let fill = |rev: bool| {
+            let mut a = AddrMan::new();
+            a.set_deterministic();
+            let mut ids: Vec<u8> = (1..=40).collect();
+            if rev {
+                ids.reverse();
+            }
+            for i in ids {
+                let addr = sa(&format!("{i}.{i}.0.1:8333"));
+                assert!(a.add(addr, 1_000));
+                // The same third of the addresses tried in both books.
+                if i % 3 == 0 {
+                    a.mark_good(addr, 1_000);
+                }
+            }
+            a
+        };
+        let (a, b) = (fill(false), fill(true));
+        assert_eq!(a.slot_key, DETERMINISTIC_SLOT_KEY);
+        let slots = |m: &AddrMan| {
+            let mut v: Vec<(AddrSlot, PeerAddr)> = m
+                .positions()
+                .into_iter()
+                .map(|(s, e)| (s, e.addr.clone()))
+                .collect();
+            v.sort_by(|x, y| x.1.cmp(&y.1));
+            v
+        };
+        assert_eq!(slots(&a), slots(&b));
+        let picks = |m: &AddrMan| (0..20).map(|_| m.select().unwrap()).collect::<Vec<_>>();
+        assert_eq!(picks(&a), picks(&b));
+        let sample = |m: &AddrMan| {
+            m.get_addr(10, 0, 1_000)
+                .into_iter()
+                .map(|e| e.addr)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sample(&a), sample(&b));
+        assert_ne!(AddrMan::new().slot_key, AddrMan::new().slot_key);
     }
 
     #[test]
