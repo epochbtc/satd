@@ -684,6 +684,10 @@ pub struct Config {
     /// active on regtest; satd keeps it behind this switch until Core
     /// releases it. `main` installs it as it does `regtest_bip94`.
     pub regtest_bip54: bool,
+    /// Core's `-test=addrman` (regtest only): a deterministic address book,
+    /// with a fixed slot key and seeded randomness. `main` sets it on the
+    /// peer manager before `peers.dat` is read.
+    pub test_addrman: bool,
     /// `-mocktime=N`: set the mock clock at startup (regtest only).
     pub mocktime: Option<u64>,
     // Mempool policy
@@ -3223,12 +3227,12 @@ impl Config {
 
         // `-test=<option>` (Core-compatible, regtest only). Core refuses to
         // start when it is given on another chain, and warns about a name
-        // it does not know. satd has `bip94`, and `bip54` of its own (Core
-        // #35793 has BIP 54 always on for regtest instead): Core's other
-        // options (`addrman`, `reindex_after_failure_noninteractive_yes`) are
-        // refused by name, since accepting and ignoring them would run the
+        // it does not know. satd has `bip94`, `addrman`, and `bip54` of its
+        // own (Core #35793 has BIP 54 always on for regtest instead): Core's
+        // other option (`reindex_after_failure_noninteractive_yes`) is
+        // refused by name, since accepting and ignoring it would run the
         // node differently from what the caller asked for.
-        let (regtest_bip94, regtest_bip54) = {
+        let (regtest_bip94, regtest_bip54, test_addrman) = {
             let mut values: Vec<String> = cli.test.clone();
             values.extend(file_get_all("test"));
             if !values.is_empty() && chain != Chain::Regtest {
@@ -3236,13 +3240,15 @@ impl Config {
             }
             let mut bip94 = false;
             let mut bip54 = false;
+            let mut addrman = false;
             for v in &values {
                 match v.as_str() {
                     "bip94" => bip94 = true,
                     "bip54" => bip54 = true,
-                    "addrman" | "reindex_after_failure_noninteractive_yes" => {
+                    "addrman" => addrman = true,
+                    "reindex_after_failure_noninteractive_yes" => {
                         return Err(format!(
-                            "satd does not support -test={v}; it supports -test=bip94 and -test=bip54 only."
+                            "satd does not support -test={v}; it supports -test=addrman, -test=bip94 and -test=bip54 only."
                         ));
                     }
                     _ => eprintln!(
@@ -3250,7 +3256,7 @@ impl Config {
                     ),
                 }
             }
-            (bip94, bip54)
+            (bip94, bip54, addrman)
         };
 
         // `-vbparams=deployment:start:end[:min_activation_height]`
@@ -4679,6 +4685,7 @@ impl Config {
             test_activation_overrides,
             vbparams_testdummy,
             regtest_bip94,
+            test_addrman,
             regtest_bip54,
             mocktime,
             mempoolfullrbf,
@@ -6118,7 +6125,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "OPTION",
-        help = "Regtest only: pass a test-only option (repeatable). satd supports bip94 (enforce BIP94 consensus rules) and bip54 (enforce BIP54 consensus rules); matches Core's -test"
+        help = "Regtest only: pass a test-only option (repeatable). satd supports addrman (use deterministic addrman), bip94 (enforce BIP94 consensus rules) and bip54 (enforce BIP54 consensus rules); matches Core's -test"
     )]
     pub test: Vec<String>,
 
@@ -15105,6 +15112,35 @@ rpcport=8332
         assert_eq!(cfg.alert_mempool_full_pct, 75);
         assert_eq!(cfg.alert_peer_floor, 0, "0 must disable, not fall back");
         assert_eq!(cfg.alert_reorg_depth, 6);
+    }
+
+    /// Core's `-test=addrman`: accepted on regtest (it was refused by name),
+    /// refused elsewhere with Core's message, as every `-test` option is.
+    /// `reindex_after_failure_noninteractive_yes` is still refused.
+    #[test]
+    fn test_addrman_is_accepted_on_regtest_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = |args: &[&str]| {
+            let mut argv = vec!["satd", "--datadir", dir.path().to_str().unwrap()];
+            argv.extend_from_slice(args);
+            Config::from_cli(parse_cli(argv).unwrap())
+        };
+        assert!(!with(&["--regtest"]).unwrap().test_addrman);
+        let cfg = with(&["--regtest", "--test=addrman"]).unwrap();
+        assert!(cfg.test_addrman && !cfg.regtest_bip94 && !cfg.regtest_bip54);
+        let cfg = with(&["--regtest", "--test=addrman", "--test=bip94"]).unwrap();
+        assert!(cfg.test_addrman && cfg.regtest_bip94);
+        let err = with(&["--signet", "--test=addrman"]).unwrap_err();
+        assert!(
+            err.contains("-test=<option> can only be used with regtest"),
+            "{err}"
+        );
+        let err = with(&[
+            "--regtest",
+            "--test=reindex_after_failure_noninteractive_yes",
+        ])
+        .unwrap_err();
+        assert!(err.contains("does not support"), "{err}");
     }
 
     /// Core's `-testactivationheight=name@height` (#548): regtest-only,

@@ -106,8 +106,9 @@ tried entry is stored at the slot Core's formulas give it (`GetTriedBucket`,
 under a random key kept in `peers.dat`. Its new table is a flat map with a
 per-group cap, so a new entry's slot is *derived* from `GetNewBucket` and
 `GetBucketPosition`, and a collision there moves to the next free slot
-rather than evicting an entry. The key is random rather than
-`-test=addrman`'s fixed one, so no slot matches Core's for the same address.
+rather than evicting an entry. The slots are hashed with SipHash rather than
+Core's `HashWriter`, so no slot matches Core's for the same address, even
+under `-test=addrman`, which fixes the key in both.
 The book holds IPv4, IPv6 and Tor v3 onion addresses, grouped as Core
 groups them (an onion by the first four bits of its key). On top of the
 per-group cap, one source's network group holds at most 64 onion entries in

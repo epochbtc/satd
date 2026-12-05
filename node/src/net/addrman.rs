@@ -361,7 +361,15 @@ pub struct AddrMan {
     /// Whether the book takes addresses that are valid but not publicly
     /// routable: private ranges, loopback, link-local. See the module docs.
     admit_private: bool,
+    /// Core's `-test=addrman` (`AddrManImpl` built `deterministic`): the
+    /// book's randomness, seeded, in place of the thread RNG; the pools it
+    /// draws from are taken in address order. `None` for a normal book.
+    det_rng: Option<parking_lot::Mutex<rand::rngs::StdRng>>,
 }
+
+/// The slot key of a deterministic book ([`AddrMan::set_deterministic`]),
+/// as Core's is `uint256{1}`.
+const DETERMINISTIC_SLOT_KEY: (u64, u64) = (1, 0);
 
 /// Where [`AddrMan::positions`] places an entry: its table and its derived
 /// `bucket/position` slot.
@@ -442,6 +450,48 @@ impl AddrMan {
             group_fn: Box::new(default_group),
             slot_key: (rand::random(), rand::random()),
             admit_private: true,
+            det_rng: None,
+        }
+    }
+
+    /// Core's `-test=addrman`: make the book deterministic, as Core builds
+    /// `AddrManImpl` with `deterministic` set. The slot key is fixed
+    /// (Core's `nKey` is `uint256{1}`) and every random choice the book
+    /// makes comes from a seeded generator (Core's `insecure_rand`), over
+    /// its entries in address order. Call on an empty book, before
+    /// [`load`](Self::load): a key read from `peers.dat` still replaces the
+    /// fixed one, as Core's `Unserialize` replaces `nKey`.
+    pub fn set_deterministic(&mut self) {
+        use rand::SeedableRng as _;
+        debug_assert!(
+            self.entries.is_empty(),
+            "set_deterministic on a filled book"
+        );
+        self.slot_key = DETERMINISTIC_SLOT_KEY;
+        self.det_rng = Some(parking_lot::Mutex::new(rand::rngs::StdRng::seed_from_u64(
+            0,
+        )));
+    }
+
+    /// Run `f` with the book's random source: the seeded one of a
+    /// deterministic book, the thread RNG otherwise.
+    /// The entry to evict among those `pred` accepts. Normally the first
+    /// one met; under `-test=addrman` the lowest address, so the choice
+    /// does not follow the map's per-process iteration order.
+    fn pick_victim(&self, pred: impl Fn(&AddrEntry) -> bool) -> Option<PeerAddr> {
+        let mut matching = self.entries.values().filter(|e| pred(e));
+        let victim = if self.det_rng.is_some() {
+            matching.min_by(|a, b| a.addr.cmp(&b.addr))
+        } else {
+            matching.next()
+        };
+        victim.map(|e| e.addr.clone())
+    }
+
+    fn with_rng<T>(&self, f: impl FnOnce(&mut dyn rand::RngCore) -> T) -> T {
+        match &self.det_rng {
+            Some(rng) => f(&mut *rng.lock()),
+            None => f(&mut rand::thread_rng()),
         }
     }
 
@@ -665,19 +715,13 @@ impl AddrMan {
             // A share or the group is full: make room in it, or refuse. The
             // entry dropped must be in every one that is full, or one of
             // them would pass its cap.
-            let Some(victim) = self
-                .entries
-                .values()
-                .find(|e| {
-                    !e.tried
-                        && (!onion_share_full || e.addr.is_onion())
-                        && (!(onion_share_full || source_share_full)
-                            || e.source_group == source_group)
-                        && (!group_full || e.group == group)
-                        && e.is_terrible(now)
-                })
-                .map(|e| e.addr.clone())
-            else {
+            let Some(victim) = self.pick_victim(|e| {
+                !e.tried
+                    && (!onion_share_full || e.addr.is_onion())
+                    && (!(onion_share_full || source_share_full) || e.source_group == source_group)
+                    && (!group_full || e.group == group)
+                    && e.is_terrible(now)
+            }) else {
                 return (false, None);
             };
             self.remove_entry(&victim);
@@ -686,12 +730,8 @@ impl AddrMan {
             // A terrible new entry first, then a terrible tried one: Core
             // keeps the two tables apart, so a full tried table never shuts
             // new addresses out there; one shared cap must not either.
-            let terrible = |tried: bool| {
-                self.entries
-                    .values()
-                    .find(|e| e.tried == tried && e.is_terrible(now))
-                    .map(|e| e.addr.clone())
-            };
+            let terrible =
+                |tried: bool| self.pick_victim(|e| e.tried == tried && e.is_terrible(now));
             let Some(victim) = terrible(false).or_else(|| terrible(true)) else {
                 return (false, None);
             };
@@ -826,16 +866,14 @@ impl AddrMan {
                 self.new_count_from_source_group(&source_group) > MAX_NEW_PER_SOURCE_GROUP;
             if group_over || source_over {
                 let victim = self
-                    .entries
-                    .values()
-                    .find(|e| {
+                    .pick_victim(|e| {
                         !e.tried
                             && (!group_over || e.group == group)
                             && (!source_over || e.source_group == source_group)
                             && e.addr != old
                             && e.is_terrible(now)
                     })
-                    .map_or(old, |e| e.addr.clone());
+                    .unwrap_or(old);
                 self.remove_entry(&victim);
                 dropped = Some(victim);
             }
@@ -909,10 +947,8 @@ impl AddrMan {
     /// promotion, for the node to test by connecting to it.
     pub fn select_tried_collision(&self) -> Option<PeerAddr> {
         use rand::seq::IteratorRandom as _;
-        let new = self
-            .tried_collisions
-            .iter()
-            .choose(&mut rand::thread_rng())?;
+        // A `BTreeSet`, so already in address order.
+        let new = self.with_rng(|rng| self.tried_collisions.iter().choose(rng))?;
         self.tried_slots.get(&self.tried_slot(new)).cloned()
     }
 
@@ -990,6 +1026,9 @@ impl AddrMan {
     pub fn get_addr(&self, max_addresses: usize, max_pct: usize, now: u64) -> Vec<AddrEntry> {
         use rand::seq::SliceRandom as _;
         let mut all: Vec<&AddrEntry> = self.iter().collect();
+        if self.det_rng.is_some() {
+            all.sort_by(|a, b| a.addr.cmp(&b.addr));
+        }
         let mut wanted = all.len();
         if max_pct != 0 {
             wanted = max_pct * wanted / 100;
@@ -997,7 +1036,7 @@ impl AddrMan {
         if max_addresses != 0 {
             wanted = wanted.min(max_addresses);
         }
-        all.shuffle(&mut rand::thread_rng());
+        self.with_rng(|rng| all.shuffle(rng));
         all.into_iter()
             .filter(|e| !e.is_terrible(now))
             .take(wanted)
@@ -1006,14 +1045,20 @@ impl AddrMan {
     }
 
     pub fn select(&self) -> Option<PeerAddr> {
-        let (tried, new): (Vec<&AddrEntry>, Vec<&AddrEntry>) =
+        use rand::Rng as _;
+        let (mut tried, mut new): (Vec<&AddrEntry>, Vec<&AddrEntry>) =
             self.entries.values().partition(|e| e.tried);
-        let prefer_tried = !tried.is_empty() && (new.is_empty() || rand::random::<bool>());
+        if self.det_rng.is_some() {
+            tried.sort_by(|a, b| a.addr.cmp(&b.addr));
+            new.sort_by(|a, b| a.addr.cmp(&b.addr));
+        }
+        let prefer_tried =
+            !tried.is_empty() && (new.is_empty() || self.with_rng(|rng| rng.r#gen::<bool>()));
         let pool = if prefer_tried { &tried } else { &new };
         if pool.is_empty() {
             return None;
         }
-        let idx = (rand::random::<u64>() as usize) % pool.len();
+        let idx = (self.with_rng(|rng| rng.next_u64()) as usize) % pool.len();
         Some(pool[idx].addr.clone())
     }
 
@@ -1447,6 +1492,80 @@ mod tests {
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    /// `-test=addrman`: two deterministic books given the same addresses
+    /// place them in the same slots and make the same random choices, in
+    /// whatever order the addresses arrived. Two normal books do not share
+    /// a slot key.
+    /// Under `-test=addrman` the terrible entry evicted for room is the
+    /// same in every run, whatever order the book was filled in.
+    #[test]
+    fn a_deterministic_book_evicts_the_same_entry_every_time() {
+        let then = 1_000;
+        let now = then + 40 * 24 * 60 * 60;
+        let evict = |rev: bool| {
+            let mut a = AddrMan::new();
+            a.set_deterministic();
+            let mut ids: Vec<usize> = (0..MAX_NEW_PER_GROUP).collect();
+            if rev {
+                ids.reverse();
+            }
+            for i in ids {
+                assert!(a.add(sa(&format!("44.1.{}.{}:8333", i / 250, i % 250 + 1)), then));
+            }
+            let fresh = sa("44.1.9.9:8333");
+            let (added, evicted) =
+                a.add_seen_replacing(fresh, now, 0, now, DEFAULT_SERVICES, fresh.ip());
+            assert!(added);
+            evicted.expect("a terrible entry makes room")
+        };
+        let lowest: PeerAddr = sa("44.1.0.1:8333").into();
+        assert_eq!(evict(false), lowest);
+        assert_eq!(evict(true), lowest);
+    }
+
+    #[test]
+    fn a_deterministic_book_places_and_chooses_alike_every_time() {
+        let fill = |rev: bool| {
+            let mut a = AddrMan::new();
+            a.set_deterministic();
+            let mut ids: Vec<u8> = (1..=40).collect();
+            if rev {
+                ids.reverse();
+            }
+            for i in ids {
+                let addr = sa(&format!("{i}.{i}.0.1:8333"));
+                assert!(a.add(addr, 1_000));
+                // The same third of the addresses tried in both books.
+                if i % 3 == 0 {
+                    a.mark_good(addr, 1_000);
+                }
+            }
+            a
+        };
+        let (a, b) = (fill(false), fill(true));
+        assert_eq!(a.slot_key, DETERMINISTIC_SLOT_KEY);
+        let slots = |m: &AddrMan| {
+            let mut v: Vec<(AddrSlot, PeerAddr)> = m
+                .positions()
+                .into_iter()
+                .map(|(s, e)| (s, e.addr.clone()))
+                .collect();
+            v.sort_by(|x, y| x.1.cmp(&y.1));
+            v
+        };
+        assert_eq!(slots(&a), slots(&b));
+        let picks = |m: &AddrMan| (0..20).map(|_| m.select().unwrap()).collect::<Vec<_>>();
+        assert_eq!(picks(&a), picks(&b));
+        let sample = |m: &AddrMan| {
+            m.get_addr(10, 0, 1_000)
+                .into_iter()
+                .map(|e| e.addr)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sample(&a), sample(&b));
+        assert_ne!(AddrMan::new().slot_key, AddrMan::new().slot_key);
     }
 
     #[test]
