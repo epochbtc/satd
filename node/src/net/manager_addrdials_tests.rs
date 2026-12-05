@@ -2669,7 +2669,6 @@ fn mk_pm_with_shutdown() -> (
         Arc::clone(&pm.chain_state),
         Arc::new(Mempool::new(1_000_000, 0)),
         Arc::new(FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
     );
     (pm, dir, shutdown_tx)
