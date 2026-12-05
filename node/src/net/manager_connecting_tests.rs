@@ -17,7 +17,7 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
         ChainState::new(
             Box::new(InMemoryStore::new()),
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -33,7 +33,6 @@ fn mk_pm() -> (Arc<PeerManager>, tempfile::TempDir) {
         chain_state,
         Arc::new(Mempool::new(1_000_000, 0)),
         Arc::new(FeeEstimator::new()),
-        Network::Regtest,
         shutdown_rx,
     );
     let first = next_block(&pm, 1);
