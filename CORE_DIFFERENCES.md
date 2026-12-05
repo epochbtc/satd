@@ -1142,16 +1142,16 @@ silently returning an empty or wrong answer.
 - **Private broadcast (`-privatebroadcast`)** — Core's design (PR #29415):
   a local transaction is checked, kept out of the mempool and sent only over
   short-lived connections through Tor until it comes back from the network.
-  satd follows the design as Core first shipped it on its master branch.
-  Core v32.1 refined it, and satd does not have those refinements yet: there
-  a transaction that comes back is marked resolved and its first three
-  sends still complete (`p2p_private_broadcast_completion.py`), the first
-  retry waits five minutes, a transaction gets at most 1,000 send attempts,
-  and `getprivatebroadcastinfo` adds `time_added` and
-  `attempts_remaining`. In satd a transaction that comes back leaves the
-  queue at once. satd does have v32.1's cap of 10,000 queued transactions,
-  with its `-37` "Private broadcast queue is full". Where satd differs
-  otherwise:
+  satd follows it as Core v32.1 has it: a transaction that comes back is
+  resolved (no longer listed or retried) while its three initial sends,
+  those already under way included, still complete; the first retry comes
+  five minutes after it was added, later ones a minute after its last
+  confirmation, on a 2 to 3 minute timer; it gets at most 1,000 send
+  attempts, after which it stays listed with `attempts_remaining` 0 until
+  submitted again, which starts it over; `getprivatebroadcastinfo` has
+  `time_added` and `attempts_remaining`; the queue holds at most 10,000
+  transactions, refusing more with `-37` "Private broadcast queue is full";
+  and both RPCs answer `-32601` with the option off. Where satd differs:
 
   - **Every local single-transaction path uses it**, not only
     `sendrawtransaction`: Esplora `POST /tx`, Electrum
@@ -1170,12 +1170,13 @@ silently returning an empty or wrong answer.
   - **A `getdata` with the witness flag** (`MSG_WITNESS_TX`) for the
     announced txid is answered. Core answers only `MSG_TX` and drops a peer
     that asks the other way, though it sends the witness form either way.
-  - **Connections are counted per transaction**: three wanted for each,
-    less the peers that confirmed it or hold it on an open connection. A
-    transaction that leaves the queue takes exactly its own pending
-    connections with it, and a retry adds one only when none is already
-    due. Core keeps one shared counter, which its comments say can
-    overshoot. What a peer sees is the same.
+  - **Connections are counted per transaction**: the connections to open
+    are each transaction's planned sends not yet made, less the dials and
+    connections not yet handed one. An aborted transaction takes exactly
+    its own pending connections with it. Core v32.1 still keeps one shared
+    counter, raised by each add, retry and failed handshake and lowered by
+    an abort, which its comments say can overshoot. What a peer sees is the
+    same.
   - **The v2 fallback**: after a failed BIP 324 handshake satd dials the same
     peer once more over v1, on a fresh circuit. Core reconnects later
     through its reconnection list.
@@ -1193,6 +1194,9 @@ silently returning an empty or wrong answer.
   - **Access**: `getprivatebroadcastinfo` and `abortprivatebroadcast` are
     kept off the read-only listener and need `rpc:write`: the queue names
     the node's own transactions and the peers they went to.
+  - **The method-not-found text** with the option off names satd
+    ("Ensure you're running satd with -privatebroadcast=1.") where Core's
+    names Bitcoin Core.
   - **Errors**: when no private network is reachable at the moment of a
     submission, `sendrawtransaction` and MCP fail with Core's `-1` and its
     text; Esplora answers 400 and Electrum an error, each `mempool reject:`

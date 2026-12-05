@@ -800,9 +800,7 @@ note = "starts with -i2psam to make a private network reachable: satd has no I2P
 
 [[test]]
 file = "p2p_private_broadcast_completion.py"
-status = "skip"
-reason = "core-difference"
-note = "measured 2026-12-04: asserts v32.1's rule that the first three sends complete after the transaction comes back; satd takes a transaction that comes back out of the queue at once, as Core did before v32 (CORE_DIFFERENCES.md, private broadcast). The first peer gets the transaction and confirms it; the second is opened in vain and the test fails there"
+status = "run"
 
 [[test]]
 file = "p2p_private_broadcast_retry_v1.py"
