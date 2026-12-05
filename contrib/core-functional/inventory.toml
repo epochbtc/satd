@@ -790,25 +790,25 @@ status = "run"
 file = "p2p_private_broadcast.py"
 status = "skip"
 reason = "feature-missing"
-note = "measured 2026-09-15: startup refuses -i2psam; the test uses -privatebroadcast (Core v31) and satd targets Core v30 compatibility, see CORE_DIFFERENCES.md"
+note = "starts with -i2psam: satd has no I2P (CORE_DIFFERENCES.md, private broadcast: Tor only). -privatebroadcast itself is implemented"
 
 [[test]]
 file = "p2p_private_broadcast_cap.py"
 status = "skip"
 reason = "feature-missing"
-note = "measured 2026-11-03 at v32.1: starts nodes with -privatebroadcast, which satd refuses. Follow-up: private broadcast"
+note = "starts with -i2psam to make a private network reachable: satd has no I2P. The queue cap it tests (10,000, -37 \"Private broadcast queue is full\") is implemented and unit-tested"
 
 [[test]]
 file = "p2p_private_broadcast_completion.py"
 status = "skip"
-reason = "feature-missing"
-note = "measured 2026-11-03 at v32.1: starts nodes with -privatebroadcast, which satd refuses. Follow-up: private broadcast"
+reason = "core-difference"
+note = "measured 2026-12-04: asserts v32.1's rule that the first three sends complete after the transaction comes back; satd takes a transaction that comes back out of the queue at once, as Core did before v32 (CORE_DIFFERENCES.md, private broadcast). The first peer gets the transaction and confirms it; the second is opened in vain and the test fails there"
 
 [[test]]
 file = "p2p_private_broadcast_retry_v1.py"
 status = "skip"
 reason = "feature-missing"
-note = "measured 2026-09-15: startup refuses -privatebroadcast (Core v31); satd targets Core v30 compatibility, see CORE_DIFFERENCES.md"
+note = "measured 2026-12-04: startup refuses -test=addrman (satd supports -test=bip94 and -test=bip54 only), which the test needs to fill the address book with its addresses. The v1 redial it checks is implemented (CORE_DIFFERENCES.md, private broadcast). Follow-up: -test=addrman"
 
 [[test]]
 file = "p2p_seednode.py"
