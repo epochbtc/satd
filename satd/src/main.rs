@@ -4821,6 +4821,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             max_conns: config.electrum_max_conns,
             max_subs_per_conn: config.electrum_max_subs_per_conn,
             request_timeout: std::time::Duration::from_secs(config.electrum_request_timeout),
+            idle_timeout: (config.electrum_idle_timeout > 0)
+                .then(|| std::time::Duration::from_secs(config.electrum_idle_timeout)),
             max_batch_requests: config.electrum_max_batch_requests,
             max_reply_bytes: config.electrum_max_reply_bytes,
             max_broadcast_package_txs: config.electrum_max_broadcast_package_txs,

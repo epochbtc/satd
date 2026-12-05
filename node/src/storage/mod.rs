@@ -808,6 +808,18 @@ pub trait Store: Send + Sync {
     /// [`get_tx_seq`](Self::get_tx_seq) and [`block_of_seq`](Self::block_of_seq)
     /// directly rather than scanning the block for the txid.
     fn get_tx_location(&self, txid: &Txid) -> Option<BlockHash>;
+    /// [`get_tx_location`](Self::get_tx_location), with a failed read
+    /// reported as an error rather than read as "not in the index", so a
+    /// caller can answer a server error instead of "not found".
+    /// Default: the infallible lookup.
+    fn try_get_tx_location(&self, txid: &Txid) -> Result<Option<BlockHash>, StoreError> {
+        Ok(self.get_tx_location(txid))
+    }
+    /// [`get_tx_seq`](Self::get_tx_seq), with a failed read reported as an
+    /// error. Default: the infallible lookup.
+    fn try_get_tx_seq(&self, txid: &Txid) -> Result<Option<u64>, StoreError> {
+        Ok(self.get_tx_seq(txid))
+    }
     /// Whether this store has txindex enabled.
     ///
     /// This is the `-txindex` *flag*, i.e. Core's `getrawtransaction`

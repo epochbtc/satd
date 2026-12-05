@@ -26,6 +26,9 @@ use std::time::Duration;
 pub const MAX_HISTORY_ENTRIES: usize = node_index::DEFAULT_MAX_HISTORY_ENTRIES;
 pub const MAX_HEADERS_PER_REQUEST: u32 = 2016;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// How long a connection may go without sending a request before it is
+/// closed: ElectrumX's `SESSION_TIMEOUT` default.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_CONNS: usize = 64;
 /// Per-connection scripthash subscription cap. A desktop wallet
 /// subscribes, on one connection, to every address it has ever used plus
@@ -142,6 +145,12 @@ pub struct ElectrumConfig {
     /// the connection keeps its slot (`max_conns`) until that work ends
     /// (review-round-1 M2).
     pub request_timeout: Duration,
+    /// How long a connection may go without completing a request line
+    /// before the server closes it, as ElectrumX's `SESSION_TIMEOUT`. A
+    /// subscription notification sent to the client does not count, nor does
+    /// part of a line, so neither a silent client nor one that trickles bytes
+    /// keeps its `max_conns` slot. `None` leaves idle connections open.
+    pub idle_timeout: Option<Duration>,
     /// Max requests in a single JSON-RPC batch. Excess batches are
     /// rejected with `bad_request` (review-round-1 M5).
     pub max_batch_requests: usize,
@@ -176,6 +185,7 @@ impl Default for ElectrumConfig {
             max_conns: DEFAULT_MAX_CONNS,
             max_subs_per_conn: DEFAULT_MAX_SUBS_PER_CONN,
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+            idle_timeout: Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)),
             max_batch_requests: DEFAULT_MAX_BATCH_REQUESTS,
             max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             max_broadcast_package_txs: DEFAULT_MAX_BROADCAST_PACKAGE_TXS,

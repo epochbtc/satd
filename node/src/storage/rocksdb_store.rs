@@ -2994,18 +2994,43 @@ impl Store for RocksDbStore {
         // txid. Callers that also want the position in the block should
         // use `get_tx_seq` + `block_of_seq` and index `txdata` directly
         // rather than reading the block and scanning it.
-        let seq = self.get_tx_seq(txid)?;
-        let (_first, height) = self.block_of_seq(seq)?;
-        self.get_block_hash_by_height(height)
+        self.try_get_tx_location(txid).ok().flatten()
+    }
+
+    fn try_get_tx_location(&self, txid: &Txid) -> Result<Option<BlockHash>, StoreError> {
+        if !self.txindex_enabled {
+            return Ok(None);
+        }
+        let Some(seq) = self.try_get_tx_seq(txid)? else {
+            return Ok(None);
+        };
+        // An ordinal with no block is one a reorg is freeing under this read:
+        // not in the index, as the infallible lookup has always answered.
+        let Some((_first, height)) = self.block_of_seq(seq) else {
+            return Ok(None);
+        };
+        Ok(self.get_block_hash_by_height(height))
     }
 
     fn get_tx_seq(&self, txid: &Txid) -> Option<u64> {
+        self.try_get_tx_seq(txid).ok().flatten()
+    }
+
+    fn try_get_tx_seq(&self, txid: &Txid) -> Result<Option<u64>, StoreError> {
         // Deliberately not gated on `txindex_enabled`: the address index
         // writes this family too and needs it regardless of what
         // `-txindex` says. `has_txindex()` remains the `-txindex` flag.
         let cf = self.cf(CF_TX_LOC);
-        let value = self.db.get_cf(&cf, txid_bytes(txid)).ok()??;
-        node_index::decode_txseq(&value).map(|s| s.0)
+        let Some(value) = self
+            .db
+            .get_cf(&cf, txid_bytes(txid))
+            .map_err(|e| StoreError::Database(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        node_index::decode_txseq(&value)
+            .map(|s| Some(s.0))
+            .ok_or_else(|| StoreError::Serialization(format!("tx_loc row for {txid}")))
     }
 
     fn txids_of_seqs(&self, seqs: &[u64]) -> Vec<Option<Txid>> {

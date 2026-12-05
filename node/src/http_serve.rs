@@ -18,12 +18,12 @@
 //!   timer on the connection builder. `axum::serve` builds hyper without
 //!   one, and hyper then discards its own default, so a connection served
 //!   that way stays open for as long as the client keeps the socket.
-//! - **A write timeout.** A write that makes no progress for
-//!   `write_timeout` fails and closes the connection (see
-//!   [`WriteDeadline`]), so a client that asks for a large response, or
-//!   opens an SSE stream or a WebSocket, and then stops reading gives its
-//!   slot back instead of holding it for as long as the send buffer stays
-//!   full.
+//! - **A write timeout.** Once writes have waited on the client for
+//!   `write_timeout` while it took less than [`MIN_DRAIN_RATE`] bytes a
+//!   second, the connection is closed (see [`WriteDeadline`]), so a client
+//!   that asks for a large response, or opens an SSE stream or a WebSocket,
+//!   and then stops reading, or reads a byte at a time, gives its slot back
+//!   instead of holding it for as long as it keeps the socket.
 //!
 //! At shutdown the loop stops accepting and every connection is told to
 //! finish: idle keep-alive connections close, and an SSE response, which
@@ -121,9 +121,12 @@ pub fn clamp_timeout(timeout: Duration) -> Duration {
 /// `-rpcservertimeout`, as Core's libevent server does for writes, and this
 /// when that is `0`.
 ///
-/// It bounds a stall, not a response: every byte the client reads restarts
-/// it, and an SSE stream or WebSocket waiting for its next event has no write
-/// pending, so a long-lived stream is never cut while its client keeps up.
+/// It bounds stalls, not a response: only time a write spends waiting on the
+/// client counts, and an SSE stream or WebSocket waiting for its next event
+/// has no write pending, so a long-lived stream is never cut while its client
+/// keeps up. On the listeners [`serve_http_listener`] runs, the clock
+/// restarts once the client has read [`MIN_DRAIN_RATE`] bytes per second of
+/// it; on the JSON-RPC listeners, any read restarts it.
 pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A listener's socket cap, idle budget and write budget. Cloning shares the
@@ -136,8 +139,9 @@ pub struct ListenerLimits {
     /// is closed. `None` leaves an idle connection open until the client
     /// closes it, which with a cap means an idle client keeps its slot.
     pub idle_timeout: Option<Duration>,
-    /// How long a write may make no progress before the connection is
-    /// closed (see [`WriteDeadline`]). `None` lets a write wait for as long
+    /// How long writes may wait on a client that reads less than
+    /// [`MIN_DRAIN_RATE`] before the connection is closed (see
+    /// [`WriteDeadline`]). `None` lets a write wait for as long
     /// as the client leaves its receive window shut.
     pub write_timeout: Option<Duration>,
 }
@@ -221,7 +225,12 @@ pub async fn serve_http_listener<S, B>(
         // handshake, the HTTP connection, and any upgrade that outlives it.
         // The write deadline sits beneath TLS, on the socket itself, so it
         // sees the bytes the kernel will not take.
-        let stream = Permitted::new(WriteDeadline::new(stream, limits.write_timeout), permit);
+        // A client must also keep reading at `MIN_DRAIN_RATE`: one that
+        // takes a byte at a time never stalls a write for long.
+        let stream = Permitted::new(
+            WriteDeadline::with_min_rate(stream, limits.write_timeout, MIN_DRAIN_RATE),
+            permit,
+        );
         tokio::spawn(async move {
             let stopped = async move {
                 let _ = conn_shutdown.changed().await;
@@ -448,7 +457,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Permitted<I> {
     }
 }
 
-/// A socket whose writes fail once one has made no progress for the budget.
+/// A socket whose writes fail once the client has stopped taking them.
 ///
 /// A client that stops reading leaves the server's write pending once the
 /// kernel's send buffer fills, and nothing else ends that wait: hyper's
@@ -457,55 +466,118 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Permitted<I> {
 /// socket, and its slot under the listener's cap, for as long as the client
 /// keeps the connection open.
 ///
-/// The clock starts when a write (or flush, or shutdown) first returns
-/// `Pending` and stops at the next one that completes, so it measures a
-/// stall, not a response: a large body to a slow reader is fine as long as
-/// the reader keeps reading. When it runs out the pending call returns
-/// `TimedOut`, which ends the HTTP connection or the WebSocket on it.
+/// The clock runs only while a write (or flush, or shutdown) is pending, so
+/// it measures stalls, not responses: a large body to a slow reader is fine,
+/// and an SSE stream or WebSocket waiting for its next event has nothing
+/// pending and is never charged. Once the stalled time reaches the budget
+/// the pending call returns `TimedOut`, which ends the HTTP connection or the
+/// WebSocket on it.
+///
+/// What restarts the clock is a minimum amount of progress. With
+/// [`WriteDeadline::new`] that is any completed write, as Core's libevent
+/// write timeout behaves, which the JSON-RPC listeners keep. With
+/// [`WriteDeadline::with_min_rate`] the client must take at least
+/// `min_rate` bytes a second of stalled time: a reader that drains a byte
+/// at a time completes a write every time it reads, and without the minimum
+/// it held its slot indefinitely (#1433).
 pub struct WriteDeadline<I> {
     inner: I,
     budget: Option<Duration>,
+    /// Bytes the client must take per `budget` of stalled time; `0` makes
+    /// any completed write enough.
+    need: u64,
+    /// The stalled time charged since the clock last restarted.
+    stalled_for: Duration,
+    /// Bytes written since the clock last restarted.
+    drained: u64,
+    /// When the pending call began waiting, while one is.
+    pending_since: Option<tokio::time::Instant>,
+    /// Fires when the stalled time would reach the budget.
     stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
+/// The least a client of a satd-only HTTP surface (Esplora, streamws) must
+/// read, in bytes per second of the time a write waits on it, before
+/// [`WRITE_STALL_TIMEOUT`] closes the connection: 60 KiB over the 60-second
+/// budget. A dial-up modem reads faster; a client below it is holding a slot
+/// rather than reading a response.
+pub const MIN_DRAIN_RATE: u64 = 1024;
+
 impl<I> WriteDeadline<I> {
-    /// `budget` of `None` is a plain pass-through.
+    /// `budget` of `None` is a plain pass-through. Any completed write
+    /// restarts the clock.
     pub fn new(inner: I, budget: Option<Duration>) -> Self {
+        Self::with_min_rate(inner, budget, 0)
+    }
+
+    /// As [`Self::new`], but the clock restarts only once the client has
+    /// taken `min_rate` bytes per second of `budget` (at least one byte).
+    pub fn with_min_rate(inner: I, budget: Option<Duration>, min_rate: u64) -> Self {
+        let need = budget.map_or(0, |b| {
+            let need = u128::from(min_rate) * b.as_millis() / 1000;
+            u64::try_from(need).unwrap_or(u64::MAX)
+        });
         Self {
             inner,
             budget,
+            need,
+            stalled_for: Duration::ZERO,
+            drained: 0,
+            pending_since: None,
             stalled: None,
         }
     }
 
-    /// Account for the outcome of one write-side call.
+    /// Account for the outcome of one write-side call that moved `written`
+    /// bytes when it completed.
     fn progress<T>(
         &mut self,
         cx: &mut std::task::Context<'_>,
         poll: std::task::Poll<std::io::Result<T>>,
+        written: impl FnOnce(&T) -> usize,
     ) -> std::task::Poll<std::io::Result<T>> {
         use std::future::Future as _;
         use std::task::Poll;
-        let Poll::Pending = poll else {
-            self.stalled = None;
+        let Some(budget) = self.budget else {
             return poll;
         };
-        let Some(budget) = self.budget else {
-            return Poll::Pending;
-        };
-        // `tokio::time::sleep` saturates a deadline past the end of time, so
-        // no budget can overflow here.
-        let stalled = self
-            .stalled
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(budget)));
-        if stalled.as_mut().poll(cx).is_ready() {
-            self.stalled = None;
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("write made no progress for {}s", budget.as_secs()),
-            )));
+        match poll {
+            Poll::Ready(result) => {
+                if let Some(since) = self.pending_since.take() {
+                    self.stalled_for += since.elapsed();
+                }
+                self.stalled = None;
+                if let Ok(v) = &result {
+                    self.drained = self.drained.saturating_add(written(v) as u64);
+                }
+                if self.drained >= self.need {
+                    self.stalled_for = Duration::ZERO;
+                    self.drained = 0;
+                }
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                let now = tokio::time::Instant::now();
+                let since = *self.pending_since.get_or_insert(now);
+                // `tokio::time::sleep_until` saturates a deadline past the
+                // end of time, so no budget can overflow here.
+                let left = budget.saturating_sub(self.stalled_for);
+                let stalled = self
+                    .stalled
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(since + left)));
+                if stalled.as_mut().poll(cx).is_ready() {
+                    self.stalled = None;
+                    self.pending_since = None;
+                    self.stalled_for = Duration::ZERO;
+                    self.drained = 0;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("write made too little progress for {}s", budget.as_secs()),
+                    )));
+                }
+                Poll::Pending
+            }
         }
-        Poll::Pending
     }
 }
 
@@ -526,7 +598,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<I
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
-        self.progress(cx, poll)
+        self.progress(cx, poll, |n| *n)
     }
 
     fn poll_flush(
@@ -534,7 +606,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<I
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let poll = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
-        self.progress(cx, poll)
+        self.progress(cx, poll, |_| 0)
     }
 
     fn poll_shutdown(
@@ -542,7 +614,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<I
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let poll = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
-        self.progress(cx, poll)
+        self.progress(cx, poll, |_| 0)
     }
 
     fn poll_write_vectored(
@@ -551,7 +623,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<I
         bufs: &[std::io::IoSlice<'_>],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let poll = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        self.progress(cx, poll)
+        self.progress(cx, poll, |n| *n)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1191,6 +1263,71 @@ mod tests {
             .await
             .expect("a slow reader is not a stall");
         assert_eq!(reader.await.unwrap(), 1024);
+    }
+
+    /// A reader that takes a byte at a time completes a write every time it
+    /// reads, so no single wait ever reaches the budget (#1433). Under a
+    /// minimum rate the time it keeps writes waiting adds up, and the write
+    /// fails once that reaches the budget; a reader above the rate gets
+    /// everything.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_below_the_minimum_rate_is_cut_off() {
+        use tokio::io::AsyncWriteExt as _;
+        let budget = Duration::from_secs(60);
+        // `every` between reads of `chunk` bytes, until the pipe closes.
+        let reader = |mut b: tokio::io::DuplexStream, chunk: usize, every: Duration| {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; chunk];
+                let mut got = 0;
+                loop {
+                    tokio::time::sleep(every).await;
+                    match b.read(&mut buf).await {
+                        Ok(0) | Err(_) => return got,
+                        Ok(n) => got += n,
+                    }
+                }
+            })
+        };
+
+        // Ten bytes a second.
+        let (a, b) = tokio::io::duplex(64);
+        let dripping = reader(b, 1, Duration::from_millis(100));
+        let mut w = WriteDeadline::with_min_rate(a, Some(budget), MIN_DRAIN_RATE);
+        let started = tokio::time::Instant::now();
+        let err = w
+            .write_all(&[0u8; 1 << 20])
+            .await
+            .expect_err("a reader below the rate must be cut off");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let took = started.elapsed();
+        assert!(
+            took >= budget && took < budget + Duration::from_secs(1),
+            "cut off once the stalled time reaches the budget, after {took:?}"
+        );
+        drop(w);
+        assert!(dripping.await.unwrap() < 1024);
+
+        // Without a minimum, the same reader is never cut off: every byte
+        // it takes restarts the clock (the JSON-RPC listeners' behaviour).
+        let (a, b) = tokio::io::duplex(64);
+        let dripping = reader(b, 1, Duration::from_millis(100));
+        let mut w = WriteDeadline::new(a, Some(budget));
+        w.write_all(&[0u8; 2048])
+            .await
+            .expect("any progress restarts the clock");
+        drop(w);
+        assert_eq!(dripping.await.unwrap(), 2048);
+
+        // 1280 bytes a second, above the rate: a write that takes several
+        // budgets in all gets through.
+        let (a, b) = tokio::io::duplex(64);
+        let slow = reader(b, 64, Duration::from_millis(50));
+        let mut w = WriteDeadline::with_min_rate(a, Some(budget), MIN_DRAIN_RATE);
+        w.write_all(&[0u8; 256 << 10])
+            .await
+            .expect("a reader above the rate is not cut off");
+        drop(w);
+        assert_eq!(slow.await.unwrap(), 256 << 10);
     }
 
     /// A client that requests a large response and stops reading gives its

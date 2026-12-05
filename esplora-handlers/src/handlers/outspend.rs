@@ -12,7 +12,7 @@
 //! computed directly from block txids using the standard Bitcoin
 //! double-sha256 pairing rule (odd-out duplication).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Extension;
 use axum::Json;
@@ -33,7 +33,7 @@ use crate::state::EsploraState;
 
 // ── JSON shapes ────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OutspendJson {
     pub spent: bool,
     /// Spending txid — present only when `spent: true`. Mirrors upstream.
@@ -76,7 +76,12 @@ pub async fn tx_outspend(
         return Err(EsploraError::NotFound);
     }
     let outpoint = OutPoint { txid, vout };
-    Ok(Json(build_outspend_one(&state, &pin, &outpoint)?))
+    Ok(Json(build_outspend_one(
+        &state,
+        &pin,
+        &outpoint,
+        &mut BlockStamps::default(),
+    )?))
 }
 
 pub async fn tx_outspends(
@@ -85,12 +90,26 @@ pub async fn tx_outspends(
     Path(txid_s): Path<String>,
 ) -> EsploraResult<Json<Vec<OutspendJson>>> {
     let txid = parse_txid(&txid_s)?;
-    Ok(Json(outspends_of(&state, &pin, &txid)?))
+    let output_count = output_count_of(&state, &pin, &txid)?;
+    Ok(Json(outspends_of(
+        &state,
+        &pin,
+        &txid,
+        output_count,
+        &mut BlockStamps::default(),
+    )?))
 }
 
 /// The most txids one `/txs/outspends` request names, as in rbitcoin's
 /// Esplora.
 pub(crate) const MAX_OUTSPENDS_TXIDS: usize = 50;
+
+/// The most outputs one `/txs/outspends` request of more than one txid may
+/// answer for, over all its txids, a txid named twice counting twice.
+/// rbitcoin has no such limit, so fifty copies of a transaction with tens of
+/// thousands of outputs made one answer of millions (#1433). A request of
+/// one txid is not held to it, as `/tx/:txid/outspends` is not.
+pub(crate) const MAX_OUTSPENDS_OUTPUTS: usize = 10_000;
 
 #[derive(Debug, Deserialize)]
 pub struct TxidsQuery {
@@ -104,7 +123,9 @@ pub struct TxidsQuery {
 ///
 /// A txid that is malformed, or names no transaction as of the pin, gets an
 /// empty array in its place rather than failing the batch. A txid given
-/// twice is answered twice.
+/// twice is answered twice, from one lookup. A request of more than one txid
+/// whose answers would hold more than [`MAX_OUTSPENDS_OUTPUTS`] outputs is
+/// 400.
 pub async fn txs_outspends(
     State(state): State<EsploraState>,
     Extension(pin): Extension<Pin>,
@@ -115,18 +136,34 @@ pub async fn txs_outspends(
         .filter(|txids| !txids.is_empty())
         .ok_or_else(|| EsploraError::BadRequest("No txids specified".to_string()))?;
     let txids = parse_txid_list(&raw)?;
-    // Each txid costs a block read for its output count.
+    // Each block holding one of the txids is read once, for all of them.
     let batch = off_worker(&state, move |state| {
-        txids
+        let mut distinct: Vec<Txid> = txids.iter().flatten().copied().collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let counts = output_counts(state, &pin, &distinct)?;
+        let total = txids
             .iter()
-            .map(|txid| match txid {
-                Some(txid) => match outspends_of(state, &pin, txid) {
-                    Err(EsploraError::NotFound) => Ok(Vec::new()),
-                    answer => answer,
-                },
-                None => Ok(Vec::new()),
+            .flatten()
+            .filter_map(|txid| counts.get(txid))
+            .fold(0usize, |sum, n| sum.saturating_add(*n));
+        if txids.len() > 1 && total > MAX_OUTSPENDS_OUTPUTS {
+            return Err(EsploraError::BadRequest(
+                "Too many outputs requested".to_string(),
+            ));
+        }
+        let mut stamps = BlockStamps::default();
+        let mut answers = BTreeMap::new();
+        for (txid, count) in &counts {
+            answers.insert(*txid, outspends_of(state, &pin, txid, *count, &mut stamps)?);
+        }
+        Ok(txids
+            .iter()
+            .map(|txid| {
+                txid.and_then(|t| answers.get(&t).cloned())
+                    .unwrap_or_default()
             })
-            .collect::<EsploraResult<Vec<_>>>()
+            .collect::<Vec<_>>())
     })
     .await?;
     Ok(Json(batch))
@@ -147,14 +184,15 @@ fn parse_txid_list(raw: &str) -> EsploraResult<Vec<Option<Txid>>> {
         .collect())
 }
 
-/// One outspend per output of `txid`, in output order. 404 for a transaction
-/// unknown as of `pin`.
-fn outspends_of(state: &EsploraState, pin: &Pin, txid: &Txid) -> EsploraResult<Vec<OutspendJson>> {
-    // Determine the tx's output count. For confirmed txs we look up the
-    // tx body via txindex; for mempool txs we read it from the entry.
-    // Either path returns the output count without serializing the body.
-    let output_count = output_count_of(state, pin, txid)?;
-
+/// One outspend per output of `txid`, which has `output_count` of them, in
+/// output order.
+fn outspends_of(
+    state: &EsploraState,
+    pin: &Pin,
+    txid: &Txid,
+    output_count: usize,
+    stamps: &mut BlockStamps,
+) -> EsploraResult<Vec<OutspendJson>> {
     // The mempool spender of each output, from the mempool's own spends
     // index under one lock: O(outputs), with nothing copied. Building a
     // whole-mempool map here copied every mempool transaction per request,
@@ -177,12 +215,13 @@ fn outspends_of(state: &EsploraState, pin: &Pin, txid: &Txid) -> EsploraResult<V
     let mut out = Vec::with_capacity(output_count);
     for vout in 0..output_count as u32 {
         out.push(match confirmed.get(&vout) {
-            Some(sref) => confirmed_outspend(state, pin, sref),
+            Some(sref) => confirmed_outspend(state, pin, sref, stamps),
             None => build_outspend(
                 state,
                 pin,
                 &OutPoint { txid: *txid, vout },
                 mempool_index.get(&vout),
+                stamps,
             )?,
         });
     }
@@ -241,9 +280,10 @@ fn build_outspend(
     pin: &Pin,
     outpoint: &OutPoint,
     mempool_spender: Option<&(Txid, u32)>,
+    stamps: &mut BlockStamps,
 ) -> EsploraResult<OutspendJson> {
     if let Some(sref) = state.spend_index.spend_of(outpoint)? {
-        return Ok(confirmed_outspend(state, pin, &sref));
+        return Ok(confirmed_outspend(state, pin, &sref, stamps));
     }
     // Empty as of a block (`?asof=`).
     if let Some((spend_txid, vin)) = mempool_spender {
@@ -267,6 +307,7 @@ fn build_outspend_one(
     state: &EsploraState,
     pin: &Pin,
     outpoint: &OutPoint,
+    stamps: &mut BlockStamps,
 ) -> EsploraResult<OutspendJson> {
     // Acting-only (design §6.1): a quarantined spender must not surface here,
     // matching the batched `/outspends` path (`acting_spenders_of_outputs`) and
@@ -278,7 +319,30 @@ fn build_outspend_one(
     } else {
         None
     };
-    build_outspend(state, pin, outpoint, mempool_spender.as_ref())
+    build_outspend(state, pin, outpoint, mempool_spender.as_ref(), stamps)
+}
+
+/// The hash and time of the pinned chain's block at each height a request
+/// has looked up, so that outputs spent in one block cost one height lookup
+/// and one block-index read between them rather than one each (#1433).
+#[derive(Default)]
+struct BlockStamps(BTreeMap<u32, (Option<bitcoin::BlockHash>, Option<u32>)>);
+
+impl BlockStamps {
+    fn at(
+        &mut self,
+        state: &EsploraState,
+        pin: &Pin,
+        height: u32,
+    ) -> (Option<bitcoin::BlockHash>, Option<u32>) {
+        *self.0.entry(height).or_insert_with(|| {
+            let hash = pin.hash_at_height(&state.chain, height);
+            let time = hash
+                .and_then(|h| state.chain.get_block_index(&h))
+                .map(|e| e.header.time);
+            (hash, time)
+        })
+    }
 }
 
 /// A spend the spend index holds. One confirmed above the pinned tip
@@ -288,6 +352,7 @@ fn confirmed_outspend(
     state: &EsploraState,
     pin: &Pin,
     sref: &node_index::SpendingRef,
+    stamps: &mut BlockStamps,
 ) -> OutspendJson {
     if !pin.covers(sref.height) {
         return if pin.mempool {
@@ -296,10 +361,7 @@ fn confirmed_outspend(
             unspent_outspend()
         };
     }
-    let block_hash = pin.hash_at_height(&state.chain, sref.height);
-    let block_time = block_hash
-        .and_then(|h| state.chain.get_block_index(&h))
-        .map(|e| e.header.time);
+    let (block_hash, block_time) = stamps.at(state, pin, sref.height);
     OutspendJson {
         spent: true,
         txid: Some(sref.spending_txid.to_string()),
@@ -336,27 +398,79 @@ fn unspent_outspend() -> OutspendJson {
     }
 }
 
-/// Resolve a tx's output count without serializing the body. Confirmed
-/// txs are looked up via txindex; mempool txs are read from the entry.
+/// Resolve a tx's output count without serializing the body. 404 for a
+/// transaction unknown as of `pin`.
+fn output_count_of(state: &EsploraState, pin: &Pin, txid: &Txid) -> EsploraResult<usize> {
+    output_counts(state, pin, std::slice::from_ref(txid))?
+        .remove(txid)
+        .ok_or(EsploraError::NotFound)
+}
+
+/// The output count of each of `txids` known as of `pin`; one unknown is
+/// left out. Confirmed transactions are found by the txindex, which gives
+/// the block and the position in it, and each block holding any of them is
+/// read once; mempool ones are read from their entry.
 ///
 /// As of a block (`?asof=`) a transaction only in the mempool is unknown. One
 /// the txindex holds is known at any height, as rbitcoin answers: its
 /// outputs are unspent until a spend at or below the pin.
-fn output_count_of(state: &EsploraState, pin: &Pin, txid: &Txid) -> EsploraResult<usize> {
-    if state.chain.store_ref().has_txindex()
-        && let Some(block_hash) = state.chain.store_ref().get_tx_location(txid)
-        && let Some(block) = state.chain.get_stored_block(&block_hash)
-        && let Some(i) = block.txids().iter().position(|t| t == txid)
-    {
-        // A stripped transaction keeps every output, OP_RETURNs included.
-        return Ok(block.block.txdata[i].output.len());
+///
+/// A store that fails to read, or a block the txindex names whose data is
+/// missing, is a server error, not an unknown transaction (#1433).
+fn output_counts(
+    state: &EsploraState,
+    pin: &Pin,
+    txids: &[Txid],
+) -> EsploraResult<BTreeMap<Txid, usize>> {
+    let store = state.chain.store_ref();
+    let mut by_height: BTreeMap<u32, Vec<(Txid, usize)>> = BTreeMap::new();
+    if store.has_txindex() {
+        for txid in txids {
+            let Some(seq) = store
+                .try_get_tx_seq(txid)
+                .map_err(|e| EsploraError::Internal(format!("txindex read for {txid}: {e}")))?
+            else {
+                continue;
+            };
+            // No block for the ordinal: a reorg is freeing it under this
+            // read, and the transaction is unconfirmed as of now.
+            if let Some((first, height)) = store.block_of_seq(seq) {
+                by_height
+                    .entry(height)
+                    .or_default()
+                    .push((*txid, (seq - first) as usize));
+            }
+        }
     }
-    if pin.mempool
-        && let Some(entry) = state.mempool.get(txid)
-    {
-        return Ok(entry.tx.output.len());
+    let mut counts = BTreeMap::new();
+    for (height, in_block) in by_height {
+        let Some(block_hash) = store.get_block_hash_by_height(height) else {
+            continue;
+        };
+        let block = state.chain.get_stored_block(&block_hash).ok_or_else(|| {
+            EsploraError::Internal(format!(
+                "txindex points at {block_hash} but block data is missing"
+            ))
+        })?;
+        for (txid, pos) in in_block {
+            // Another block at the height is a reorg under this read.
+            if pos < block.block.txdata.len() && block.txid(pos) == txid {
+                // A stripped transaction keeps every output, OP_RETURNs
+                // included.
+                counts.insert(txid, block.block.txdata[pos].output.len());
+            }
+        }
     }
-    Err(EsploraError::NotFound)
+    if pin.mempool {
+        for txid in txids {
+            if !counts.contains_key(txid)
+                && let Some(entry) = state.mempool.get(txid)
+            {
+                counts.insert(*txid, entry.tx.output.len());
+            }
+        }
+    }
+    Ok(counts)
 }
 
 /// Locate a confirmed tx and return its containing block + height +
@@ -372,10 +486,12 @@ fn locate_confirmed_tx(
     if !state.chain.store_ref().has_txindex() {
         return Err(EsploraError::ServiceUnavailable);
     }
+    // A failed read is a server error, not an unknown transaction (#1433).
     let block_hash = state
         .chain
         .store_ref()
-        .get_tx_location(txid)
+        .try_get_tx_location(txid)
+        .map_err(|e| EsploraError::Internal(format!("txindex read for {txid}: {e}")))?
         .ok_or(EsploraError::NotFound)?;
     let block = state.chain.get_stored_block(&block_hash).ok_or_else(|| {
         EsploraError::Internal(format!(
