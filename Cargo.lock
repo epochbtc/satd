@@ -3137,7 +3137,6 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rocksdb",
- "rustc-hash",
  "ruzstd",
  "satd-auth",
  "satd-policy",

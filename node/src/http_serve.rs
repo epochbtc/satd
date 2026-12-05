@@ -187,7 +187,7 @@ pub async fn serve_http_listener<S, B>(
                     }
                     // Brief sleep on a transient error (EMFILE, ECONNABORTED)
                     // so the loop does not spin.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(crate::warn_budget::ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             },

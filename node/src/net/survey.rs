@@ -17,7 +17,6 @@
 //! authentication, reads it back.
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
@@ -984,30 +983,23 @@ impl SurveyStore {
 /// open than the data directory.
 pub(crate) fn write_private_file(path: &Path, buf: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("dat.tmp");
-    {
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| format!("creating {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let dir = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let dir_mode = std::fs::metadata(dir)
-                .map_err(|e| format!("reading {}: {e}", dir.display()))?
-                .permissions()
-                .mode();
-            f.set_permissions(std::fs::Permissions::from_mode(dir_mode & 0o666))
-                .map_err(|e| format!("setting the permissions of {}: {e}", tmp.display()))?;
-        }
-        f.write_all(buf)
-            .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("renaming {} -> {}: {e}", tmp.display(), path.display()))
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir_mode = std::fs::metadata(dir)
+            .map_err(|e| format!("reading {}: {e}", dir.display()))?
+            .permissions()
+            .mode();
+        Some(dir_mode & 0o666)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    crate::durable::write_atomic_mode(path, &tmp, buf, mode)
+        .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 /// The network an address is on, as `getnodeaddresses` names it.

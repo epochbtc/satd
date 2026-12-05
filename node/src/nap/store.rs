@@ -114,14 +114,7 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
     let tmp = path.with_extension("dat.tmp");
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = crate::durable::write_atomic(path, &tmp, bytes) {
         return Err(format!("writing {}: {e}", path.display()));
     }
     Ok(())
@@ -464,7 +457,6 @@ impl Journal {
             self.retry_at = self.len.saturating_mul(2);
             return Err(e);
         }
-        sync_dir(path);
         // The file has just been written: back to the usual threshold.
         self.retry_at = 0;
         // The file is the store now; a journal naming the old one is
@@ -496,7 +488,7 @@ impl Journal {
         })();
         match placed {
             Ok(file) => {
-                sync_dir(&self.path);
+                crate::durable::sync_parent_dir(&self.path);
                 self.file = Some(file);
                 self.len = JOURNAL_HEADER_LEN as u64;
                 self.partial = false;
@@ -507,17 +499,6 @@ impl Journal {
                 Err(format!("writing {}: {e}", self.path.display()))
             }
         }
-    }
-}
-
-/// Sync the directory holding `path`, so a rename into it outlives a power
-/// loss. Not every platform opens directories for syncing; the files
-/// themselves are already synced.
-fn sync_dir(path: &Path) {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
-        && let Ok(d) = File::open(dir)
-    {
-        let _ = d.sync_all();
     }
 }
 

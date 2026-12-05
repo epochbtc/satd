@@ -142,25 +142,19 @@ fn clamp_for_core(secs: u64) -> u64 {
     secs.min(i64::MAX as u64)
 }
 
-/// Write `json` to `path` through a temporary file and a rename.
+/// Write `json` to `path` through [`crate::durable::write_atomic`]: a synced
+/// temporary file, a rename and a directory sync.
 ///
 /// Core writes the file in place. satd does not, because its write happens on
 /// the peer event loop at every automatic ban: an interrupted in-place write
 /// leaves a truncated file, and a truncated banlist is one that fails to parse
 /// on the next start. The rename is atomic on the same filesystem, so the
-/// previous list survives a crash mid-write.
+/// previous list survives a crash mid-write, and the syncs make the new one
+/// survive a power loss. A failed write removes the temporary, so an
+/// operator inspecting the datadir does not find a half-written banlist
+/// beside the good one.
 pub fn write_banlist(path: &Path, json: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // Do not leave a stale temporary next to the real file: the next
-        // write would append nothing to it, but an operator inspecting the
-        // datadir after a failure should not find a half-written banlist
-        // sitting beside the good one.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    crate::durable::write_atomic(path, &path.with_extension("json.tmp"), json.as_bytes())
 }
 
 /// The parsed form of a `setban` subnet argument.

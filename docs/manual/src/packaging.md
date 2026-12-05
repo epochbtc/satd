@@ -528,9 +528,14 @@ request that reaches into the most recent 288 blocks is clamped to them. A
 manual pruner reports `automatic_pruning: false` and no `prune_target_size`
 in `getblockchaininfo`.
 
-Indexes that scan historical blocks (`--txindex`, `--addressindex`,
-`--blockfilterindex`) require unpruned blocks. satd refuses to start
-with a conflicting combination, as Core does.
+`--txindex` requires unpruned blocks, and satd refuses to start with it
+and pruning, as Core does. `--addressindex`, `--blockfilterindex` and
+`--silentpaymentindex` run with pruning. While one of them backfills
+(`backfillindex`, running or paused), it holds a prune lock at the lowest
+height it will still read, as Core's indexes do: neither automatic pruning
+nor `pruneblockchain` deletes that block or the 10 below it. A backfill
+that needs blocks already pruned is refused with Core's "best block of the
+index goes beyond pruned data" reason; cancel it with `cancelindex`.
 
 ## Reproducible build via Nix
 

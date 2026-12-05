@@ -6,6 +6,7 @@ pub mod adaptive_cache;
 pub mod bip322;
 pub mod chain;
 pub mod diskspace;
+pub mod durable;
 pub mod events;
 pub mod health;
 pub mod http_serve;

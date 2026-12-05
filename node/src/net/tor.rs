@@ -557,25 +557,13 @@ pub fn load_onion_key(net_datadir: &std::path::Path) -> Option<String> {
 }
 
 /// Save the hidden service's private key, readable by the node's user only.
-/// Anyone who reads it can run the node's onion address. Written to a
-/// temporary file and renamed, so a crash cannot leave half a key that the
-/// next start hands Tor.
+/// Anyone who reads it can run the node's onion address. Written through
+/// [`crate::durable::write_atomic_mode`], so a crash cannot leave half a key
+/// that the next start hands Tor.
 pub fn save_onion_key(net_datadir: &std::path::Path, key: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
     let path = onion_key_path(net_datadir);
     let tmp = path.with_extension("tmp");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(key.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, &path)
+    crate::durable::write_atomic_mode(&path, &tmp, key.as_bytes(), Some(0o600))
 }
 
 /// The first wait before reconnecting to the control port, and the wait's

@@ -229,16 +229,15 @@ impl HealthWindow {
     }
 }
 
-/// Write a [`HealthWindow::flush_job`] through a temporary file and a
-/// rename. Failures are logged, not returned: the file is disposable.
+/// Write a [`HealthWindow::flush_job`] through
+/// [`crate::durable::write_atomic`]. Failures are logged, not returned: the
+/// file is disposable.
 pub fn write_flush_job(path: &Path, bytes: &[u8]) {
     let result = (|| -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("dat.new");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path)
+        crate::durable::write_atomic(path, &path.with_extension("dat.new"), bytes)
     })();
     if let Err(e) = result {
         tracing::warn!(file = %path.display(), error = %e, "cannot write mempool health stats");

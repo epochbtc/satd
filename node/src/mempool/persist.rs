@@ -118,30 +118,10 @@ pub fn dump_mempool(mempool: &Mempool, net_datadir: &Path) -> std::io::Result<us
     let final_path = net_datadir.join(FILE_NAME);
     let tmp_path = net_datadir.join(format!("{FILE_NAME}.new"));
 
-    // Write + fsync the temp file, rename over the target, then fsync the
-    // directory so the replacement is durable across power loss. The file
-    // is only a hint, but a half-written dump must not survive a good one.
-    // Clean up the temp file on any failure so it can't be mistaken for a
-    // valid dump later.
-    let write_and_sync = || -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(&buf)?;
-        f.sync_all()
-    };
-    if let Err(e) = write_and_sync() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    // Best-effort directory fsync — not all platforms/filesystems require
-    // or support it, so failure here is not fatal.
-    if let Ok(dir) = std::fs::File::open(net_datadir) {
-        let _ = dir.sync_all();
-    }
+    // The file is only a hint, but a half-written dump must not survive a
+    // good one. A failure removes the temporary so it can't be mistaken for
+    // a valid dump later.
+    crate::durable::write_atomic(&final_path, &tmp_path, &buf)?;
     Ok(entries.len())
 }
 

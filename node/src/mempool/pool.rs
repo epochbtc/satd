@@ -1,6 +1,5 @@
 use bitcoin::{Block, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -949,13 +948,20 @@ struct SummaryRollup {
     ancestorfees: i64,
 }
 
+/// A map keyed by peer-chosen hashes (txids, wtxids, outpoints), hashed
+/// with SipHash under keys drawn at random for this process: Core's
+/// `SaltedTxidHasher` and `SaltedOutpointHasher`. A double-SHA256 is
+/// uniform only for whoever did not choose it; an unkeyed hasher (the
+/// `FxHash` this replaced) lets a sender grind txids or outpoints that
+/// collide in its buckets and turn each lookup into a walk (#1434).
+type SaltedMap<K, V> = HashMap<K, V>;
+
 struct MempoolInner {
-    // Keyed by already-uniform double-SHA256 hashes (Txid / OutPoint), so these
-    // use a fast hasher (`FxHashMap`) rather than the default SipHash: hashing a
-    // hash again for DoS resistance buys nothing here and showed up as a real
-    // cost in mempool graph traversals. See `get_descendants` / `collect_children`.
+    // Keyed by txids, wtxids and outpoints, which whoever builds the
+    // transaction chooses and can grind, so every map here is a
+    // [`SaltedMap`]: Core's `SaltedTxidHasher` / `SaltedOutpointHasher`.
     entries: EntryMap,
-    spends: FxHashMap<OutPoint, Txid>,
+    spends: SaltedMap<OutPoint, Txid>,
     /// Fee deltas from `prioritisetransaction` for txs not yet in the mempool.
     /// Core stores priority deltas regardless of whether the tx is resident;
     /// when the tx is later accepted the delta applies. Entries are moved into
@@ -990,7 +996,7 @@ struct MempoolInner {
     /// txids not (yet) in the pool, matching Bitcoin Core's `mapDeltas`.
     /// When a tx enters the pool any pre-existing delta here is applied to its
     /// `MempoolEntry::fee_delta`; the entry remains so subsequent calls stack.
-    fee_deltas: FxHashMap<Txid, i64>,
+    fee_deltas: SaltedMap<Txid, i64>,
     /// Core's `m_sequence_number`: starts at 1 and goes up by one for every
     /// transaction added or removed, for any reason. `getrawmempool` reports
     /// it so a client can line a snapshot up with a notification stream.
@@ -1067,8 +1073,8 @@ impl RollingMinFee {
 /// a wtxid and the two maps are always the same size.
 #[derive(Default)]
 struct EntryMap {
-    by_txid: FxHashMap<Txid, MempoolEntry>,
-    by_wtxid: FxHashMap<Wtxid, Txid>,
+    by_txid: SaltedMap<Txid, MempoolEntry>,
+    by_wtxid: SaltedMap<Wtxid, Txid>,
     /// No entry's `time` is below this. Insertion lowers it, an in-place edit
     /// resets it to 0 (the edit may have moved a `time`), and only the expiry
     /// pass raises it, to the exact minimum it has just seen. It lets that
@@ -1172,7 +1178,7 @@ impl EntryMap {
 }
 
 impl std::ops::Deref for EntryMap {
-    type Target = FxHashMap<Txid, MempoolEntry>;
+    type Target = SaltedMap<Txid, MempoolEntry>;
 
     fn deref(&self) -> &Self::Target {
         &self.by_txid
@@ -1935,11 +1941,11 @@ impl Mempool {
         Self {
             inner: RwLock::new(MempoolInner {
                 entries: EntryMap::default(),
-                spends: FxHashMap::default(),
+                spends: SaltedMap::default(),
                 total_bytes: 0,
                 quarantine_bytes: 0,
                 unbroadcast: HashMap::new(),
-                fee_deltas: FxHashMap::default(),
+                fee_deltas: SaltedMap::default(),
                 sequence: 1,
                 rolling: Mutex::new(RollingMinFee::default()),
             }),
@@ -2762,7 +2768,7 @@ impl Mempool {
     /// sweep (impossible without a cycle) is appended so nothing is dropped.
     /// Used by [`Self::reapply_policy`] so a parent's recomputed scope is visible
     /// when its child is re-evaluated (§7 infectious propagation).
-    fn topological_order(entries: &FxHashMap<Txid, MempoolEntry>) -> Vec<Txid> {
+    fn topological_order(entries: &SaltedMap<Txid, MempoolEntry>) -> Vec<Txid> {
         // Direct in-mempool parents (deduped) and the reverse child edges.
         let mut parents: HashMap<Txid, HashSet<Txid>> = HashMap::with_capacity(entries.len());
         let mut children: HashMap<Txid, Vec<Txid>> = HashMap::new();
@@ -3377,7 +3383,7 @@ impl Mempool {
     /// Run `f` over every entry, under one read lock and without copying
     /// any: for callers that need a handful of entries, or something derived
     /// from all of them. `f` must not call back into the mempool.
-    pub fn with_entries<R>(&self, f: impl FnOnce(&FxHashMap<Txid, MempoolEntry>) -> R) -> R {
+    pub fn with_entries<R>(&self, f: impl FnOnce(&SaltedMap<Txid, MempoolEntry>) -> R) -> R {
         f(&self.inner.read().entries)
     }
 
@@ -3385,7 +3391,7 @@ impl Mempool {
     /// pool, for a caller that would rather skip the work than stall.
     pub fn try_with_entries<R>(
         &self,
-        f: impl FnOnce(&FxHashMap<Txid, MempoolEntry>) -> R,
+        f: impl FnOnce(&SaltedMap<Txid, MempoolEntry>) -> R,
     ) -> Option<R> {
         self.inner.try_read().map(|inner| f(&inner.entries))
     }
@@ -9478,7 +9484,7 @@ impl Mempool {
             })
             .collect();
         let mut unbroadcast: HashMap<Txid, HashSet<std::net::IpAddr>> = HashMap::new();
-        let mut entries: FxHashMap<Txid, MempoolEntry> = FxHashMap::default();
+        let mut entries: SaltedMap<Txid, MempoolEntry> = SaltedMap::default();
         for (txid, entry, record) in evicted {
             if let Some(record) = record {
                 unbroadcast.insert(txid, record);
@@ -18062,6 +18068,38 @@ mod tests {
         assert!(
             MEMPOOL_VSIZE_BUCKETS.last().unwrap().1.is_none(),
             "the last bucket must be open-ended"
+        );
+    }
+
+    /// Every map keyed by a peer-chosen hash is keyed per instance, as Core
+    /// salts its txid and outpoint hashers: two mempools (two processes, as
+    /// far as an attacker is concerned) bucket the same key differently, so
+    /// a set of colliding txids ground against one does not collide in
+    /// another. An unkeyed hasher gives both the same value (#1434).
+    #[test]
+    fn mempool_maps_hash_peer_chosen_keys_under_a_random_key() {
+        use bitcoin::hashes::Hash as _;
+        use std::hash::BuildHasher as _;
+        let txid = Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::hash(b"ground"));
+        let wtxid = Wtxid::from_raw_hash(txid.to_raw_hash());
+        let outpoint = OutPoint { txid, vout: 7 };
+        let (a, b) = (Mempool::new(1_000_000, 0), Mempool::new(1_000_000, 0));
+        let (a, b) = (a.inner.read(), b.inner.read());
+        assert_ne!(
+            a.spends.hasher().hash_one(outpoint),
+            b.spends.hasher().hash_one(outpoint)
+        );
+        assert_ne!(
+            a.entries.by_txid.hasher().hash_one(txid),
+            b.entries.by_txid.hasher().hash_one(txid)
+        );
+        assert_ne!(
+            a.entries.by_wtxid.hasher().hash_one(wtxid),
+            b.entries.by_wtxid.hasher().hash_one(wtxid)
+        );
+        assert_ne!(
+            a.fee_deltas.hasher().hash_one(txid),
+            b.fee_deltas.hasher().hash_one(txid)
         );
     }
 }

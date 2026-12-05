@@ -947,6 +947,17 @@ pub enum PeerBlockGate {
 /// `fTooFarAhead`).
 pub const MIN_BLOCKS_TO_KEEP: u32 = 288;
 
+/// Core's `PRUNE_LOCK_BUFFER` (`validation.cpp`): the blocks below an
+/// index's prune lock that are kept as well, so a reorg the index has to
+/// follow back still finds them.
+pub const PRUNE_LOCK_BUFFER: u32 = 10;
+
+/// The names [`ChainState::prune_locks`] holds its locks under (Core's
+/// `BaseIndex::GetName`, where Core has the index).
+pub const PRUNE_LOCK_ADDRESS: &str = "addressindex";
+pub const PRUNE_LOCK_FILTER: &str = "basic block filter index";
+pub const PRUNE_LOCK_SP: &str = "silentpaymentindex";
+
 /// Core's `DEFAULT_MAX_TIP_AGE`: a tip older than this keeps the node in
 /// initial block download.
 pub const DEFAULT_MAX_TIP_AGE_SECS: i64 = 24 * 60 * 60;
@@ -11747,6 +11758,25 @@ impl ChainState {
             );
             return 0;
         }
+        // Core's prune locks: no block an index still backfilling will read
+        // goes, nor the `PRUNE_LOCK_BUFFER` blocks below it. Read here, under
+        // `accept_lock`, which every backfill batch (and so every cursor
+        // advance) and every backfill's start check
+        // ([`Self::check_backfill_not_pruned`]) also holds: a backfill either
+        // started before this point and its lock is seen, or starts after
+        // and sees the prune height this round records.
+        let prune_below = match self.prune_lock_limit() {
+            None => prune_below,
+            Some(None) => {
+                tracing::debug!("an index backfill holds every block; not pruning");
+                return 0;
+            }
+            Some(Some(limit)) if limit < prune_below => {
+                tracing::debug!(limit, "an index backfill limited pruning");
+                limit
+            }
+            Some(Some(_)) => prune_below,
+        };
         let mut flat_files = self.flat_files.lock();
         let mut batch = crate::storage::StoreBatch::default();
         let mut removes_a_record = false;
@@ -11844,6 +11874,90 @@ impl ChainState {
         }
 
         deleted
+    }
+
+    /// Core's `m_prune_locks`, for the indexes satd backfills: each enabled
+    /// index whose backfill is running or paused, with the lowest height
+    /// whose block and undo data the backfill will still read. Taken from
+    /// the persisted cursor, which advances with the rows it covers, so it
+    /// never runs ahead of what the backfill has actually written.
+    ///
+    /// The address index's first pass reads every block and its second
+    /// reads them all again, so the first holds the whole chain. The filter
+    /// backfill's tail catch-up reads above its snapshot height, which the
+    /// cursor at that height already holds.
+    pub fn prune_locks(&self) -> Vec<(&'static str, u32)> {
+        let mut locks = Vec::new();
+        if self.address_index.enabled {
+            use crate::index::address::BackfillState as S;
+            let c = self.store.read_backfill_cursor();
+            if matches!(c.state, S::Running | S::Paused) {
+                let first = if c.pass >= 2 { c.cursor_height } else { 0 };
+                locks.push((PRUNE_LOCK_ADDRESS, first));
+            }
+        }
+        #[cfg(feature = "block-filter-index")]
+        if self.filter_index.enabled {
+            use node_filter_index::cursor::BackfillState as S;
+            let c = self.store.read_filter_backfill_cursor();
+            if matches!(c.state, S::Running | S::Paused) {
+                locks.push((PRUNE_LOCK_FILTER, c.cursor_height));
+            }
+        }
+        if self.sp_index.enabled {
+            use node_sp_index::cursor::BackfillState as S;
+            let c = self.store.read_sp_backfill_cursor();
+            if matches!(c.state, S::Running | S::Paused) {
+                // A fresh run starts at taproot activation; a resumed one
+                // just past its cursor.
+                let first = if c.cursor_height == 0 {
+                    crate::index::silent_payments::walk_start(self.chain)
+                } else {
+                    c.cursor_height
+                };
+                locks.push((PRUNE_LOCK_SP, first));
+            }
+        }
+        locks
+    }
+
+    /// The highest height [`Self::prune_up_to`] may prune at or below under
+    /// [`Self::prune_locks`]: `None` when no lock is held, `Some(None)` when a
+    /// lock holds every block. As Core's `FlushStateToDisk`, a lock at
+    /// `first` keeps `first` and the [`PRUNE_LOCK_BUFFER`] blocks below it.
+    fn prune_lock_limit(&self) -> Option<Option<u32>> {
+        self.prune_locks()
+            .into_iter()
+            .map(|(_, first)| first.checked_sub(PRUNE_LOCK_BUFFER + 1))
+            .reduce(|a, b| a.zip(b).map(|(a, b)| a.min(b)))
+    }
+
+    /// Refuse a backfill whose data this node has already pruned. Core
+    /// refuses to start with an index whose best block is below the pruned
+    /// data (`init.cpp`); satd's indexes serve live heights whatever their
+    /// backfill does, so it is the backfill that is refused, at its start
+    /// and on every resume, with Core's reason. `index` is one of the
+    /// `PRUNE_LOCK_*` names; the height checked is its lock's. Under
+    /// `accept_lock`, as `prune_up_to` reads the locks, so the prune height
+    /// read here is final for every block the lock holds.
+    pub fn check_backfill_not_pruned(&self, index: &str) -> Result<(), String> {
+        let _accept = self.accept_lock.lock();
+        let Some(first) = self
+            .prune_locks()
+            .into_iter()
+            .find_map(|(name, first)| (name == index).then_some(first))
+        else {
+            return Ok(());
+        };
+        match self.store.prune_height() {
+            Some(floor) if floor > first => Err(format!(
+                "{index} best block of the index goes beyond pruned data (including undo data): \
+                 the backfill reads from height {first}, and blocks below {floor} are pruned. \
+                 Cancel the backfill with cancelindex, or reindex (which will download the whole \
+                 blockchain again)"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Core's `pruneheight`: the lowest height from which every block up to
@@ -16136,6 +16250,98 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index backfilling on a pruning node holds a prune lock at the
+    /// lowest height it will still read, as Core's indexes do
+    /// (`m_prune_locks`): neither the automatic prune nor `pruneblockchain`
+    /// deletes a file holding a block at or above the lock less
+    /// `PRUNE_LOCK_BUFFER`. A backfill whose blocks already went is refused
+    /// with Core's reason rather than walking into "missing block data"
+    /// (#1432).
+    ///
+    /// Perturbation: drop the lock from `prune_up_to` and file 0 goes while
+    /// the backfill still has blocks 6..=12 in it to read.
+    #[cfg(feature = "block-filter-index")]
+    #[test]
+    fn a_backfilling_index_holds_its_blocks_against_pruning() {
+        use node_filter_index::cursor::BackfillState as S;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cs = ChainState::new(
+            Box::new(InMemoryStore::new()),
+            FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
+            Chain::Regtest,
+            Box::new(NoopVerifier),
+            AssumeValid::Disabled,
+            450,
+            4,
+            Default::default(),
+            crate::index::filter::FilterIndexConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let blocks = unaccepted_chain(40);
+        // File 0: blocks 1..=12. File 1: blocks 13..=40.
+        for b in &blocks[..12] {
+            assert!(cs.accept_block(b).expect("accept").connected());
+        }
+        std::fs::write(cs.blocks_dir().join("blk00001.dat"), b"").unwrap();
+        *cs.flat_files.lock() = FlatFileManager::new(cs.blocks_dir()).unwrap();
+        for b in &blocks[12..] {
+            assert!(cs.accept_block(b).expect("accept").connected());
+        }
+        let set_cursor = |state: S, cursor_height: u32| {
+            let batch = crate::storage::StoreBatch {
+                filter_backfill_cursor_advance: Some(crate::storage::FilterBackfillCursorWrite {
+                    state,
+                    cursor_height,
+                    snapshot_height: 40,
+                    started_at_unix: 1,
+                    snapshot_tip_hash: [0; 32],
+                }),
+                ..Default::default()
+            };
+            cs.store
+                .write_batch_mode(batch, crate::storage::WriteMode::Normal)
+                .unwrap();
+        };
+
+        // The backfill has stamped rows up to 5 and reads from there: the
+        // lock with its buffer holds every block.
+        set_cursor(S::Running, 5);
+        assert_eq!(cs.prune_locks(), vec![(PRUNE_LOCK_FILTER, 5)]);
+        assert_eq!(cs.prune_up_to(30), 0, "the backfill still reads file 0");
+        assert!(cs.flat_files.lock().file_exists(0));
+        assert!(cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).is_ok());
+
+        // Paused holds it too: `resumeindex` goes on from the cursor.
+        set_cursor(S::Paused, 20);
+        assert_eq!(
+            cs.prune_up_to(30),
+            0,
+            "20 less the buffer is 9, inside file 0"
+        );
+        assert!(cs.flat_files.lock().file_exists(0));
+
+        // Past file 0 with the buffer to spare, it goes; file 1 holds 13.
+        set_cursor(S::Running, 24);
+        assert_eq!(cs.prune_up_to(30), 1);
+        assert!(!cs.flat_files.lock().file_exists(0));
+        assert!(cs.flat_files.lock().file_exists(1));
+        assert!(cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).is_ok());
+
+        // A backfill that would read the pruned blocks is refused.
+        set_cursor(S::Running, 3);
+        let err = cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).unwrap_err();
+        assert!(err.contains("goes beyond pruned data"), "{err}");
+
+        // A finished backfill holds nothing.
+        set_cursor(S::Completed, 40);
+        assert!(cs.prune_locks().is_empty());
+        assert!(cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).is_ok());
     }
 
     /// A writer commits a block's index entry only after its bytes are in and
