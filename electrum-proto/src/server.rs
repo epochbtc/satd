@@ -108,6 +108,89 @@ pub struct ElectrumServer {
     factory: ConnectionFactory,
     config: Arc<ElectrumConfig>,
     semaphore: Arc<Semaphore>,
+    per_ip: Arc<PerIpConns>,
+}
+
+/// Connections held per IP address, for `max_conns_per_ip`, shared by the
+/// plain and TLS listeners.
+///
+/// Keyed by peer-controlled addresses, so a std `HashMap` (randomly keyed
+/// SipHash). An entry lives only while its address holds a connection, so
+/// the map is no larger than `max_conns`.
+#[derive(Debug)]
+struct PerIpConns {
+    max: usize,
+    /// Always true but in tests, whose clients all connect from loopback.
+    exempt_loopback: bool,
+    held: parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+impl PerIpConns {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            exempt_loopback: true,
+            held: Default::default(),
+        }
+    }
+
+    /// A slot for a connection from `ip`, or `None` when the address is at
+    /// its cap. Loopback, and every address with the cap at `0`, needs no
+    /// slot and gets an empty guard.
+    fn try_take(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PerIpGuard> {
+        // An IPv4-mapped IPv6 address counts as the IPv4 address it maps.
+        let ip = ip.to_canonical();
+        if self.max == 0 || (self.exempt_loopback && ip.is_loopback()) {
+            return Some(PerIpGuard(None));
+        }
+        let mut held = self.held.lock();
+        let n = held.entry(ip).or_insert(0);
+        if *n >= self.max {
+            return None;
+        }
+        *n += 1;
+        Some(PerIpGuard(Some((Arc::clone(self), ip))))
+    }
+
+    #[cfg(test)]
+    fn held_by(&self, ip: std::net::IpAddr) -> usize {
+        self.held
+            .lock()
+            .get(&ip.to_canonical())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// One connection's per-IP slot, given back on drop: however the
+/// connection's task ends, a panic included.
+struct PerIpGuard(Option<(Arc<PerIpConns>, std::net::IpAddr)>);
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        if let Some((conns, ip)) = self.0.take() {
+            let mut held = conns.held.lock();
+            if let Some(n) = held.get_mut(&ip) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    held.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Log a refusal for `max_conns_per_ip`, at most 5 lines a minute.
+fn warn_per_ip_refusal(peer: SocketAddr, max: usize, tls: bool) {
+    static REFUSED: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
+    if let Some(suppressed) = REFUSED.tick() {
+        tracing::warn!(
+            peer = %peer,
+            tls,
+            suppressed,
+            "Electrum per-IP rejection ({max} connections from one address)",
+        );
+    }
 }
 
 impl ElectrumServer {
@@ -184,6 +267,7 @@ impl ElectrumServer {
         let semaphore = Arc::new(Semaphore::new(
             node::http_serve::clamp_cap(config.max_conns).max(1),
         ));
+        let per_ip = Arc::new(PerIpConns::new(config.max_conns_per_ip));
         Ok(Self {
             listener,
             tls,
@@ -191,7 +275,23 @@ impl ElectrumServer {
             factory,
             config: Arc::new(config),
             semaphore,
+            per_ip,
         })
+    }
+
+    /// Hold loopback clients to `max_conns_per_ip` too, so a test can.
+    #[cfg(test)]
+    pub(crate) fn count_loopback_per_ip(&mut self) {
+        let mut per_ip = PerIpConns::new(self.config.max_conns_per_ip);
+        per_ip.exempt_loopback = false;
+        self.per_ip = Arc::new(per_ip);
+    }
+
+    /// Connections `ip` holds under `max_conns_per_ip`, for tests.
+    #[cfg(test)]
+    pub(crate) fn per_ip_handle(&self) -> impl Fn(std::net::IpAddr) -> usize + use<> {
+        let per_ip = Arc::clone(&self.per_ip);
+        move |ip| per_ip.held_by(ip)
     }
 
     /// Returns the plain-TCP bound address. Useful in tests where
@@ -268,6 +368,12 @@ impl ElectrumServer {
                 return false;
             }
         };
+        // Before the `max_conns` slot, so a refused address takes none.
+        let Some(per_ip) = self.per_ip.try_take(peer.ip()) else {
+            warn_per_ip_refusal(peer, self.config.max_conns_per_ip, false);
+            drop(stream);
+            return true;
+        };
         match self.semaphore.clone().try_acquire_owned() {
             Ok(permit) => {
                 tracing::debug!(peer = %peer, "Electrum connection accepted");
@@ -276,6 +382,7 @@ impl ElectrumServer {
                 let conn_shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _per_ip = per_ip;
                     let (dispatch, notify_rx) = factory(config.max_subs_per_conn);
                     if let Err(e) =
                         handle_connection(stream, dispatch, notify_rx, config, conn_shutdown).await
@@ -322,6 +429,13 @@ impl ElectrumServer {
             Some((_, a)) => a.clone(),
             None => return true, // unreachable when accept arm is gated
         };
+        // Counted with the plain listener's connections, before the
+        // `max_conns` slot.
+        let Some(per_ip) = self.per_ip.try_take(peer.ip()) else {
+            warn_per_ip_refusal(peer, self.config.max_conns_per_ip, true);
+            drop(stream);
+            return true;
+        };
         match self.semaphore.clone().try_acquire_owned() {
             Ok(permit) => {
                 let factory = self.factory.clone();
@@ -330,6 +444,7 @@ impl ElectrumServer {
                 let allow = self.allow.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _per_ip = per_ip;
                     // Bound the TLS handshake so a half-open client
                     // can't sit on a connection permit forever
                     // (review-round-1 M2).

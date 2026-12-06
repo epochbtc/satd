@@ -971,6 +971,9 @@ pub struct Config {
     pub electrum_mtls_client_allow: Vec<String>,
     /// Hard cap on simultaneously-open connections.
     pub electrum_max_conns: usize,
+    /// `-electrummaxconnsperip`: connections one address may hold at
+    /// once (loopback exempt). `0` disables.
+    pub electrum_max_conns_per_ip: usize,
     /// Per-connection scripthash subscription cap.
     pub electrum_max_subs_per_conn: usize,
     /// Per-request timeout (seconds). Wraps the dispatch path
@@ -4090,6 +4093,10 @@ impl Config {
             .electrummaxconns
             .or(file_value("electrummaxconns", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS);
+        let electrum_max_conns_per_ip = cli
+            .electrummaxconnsperip
+            .or(file_value("electrummaxconnsperip", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS_PER_IP);
         let electrum_max_subs_per_conn = cli
             .electrummaxsubsperconn
             .or(file_value("electrummaxsubsperconn", &file_get)?)
@@ -4802,6 +4809,7 @@ impl Config {
             electrum_mtls_client_ca,
             electrum_mtls_client_allow,
             electrum_max_conns,
+            electrum_max_conns_per_ip,
             electrum_max_subs_per_conn,
             electrum_request_timeout,
             electrum_idle_timeout,
@@ -6540,6 +6548,13 @@ pub struct CliArgs {
         help = "Hard cap on simultaneously-open Electrum connections (default: 64)"
     )]
     pub electrummaxconns: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Most Electrum connections one IP address may hold, loopback exempt; 0 disables (default: 12)"
+    )]
+    pub electrummaxconnsperip: Option<usize>,
 
     #[arg(
         long,
@@ -10715,6 +10730,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummtlsclientca",
         "electrummtlsclientallow",
         "electrummaxconns",
+        "electrummaxconnsperip",
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
         "electrumidletimeout",
@@ -11620,6 +11636,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummtlsclientca",
     "electrummtlsclientallow",
     "electrummaxconns",
+    "electrummaxconnsperip",
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
     "electrumidletimeout",
@@ -15949,6 +15966,7 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrumidletimeout: None,
@@ -16281,6 +16299,7 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrumidletimeout: None,
@@ -20482,6 +20501,7 @@ notarealkey=1
             "electrummaxbatchrequests",
             "electrummaxbroadcastpackagetxs",
             "electrummaxconns",
+            "electrummaxconnsperip",
             "electrummaxreplybytes",
             "electrummaxsubsperconn",
             "electrumrequesttimeout",

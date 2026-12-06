@@ -106,10 +106,14 @@ pub(crate) const MAX_OUTSPENDS_TXIDS: usize = 50;
 
 /// The most outputs one `/txs/outspends` request of more than one txid may
 /// answer for, over all its txids, a txid named twice counting twice.
-/// rbitcoin has no such limit, so fifty copies of a transaction with tens of
-/// thousands of outputs made one answer of millions (#1433). A request of
-/// one txid is not held to it, as `/tx/:txid/outspends` is not.
-pub(crate) const MAX_OUTSPENDS_OUTPUTS: usize = 10_000;
+///
+/// One transaction can have about 111,000 outputs at most (4,000,000 weight
+/// units over the 36 of the smallest output), and a request of one txid is
+/// exempt, as `/tx/:txid/outspends` is: either can already cost that much.
+/// 100,000 keeps a batch to about one largest transaction's worth, where
+/// rbitcoin, with no such limit, let fifty txids make it fifty times that
+/// (#1433).
+pub(crate) const MAX_OUTSPENDS_OUTPUTS: usize = 100_000;
 
 #[derive(Debug, Deserialize)]
 pub struct TxidsQuery {

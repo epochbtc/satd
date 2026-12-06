@@ -83,7 +83,7 @@ async fn get(router: &axum::Router, path: &str) -> (StatusCode, Option<String>, 
         .headers()
         .get("x-bitcoin-chain-tip")
         .map(|v| v.to_str().unwrap().to_string());
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+    let body = axum::body::to_bytes(resp.into_body(), 64 << 20)
         .await
         .unwrap();
     (status, tip, String::from_utf8(body.to_vec()).unwrap())

@@ -4819,6 +4819,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             max_history_entries: config.address_history_cap(),
             max_headers_per_request: electrum_proto::config::MAX_HEADERS_PER_REQUEST,
             max_conns: config.electrum_max_conns,
+            max_conns_per_ip: config.electrum_max_conns_per_ip,
             max_subs_per_conn: config.electrum_max_subs_per_conn,
             request_timeout: std::time::Duration::from_secs(config.electrum_request_timeout),
             idle_timeout: (config.electrum_idle_timeout > 0)

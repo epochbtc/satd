@@ -416,3 +416,181 @@ fn the_default_idle_timeout_is_electrumx_s() {
         Some(Duration::from_secs(600))
     );
 }
+
+// ---- The per-IP cap (#1433) ----
+
+/// A connection from `source`, a loopback address of the test's choosing.
+async fn connect_from(source: &str, addr: SocketAddr) -> BufReader<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+    BufReader::new(socket.connect(addr).await.unwrap())
+}
+
+/// Whether the server answers a ping on `c`; `false` when it closed it.
+async fn answers(c: &mut BufReader<TcpStream>, id: u64) -> bool {
+    let line = json!({"jsonrpc": "2.0", "id": id, "method": "server.ping", "params": []});
+    let w = c.get_mut();
+    if w.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut got = String::new();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), c.read_line(&mut got)).await,
+        Ok(Ok(n)) if n > 0 && got.contains("server.ping")
+    )
+}
+
+/// One address gets `max_conns_per_ip` connections and the next is closed
+/// at accept, taking no `max_conns` slot, while another address still
+/// connects; closing one gives its address the slot back.
+#[tokio::test]
+async fn one_address_is_held_to_its_cap() {
+    let mut server = ElectrumServer::bind_with_factory(
+        ElectrumConfig {
+            max_conns_per_ip: 2,
+            ..config(Duration::from_secs(30), 4)
+        },
+        slow_factory(),
+    )
+    .await
+    .unwrap();
+    server.count_loopback_per_ip();
+    let held_by = server.per_ip_handle();
+    let addr = server.local_addr().unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let join = tokio::spawn(server.serve(sd_rx));
+
+    let mut a1 = connect_from("127.0.0.1", addr).await;
+    let mut a2 = connect_from("127.0.0.1", addr).await;
+    assert!(answers(&mut a1, 1).await && answers(&mut a2, 2).await);
+    let mut a3 = connect_from("127.0.0.1", addr).await;
+    assert!(!answers(&mut a3, 3).await, "the third from one address");
+    // The refused one took no `max_conns` slot: 4 slots, 2 used, so two
+    // more from another address fit.
+    let mut b1 = connect_from("127.0.0.2", addr).await;
+    let mut b2 = connect_from("127.0.0.2", addr).await;
+    assert!(answers(&mut b1, 4).await && answers(&mut b2, 5).await);
+    assert_eq!(held_by("127.0.0.1".parse().unwrap()), 2);
+
+    drop(a1);
+    let mut freed = false;
+    for _ in 0..50 {
+        if held_by("127.0.0.1".parse().unwrap()) < 2 {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(freed, "closing a connection gives its slot back");
+    let mut a4 = connect_from("127.0.0.1", addr).await;
+    assert!(answers(&mut a4, 6).await);
+
+    sd_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+}
+
+/// Loopback is not held to the cap, as Fulcrum excludes localhost: an
+/// onion service's clients all arrive from the local Tor daemon.
+#[tokio::test]
+async fn loopback_is_not_capped() {
+    let server = ElectrumServer::bind_with_factory(
+        ElectrumConfig {
+            max_conns_per_ip: 1,
+            ..config(Duration::from_secs(30), 8)
+        },
+        slow_factory(),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let join = tokio::spawn(server.serve(sd_rx));
+    let mut conns = Vec::new();
+    for id in 0..4 {
+        let mut c = connect(addr).await;
+        assert!(answers(&mut c, id).await, "loopback connection {id}");
+        conns.push(c);
+    }
+    sd_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+}
+
+/// An IPv4-mapped IPv6 address counts as the IPv4 address it maps, and
+/// the slot goes back when the guard drops, however the task ended.
+#[test]
+fn mapped_addresses_share_a_count_and_guards_give_back() {
+    let conns = Arc::new(PerIpConns::new(1));
+    let v4: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+    let mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+    let guard = conns.try_take(v4).expect("the first");
+    assert!(conns.try_take(mapped).is_none(), "the same address");
+    assert!(conns.try_take("192.0.2.8".parse().unwrap()).is_some());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = guard;
+        panic!("the connection's task panics");
+    }));
+    assert!(caught.is_err());
+    assert_eq!(conns.held_by(v4), 0, "given back by the panic's unwind");
+    assert!(conns.try_take(mapped).is_some());
+    assert!(
+        Arc::new(PerIpConns::new(0)).try_take(v4).is_some(),
+        "0 disables"
+    );
+    let loopback: std::net::IpAddr = "127.0.0.9".parse().unwrap();
+    let first = conns.try_take(loopback);
+    let second = conns.try_take(loopback);
+    assert!(first.is_some() && second.is_some(), "loopback is exempt");
+}
+
+/// The plain and TLS listeners share one count: with the one slot held on
+/// the plain listener, a socket to the TLS listener is closed at accept
+/// rather than left to its handshake.
+#[tokio::test]
+async fn plain_and_tls_share_the_count() {
+    use std::io::Write as _;
+    let cert = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_path, key_path) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+    std::fs::File::create(&cert_path)
+        .unwrap()
+        .write_all(cert.cert.pem().as_bytes())
+        .unwrap();
+    std::fs::File::create(&key_path)
+        .unwrap()
+        .write_all(cert.key_pair.serialize_pem().as_bytes())
+        .unwrap();
+    let mut server = ElectrumServer::bind_with_factory(
+        ElectrumConfig {
+            tls_bind: Some("127.0.0.1:0".parse().unwrap()),
+            tls_cert_path: Some(cert_path),
+            tls_key_path: Some(key_path),
+            max_conns_per_ip: 1,
+            ..config(Duration::from_secs(30), 4)
+        },
+        slow_factory(),
+    )
+    .await
+    .unwrap();
+    server.count_loopback_per_ip();
+    let addr = server.local_addr().unwrap();
+    let tls_addr = server.local_tls_addr().unwrap().unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let join = tokio::spawn(server.serve(sd_rx));
+
+    let mut plain = connect_from("127.0.0.1", addr).await;
+    assert!(answers(&mut plain, 1).await);
+    let mut tls = connect_from("127.0.0.1", tls_addr).await;
+    let mut buf = String::new();
+    let closed = matches!(
+        tokio::time::timeout(Duration::from_secs(3), tls.read_line(&mut buf)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    );
+    assert!(closed, "the TLS socket is refused at accept: {buf:?}");
+    // Another address still reaches the TLS listener's handshake.
+    let mut other = connect_from("127.0.0.2", tls_addr).await;
+    let waited = tokio::time::timeout(Duration::from_millis(500), other.read_line(&mut buf)).await;
+    assert!(waited.is_err(), "left to its handshake, not closed");
+
+    sd_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+}
