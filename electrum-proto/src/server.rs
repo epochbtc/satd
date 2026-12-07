@@ -111,8 +111,17 @@ pub struct ElectrumServer {
     per_ip: Arc<PerIpConns>,
 }
 
-/// Connections held per IP address, for `max_conns_per_ip`, shared by the
-/// plain and TLS listeners.
+/// Connections held per IPv4 address or IPv6 /64, for `max_conns_per_ip`,
+/// shared by the plain and TLS listeners.
+///
+/// An IPv6 host is usually given a whole /64, so counting single IPv6
+/// addresses would let one client rotate through its /64 for slot after
+/// slot. ElectrumX groups sessions by subnet too (`SESSION_GROUP_BY_SUBNET_IPV6`,
+/// default 48, in `src/electrumx/server/env.py`, used by
+/// `SessionManager._ip_addr_group_name`), though only to share cost
+/// throttling; for a hard cap /64, the conventional one-host boundary, is
+/// the narrower choice. IPv4 stays per address: a /24 hard cap would lock
+/// out users behind a shared NAT.
 ///
 /// Keyed by peer-controlled addresses, so a std `HashMap` (randomly keyed
 /// SipHash). An entry lives only while its address holds a connection, so
@@ -134,15 +143,27 @@ impl PerIpConns {
         }
     }
 
-    /// A slot for a connection from `ip`, or `None` when the address is at
-    /// its cap. Loopback, and every address with the cap at `0`, needs no
-    /// slot and gets an empty guard.
+    /// The key `ip` is counted under: the address for IPv4 (an IPv4-mapped
+    /// IPv6 address counting as the IPv4 address it maps), its /64 for IPv6.
+    fn group(ip: std::net::IpAddr) -> std::net::IpAddr {
+        match ip.to_canonical() {
+            std::net::IpAddr::V6(v6) => {
+                let bits = u128::from(v6) & !((1u128 << 64) - 1);
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(bits))
+            }
+            v4 => v4,
+        }
+    }
+
+    /// A slot for a connection from `ip`, or `None` when its address (IPv4)
+    /// or /64 (IPv6) is at the cap. Loopback, and every address with the cap
+    /// at `0`, needs no slot and gets an empty guard.
     fn try_take(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PerIpGuard> {
-        // An IPv4-mapped IPv6 address counts as the IPv4 address it maps.
-        let ip = ip.to_canonical();
-        if self.max == 0 || (self.exempt_loopback && ip.is_loopback()) {
+        // Loopback is judged before grouping: `::1`'s /64 is `::`.
+        if self.max == 0 || (self.exempt_loopback && ip.to_canonical().is_loopback()) {
             return Some(PerIpGuard(None));
         }
+        let ip = Self::group(ip);
         let mut held = self.held.lock();
         let n = held.entry(ip).or_insert(0);
         if *n >= self.max {
@@ -154,11 +175,7 @@ impl PerIpConns {
 
     #[cfg(test)]
     fn held_by(&self, ip: std::net::IpAddr) -> usize {
-        self.held
-            .lock()
-            .get(&ip.to_canonical())
-            .copied()
-            .unwrap_or(0)
+        self.held.lock().get(&Self::group(ip)).copied().unwrap_or(0)
     }
 }
 

@@ -594,3 +594,28 @@ async fn plain_and_tls_share_the_count() {
     sd_tx.send(true).unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
 }
+
+/// IPv6 is counted per /64, the block one host is usually given, so a
+/// client cannot rotate through its /64 for slot after slot; an address in
+/// another /64 has a count of its own. `::1` is still exempt, though its /64
+/// is `::`.
+#[test]
+fn ipv6_is_counted_per_64() {
+    let conns = Arc::new(PerIpConns::new(1));
+    let a: std::net::IpAddr = "2001:db8:1:2::a".parse().unwrap();
+    let same_64: std::net::IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
+    let other_64: std::net::IpAddr = "2001:db8:1:3::a".parse().unwrap();
+    let _held = conns.try_take(a).expect("the first in its /64");
+    assert!(
+        conns.try_take(same_64).is_none(),
+        "another address in the same /64 shares the count"
+    );
+    assert_eq!(conns.held_by(same_64), 1);
+    let _other = conns.try_take(other_64).expect("another /64");
+    let lo: std::net::IpAddr = "::1".parse().unwrap();
+    let (x, y) = (conns.try_take(lo), conns.try_take(lo));
+    assert!(x.is_some() && y.is_some(), "::1 is exempt");
+    // IPv4 stays per address.
+    let _v4 = conns.try_take("192.0.2.1".parse().unwrap()).unwrap();
+    assert!(conns.try_take("192.0.2.2".parse().unwrap()).is_some());
+}

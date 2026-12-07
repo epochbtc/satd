@@ -101,7 +101,7 @@ An Esplora request body (`POST /tx`) is read before the request takes an
 `-esploramaxconns` slot, and must arrive within `-esplorarequesttimeout`,
 else `408` and the connection is closed; bodies being read are capped at the
 same count as `-esploramaxconns`. An Electrum connection that sends no
-complete request for `-electrumidletimeout` (600 s) is closed. One IP address may hold at most `-electrummaxconnsperip` (12) Electrum
+complete request for `-electrumidletimeout` (600 s) is closed. One IPv4 address or IPv6 /64 may hold at most `-electrummaxconnsperip` (12) Electrum
 connections; loopback is exempt.
 
 At shutdown the listeners stop accepting and close their connections: idle

@@ -30,7 +30,7 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 /// closed: ElectrumX's `SESSION_TIMEOUT` default.
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_CONNS: usize = 64;
-/// Connections one IP address may hold at once: Fulcrum's
+/// Connections one IPv4 address or IPv6 /64 may hold at once: Fulcrum's
 /// `max_clients_per_ip` default.
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 12;
 /// Per-connection scripthash subscription cap. A desktop wallet
@@ -140,8 +140,10 @@ pub struct ElectrumConfig {
     /// `subscription_cap`-style JSON-RPC error so the client knows
     /// to retry — same shape `romanz/electrs` uses.
     pub max_conns: usize,
-    /// Most connections one IP address may hold at once, over the plain and
-    /// TLS listeners together, as Fulcrum's `max_clients_per_ip`. A
+    /// Most connections one IPv4 address or IPv6 /64 may hold at once, over
+    /// the plain and TLS listeners together, as Fulcrum's
+    /// `max_clients_per_ip` (which counts single addresses; IPv6 is grouped
+    /// by /64 here, as ElectrumX groups sessions by subnet). A
     /// connection past it is closed at accept and takes no `max_conns`
     /// slot. Loopback is exempt (Fulcrum's default exclusion), since onion
     /// clients all arrive from the local Tor daemon. `0` disables it.

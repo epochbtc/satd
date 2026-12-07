@@ -971,8 +971,8 @@ pub struct Config {
     pub electrum_mtls_client_allow: Vec<String>,
     /// Hard cap on simultaneously-open connections.
     pub electrum_max_conns: usize,
-    /// `-electrummaxconnsperip`: connections one address may hold at
-    /// once (loopback exempt). `0` disables.
+    /// `-electrummaxconnsperip`: connections one IPv4 address or IPv6 /64
+    /// may hold at once (loopback exempt). `0` disables.
     pub electrum_max_conns_per_ip: usize,
     /// Per-connection scripthash subscription cap.
     pub electrum_max_subs_per_conn: usize,
@@ -6552,7 +6552,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Most Electrum connections one IP address may hold, loopback exempt; 0 disables (default: 12)"
+        help = "Most Electrum connections per IPv4 address or IPv6 /64, loopback exempt; 0 disables (default: 12)"
     )]
     pub electrummaxconnsperip: Option<usize>,
 
