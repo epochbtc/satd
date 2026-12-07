@@ -22,6 +22,7 @@ Bound for **0.7.3**; written up in
 - P2P: BIP 157 requests (`getcfilters`, `getcfheaders`, `getcfcheckpt`) are answered off the P2P loop, one peer's in order, and nothing more is read from the peer meanwhile, as in Core (#1420).
 - P2P: a `getdata` for a block announced but not yet connected is answered once the connect ends; it was dropped without an answer, or answered `notfound` (#1462).
 - Electrum: above `-addrindexmaxfullrecompute` (new, default 1000) subscribed scripthashes, a connected block recomputes only the ones it touched; at or below it, `-addrindexfullrecomputebudget` (new, default 2000 ms) bounds the rest (#1414). An invalid value of either in `bitcoin.conf` refuses to start.
+- Dependencies: `serde_json` 1.0.157 (RUSTSEC-2026-0650, -0649: crafted JSON could overflow the parser's stack; #1515); `url` 2.5.9 (RUSTSEC-2026-0592) and `cookie` 0.18.3 (RUSTSEC-2026-0594, test-only), neither affecting satd (#1393); `pin-project-lite` 0.2.19, 0.2.17 having been yanked (#1478).
 
 ## Releases
 
