@@ -24,7 +24,7 @@ Bound for **0.7.3**; written up in
 - P2P: a `getdata` for a block announced but not yet connected is answered once the connect ends; it was dropped without an answer, or answered `notfound` (#1462).
 - P2P: a block announced while it was still being connected is announced again after a `getheaders` answered without it, as in Core (#1453).
 - Electrum: above `-addrindexmaxfullrecompute` (new, default 1000) subscribed scripthashes, a connected block recomputes only the ones it touched; at or below it, `-addrindexfullrecomputebudget` (new, default 2000 ms) bounds the rest (#1414). An invalid value of either in `bitcoin.conf` refuses to start.
-- RPC: the full server takes over the startup listener's sockets; no connection is refused or reset at the hand-off (#1503).
+- RPC: the full server takes over the startup listener's sockets; no connection is refused or reset at the hand-off (#1503), and a connection the startup listener had accepted answers its next request with `-28` and `Connection: close` instead of being closed (#1498).
 - Mining: template assembly waits up to 10 s, not 500 ms, for a reorg to settle before going coinbase-only (#1506).
 - Dependencies: `serde_json` 1.0.157 (RUSTSEC-2026-0650, -0649: crafted JSON could overflow the parser's stack; #1515); `url` 2.5.9 (RUSTSEC-2026-0592) and `cookie` 0.18.3 (RUSTSEC-2026-0594, test-only), neither affecting satd (#1393); `pin-project-lite` 0.2.19, 0.2.17 having been yanked (#1478).
 

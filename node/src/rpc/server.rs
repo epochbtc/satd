@@ -5349,6 +5349,27 @@ pub async fn spawn_plain_surface(
     };
 
     let (stop_handle, server_handle) = stop_channel();
+    // The startup listener (the one with a `warmup` layer) is stopped while
+    // the node keeps running, on the hand-off to the full server, so a client
+    // may have just connected to it and be about to send its request: Core's
+    // functional-test framework, for one, polls with a new connection each
+    // try. Closing such a connection unanswered makes the client's write fail
+    // with a broken pipe, which Core's `wait_for_rpc_connection` does not
+    // retry. So a stop does not close the startup listener's connections:
+    // each answers its next request, `-28` as before, with `Connection:
+    // close`, and a connection that sends nothing is closed by
+    // `-rpcservertimeout`. Every other listener closes idle connections as
+    // soon as it stops. Set once the startup listener is stopped.
+    let answer_then_close = warmup.is_some();
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if answer_then_close {
+        let stopped = stopped.clone();
+        let on_stop = stop_handle.clone();
+        tokio::spawn(async move {
+            on_stop.shutdown().await;
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 
     let capability_filter = bearer.as_ref().map(|_| CapabilityLayer::new());
     // Charges a batch per call against the token's rate limit; must sit
@@ -5488,6 +5509,7 @@ pub async fn spawn_plain_surface(
 
             let rpc_svc = rpc_svc.clone();
             let conn_stop = accept_stop.clone();
+            let conn_stopped = stopped.clone();
             // `service_fn` returns an explicitly boxed future so the
             // spawn site sees a `Send + 'static` future (sidesteps the
             // HRTB-inference quirk the TLS path documents).
@@ -5497,11 +5519,23 @@ pub async fn spawn_plain_surface(
                     // credential, as Core does.
                     req.extensions_mut().insert(crate::rpc::auth::RpcPeerAddr(peer));
                     let mut rpc_svc = rpc_svc.clone();
+                    let conn_stopped = conn_stopped.clone();
                     Box::pin(async move {
-                        tower::Service::<
+                        let mut resp = tower::Service::<
                             jsonrpsee::server::HttpRequest<hyper::body::Incoming>,
                         >::call(&mut rpc_svc, req)
-                        .await
+                        .await?;
+                        // Only ever set on the startup listener: the answer
+                        // to a request made after the stop ends the
+                        // connection, so the client's next one reaches the
+                        // full server.
+                        if conn_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                            resp.headers_mut().insert(
+                                hyper::header::CONNECTION,
+                                hyper::header::HeaderValue::from_static("close"),
+                            );
+                        }
+                        Ok(resp)
                     })
                         as std::pin::Pin<
                             Box<
@@ -5525,15 +5559,25 @@ pub async fn spawn_plain_surface(
             // (`http_serve::Permitted`), so it is held until the socket
             // closes, including after a WebSocket upgrade, when this serve
             // future has already completed.
-            tokio::spawn(serve_http_connection(
-                crate::http_serve::Permitted::new(
-                    crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
-                    permit,
-                ),
-                svc,
-                conn_stop.shutdown(),
-                header_read_timeout,
-            ));
+            let io = crate::http_serve::Permitted::new(
+                crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
+                permit,
+            );
+            if answer_then_close {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    std::future::pending::<()>(),
+                    header_read_timeout,
+                ));
+            } else {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    conn_stop.shutdown(),
+                    header_read_timeout,
+                ));
+            }
         }
         // Stopped: the socket goes back to the owner, still bound.
         tcp
@@ -6159,6 +6203,77 @@ mod startup_handoff_tests {
                 let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
                 return (head, body);
             }
+        }
+    }
+
+    /// A client that has connected to the startup listener when it is stopped
+    /// for the hand-off to the full server is answered, not cut off: Core's
+    /// functional-test framework polls with a new connection each try and
+    /// does not retry a broken pipe. Both a fresh connection and an idle one
+    /// that has already been answered get the `-28` for their next request,
+    /// with `Connection: close`, and then the server closes them.
+    #[tokio::test]
+    async fn the_startup_listener_answers_its_connections_after_it_stops() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let handle = startup_surface(tcp).await.into_handle();
+
+        // Answered once, then idle on keep-alive.
+        let mut used = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut used).await;
+        let (head, body) = read_reply(&mut used).await;
+        assert!(body.contains("-28"), "{head}\n{body}");
+        assert!(!head.contains("connection: close"), "{head}");
+        // Connected, nothing sent yet. One accept loop takes connections off
+        // the listen backlog in order, so once a connection made after this
+        // one is answered, this one has been accepted too.
+        let mut fresh = TcpStream::connect(addr).await.unwrap();
+        let mut later = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut later).await;
+        read_reply(&mut later).await;
+        drop(later);
+
+        handle.stop().unwrap();
+
+        // The stop reaches the connections through a task of its own, so
+        // `used` may be answered once more without the close first; every
+        // answer is `-28`, and one with the close ends it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            send_request(&mut used).await;
+            let (head, body) = read_reply(&mut used).await;
+            assert!(body.contains("-28"), "used: {head}\n{body}");
+            if head.contains("connection: close") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "used: no close 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // From here on the stop is seen, so `fresh` is answered with the
+        // close on its first request.
+        send_request(&mut fresh).await;
+        let (head, body) = read_reply(&mut fresh).await;
+        assert!(body.contains("-28"), "fresh: {head}\n{body}");
+        assert!(head.contains("connection: close"), "fresh: {head}");
+        for (name, stream) in [("fresh", &mut fresh), ("used", &mut used)] {
+            let mut rest = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest))
+                .await
+                .expect("closed within 5s")
+                .unwrap_or(0);
+            assert_eq!(n, 0, "{name}: closed after the reply");
+        }
+        // The listener itself goes once the accept loop sees the stop.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(addr).await.is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the listener still accepts 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
