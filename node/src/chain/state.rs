@@ -665,6 +665,10 @@ pub struct ChainState {
     /// Test hook run as a reorg starts offering its disconnected
     /// transactions back to the mempool. See [`Self::set_reorg_readd_hook`].
     reorg_readd_hook: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// How many [`Self::settled_read`] callers are waiting for a reorg to
+    /// settle. Read by tests only, to release a held reorg once a reader is
+    /// waiting on it. See [`Self::settled_read_waiters`].
+    settle_waiters: AtomicU32,
 
     connect_heartbeat: AtomicU64,
     /// Lock-free monotonic counter bumped on every iteration of the
@@ -1023,6 +1027,14 @@ pub enum TemplateVerdict {
 /// mutator wedged mid-window cannot pin an RPC thread.
 const COHERENT_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long block-template assembly waits for a reorg's settling window to
+/// close (see [`ChainState::settled_read_within`]) before it falls back to a
+/// coinbase-only template (#1506). Far longer than [`COHERENT_READ_WAIT`]:
+/// giving up costs a miner every fee for as long as the reorg runs, and Core's
+/// template assembly holds `cs_main` through the whole reorg. Its callers run
+/// it on a blocking thread, never on an async runtime worker.
+pub const TEMPLATE_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ChainState {
     /// Create a new ChainState. If the store is empty, initializes with the genesis block.
     /// The store is wrapped in a CoinCache for in-memory UTXO batching.
@@ -1168,6 +1180,7 @@ impl ChainState {
                     reorg_settles: AtomicU64::new(0),
                     reorg_settle_depth: AtomicU32::new(0),
                     reorg_readd_hook: parking_lot::Mutex::new(None),
+                    settle_waiters: AtomicU32::new(0),
                     connect_heartbeat: AtomicU64::new(0),
                     manager_heartbeat: AtomicU64::new(0),
                     connect_phases: std::sync::Arc::new(
@@ -1317,6 +1330,7 @@ impl ChainState {
             reorg_settles: AtomicU64::new(0),
             reorg_settle_depth: AtomicU32::new(0),
             reorg_readd_hook: parking_lot::Mutex::new(None),
+            settle_waiters: AtomicU32::new(0),
             connect_heartbeat: AtomicU64::new(0),
             manager_heartbeat: AtomicU64::new(0),
             connect_phases: std::sync::Arc::new(
@@ -1490,6 +1504,14 @@ impl ChainState {
     #[doc(hidden)]
     pub fn set_reorg_readd_hook(&self, hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
         *self.reorg_readd_hook.lock() = hook;
+    }
+
+    /// How many [`Self::settled_read`] callers are waiting for a reorg to
+    /// settle right now. For tests that hold a reorg in its settling window
+    /// and release it once a reader is waiting.
+    #[doc(hidden)]
+    pub fn settled_read_waiters(&self) -> u32 {
+        self.settle_waiters.load(Ordering::Acquire)
     }
 
     /// Wire a chain-event broadcaster. Called once at startup so the
@@ -2348,6 +2370,74 @@ impl ChainState {
             }
         }
         None
+    }
+
+    /// Run `read` outside a reorg's settling window: from before the reorg's
+    /// disconnect commits until its disconnected transactions are back in the
+    /// mempool (see [`Self::reorg_settles`]). Inside it, a spend the reorg took
+    /// out of the chain is in neither the chain nor the mempool, so a reader
+    /// pairing the two would see its coin unspent, or no spender for it.
+    /// Bitcoin Core's readers hold `cs_main` and the mempool lock, which the
+    /// whole of `ActivateBestChain`'s disconnect and `MaybeUpdateMempoolForReorg`
+    /// run under, so they never see that gap.
+    ///
+    /// Waits out a window already open, up to [`COHERENT_READ_WAIT`] in all,
+    /// and runs `read` again if one opened while it ran. `read` may run
+    /// more than once and must be side-effect free. `None` when a reorg
+    /// stayed in its window past the wait, or one landed under every run:
+    /// ask again.
+    ///
+    /// Only the settling window: a caller that pairs coins with the tip
+    /// nests a [`Self::coherent_read`] inside `read`.
+    pub fn settled_read<T>(&self, read: impl FnMut() -> T) -> Option<T> {
+        self.settled_read_within(COHERENT_READ_WAIT, read)
+    }
+
+    /// [`Self::settled_read`], waiting up to `wait` rather than
+    /// [`COHERENT_READ_WAIT`] for reorgs to settle. The bound is on every
+    /// wait together, not on each: reorgs landing under one run after
+    /// another do not stretch it. It blocks the calling thread for as long,
+    /// so a long `wait` belongs on a blocking thread, not on an async
+    /// runtime worker.
+    pub fn settled_read_within<T>(
+        &self,
+        wait: std::time::Duration,
+        mut read: impl FnMut() -> T,
+    ) -> Option<T> {
+        let deadline = std::time::Instant::now() + wait;
+        for _ in 0..COHERENT_READ_ATTEMPTS {
+            let before = self.wait_reorg_settled(deadline)?;
+            let value = read();
+            if self.reorg_settles.load(Ordering::Acquire) == before {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// The settle count once no reorg is settling, waiting until `deadline`
+    /// for one in its window. `None` if it stays.
+    fn wait_reorg_settled(&self, deadline: std::time::Instant) -> Option<u64> {
+        let settles = self.reorg_settles.load(Ordering::Acquire);
+        if settles.is_multiple_of(2) {
+            return Some(settles);
+        }
+        self.settle_waiters.fetch_add(1, Ordering::AcqRel);
+        let settled = loop {
+            // A reorg's window spans its script checks and the mempool
+            // re-add, not one store commit: a millisecond's sleep, as the
+            // pinned readers wait (`chain::pin`).
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let settles = self.reorg_settles.load(Ordering::Acquire);
+            if settles.is_multiple_of(2) {
+                break Some(settles);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+        };
+        self.settle_waiters.fetch_sub(1, Ordering::AcqRel);
+        settled
     }
 
     /// One attempt of [`coherent_read`](Self::coherent_read): `None` when the
@@ -11875,6 +11965,38 @@ pub(crate) mod tests {
     ///
     /// Perturbation: charge the wait to the read attempts (spin and `continue`
     /// in the outer loop) and this fails, because the window outlives them.
+    /// `settled_read_within`'s wait bounds the whole call: a reorg landing
+    /// under every run, each settling well inside the wait, does not let it
+    /// wait the full bound again per run (#1506 review).
+    ///
+    /// Perturbation: give each attempt a fresh deadline and this takes
+    /// about eight windows, far past the bound.
+    #[test]
+    fn settled_read_within_bounds_its_waits_together() {
+        let (cs, dir) = make_chain_state();
+        let wait = std::time::Duration::from_millis(500);
+        let window = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let got = std::thread::scope(|scope| {
+            cs.settled_read_within(wait, || {
+                // A reorg opens its window under this run and settles a
+                // little later.
+                let guard = cs.begin_reorg_settling();
+                scope.spawn(move || {
+                    std::thread::sleep(window);
+                    drop(guard);
+                });
+            })
+        });
+        let waited = started.elapsed();
+        assert!(got.is_none(), "a reorg landed under every run");
+        assert!(
+            waited < wait + window,
+            "waited {waited:?}, past the {wait:?} bound"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_read_waits_out_an_in_flight_commit_rather_than_failing() {
         let (cs, dir) = make_chain_state();

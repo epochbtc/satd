@@ -19,9 +19,14 @@ Bound for **0.7.3**; written up in
 - P2P: a misbehaving peer is discouraged, as in Core: kept in memory (at most 50,000 addresses, oldest forgotten first), not written to `banlist.json` and not in `listbanned`, which shows only `setban` bans and no longer has `ban_reason`; a discouraged address is not dialled, its `addr` entries are ignored, and it is admitted inbound only while slots are free (#1415).
 - Electrum and Esplora: `blockchain.transaction.broadcast` and `POST /tx` refuse a fee above 0.10 BTC/kvB and any value sent to an unspendable output, `sendrawtransaction`'s defaults; `broadcast_package` refuses the burn, and holds each member to the fee-rate limit (#1416).
 - Esplora, Electrum: during a reorg, a coin spent by a disconnected transaction no longer reads as unspent while the transaction is being returned to the mempool; pinned requests wait, or answer `chain view moved` (#1418).
+- RPC, Esplora, address index: `gettxout`, `gettxspendingprevout` and `getblocktemplate` wait out a reorg's mempool re-add; Esplora's single `/outspend` and `/utxo` no longer miss a spend or output confirming between their reads; the mempool address index keeps an input whose parent confirms or is reorged out (#1429, #1455, #1459).
 - P2P: BIP 157 requests (`getcfilters`, `getcfheaders`, `getcfcheckpt`) are answered off the P2P loop, one peer's in order, and nothing more is read from the peer meanwhile, as in Core (#1420).
 - P2P: a `getdata` for a block announced but not yet connected is answered once the connect ends; it was dropped without an answer, or answered `notfound` (#1462).
+- P2P: a block announced while it was still being connected is announced again after a `getheaders` answered without it, as in Core (#1453).
 - Electrum: above `-addrindexmaxfullrecompute` (new, default 1000) subscribed scripthashes, a connected block recomputes only the ones it touched; at or below it, `-addrindexfullrecomputebudget` (new, default 2000 ms) bounds the rest (#1414). An invalid value of either in `bitcoin.conf` refuses to start.
+- RPC: the full server takes over the startup listener's sockets; no connection is refused or reset at the hand-off (#1503), and a connection the startup listener had accepted answers its next request with `-28` and `Connection: close` instead of being closed (#1498).
+- Mining: template assembly waits up to 10 s, not 500 ms, for a reorg to settle before going coinbase-only (#1506).
+- Dependencies: `serde_json` 1.0.157 (RUSTSEC-2026-0650, -0649: crafted JSON could overflow the parser's stack; #1515); `url` 2.5.9 (RUSTSEC-2026-0592) and `cookie` 0.18.3 (RUSTSEC-2026-0594, test-only), neither affecting satd (#1393); `pin-project-lite` 0.2.19, 0.2.17 having been yanked (#1478).
 
 ## Releases
 

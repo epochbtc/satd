@@ -397,14 +397,18 @@ impl SatdMcpServer {
         tools::mining::get_mining_info(&self.ctx)
     }
 
-    #[tool(description = "Mine blocks to an address (regtest only). Returns array of new block hashes.")]
-    fn generate_blocks(&self, Parameters(p): Parameters<GenerateBlocksParams>) -> String {
-        tools::mining::generate_blocks(&self.ctx, p.count, &p.address)
+    #[tool(
+        description = "Mine blocks to an address (regtest only). Returns array of new block hashes."
+    )]
+    async fn generate_blocks(&self, Parameters(p): Parameters<GenerateBlocksParams>) -> String {
+        tools::mining::generate_blocks(&self.ctx, p.count, &p.address).await
     }
 
-    #[tool(description = "Get a block template for mining. Returns template with transactions, previous block hash, target, and coinbase details.")]
-    fn get_block_template(&self) -> String {
-        tools::mining::get_block_template(&self.ctx)
+    #[tool(
+        description = "Get a block template for mining. Returns template with transactions, previous block hash, target, and coinbase details."
+    )]
+    async fn get_block_template(&self) -> String {
+        tools::mining::get_block_template(&self.ctx).await
     }
 
     // === UTXO ===

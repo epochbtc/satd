@@ -10953,10 +10953,10 @@ impl PeerManager {
             None
         };
 
-        let mut announced = Vec::new();
         {
-            let peers = self.peers.read();
-            for (id, handle) in peers.iter() {
+            // The mark is set with the send; see `send_headers_reply`.
+            let mut peers = self.peers.write();
+            for handle in peers.values_mut() {
                 if handle.info.state != PeerState::Connected || handle.info.known_block == Some(hash) {
                     continue;
                 }
@@ -10974,15 +10974,7 @@ impl PeerManager {
                     if is_compact {
                         self.compact_stats.sent_announce.fetch_add(1, Ordering::Relaxed);
                     }
-                    announced.push(*id);
-                }
-            }
-        }
-        if !announced.is_empty() {
-            let mut peers = self.peers.write();
-            for id in announced {
-                if let Some(h) = peers.get_mut(&id) {
-                    h.info.known_block = Some(hash);
+                    handle.info.known_block = Some(hash);
                 }
             }
         }
@@ -11796,11 +11788,59 @@ impl PeerManager {
                 }
         }
 
+        // Where the reply leaves the peer: the last header sent, or our tip
+        // when it already has that.
+        let tip_hash = self.chain_state.get_block_hash_by_height(tip);
+        let reply_end = headers.last().map(|h| h.block_hash()).or(tip_hash);
+
         // Always send a Headers reply, even when empty. Bitcoin Core and
         // btcd both unconditionally respond to getheaders; some Core
         // versions track silent-drops as soft misbehavior. Empty reply
         // signals "I have nothing newer than your locator."
-        self.send_to_peer(id, NetworkMessage::Headers(headers));
+        self.send_headers_reply(id, headers, reply_end, reply_end == tip_hash);
+    }
+
+    /// Send a `getheaders` reply that leaves the peer at `end`, which was our
+    /// tip when the reply was built if `at_tip`, and set what we take the
+    /// peer to have to `end` (Core's `pindexBestHeaderSent`).
+    ///
+    /// Set, not raised: the peer may be asking because it could not connect
+    /// a block [`Self::fast_announce`] sent it, which is not connected here
+    /// yet and so not in the reply. Set back, the peer is announced the block
+    /// again once it is connected, by `headers` or `cmpctblock` (Core's
+    /// comment in its `GETHEADERS` handler). satd left the mark on the block,
+    /// and the peer never heard of it again (#1453).
+    fn send_headers_reply(
+        &self,
+        id: PeerId,
+        headers: Vec<bitcoin::block::Header>,
+        end: Option<bitcoin::BlockHash>,
+        at_tip: bool,
+    ) {
+        {
+            // One lock for both, as for an announcement and its mark: the
+            // mark then says which of the two the peer was sent last.
+            let mut peers = self.peers.write();
+            let Some(h) = peers.get_mut(&id) else {
+                return;
+            };
+            // A reply that does not go out leaves the peer where it was.
+            if h.msg_tx.try_send(NetworkMessage::Headers(headers)).is_err() {
+                return;
+            }
+            if end.is_some() {
+                h.info.known_block = end;
+            }
+        }
+        // Core holds `cs_main` throughout. Here the tip may have moved since
+        // it was read, and its announcement been held back by the mark this
+        // just undid.
+        if at_tip && end.is_some() {
+            let tip = self.chain_state.tip_hash();
+            if end != Some(tip) {
+                self.announce_block(tip);
+            }
+        }
     }
 
     fn handle_getblocks(
@@ -12285,39 +12325,35 @@ impl PeerManager {
         }) {
             self.connecting.begin(hash);
         }
-        let mut announced = Vec::new();
+        let mut announced = 0usize;
         {
-            let peers = self.peers.read();
-            for (id, handle) in peers.iter() {
+            // The mark is set with the send; see `send_headers_reply`.
+            let mut peers = self.peers.write();
+            for handle in peers.values_mut() {
                 if handle.info.state == PeerState::Connected
                     && handle.info.hb_from
                     && handle.info.compact_blocks
                     && handle.info.known_block != Some(hash)
                     && handle.msg_tx.try_send(msg.clone()).is_ok()
                 {
-                    announced.push(*id);
+                    handle.info.known_block = Some(hash);
+                    announced += 1;
                 }
             }
         }
-        if announced.is_empty() {
+        if announced == 0 {
             return;
         }
         tracing::debug!(
             %hash,
             height,
-            peers = announced.len(),
+            peers = announced,
             prefilled = compact.prefilled_txs.len(),
             "announcing block before connecting it"
         );
         self.compact_stats
             .sent_announce
-            .fetch_add(announced.len() as u64, Ordering::Relaxed);
-        let mut peers = self.peers.write();
-        for id in announced {
-            if let Some(h) = peers.get_mut(&id) {
-                h.info.known_block = Some(hash);
-            }
-        }
+            .fetch_add(announced as u64, Ordering::Relaxed);
     }
 
     /// The `cmpctblock` form of `block`, from the tip cache or built now. A

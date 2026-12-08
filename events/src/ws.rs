@@ -2590,6 +2590,7 @@ mod tests {
                 time: 1,
                 mempool_sequence: 1,
                 raw_tx: None,
+                prev_amounts: None,
             }),
         )
     }

@@ -656,6 +656,7 @@ mod tests {
             time: 1_700_000_000,
             mempool_sequence: byte as u64,
             raw_tx: None,
+            prev_amounts: None,
         }
     }
 
