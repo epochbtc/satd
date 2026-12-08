@@ -247,6 +247,15 @@ Bitcoin Core implements BIP 157/158 indexing but the P2P serving arm is
 limited; satd's is the modern light-client path for Zeus-embedded,
 Blixt, and Mutiny.
 
+Serving is bounded over all peers as well as per peer. Core answers a
+`getcfilters` on its message thread and queues the whole reply (up to 1000
+filters) at once, bounded only by each peer's send buffer pausing further
+processing. satd reads replies off the P2P loop, at most four reads at
+once, `getcfilters` at most 256 KiB at a time, and holds BIP 157 replies
+read or queued and not yet sent to 32 MiB over all peers: once that is
+spent, further requests wait until peers drain their replies or
+disconnect. Each peer's requests are still answered in order and whole.
+
 ### BIP 352 silent-payment tweak index (`node-sp-index`)
 
 Index (`--silentpaymentindex=1`, default off, always compiled) that

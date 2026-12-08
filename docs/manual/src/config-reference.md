@@ -355,7 +355,7 @@ startup error.
 | `esploramtlsclientallow` | any CA-signed | restart | satd | Allowlist of accepted client-cert CN/DNS-SAN values. |
 | `esploraprefix` | `/` | restart | satd | URL prefix to mount the API under (`/api` for blockstream-style). |
 | `esploracors` | none | restart | satd | Allowed CORS origin (repeatable). |
-| `esplorarequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds); also the TLS handshake budget and the idle budget between keep-alive requests. With `0` idle connections stay open and the TLS handshake gets 30 s. Values above a year are treated as a year. A write that makes no progress for 60 s closes the connection. |
+| `esplorarequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds); also the TLS handshake budget and the idle budget between keep-alive requests. With `0` idle connections stay open and the TLS handshake gets 30 s. Values above a year are treated as a year. Writes that wait 60 s on a client reading under 1 KiB/s close the connection. A `POST /tx` body must arrive within this timeout (else `408`) and is read before the request takes an `esploramaxconns` slot. |
 | `esploramaxconns` | 256 | restart | satd | Hard cap on concurrent in-flight Esplora requests. |
 | `esplorasseconns` | = `esploramaxconns` | restart | satd | Hard cap on simultaneously-open SSE streams (`0` disables SSE). |
 | `esploramaxsockets` | 1024 | restart | satd | Hard cap on open sockets across both Esplora listeners, counted at accept with idle keep-alive connections included; over the cap a socket is dropped. `esploramaxconns` bounds requests in flight and never sees a socket that sends nothing. `0` disables. A keep-alive connection idle for longer than `esplorarequesttimeout` is closed. |
@@ -381,6 +381,8 @@ startup error.
 | `electrummaxconns` | 64 | restart | satd | Hard cap on simultaneously-open Electrum connections. |
 | `electrummaxsubsperconn` | 10000 | restart | satd | Per-connection scripthash subscription cap. |
 | `electrumrequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds). Past it the client gets a `request timed out` error and the connection is closed; the connection keeps its slot until the handler's work ends. |
+| `electrummaxconnsperip` | 12 | restart | satd | Most connections per IPv4 address or IPv6 /64 (an IPv6 host usually holds a whole /64; ElectrumX groups sessions by subnet too), over the plain and TLS listeners together (Fulcrum's `max_clients_per_ip`). One past it is closed at accept and takes no `electrummaxconns` slot. Loopback (`127.0.0.0/8`, `::1`) is exempt, so onion clients arriving from the local Tor daemon are not capped together. `0` disables. |
+| `electrumidletimeout` | 600 | restart | satd | Close a connection that completes no request for this many seconds (ElectrumX's `SESSION_TIMEOUT`). Notifications sent to it and part of a line do not count. `0` keeps idle connections open. |
 | `electrummaxbatchrequests` | 345 | restart | satd | Max requests per JSON-RPC batch line; a batch over it is refused whole. Sparrow sends up to 250 `get_merkle` calls in one batch. 345 is Fulcrum's default. |
 | `electrummaxreplybytes` | 16777216 | restart | satd | Max bytes in one JSON-RPC batch reply; a batch over it is answered with one `response too large` error. 16 MiB clears Sparrow's largest page and a batch with the largest possible transaction. |
 | `electrummaxbroadcastpackagetxs` | 25 | restart | satd | Max txs per `blockchain.transaction.broadcast_package`. |

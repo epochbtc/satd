@@ -11,6 +11,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tower = { workspace = true, features = ["limit"] }
 tower-http = { workspace = true, features = ["cors", "timeout", "limit", "trace"] }
 hyper = { workspace = true }
+http-body-util = "0.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }

@@ -971,6 +971,9 @@ pub struct Config {
     pub electrum_mtls_client_allow: Vec<String>,
     /// Hard cap on simultaneously-open connections.
     pub electrum_max_conns: usize,
+    /// `-electrummaxconnsperip`: connections one IPv4 address or IPv6 /64
+    /// may hold at once (loopback exempt). `0` disables.
+    pub electrum_max_conns_per_ip: usize,
     /// Per-connection scripthash subscription cap.
     pub electrum_max_subs_per_conn: usize,
     /// Per-request timeout (seconds). Wraps the dispatch path
@@ -979,6 +982,9 @@ pub struct Config {
     /// connection slot indefinitely. A timed-out dispatch returns
     /// `bad_request("request timed out after Ns")` on the wire.
     pub electrum_request_timeout: u64,
+    /// `-electrumidletimeout` (seconds): close a connection that completes
+    /// no request line for this long. `0` leaves idle connections open.
+    pub electrum_idle_timeout: u64,
     /// Max requests in a single JSON-RPC batch line. Excess batches
     /// are rejected with `bad_request`.
     pub electrum_max_batch_requests: usize,
@@ -4087,6 +4093,10 @@ impl Config {
             .electrummaxconns
             .or(file_value("electrummaxconns", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS);
+        let electrum_max_conns_per_ip = cli
+            .electrummaxconnsperip
+            .or(file_value("electrummaxconnsperip", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS_PER_IP);
         let electrum_max_subs_per_conn = cli
             .electrummaxsubsperconn
             .or(file_value("electrummaxsubsperconn", &file_get)?)
@@ -4095,6 +4105,10 @@ impl Config {
             .electrumrequesttimeout
             .or(file_value("electrumrequesttimeout", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_REQUEST_TIMEOUT_SECS);
+        let electrum_idle_timeout = cli
+            .electrumidletimeout
+            .or(file_value("electrumidletimeout", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_IDLE_TIMEOUT_SECS);
         let electrum_max_batch_requests = cli
             .electrummaxbatchrequests
             .or(file_value("electrummaxbatchrequests", &file_get)?)
@@ -4795,8 +4809,10 @@ impl Config {
             electrum_mtls_client_ca,
             electrum_mtls_client_allow,
             electrum_max_conns,
+            electrum_max_conns_per_ip,
             electrum_max_subs_per_conn,
             electrum_request_timeout,
+            electrum_idle_timeout,
             electrum_max_batch_requests,
             electrum_max_reply_bytes,
             electrum_max_broadcast_package_txs,
@@ -6536,6 +6552,13 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
+        help = "Most Electrum connections per IPv4 address or IPv6 /64, loopback exempt; 0 disables (default: 12)"
+    )]
+    pub electrummaxconnsperip: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
         help = "Per-connection scripthash subscription cap (default: 10000)"
     )]
     pub electrummaxsubsperconn: Option<usize>,
@@ -6546,6 +6569,13 @@ pub struct CliArgs {
         help = "Per-request handler timeout for Electrum (default: 30)"
     )]
     pub electrumrequesttimeout: Option<u64>,
+
+    #[arg(
+        long,
+        value_name = "SECS",
+        help = "Close an Electrum connection that sends no request for this long; 0 never closes one (default: 600)"
+    )]
+    pub electrumidletimeout: Option<u64>,
 
     #[arg(
         long,
@@ -10700,8 +10730,10 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummtlsclientca",
         "electrummtlsclientallow",
         "electrummaxconns",
+        "electrummaxconnsperip",
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
+        "electrumidletimeout",
         "electrummaxbatchrequests",
         "electrummaxreplybytes",
         "electrummaxbroadcastpackagetxs",
@@ -11604,8 +11636,10 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummtlsclientca",
     "electrummtlsclientallow",
     "electrummaxconns",
+    "electrummaxconnsperip",
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
+    "electrumidletimeout",
     "electrummaxbatchrequests",
     "electrummaxreplybytes",
     "electrummaxbroadcastpackagetxs",
@@ -15932,8 +15966,10 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
             electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
@@ -16263,8 +16299,10 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
             electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
@@ -20459,9 +20497,11 @@ notarealkey=1
             "compactionl0at",
             "datacarriersize",
             "electrumfeehistogramttl",
+            "electrumidletimeout",
             "electrummaxbatchrequests",
             "electrummaxbroadcastpackagetxs",
             "electrummaxconns",
+            "electrummaxconnsperip",
             "electrummaxreplybytes",
             "electrummaxsubsperconn",
             "electrumrequesttimeout",
