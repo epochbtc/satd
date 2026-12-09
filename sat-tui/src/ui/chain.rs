@@ -513,7 +513,8 @@ fn family_bar_lines(
             let empty = bar_width - observed - claimed;
             let color = match bar.name.as_str() {
                 "core" => Color::Green,
-                "unknown" | "other" => Color::DarkGray,
+                FAKE_ROW => Color::Red,
+                "unknown" | "other" | CLOSED_EARLY_ROW => Color::DarkGray,
                 _ => Color::Yellow,
             };
             Line::from(vec![
@@ -540,6 +541,35 @@ fn family_bar_lines(
         .collect()
 }
 
+/// The label of the fake addresses' row under the family bars.
+const FAKE_ROW: &str = "fake";
+/// The label of the closed-early addresses' row under the family bars.
+const CLOSED_EARLY_ROW: &str = "closed early";
+
+/// The family bars, then a row for the fake addresses and one for the
+/// closed-early ones where there are any. Those are in the total the
+/// shares are of but in no family's bar, so without the two rows the
+/// shares on screen fall short of 100 %. A node from before those counts
+/// (`closed_early` absent) gets neither row.
+fn bars_with_outside_rows(
+    mut bars: Vec<crate::survey::FamilyBar>,
+    fake: u64,
+    closed_early: Option<u64>,
+) -> Vec<crate::survey::FamilyBar> {
+    if let Some(closed_early) = closed_early {
+        for (name, n) in [(FAKE_ROW, fake), (CLOSED_EARLY_ROW, closed_early)] {
+            if n > 0 {
+                bars.push(crate::survey::FamilyBar {
+                    name: name.into(),
+                    observed: n,
+                    claimed: 0,
+                });
+            }
+        }
+    }
+    bars
+}
+
 fn non_core_line(pct: f64) -> Line<'static> {
     Line::from(vec![
         Span::styled("  non-Core ", Style::default().fg(Color::Gray)),
@@ -552,7 +582,7 @@ fn non_core_line(pct: f64) -> Line<'static> {
 /// else the reachable one) and, with a census, its pass and duration, the
 /// live count and the pass under way, a bar per family
 /// (observed and claimed, as the survey's; the eight largest, then
-/// `other`), the non-Core share, and the unknown addresses' most common
+/// `other`), the fake and closed-early rows, the non-Core share, and the unknown addresses' most common
 /// user agents where the node serves them.
 pub fn crawl_left_lines(c: &crate::crawl::Crawl, width: u16) -> Vec<Line<'static>> {
     use crate::crawl::CrawlState;
@@ -588,7 +618,8 @@ pub fn crawl_left_lines(c: &crate::crawl::Crawl, width: u16) -> Vec<Line<'static
         )));
         return lines;
     }
-    lines.extend(family_bar_lines(c.family_bars(), |n| c.pct(n), width));
+    let bars = bars_with_outside_rows(c.family_bars(), c.fake_total(), c.closed_early);
+    lines.extend(family_bar_lines(bars, |n| c.pct(n), width));
     lines.push(non_core_line(c.non_core_pct()));
     if let Some(agents) = c.user_agents.as_ref().filter(|a| !a.listed.is_empty()) {
         lines.extend(unknown_agent_lines(agents, width));
@@ -697,7 +728,8 @@ pub fn crawl_right_lines(c: &crate::crawl::Crawl) -> Vec<Line<'static>> {
 
 /// The Network survey panel, `width` cells inside its border: the
 /// addresses and the window, a bar per family (observed and claimed; the
-/// eight largest, then `other`), the non-Core share, and the unknown
+/// eight largest, then `other`), the fake and closed-early rows, the
+/// non-Core share, and the unknown
 /// records' most common user agents where the node serves them.
 pub fn survey_left_lines(s: &crate::survey::Survey, width: u16) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(Span::styled(
@@ -715,7 +747,8 @@ pub fn survey_left_lines(s: &crate::survey::Survey, width: u16) -> Vec<Line<'sta
         )));
         return lines;
     }
-    lines.extend(family_bar_lines(s.family_bars(), |n| s.pct(n), width));
+    let bars = bars_with_outside_rows(s.family_bars(), s.fake_total(), s.closed_early);
+    lines.extend(family_bar_lines(bars, |n| s.pct(n), width));
     lines.push(non_core_line(s.non_core_pct()));
     if let Some(agents) = s.user_agents.as_ref().filter(|a| !a.listed.is_empty()) {
         lines.extend(unknown_agent_lines(agents, width));
@@ -1029,6 +1062,56 @@ mod tests {
         assert_eq!(off, before);
     }
 
+    /// The counts of the bar rows `rows` (label, count, bar, share) add up
+    /// to `total`.
+    fn assert_rows_sum_to(rows: &[String], total: u64) {
+        let sum: u64 = rows
+            .iter()
+            .map(|l| {
+                let count = l[16..].split_whitespace().next().unwrap();
+                count.replace(',', "").parse::<u64>().unwrap()
+            })
+            .sum();
+        assert_eq!(sum, total, "{rows:?}");
+    }
+
+    /// The fake and closed-early rows follow the family bars, only where
+    /// there are such addresses, and never for a node from before those
+    /// counts (no `closed_early`), which counted none of them apart.
+    #[test]
+    fn fake_and_closed_early_rows() {
+        let core = || crate::survey::FamilyBar {
+            name: "core".into(),
+            observed: 9,
+            claimed: 0,
+        };
+        let names = |bars: Vec<crate::survey::FamilyBar>| {
+            bars.into_iter()
+                .map(|b| (b.name, b.observed))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(bars_with_outside_rows(vec![core()], 888, Some(1))),
+            [
+                ("core".into(), 9),
+                ("fake".into(), 888),
+                ("closed early".into(), 1)
+            ]
+        );
+        assert_eq!(
+            names(bars_with_outside_rows(vec![core()], 888, Some(0))),
+            [("core".into(), 9), ("fake".into(), 888)]
+        );
+        assert_eq!(
+            names(bars_with_outside_rows(vec![core()], 0, Some(0))),
+            [("core".into(), 9)]
+        );
+        assert_eq!(
+            names(bars_with_outside_rows(vec![core()], 0, None)),
+            [("core".into(), 9)]
+        );
+    }
+
     fn survey_state() -> AppState {
         let mut st = AppState::new();
         st.update_peer_survey(crate::survey::classify(Ok(crate::survey::tests::reply())));
@@ -1063,8 +1146,19 @@ mod tests {
             "only the truly unknown: {left:?}"
         );
         assert!(left[9].starts_with("  other "), "{left:?}");
+        // The fake and closed-early records: in the total, in no family,
+        // so each has a row of its own and the shares add up.
+        assert!(
+            left[10].starts_with("  fake               4 ") && left[10].ends_with("  0.3%"),
+            "{left:?}"
+        );
+        assert!(
+            left[11].starts_with("  closed early       6 ") && left[11].ends_with("  0.5%"),
+            "{left:?}"
+        );
         assert_eq!(left.last().map(String::as_str), Some("  non-Core 5.5 %"));
-        assert_eq!(left.len(), 11);
+        assert_eq!(left.len(), 13);
+        assert_rows_sum_to(&left[1..12], s.addresses as u64);
         for l in &left {
             assert!(l.chars().count() <= 38, "fits the panel: {l:?}");
         }
@@ -1079,9 +1173,9 @@ mod tests {
             .iter()
             .map(line_text)
             .collect();
-        assert_eq!(agents[..11], left[..]);
+        assert_eq!(agents[..13], left[..]);
         assert_eq!(
-            agents[11..],
+            agents[13..],
             [
                 "  unknown user agents".to_string(),
                 format!("    {:<32} 4", "/Foo:1.0/"),
@@ -1090,7 +1184,7 @@ mod tests {
             "{agents:?}"
         );
         with_agents.user_agents = Some(crate::crawl::UserAgents::default());
-        assert_eq!(survey_left_lines(&with_agents, 38).len(), 11);
+        assert_eq!(survey_left_lines(&with_agents, 38).len(), 13);
 
         let right: Vec<String> = survey_right_lines(s, 1_790_000_042)
             .iter()
@@ -1296,8 +1390,19 @@ mod tests {
             "only the truly unknown: {left:?}"
         );
         assert!(left[10].starts_with("  other "), "{left:?}");
+        // 140 fake and 100 closed early: in the reachable count, in no
+        // family, so each has a row of its own and the shares add up.
+        assert!(
+            left[11].starts_with("  fake              140 ") && left[11].ends_with("  0.7%"),
+            "{left:?}"
+        );
+        assert!(
+            left[12].starts_with("  closed early      100 ") && left[12].ends_with("  0.5%"),
+            "{left:?}"
+        );
         assert_eq!(left.last().map(String::as_str), Some("  non-Core 1.4 %"));
-        assert_eq!(left.len(), 12);
+        assert_eq!(left.len(), 14);
+        assert_rows_sum_to(&left[2..13], c.reachable);
         // Each family's count next to its name, observed and claimed
         // together, right-aligned to the widest: core 20,000 + 350, btcd
         // 150 + 10, rbitcoin 40.
@@ -1408,9 +1513,9 @@ mod tests {
             .iter()
             .map(line_text)
             .collect();
-        assert_eq!(left[11], "  non-Core 1.4 %", "{left:?}");
+        assert_eq!(left[13], "  non-Core 1.4 %", "{left:?}");
         assert_eq!(
-            left[12..],
+            left[14..],
             [
                 "  unknown user agents".to_string(),
                 format!("    {:<28} 1,234", "/Foo:1.0/"),
@@ -1420,7 +1525,7 @@ mod tests {
             ],
             "{left:?}"
         );
-        for l in &left[13..] {
+        for l in &left[15..] {
             assert_eq!(l.chars().count(), 38, "fills the panel: {l:?}");
         }
         for empty in [
@@ -1435,7 +1540,7 @@ mod tests {
                 .iter()
                 .map(line_text)
                 .collect();
-            assert_eq!(left.len(), 12, "{left:?}");
+            assert_eq!(left.len(), 14, "{left:?}");
         }
 
         // A crawl that has reached nobody yet.

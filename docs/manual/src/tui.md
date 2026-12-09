@@ -524,7 +524,12 @@ Network survey:
   blocks) followed by its claimed ones (dark shade): those no handshake
   row matched whose user agent names the family. `unknown` is a handshake
   that matched no family under a user agent that names none. Fake and
-  closed-early addresses (below) are in no bar.
+  closed-early addresses (below) are in no family's bar.
+- **fake** and **closed early**: after the family bars, a red row for the
+  fake addresses and a grey one for the closed-early addresses, each
+  with its count and share, where there are any. They are in the
+  address count, so with them the shares add up to 100 %. A node from
+  before these counts gets neither row.
 - **non-Core**: the share whose handshake matched a family other than
   Core's. Core's forks, Knots among them, share its networking code and
   count as Core; `unknown` and claimed families are not counted.
@@ -615,7 +620,9 @@ Network crawl:
   row matched whose user agent names the family (`claimed` in
   `getcrawlinfo`); the share is of both. The `unknown` bar holds only the
   addresses no family is named for, and fake and closed-early addresses
-  are in no bar. The non-Core share counts observed families only.
+  are in no family's bar: each has a row of its own after the family
+  bars where there are any, as in the survey row, since the reachable
+  count includes them. The non-Core share counts observed families only.
 - **unknown user agents**: the five most common user agents of the
   addresses in the `unknown` bar, each with its count, then `other` for
   the rest; `(none)` for an address with no observation yet, `(empty)`

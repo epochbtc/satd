@@ -483,7 +483,7 @@ fn chain_help() -> Vec<Line<'static>> {
         heading("Network Survey Row (satd with -peersurvey=1)"),
         label(
             "Network Survey",
-            "Addresses surveyed in the last 30 days; share by observed family (top 8, then 'other'); non-Core share.",
+            "Addresses surveyed in the last 30 days; share by observed family (top 8, then 'other'), then fake and closed early; non-Core share.",
         ),
         label(
             "Survey Detail",
@@ -497,7 +497,7 @@ fn chain_help() -> Vec<Line<'static>> {
         heading("Network Crawl Row (satd with -crawl=1)"),
         label(
             "Network Crawl",
-            "State (running, held and why, stopped); addresses reachable now; share by observed family (top 8, then 'other'); non-Core share.",
+            "State (running, held and why, stopped); addresses reachable now; share by observed family (top 8, then 'other'), then fake and closed early; non-Core share.",
         ),
         label(
             "Crawl Detail",

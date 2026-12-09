@@ -13,10 +13,13 @@
 //! part drawn apart, as the survey row draws it. The node also counts fake
 //! addresses (a user agent naming a family on a session no release of it
 //! produces) and closed-early ones (the peer closed before its handshake
-//! settled); neither is in any bar. A node from before those counts
-//! reports no `closed_early`, and counted its claimed addresses inside
-//! `families.unknown`: for it the unknown bar is that count less the
-//! claimed ones, and the fake and closed-early lines are not drawn.
+//! settled); neither is in any family's bar. Both are in the reachable
+//! count, so each gets a row of its own after the family bars, where
+//! there are any, and the shares on screen add up. A node from before
+//! those counts reports no `closed_early`, and counted its claimed
+//! addresses inside `families.unknown`: for it the unknown bar is that
+//! count less the claimed ones, and the fake and closed-early lines and
+//! rows are not drawn.
 //!
 //! The one exception is the unknown addresses' user agents
 //! (`getcrawluseragents`): peer text, drawn as the peers table draws a
