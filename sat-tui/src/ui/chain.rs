@@ -541,10 +541,11 @@ fn family_bar_lines(
         .collect()
 }
 
-/// The label of the fake addresses' row under the family bars.
-const FAKE_ROW: &str = "fake";
+/// The label of the fake addresses' row under the family bars, in
+/// parentheses so it reads as no family's name nor a user agent.
+const FAKE_ROW: &str = "(fake)";
 /// The label of the closed-early addresses' row under the family bars.
-const CLOSED_EARLY_ROW: &str = "closed early";
+const CLOSED_EARLY_ROW: &str = "(closed early)";
 
 /// The family bars, then a row for the fake addresses and one for the
 /// closed-early ones where there are any. Those are in the total the
@@ -1094,13 +1095,13 @@ mod tests {
             names(bars_with_outside_rows(vec![core()], 888, Some(1))),
             [
                 ("core".into(), 9),
-                ("fake".into(), 888),
-                ("closed early".into(), 1)
+                ("(fake)".into(), 888),
+                ("(closed early)".into(), 1)
             ]
         );
         assert_eq!(
             names(bars_with_outside_rows(vec![core()], 888, Some(0))),
-            [("core".into(), 9), ("fake".into(), 888)]
+            [("core".into(), 9), ("(fake)".into(), 888)]
         );
         assert_eq!(
             names(bars_with_outside_rows(vec![core()], 0, Some(0))),
@@ -1149,11 +1150,11 @@ mod tests {
         // The fake and closed-early records: in the total, in no family,
         // so each has a row of its own and the shares add up.
         assert!(
-            left[10].starts_with("  fake               4 ") && left[10].ends_with("  0.3%"),
+            left[10].starts_with("  (fake)             4 ") && left[10].ends_with("  0.3%"),
             "{left:?}"
         );
         assert!(
-            left[11].starts_with("  closed early       6 ") && left[11].ends_with("  0.5%"),
+            left[11].starts_with("  (closed early)     6 ") && left[11].ends_with("  0.5%"),
             "{left:?}"
         );
         assert_eq!(left.last().map(String::as_str), Some("  non-Core 5.5 %"));
@@ -1393,11 +1394,11 @@ mod tests {
         // 140 fake and 100 closed early: in the reachable count, in no
         // family, so each has a row of its own and the shares add up.
         assert!(
-            left[11].starts_with("  fake              140 ") && left[11].ends_with("  0.7%"),
+            left[11].starts_with("  (fake)            140 ") && left[11].ends_with("  0.7%"),
             "{left:?}"
         );
         assert!(
-            left[12].starts_with("  closed early      100 ") && left[12].ends_with("  0.5%"),
+            left[12].starts_with("  (closed early)    100 ") && left[12].ends_with("  0.5%"),
             "{left:?}"
         );
         assert_eq!(left.last().map(String::as_str), Some("  non-Core 1.4 %"));

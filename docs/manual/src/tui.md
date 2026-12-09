@@ -525,8 +525,9 @@ Network survey:
   row matched whose user agent names the family. `unknown` is a handshake
   that matched no family under a user agent that names none. Fake and
   closed-early addresses (below) are in no family's bar.
-- **fake** and **closed early**: after the family bars, a red row for the
-  fake addresses and a grey one for the closed-early addresses, each
+- **(fake)** and **(closed early)**: after the family bars, a red row for the
+  fake addresses and a grey one for the closed-early addresses, in
+  parentheses because neither is a family or a user agent, each
   with its count and share, where there are any. They are in the
   address count, so with them the shares add up to 100 %. A node from
   before these counts gets neither row.
