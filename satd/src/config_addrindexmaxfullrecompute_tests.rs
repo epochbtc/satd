@@ -213,7 +213,7 @@ fn good_file_values_at_the_edges() {
     assert_eq!(both(&c), (12, u64::MAX));
 }
 
-/// The neighbouring limits keep their fallback.
+/// The neighbouring limits refuse a bad value as well.
 #[test]
 fn the_neighbouring_limits_are_refused_too() {
     // Since #1464 every typed setting refuses a value that does not parse,
