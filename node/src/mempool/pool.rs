@@ -10217,6 +10217,17 @@ impl Mempool {
             .sigop_cost = sigop_cost;
     }
 
+    /// Test-only: set the scripthashes an entry's inputs spend, which
+    /// admission records and `insert_entry_for_test` leaves empty.
+    pub(crate) fn set_prev_scripthashes_for_test(&self, txid: &Txid, prevs: Vec<Scripthash>) {
+        let mut inner = self.inner.write();
+        inner
+            .entries
+            .get_mut(txid)
+            .expect("entry")
+            .prev_scripthashes = prevs;
+    }
+
     /// Test-only: insert a fully-formed entry for `tx` with the given fee,
     /// weight and quarantine `scope`, bypassing admission. Template tests
     /// use this to stage shapes admission would refuse (#588) or fee-rate
