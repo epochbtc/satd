@@ -477,6 +477,7 @@ fn draw_extra_rows(f: &mut Frame, area: Rect, state: &AppState) {
 /// after them, in the family's colour; the share is of both.
 fn family_bar_lines(
     bars: Vec<crate::survey::FamilyBar>,
+    families: usize,
     pct: impl Fn(u64) -> f64,
     width: u16,
 ) -> Vec<Line<'static>> {
@@ -492,7 +493,8 @@ fn family_bar_lines(
         .clamp(4, 30);
     let cells = |n: u64| (pct(n) / 100.0 * bar_width as f64).round() as usize;
     bars.into_iter()
-        .map(|bar| {
+        .enumerate()
+        .map(|(i, bar)| {
             let total = bar.total();
             let share = pct(total);
             // A family with any record shows at least one cell, and each
@@ -511,11 +513,21 @@ fn family_bar_lines(
                 }
             }
             let empty = bar_width - observed - claimed;
-            let color = match bar.name.as_str() {
-                "core" => Color::Green,
-                FAKE_ROW => Color::Red,
-                "unknown" | "other" | CLOSED_EARLY_ROW => Color::DarkGray,
-                _ => Color::Yellow,
+            // The rows after the first `families` are
+            // [`bars_with_outside_rows`]'s, coloured by position: a family
+            // name comes from the node, which could send one spelt as theirs.
+            let color = if i >= families {
+                if bar.name == FAKE_ROW {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                }
+            } else {
+                match bar.name.as_str() {
+                    "core" => Color::Green,
+                    "unknown" | "other" => Color::DarkGray,
+                    _ => Color::Yellow,
+                }
             };
             Line::from(vec![
                 Span::styled(
@@ -619,8 +631,10 @@ pub fn crawl_left_lines(c: &crate::crawl::Crawl, width: u16) -> Vec<Line<'static
         )));
         return lines;
     }
-    let bars = bars_with_outside_rows(c.family_bars(), c.fake_total(), c.closed_early);
-    lines.extend(family_bar_lines(bars, |n| c.pct(n), width));
+    let families = c.family_bars();
+    let n = families.len();
+    let bars = bars_with_outside_rows(families, c.fake_total(), c.closed_early);
+    lines.extend(family_bar_lines(bars, n, |n| c.pct(n), width));
     lines.push(non_core_line(c.non_core_pct()));
     if let Some(agents) = c.user_agents.as_ref().filter(|a| !a.listed.is_empty()) {
         lines.extend(unknown_agent_lines(agents, width));
@@ -748,8 +762,10 @@ pub fn survey_left_lines(s: &crate::survey::Survey, width: u16) -> Vec<Line<'sta
         )));
         return lines;
     }
-    let bars = bars_with_outside_rows(s.family_bars(), s.fake_total(), s.closed_early);
-    lines.extend(family_bar_lines(bars, |n| s.pct(n), width));
+    let families = s.family_bars();
+    let n = families.len();
+    let bars = bars_with_outside_rows(families, s.fake_total(), s.closed_early);
+    lines.extend(family_bar_lines(bars, n, |n| s.pct(n), width));
     lines.push(non_core_line(s.non_core_pct()));
     if let Some(agents) = s.user_agents.as_ref().filter(|a| !a.listed.is_empty()) {
         lines.extend(unknown_agent_lines(agents, width));
@@ -1111,6 +1127,22 @@ mod tests {
             names(bars_with_outside_rows(vec![core()], 0, None)),
             [("core".into(), 9)]
         );
+    }
+
+    /// A family the node names `(fake)` is drawn as a family, not in the
+    /// fake row's colour: the outside rows are coloured by position.
+    #[test]
+    fn a_family_spelt_as_an_outside_row_keeps_the_family_colour() {
+        let bar = |name: &str| crate::survey::FamilyBar {
+            name: name.into(),
+            observed: 5,
+            claimed: 0,
+        };
+        let bars = bars_with_outside_rows(vec![bar(FAKE_ROW)], 7, Some(0));
+        let lines = family_bar_lines(bars, 1, |n| n as f64, 38);
+        let fg = |l: &Line<'_>| l.spans[2].style.fg;
+        assert_eq!(fg(&lines[0]), Some(Color::Yellow), "the node's family");
+        assert_eq!(fg(&lines[1]), Some(Color::Red), "the fake row");
     }
 
     fn survey_state() -> AppState {
