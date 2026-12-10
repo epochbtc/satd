@@ -233,6 +233,9 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         // test harnesses, not a consumer read
         | "syncwithvalidationinterfacequeue"
         // NAP: what this node publishes to its peers is the operator's call.
+        // Off the read-only listener; a bearer token submits with
+        // `nap:submit` (which `rpc:write` implies) and removes with
+        // `rpc:write`.
         | "submitnapattestation"
         | "removenapattestation"
         // Private broadcast: the queue holds the node's own transactions and

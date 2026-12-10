@@ -525,8 +525,13 @@ node that does not aggregate.
 
 `createnapattestation`, `listnapattestations` and `listnapaggregate` change
 nothing and need `rpc:read`; they are allowed on the read-only listener. `submitnapattestation`
-and `removenapattestation` decide what the node publishes and need
-`rpc:write`. `getnapreport` needs `rpc:read` and is allowed on the
+and `removenapattestation` decide what the node publishes and are refused
+on the read-only listener. `removenapattestation` needs `rpc:write`.
+`submitnapattestation` needs `nap:submit`, which `rpc:write` implies and
+`rpc:read` does not: a site's gateway that submits its visitors'
+attestations can hold `nap:submit` (with `rpc:read`, or alone) and nothing
+that removes an attestation or controls the node. Each submission is one
+signed attestation the node verifies before it stores or relays it. `getnapreport` needs `rpc:read` and is allowed on the
 read-only listener: it is computed once per tip and set, however often it
 is asked. `replaynapsnapshot` reads a file and verifies every signature in
 it, and `exportnapsnapshot` writes a file. Both need `rpc:write` and are
