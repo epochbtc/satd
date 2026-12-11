@@ -11,6 +11,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+- NAP: a node with both `-nap=1` and `-napaggregator=1` counts its own publisher's attestations in its aggregate (`source` `local`), so `listnapaggregate` and `getnapreport` show a submission without a second node.
 - New bearer-token capability `nap:submit`: `submitnapattestation` alone, implied by `rpc:write`, never by `rpc:read`, so a site's gateway can submit attestations without node control.
 
 ## Releases

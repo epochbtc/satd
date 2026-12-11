@@ -4999,7 +4999,13 @@ pub async fn start(
         let signature: String = args.required("signature")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::submit(nap, &ctx.chain_state, &message, &signature)
+        crate::rpc::nap::submit(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &message,
+            &signature,
+        )
     })?;
 
     module.register_method("listnapattestations", |params, ctx, _extensions| {
@@ -5082,7 +5088,13 @@ pub async fn start(
         let key: String = args.required("key")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::remove(nap, &outpoint, &key)
+        crate::rpc::nap::remove(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &outpoint,
+            &key,
+        )
     })?;
 
     module.register_method("signmessagewithprivkey", |params, ctx, _extensions| {

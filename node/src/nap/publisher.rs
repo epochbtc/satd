@@ -521,6 +521,29 @@ impl Publisher {
             .collect()
     }
 
+    /// Every stored attestation, whether served or not, with its
+    /// signature's result where the publisher has verified it: what an
+    /// aggregator on the same node takes from the store.
+    pub fn stored(&self) -> Vec<(Attestation, Option<Result<Timelocks, Rejection>>)> {
+        self.entries
+            .lock()
+            .values()
+            .map(|e| (e.att.clone(), e.locks.clone()))
+            .collect()
+    }
+
+    /// The entry of [`Self::stored`] for `outpoint` and `key`, if any.
+    pub fn stored_for(
+        &self,
+        outpoint: OutPoint,
+        key: &str,
+    ) -> Option<(Attestation, Option<Result<Timelocks, Rejection>>)> {
+        self.entries
+            .lock()
+            .get(&(outpoint, key.to_owned()))
+            .map(|e| (e.att.clone(), e.locks.clone()))
+    }
+
     /// Stop publishing the attestation for `outpoint` and `key`. Copies
     /// already collected stay valid; only signing an empty value withdraws.
     pub fn remove(&self, outpoint: OutPoint, key: &str) -> Result<Attestation, PublishError> {

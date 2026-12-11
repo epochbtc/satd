@@ -262,4 +262,4 @@ The server registers the following tools. Each returns a text result.
 Both need the aggregator (`-napaggregator=1`) and answer an error without
 it. See [Node attestations](nap.md#aggregating).
 - `get_nap_report`: `getnapreport`: for each key, every value attested, the coin weight behind it, its share of the attesting weight and of the supply, its concentration and the coins' age, at the tip. Computed once per tip and set.
-- `list_nap_aggregate`: the attestations that count, in `listnapaggregate`'s order and shape, a page at a time. Params: `limit` (default 100, max 1000), and `after_outpoint` with `after_key` from the previous page's `next` (null on the last page). Unlike `listnapaggregate`, a row has no `source`: that is the address of the peer it was collected from.
+- `list_nap_aggregate`: the attestations that count, in `listnapaggregate`'s order and shape, a page at a time. Params: `limit` (default 100, max 1000), and `after_outpoint` with `after_key` from the previous page's `next` (null on the last page). Unlike `listnapaggregate`, a row has no `source`: that is the address of the peer it was collected from (`local` for the node's own publisher).

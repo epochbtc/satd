@@ -322,7 +322,9 @@ attestation's weight while it is valid.
 `removenapattestation "<txid>:<vout>" "<key>"` stops publishing an
 attestation and returns its `id`. That is not a withdrawal: copies already
 collected stay valid until they go stale or the coin is spent. To withdraw,
-sign an empty value.
+sign an empty value. A node that also aggregates drops the attestation from
+its own aggregate, unless a peer served it first; other aggregators keep
+their copies.
 
 ## Serving to peers
 
@@ -353,6 +355,7 @@ limits. A malformed `getnapatt` counts as misbehaviour.
 With `napaggregator=1` the node collects attestations from publishers over
 P2P and keeps, for each coin and key, the one that counts at its tip. It does
 not need `nap=1`, and does not advertise `NODE_NAP` unless it also publishes.
+A node that does both also counts what its own publisher stores.
 
 *   **Where it looks.** Every full-relay, manual or inbound peer the node is
     connected to that advertises `NODE_NAP` is asked as soon as the
@@ -365,6 +368,19 @@ not need `nap=1`, and does not advertise `NODE_NAP` unless it also publishes.
     connection (`getpeerinfo` lists it with that `connection_type`) takes no
     outbound slot and carries the pull and nothing else: no blocks,
     transactions or addresses. It closes when the pull ends.
+*   **Its own publisher.** With `nap=1` as well, the attestations in the
+    node's own store are taken too, since no pull brings a node its own:
+    at startup, at every new block, and as soon as `submitnapattestation`
+    or `removenapattestation` changes the store, so `listnapaggregate`
+    shows a submission when the RPC has answered, and `getnapreport` at the
+    next block at the latest, with no second node. They pass the same checks and limits as an attestation a
+    peer served, and one held both ways counts once. Their `source` is
+    `local`. The publisher has verified their signatures, so they spend
+    none of the verification budget. An attestation taken from the store
+    leaves the set when `removenapattestation` takes its coin and key out
+    of the store, superseded ones with it; one a peer served first stays,
+    as any collected attestation does. Without `nap=1` nothing changes,
+    and neither does what the node serves to peers.
 *   **What it checks.** Cheapest first: whether it already holds the
     attestation, then the anchor, freshness, the coin and its age, and only
     then the signature. Signature results are cached, so an attestation
@@ -398,8 +414,8 @@ not need `nap=1`, and does not advertise `NODE_NAP` unless it also publishes.
     starts with an empty set: collection rebuilds it.
 
 `listnapaggregate` lists the attestations that count, each with its coin's
-value (`amount`) and the peer it was first collected from (`source`), and the
-collection's counters:
+value (`amount`) and the peer it was first collected from (`source`; `local`
+for one taken from the node's own publisher), and the collection's counters:
 
 ```text
 sat-cli listnapaggregate
@@ -540,7 +556,8 @@ are. See [Authentication & Authorization](authentication.md).
 
 Over MCP, `get_nap_report` and `list_nap_aggregate` are in the read-only
 `mcp:read` profile. `list_nap_aggregate` returns a page at a time and leaves
-out each attestation's `source`, the address of the peer it came from. See
+out each attestation's `source`, the address of the peer it came from (or
+`local`). See
 [MCP Server](mcp.md#node-attestations-nap).
 
 | Error | Meaning |
