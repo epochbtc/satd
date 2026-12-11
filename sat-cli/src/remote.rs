@@ -172,6 +172,19 @@ pub fn resolve_bearer(
     Ok(Some((value, BearerSource::Env)))
 }
 
+/// The value of [`BEARER_ENV`]. A value that is not UTF-8 is refused by
+/// name rather than treated as unset, which would quietly fall back to the
+/// cookie or a password.
+pub fn bearer_env(value: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
+    value
+        .map(|v| {
+            v.into_string().map_err(|_| {
+                format!("{BEARER_ENV} must hold a single token of visible ASCII characters")
+            })
+        })
+        .transpose()
+}
+
 /// Read a token file: the token, optionally followed by a line ending.
 pub fn read_bearer_file(path: &Path) -> Result<Zeroizing<String>, String> {
     let raw = Zeroizing::new(
@@ -326,6 +339,19 @@ mod tests {
             assert!(read_bearer_file(&path).is_err(), "{name}");
         }
         assert!(read_bearer_file(Path::new("/nonexistent/satcli/token")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_environment_value_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(bearer_env(None).unwrap(), None);
+        assert_eq!(
+            bearer_env(Some("tok".into())).unwrap().as_deref(),
+            Some("tok")
+        );
+        let err = bearer_env(Some(std::ffi::OsString::from_vec(vec![b't', 0xff]))).unwrap_err();
+        assert!(err.contains(BEARER_ENV), "{err}");
     }
 
     #[test]

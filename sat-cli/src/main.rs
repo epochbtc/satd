@@ -1035,6 +1035,7 @@ async fn main() {
         signet: cli.signet,
         rpcconnect: cli.rpcconnect.clone(),
         rpcport: cli.rpcport,
+        rpcurl: cli.rpcurl.is_some(),
         rpcuser: cli.rpcuser.clone(),
         // Core's `ForceSetArg("-rpcpassword", ...)`: stdin wins.
         rpcpassword: rpcpass_from_stdin.or_else(|| cli.rpcpassword.clone()),
@@ -1089,9 +1090,16 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    let bearer_env = match remote::bearer_env(std::env::var_os(remote::BEARER_ENV)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
     let bearer = match remote::resolve_bearer(
         cli.rpcbearerfile.as_deref(),
-        std::env::var(remote::BEARER_ENV).ok(),
+        bearer_env,
         remote::CredentialFlags {
             rpcuser: cli.rpcuser.is_some(),
             rpcpassword: cli.rpcpassword.is_some(),

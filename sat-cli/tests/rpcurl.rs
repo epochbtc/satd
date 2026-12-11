@@ -313,3 +313,20 @@ fn a_bearer_file_with_stdinrpcpass_is_refused_before_stdin_is_read() {
         .unwrap();
     assert_refused(&out, "-rpcbearerfile cannot be combined with -stdinrpcpass");
 }
+
+#[test]
+fn rpcurl_ignores_a_bad_rpcport_in_the_config_file() {
+    let (port, seen) = server("200 OK", OK);
+    let dir = datadir("badconf");
+    std::fs::write(dir.join("bitcoin.conf"), "rpcport=notaport\n").unwrap();
+    let out = sat_cli(
+        "badconf",
+        Some("tok"),
+        &[
+            &format!("-rpcurl=http://127.0.0.1:{port}/rpc"),
+            "getblockcount",
+        ],
+    );
+    assert_ok(&out);
+    assert_eq!(seen.lock().unwrap()[0].request_line, "POST /rpc HTTP/1.1");
+}
