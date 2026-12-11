@@ -1090,16 +1090,9 @@ async fn main() {
             std::process::exit(1);
         }
     }
-    let bearer_env = match remote::bearer_env(std::env::var_os(remote::BEARER_ENV)) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-    };
     let bearer = match remote::resolve_bearer(
         cli.rpcbearerfile.as_deref(),
-        bearer_env,
+        std::env::var_os(remote::BEARER_ENV),
         remote::CredentialFlags {
             rpcuser: cli.rpcuser.is_some(),
             rpcpassword: cli.rpcpassword.is_some(),

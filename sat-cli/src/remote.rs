@@ -151,7 +151,7 @@ pub enum BearerSource {
 /// - Credentials from the config file and the cookie yield to a token.
 pub fn resolve_bearer(
     file: Option<&Path>,
-    env: Option<String>,
+    env: Option<std::ffi::OsString>,
     creds: CredentialFlags,
 ) -> Result<Option<(Zeroizing<String>, BearerSource)>, String> {
     if let Some(path) = file {
@@ -162,12 +162,17 @@ pub fn resolve_bearer(
         }
         return read_bearer_file(path).map(|t| Some((t, BearerSource::File)));
     }
-    let Some(value) = env.map(Zeroizing::new) else {
+    // The variable is looked at only when it would be used: a value that
+    // loses to the command line cannot stop the command, whatever it holds.
+    let Some(raw) = env else {
         return Ok(None);
     };
-    if value.is_empty() || creds.first().is_some() {
+    if raw.is_empty() || creds.first().is_some() {
         return Ok(None);
     }
+    let Some(value) = bearer_env(Some(raw))?.map(Zeroizing::new) else {
+        return Ok(None);
+    };
     check_token(&value, BEARER_ENV)?;
     Ok(Some((value, BearerSource::Env)))
 }
@@ -352,6 +357,19 @@ mod tests {
         );
         let err = bearer_env(Some(std::ffi::OsString::from_vec(vec![b't', 0xff]))).unwrap_err();
         assert!(err.contains(BEARER_ENV), "{err}");
+        // Refused when it would be used, ignored when it would lose.
+        let bad = || Some(std::ffi::OsString::from_vec(vec![b't', 0xff]));
+        assert!(resolve_bearer(None, bad(), CredentialFlags::default()).is_err());
+        let creds = CredentialFlags {
+            rpcuser: true,
+            ..Default::default()
+        };
+        assert!(resolve_bearer(None, bad(), creds).unwrap().is_none());
+        let path = token_file("beats-bad-env", "from-file\n");
+        let (token, _) = resolve_bearer(Some(&path), bad(), CredentialFlags::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.as_str(), "from-file");
     }
 
     #[test]
@@ -424,9 +442,13 @@ mod tests {
                 .is_none()
         );
         assert!(
-            resolve_bearer(None, Some(String::new()), CredentialFlags::default())
-                .unwrap()
-                .is_none()
+            resolve_bearer(
+                None,
+                Some(std::ffi::OsString::new()),
+                CredentialFlags::default()
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
             resolve_bearer(None, None, CredentialFlags::default())
