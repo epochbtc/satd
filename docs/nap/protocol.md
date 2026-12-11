@@ -395,9 +395,11 @@ produce the same report from the same attestations at the same tip.
 
 ### Collection
 
-The reference aggregator collects only over P2P, by opening short
+The reference aggregator collects over P2P, by opening short
 connections to addresses advertising `NODE_NAP` and pulling their
-attestations. Other aggregators MAY accept attestations from any source; an
+attestations. A node that is also a publisher takes the attestations in its
+own store as well, under the same rules and limits, and counts one it holds
+both ways once; the aggregator itself accepts no submissions. Other aggregators MAY accept attestations from any source; an
 attestation's validity does not depend on how it arrived.
 
 ### Verification

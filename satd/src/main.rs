@@ -3953,8 +3953,21 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 }
             }
         };
-        let collector = Arc::new(node::nap::collect::Collector::new(aggregate));
-        tracing::info!(target: "nap", held = collector.aggregate().len(), "NAP aggregator enabled");
+        // A node that also publishes counts what its own store holds, from
+        // before RPC serves: no pull brings a node its own attestations.
+        let mut collector = node::nap::collect::Collector::new(aggregate);
+        if let Some(publisher) = &nap {
+            collector = collector.with_own_store(publisher.clone());
+        }
+        let collector = Arc::new(collector);
+        let own = collector.sync_own(&*chain_state);
+        tracing::info!(
+            target: "nap",
+            held = collector.aggregate().len(),
+            own_added = own.added,
+            own_removed = own.removed,
+            "NAP aggregator enabled"
+        );
         let puller = Arc::new(node::nap::pull::Puller::new(collector.clone()));
         tokio::spawn(node::nap::chain::follow_tip_aggregate(
             collector,
