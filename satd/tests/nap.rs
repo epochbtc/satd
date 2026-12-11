@@ -561,6 +561,144 @@ fn nap_publisher_signs_restarts_spends_and_reorgs() {
     let _ = std::fs::remove_dir_all(&datadir);
 }
 
+/// `submitnapattestation` under bearer tokens. A `rpc:read` token is
+/// refused with -32004 naming `nap:submit`; a `nap:submit` token submits a
+/// valid attestation and is refused every other NAP method, reads and
+/// node control; with `rpc:read` as well it reads, and still cannot remove
+/// or stop. A `rpc:write` token still submits.
+#[test]
+fn nap_submit_token_submits_and_reaches_nothing_else() {
+    let fixture = common::write_authfile(&[
+        common::TokenSpec {
+            id: "ro",
+            token: "satd-test-napsubmit-ro-token-v1",
+            capabilities: &["rpc:read"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+        common::TokenSpec {
+            id: "nap",
+            token: "satd-test-napsubmit-nap-token-v1",
+            capabilities: &["nap:submit"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+        common::TokenSpec {
+            id: "napread",
+            token: "satd-test-napsubmit-napread-token-v1",
+            capabilities: &["nap:submit", "rpc:read"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+        common::TokenSpec {
+            id: "rw",
+            token: "satd-test-napsubmit-rw-token-v1",
+            capabilities: &["rpc:write"],
+            rate_limit: None,
+            watch_quota: None,
+        },
+    ]);
+    let authfile = format!("--authfile={}", fixture.authfile.display());
+    let mut node = TestNode::start(&["--nap=1", &authfile, "--rpcauthbearer=1"]);
+
+    // Two P2WPKH / P2TR key-path coins, attestable.
+    let holders: Vec<Holder> = holders().into_iter().take(2).collect();
+    for h in &holders {
+        node.mine_blocks(1, &h.address.to_string());
+    }
+    node.mine_blocks(ATTESTABLE_AFTER, BURN);
+    let signed: Vec<(String, String, String)> = holders
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let op = format!("{}:0", coinbase_txid_at(&node, i as u64 + 1));
+            let draft = node.rpc_ok(
+                "createnapattestation",
+                vec![json!(op), json!("bip_xyz.support"), json!("yes")],
+            );
+            let signature = (h.sign)(&node, &draft);
+            (op, message_of(&draft).to_string(), signature)
+        })
+        .collect();
+
+    let url = format!("http://127.0.0.1:{}/", node.rpcport);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let call = |bearer: &str, method: &str, params: Value| -> Value {
+        let body = json!({ "jsonrpc": "2.0", "id": "t", "method": method, "params": params });
+        client
+            .post(&url)
+            .json(&body)
+            .bearer_auth(bearer)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let refused = |r: &Value, capability: &str| {
+        assert_eq!(r["error"]["code"], -32004, "{r}");
+        let msg = r["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(capability), "{msg}");
+    };
+
+    let (op0, message0, signature0) = &signed[0];
+    let submit0 = json!([message0, signature0]);
+    refused(
+        &call(
+            "satd-test-napsubmit-ro-token-v1",
+            "submitnapattestation",
+            submit0.clone(),
+        ),
+        "nap:submit",
+    );
+    assert!(list(&node).is_empty(), "a refused submit stores nothing");
+
+    let nap = "satd-test-napsubmit-nap-token-v1";
+    let stored = call(nap, "submitnapattestation", submit0);
+    assert_eq!(stored["result"]["status"], "valid", "{stored}");
+    assert_eq!(stored["result"]["outpoint"], json!(op0));
+    assert_eq!(list(&node).len(), 1);
+
+    let remove = json!([op0, "bip_xyz.support"]);
+    for (method, params, capability) in [
+        ("removenapattestation", remove.clone(), "rpc:write"),
+        ("exportnapsnapshot", json!([]), "rpc:write"),
+        ("stop", json!([]), "rpc:write"),
+        ("listnapattestations", json!([]), "rpc:read"),
+        ("getblockcount", json!([]), "rpc:read"),
+    ] {
+        refused(&call(nap, method, params), capability);
+    }
+
+    let napread = "satd-test-napsubmit-napread-token-v1";
+    let count = call(napread, "getblockcount", json!([]));
+    assert!(count["result"].is_u64(), "{count}");
+    let listed = call(napread, "listnapattestations", json!([]));
+    assert_eq!(listed["result"].as_array().unwrap().len(), 1, "{listed}");
+    for method in ["removenapattestation", "stop"] {
+        let params = if method == "stop" {
+            json!([])
+        } else {
+            remove.clone()
+        };
+        refused(&call(napread, method, params), "rpc:write");
+    }
+    assert_eq!(list(&node).len(), 1, "still published");
+
+    let (op1, message1, signature1) = &signed[1];
+    let stored = call(
+        "satd-test-napsubmit-rw-token-v1",
+        "submitnapattestation",
+        json!([message1, signature1]),
+    );
+    assert_eq!(stored["result"]["status"], "valid", "{stored}");
+    assert_eq!(stored["result"]["outpoint"], json!(op1));
+    assert_eq!(list(&node).len(), 2);
+    node.stop();
+}
+
 /// Without `-nap=1` the NAP RPCs exist but refuse, and nothing is stored.
 #[test]
 fn nap_rpcs_need_the_flag() {

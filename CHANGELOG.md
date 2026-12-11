@@ -11,6 +11,8 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+- New bearer-token capability `nap:submit`: `submitnapattestation` alone, implied by `rpc:write`, never by `rpc:read`, so a site's gateway can submit attestations without node control.
+
 ## Releases
 
 | Version | Date | Notes |

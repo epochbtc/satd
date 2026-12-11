@@ -16,6 +16,7 @@ The split is deliberate:
 
 | File | Release | Status |
 |---|---|---|
+| [`0.8.1-pre.md`](0.8.1-pre.md) | 0.8.1 | Pre-release — in progress |
 | [`0.8.0.md`](0.8.0.md) | 0.8.0 | Released 2026-12-10 |
 | [`0.7.3.md`](0.7.3.md) | 0.7.3 | Released 2026-12-09 |
 | [`0.7.2.md`](0.7.2.md) | 0.7.2 | Released 2026-11-19 |
