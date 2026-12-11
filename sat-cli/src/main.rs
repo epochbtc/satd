@@ -892,6 +892,18 @@ async fn main() {
     // stdin.
     let stdin_rpcpass = take_flag(&mut normalized, "stdinrpcpass");
     let stdin_args = take_flag(&mut normalized, "stdin");
+    // Refused later in any case (`remote::resolve_bearer`); refused here too,
+    // so the password is not prompted for or read off a pipe first.
+    if stdin_rpcpass
+        && normalized
+            .iter()
+            .any(|a| a == "--rpcbearerfile" || a.starts_with("--rpcbearerfile="))
+    {
+        eprintln!(
+            "error: -rpcbearerfile cannot be combined with -stdinrpcpass: choose one credential"
+        );
+        std::process::exit(1);
+    }
     let (rpcpass_from_stdin, stdin_lines) = if stdin_rpcpass || stdin_args {
         match read_stdin_args(stdin_rpcpass, stdin_args) {
             Ok(read) => read,

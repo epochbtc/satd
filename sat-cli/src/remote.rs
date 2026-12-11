@@ -178,7 +178,12 @@ pub fn read_bearer_file(path: &Path) -> Result<Zeroizing<String>, String> {
         std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read -rpcbearerfile {}: {e}", path.display()))?,
     );
-    let token = Zeroizing::new(raw.trim_end_matches(['\n', '\r']).to_string());
+    let token = Zeroizing::new(
+        raw.strip_suffix('\n')
+            .map(|t| t.strip_suffix('\r').unwrap_or(t))
+            .unwrap_or(&raw)
+            .to_string(),
+    );
     let what = format!("-rpcbearerfile {}", path.display());
     check_token(&token, &what)?;
     Ok(token)
@@ -314,6 +319,8 @@ mod tests {
             ("space", "abc def\n"),
             ("lines", "abc\ndef\n"),
             ("tab", "\tabc"),
+            ("trailing blank lines", "abc\n\n"),
+            ("trailing crlf twice", "abc\r\n\r\n"),
         ] {
             let path = token_file(name, body);
             assert!(read_bearer_file(&path).is_err(), "{name}");

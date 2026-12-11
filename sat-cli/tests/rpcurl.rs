@@ -295,3 +295,21 @@ fn a_gateway_error_status_is_named() {
     );
     assert_refused(&out, "server returned HTTP error 404");
 }
+
+#[test]
+fn a_bearer_file_with_stdinrpcpass_is_refused_before_stdin_is_read() {
+    let file = token_file("stdinpass", "tok");
+    let out = Command::new(bin())
+        .env_remove(ENV)
+        .arg("-regtest")
+        .arg(format!("-datadir={}", datadir("stdinpass").display()))
+        .arg(format!("-rpcbearerfile={}", file.display()))
+        .arg("-stdinrpcpass")
+        .arg("getblockcount")
+        // An empty stdin: reading the password from it would fail with a
+        // different error.
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_refused(&out, "-rpcbearerfile cannot be combined with -stdinrpcpass");
+}
