@@ -102,6 +102,11 @@ pub enum GrpcEventSinkError {
          firewall or auth proxy"
     )]
     RemoteBindRejected(SocketAddr),
+    #[error(
+        "refusing to bind an events gRPC local listener on {0}: a local listener \
+         is plain h2c and must be on a loopback address (127.0.0.0/8 or ::1)"
+    )]
+    LocalBindNotLoopback(SocketAddr),
     #[error("failed to bind {0}: {1}")]
     BindFailed(SocketAddr, std::io::Error),
     #[error("events gRPC mTLS enabled without a client CA bundle (set the mTLS client CA)")]
@@ -182,6 +187,12 @@ pub struct GrpcEventSink {
     /// configured. When present, each accepted connection is TLS-handshaked
     /// (and mTLS-verified) before tonic serves it.
     tls: Option<TlsRuntime>,
+    /// Extra plain (never TLS) listeners on loopback addresses
+    /// (`--events-grpc-local-bind`), for a gateway or reverse proxy on the
+    /// same host that can only speak h2c. They serve the same service through
+    /// the same tonic server as `listener`, so auth, the connection cap and
+    /// the subscription cap are shared, not per listener.
+    local_listeners: Vec<TcpListener>,
 }
 
 fn now_unix() -> i64 {
@@ -326,7 +337,34 @@ impl GrpcEventSink {
             watch_registry,
             tweak_source,
             tls,
+            local_listeners: Vec::new(),
         })
+    }
+
+    /// Bind an extra plain listener on a loopback address, beside the main
+    /// one, serving the same service (`--events-grpc-local-bind`). It never
+    /// terminates TLS, even when the main listener does, and it is refused
+    /// off loopback whatever `allow_remote` said for the main listener. Auth,
+    /// the connection cap and the subscription cap are those of the server,
+    /// shared with the main listener. Returns the bound address.
+    pub async fn bind_local(&mut self, bind: &str) -> Result<SocketAddr, GrpcEventSinkError> {
+        let addr: SocketAddr = bind
+            .parse()
+            .map_err(|e| GrpcEventSinkError::InvalidBind(bind.to_string(), e))?;
+        if !is_loopback(&addr.ip().to_canonical()) {
+            return Err(GrpcEventSinkError::LocalBindNotLoopback(addr));
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| GrpcEventSinkError::BindFailed(addr, e))?;
+        let bound = listener.local_addr().unwrap_or(addr);
+        info!(
+            target: "events::grpc",
+            addr = %bound,
+            "events gRPC local (plain, loopback) listener bound",
+        );
+        self.local_listeners.push(listener);
+        Ok(bound)
     }
 
     /// Address the listener is bound on. Test helper / observability
@@ -334,6 +372,55 @@ impl GrpcEventSink {
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
     }
+
+    /// Addresses of the `--events-grpc-local-bind` listeners, in bind order.
+    pub fn local_bind_addrs(&self) -> Vec<SocketAddr> {
+        self.local_listeners
+            .iter()
+            .filter_map(|l| l.local_addr().ok())
+            .collect()
+    }
+}
+
+/// The accepted connections tonic serves, plaintext and TLS alike.
+type IncomingConns = Pin<Box<dyn Stream<Item = Result<EventsConn, std::io::Error>> + Send>>;
+
+/// Accepted plaintext connections from `listener`, each carrying a permit
+/// from the shared connection cap (`conn_sem`); a connection over the cap is
+/// dropped at accept.
+fn plain_incoming(
+    listener: TcpListener,
+    conn_sem: Option<Arc<Semaphore>>,
+    max_conns: usize,
+) -> impl Stream<Item = Result<EventsConn, std::io::Error>> + Send + 'static {
+    TcpListenerStream::new(listener).filter_map(move |res| match res {
+        Ok(stream) => match &conn_sem {
+            Some(sem) => match sem.clone().try_acquire_owned() {
+                Ok(permit) => Some(Ok(EventsConn::Plain(PermittedTcp {
+                    inner: stream,
+                    _permit: Some(permit),
+                }))),
+                Err(_) => {
+                    static AT_CAPACITY: node::warn_budget::WarnBudget =
+                        node::warn_budget::WarnBudget::new(5, Duration::from_secs(60));
+                    if let Some(suppressed) = AT_CAPACITY.tick() {
+                        warn!(
+                            target: "events::grpc",
+                            max_conns,
+                            suppressed,
+                            "events gRPC at-capacity rejection (dropping connection)",
+                        );
+                    }
+                    None
+                }
+            },
+            None => Some(Ok(EventsConn::Plain(PermittedTcp {
+                inner: stream,
+                _permit: None,
+            }))),
+        },
+        Err(e) => Some(Err(e)),
+    })
 }
 
 fn is_loopback(ip: &IpAddr) -> bool {
@@ -386,6 +473,9 @@ impl EventSink for GrpcEventSink {
             None
         };
         let max_conns = self.limits.max_conns;
+        // The local listeners share the cap; the TLS accept loop below takes
+        // `conn_sem` by move.
+        let local_sem = conn_sem.clone();
         let listener = self.listener;
         // Tracks the detached TLS accept-loop task so `run` can abort it on
         // return (see the backstop after `serve`). `None` on the plaintext path,
@@ -393,157 +483,51 @@ impl EventSink for GrpcEventSink {
         let mut tls_accept: Option<tokio::task::JoinHandle<()>> = None;
         // Unify the plaintext and TLS paths behind one `EventsConn` incoming
         // stream so the serve block below is transport-agnostic.
-        let incoming: Pin<Box<dyn Stream<Item = Result<EventsConn, std::io::Error>> + Send>> =
-            if let Some(tls) = self.tls {
-                // TLS: terminate each accepted connection in its own task so a
-                // slow or stalled handshake can't wedge `accept` for everyone,
-                // then forward completed (and mTLS-verified) streams to tonic
-                // over a bounded channel. The connection-cap permit is acquired
-                // at accept and rides the connection to release on drop.
-                let (tx, rx) = mpsc::channel::<Result<EventsConn, std::io::Error>>(16);
-                let tls = Arc::new(tls);
-                let mut shutdown_accept = shutdown.clone();
-                tls_accept = Some(tokio::spawn(async move {
-                    let mut tcp = TcpListenerStream::new(listener);
-                    loop {
-                        // Stop accepting promptly on shutdown so this detached
-                        // task can't outlive `run`. (The plaintext path's
-                        // listener is owned by tonic and stops on shutdown; this
-                        // one needs an explicit signal — without it the loop would
-                        // busy-accept forever after graceful shutdown.)
-                        let res = tokio::select! {
-                            biased;
-                            _ = shutdown_accept.changed() => break,
-                            next = tcp.next() => match next {
-                                Some(r) => r,
-                                None => break,
-                            },
-                        };
-                        let stream = match res {
-                            Ok(s) => s,
-                            Err(e) => {
-                                // Don't tight-loop on a persistent accept error
-                                // (e.g. EMFILE fd exhaustion): log and briefly
-                                // back off. The plaintext path surfaces accept
-                                // errors to tonic; here we keep the loop alive but
-                                // visible rather than spinning a core silently.
-                                debug!(
-                                    target: "events::grpc",
-                                    error = %e,
-                                    "events gRPC TCP accept error (backing off)",
-                                );
-                                tokio::time::sleep(Duration::from_millis(5)).await;
-                                continue;
-                            }
-                        };
-                        let permit = match &conn_sem {
-                            Some(sem) => match sem.clone().try_acquire_owned() {
-                                Ok(p) => Some(p),
-                                Err(_) => {
-                                    static AT_CAPACITY: node::warn_budget::WarnBudget =
-                                        node::warn_budget::WarnBudget::new(
-                                            5,
-                                            Duration::from_secs(60),
-                                        );
-                                    if let Some(suppressed) = AT_CAPACITY.tick() {
-                                        warn!(
-                                            target: "events::grpc",
-                                            max_conns,
-                                            suppressed,
-                                            "events gRPC at-capacity rejection (dropping connection)",
-                                        );
-                                    }
-                                    continue;
-                                }
-                            },
-                            None => None,
-                        };
-                        let peer = stream.peer_addr().ok();
-                        let tls = tls.clone();
-                        let tx = tx.clone();
-                        tokio::spawn(async move {
-                            let tls_stream = match tokio::time::timeout(
-                                tls.handshake_timeout,
-                                tls.acceptor.accept(stream),
-                            )
-                            .await
-                            {
-                                Ok(Ok(s)) => s,
-                                Ok(Err(e)) => {
-                                    debug!(
-                                        target: "events::grpc",
-                                        peer = ?peer,
-                                        error = %e,
-                                        "events gRPC TLS handshake failed",
-                                    );
-                                    return;
-                                }
-                                Err(_) => {
-                                    static TIMEOUTS: node::warn_budget::WarnBudget =
-                                        node::warn_budget::WarnBudget::new(
-                                            5,
-                                            Duration::from_secs(60),
-                                        );
-                                    if let Some(suppressed) = TIMEOUTS.tick() {
-                                        warn!(
-                                            target: "events::grpc",
-                                            peer = ?peer,
-                                            timeout_secs = tls.handshake_timeout.as_secs(),
-                                            suppressed,
-                                            "events gRPC TLS handshake timed out — dropping connection",
-                                        );
-                                    }
-                                    return;
-                                }
-                            };
-                            // mTLS post-handshake hooks (audit log + CN/SAN
-                            // allowlist) only run when mTLS is enabled — without a
-                            // client cert there is nothing to check.
-                            if tls.mtls_enabled {
-                                let (_, server_conn) = tls_stream.get_ref();
-                                // Audit every accepted mTLS client — including a
-                                // CA-signed cert with no usable CN/DNS-SAN, which
-                                // would otherwise be accepted with no log line.
-                                let subject = tls_config::peer_subject_label(server_conn)
-                                    .unwrap_or_else(|| "<unknown>".to_string());
-                                info!(
-                                    target: "events::grpc",
-                                    peer = ?peer,
-                                    subject = %subject,
-                                    "events gRPC mTLS client accepted",
-                                );
-                                if let Err(rej) =
-                                    tls_config::check_peer_allowed(server_conn, &tls.allow)
-                                {
-                                    warn!(
-                                        target: "events::grpc",
-                                        peer = ?peer,
-                                        subject = %rej.subject_label,
-                                        "events gRPC mTLS client rejected by allowlist",
-                                    );
-                                    return;
-                                }
-                            }
-                            // Receiver gone (server shutting down) → drop the
-                            // stream; the permit releases with it.
-                            let _ = tx
-                                .send(Ok(EventsConn::Tls(Box::new(PermittedTls {
-                                    inner: tls_stream,
-                                    _permit: permit,
-                                }))))
-                                .await;
-                        });
-                    }
-                }));
-                Box::pin(ReceiverStream::new(rx))
-            } else {
-                Box::pin(TcpListenerStream::new(listener).filter_map(move |res| match res {
-                    Ok(stream) => match &conn_sem {
+        let incoming: IncomingConns = if let Some(tls) = self.tls {
+            // TLS: terminate each accepted connection in its own task so a
+            // slow or stalled handshake can't wedge `accept` for everyone,
+            // then forward completed (and mTLS-verified) streams to tonic
+            // over a bounded channel. The connection-cap permit is acquired
+            // at accept and rides the connection to release on drop.
+            let (tx, rx) = mpsc::channel::<Result<EventsConn, std::io::Error>>(16);
+            let tls = Arc::new(tls);
+            let mut shutdown_accept = shutdown.clone();
+            tls_accept = Some(tokio::spawn(async move {
+                let mut tcp = TcpListenerStream::new(listener);
+                loop {
+                    // Stop accepting promptly on shutdown so this detached
+                    // task can't outlive `run`. (The plaintext path's
+                    // listener is owned by tonic and stops on shutdown; this
+                    // one needs an explicit signal — without it the loop would
+                    // busy-accept forever after graceful shutdown.)
+                    let res = tokio::select! {
+                        biased;
+                        _ = shutdown_accept.changed() => break,
+                        next = tcp.next() => match next {
+                            Some(r) => r,
+                            None => break,
+                        },
+                    };
+                    let stream = match res {
+                        Ok(s) => s,
+                        Err(e) => {
+                            // Don't tight-loop on a persistent accept error
+                            // (e.g. EMFILE fd exhaustion): log and briefly
+                            // back off. The plaintext path surfaces accept
+                            // errors to tonic; here we keep the loop alive but
+                            // visible rather than spinning a core silently.
+                            debug!(
+                                target: "events::grpc",
+                                error = %e,
+                                "events gRPC TCP accept error (backing off)",
+                            );
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            continue;
+                        }
+                    };
+                    let permit = match &conn_sem {
                         Some(sem) => match sem.clone().try_acquire_owned() {
-                            Ok(permit) => Some(Ok(EventsConn::Plain(PermittedTcp {
-                                inner: stream,
-                                _permit: Some(permit),
-                            }))),
+                            Ok(p) => Some(p),
                             Err(_) => {
                                 static AT_CAPACITY: node::warn_budget::WarnBudget =
                                     node::warn_budget::WarnBudget::new(5, Duration::from_secs(60));
@@ -555,17 +539,99 @@ impl EventSink for GrpcEventSink {
                                         "events gRPC at-capacity rejection (dropping connection)",
                                     );
                                 }
-                                None
+                                continue;
                             }
                         },
-                        None => Some(Ok(EventsConn::Plain(PermittedTcp {
-                            inner: stream,
-                            _permit: None,
-                        }))),
-                    },
-                    Err(e) => Some(Err(e)),
-                }))
-            };
+                        None => None,
+                    };
+                    let peer = stream.peer_addr().ok();
+                    let tls = tls.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let tls_stream = match tokio::time::timeout(
+                            tls.handshake_timeout,
+                            tls.acceptor.accept(stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => {
+                                debug!(
+                                    target: "events::grpc",
+                                    peer = ?peer,
+                                    error = %e,
+                                    "events gRPC TLS handshake failed",
+                                );
+                                return;
+                            }
+                            Err(_) => {
+                                static TIMEOUTS: node::warn_budget::WarnBudget =
+                                    node::warn_budget::WarnBudget::new(5, Duration::from_secs(60));
+                                if let Some(suppressed) = TIMEOUTS.tick() {
+                                    warn!(
+                                        target: "events::grpc",
+                                        peer = ?peer,
+                                        timeout_secs = tls.handshake_timeout.as_secs(),
+                                        suppressed,
+                                        "events gRPC TLS handshake timed out — dropping connection",
+                                    );
+                                }
+                                return;
+                            }
+                        };
+                        // mTLS post-handshake hooks (audit log + CN/SAN
+                        // allowlist) only run when mTLS is enabled — without a
+                        // client cert there is nothing to check.
+                        if tls.mtls_enabled {
+                            let (_, server_conn) = tls_stream.get_ref();
+                            // Audit every accepted mTLS client — including a
+                            // CA-signed cert with no usable CN/DNS-SAN, which
+                            // would otherwise be accepted with no log line.
+                            let subject = tls_config::peer_subject_label(server_conn)
+                                .unwrap_or_else(|| "<unknown>".to_string());
+                            info!(
+                                target: "events::grpc",
+                                peer = ?peer,
+                                subject = %subject,
+                                "events gRPC mTLS client accepted",
+                            );
+                            if let Err(rej) =
+                                tls_config::check_peer_allowed(server_conn, &tls.allow)
+                            {
+                                warn!(
+                                    target: "events::grpc",
+                                    peer = ?peer,
+                                    subject = %rej.subject_label,
+                                    "events gRPC mTLS client rejected by allowlist",
+                                );
+                                return;
+                            }
+                        }
+                        // Receiver gone (server shutting down) → drop the
+                        // stream; the permit releases with it.
+                        let _ = tx
+                            .send(Ok(EventsConn::Tls(Box::new(PermittedTls {
+                                inner: tls_stream,
+                                _permit: permit,
+                            }))))
+                            .await;
+                    });
+                }
+            }));
+            Box::pin(ReceiverStream::new(rx))
+        } else {
+            Box::pin(plain_incoming(listener, conn_sem.clone(), max_conns))
+        };
+        // The `--events-grpc-local-bind` listeners: plain h2c whatever the main
+        // listener speaks, merged into the same incoming stream so one tonic
+        // server (one auth interceptor, one subscription counter) serves them
+        // all, and the same connection semaphore caps them together.
+        let incoming = self
+            .local_listeners
+            .into_iter()
+            .fold(incoming, |acc, l| -> IncomingConns {
+                Box::pin(acc.merge(plain_incoming(l, local_sem.clone(), max_conns)))
+            });
         // When auth is configured, wrap the service in a tonic interceptor that
         // rejects any Subscribe without a valid bearer token holding
         // stream:subscribe (and stashes the principal in the request extensions
@@ -5100,6 +5166,207 @@ mod tests {
         std::fs::write(&cert_path, ck.cert.pem()).unwrap();
         std::fs::write(&key_path, ck.key_pair.serialize_pem()).unwrap();
         (cert_path, key_path, ck)
+    }
+
+    fn sub_req(token: Option<&str>) -> Request<pb::SubscribeRequest> {
+        let mut req = Request::new(pb::SubscribeRequest {
+            categories: 0,
+            since_seq: None,
+            tweak_dust_limit: None,
+            tweaks_only: None,
+            mempool_tweaks: None,
+            tweak_outputs: None,
+            tweak_unspent_only: None,
+            from_cursor: None,
+        });
+        if let Some(t) = token {
+            req.metadata_mut()
+                .insert("authorization", format!("Bearer {t}").parse().unwrap());
+        }
+        req
+    }
+
+    /// Connect a plain h2c client, failing (rather than hanging) when the
+    /// listener never serves the connection.
+    async fn connect_h2c(
+        addr: SocketAddr,
+    ) -> pb::node_event_stream_client::NodeEventStreamClient<tonic::transport::Channel> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pb::node_event_stream_client::NodeEventStreamClient::connect(format!("http://{addr}")),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("no h2c connection to {addr} within 5 s"))
+        .unwrap_or_else(|e| panic!("connect {addr}: {e}"))
+    }
+
+    /// Await `f`, failing (rather than hanging) after 5 s.
+    async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .expect("no answer within 5 s")
+    }
+
+    /// `bind_local` refuses any address off loopback, whatever the main
+    /// listener's `allow_remote`, and accepts IPv4 and IPv6 loopback.
+    #[tokio::test]
+    async fn bind_local_refuses_non_loopback() {
+        let publisher = EventPublisher::new(edge(), 16);
+        let mut sink = GrpcEventSink::bind(
+            "127.0.0.1:0",
+            true,
+            publisher,
+            GrpcLimits::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind");
+        for bad in ["0.0.0.0:0", "192.0.2.1:0", "[::]:0", "[2001:db8::1]:0"] {
+            match sink.bind_local(bad).await {
+                Err(GrpcEventSinkError::LocalBindNotLoopback(_)) => {}
+                other => panic!("{bad}: expected LocalBindNotLoopback, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            sink.bind_local("not-an-addr").await,
+            Err(GrpcEventSinkError::InvalidBind(..))
+        ));
+        assert!(sink.local_bind_addrs().is_empty());
+        sink.bind_local("127.0.0.1:0").await.expect("v4 loopback");
+        assert_eq!(sink.local_bind_addrs().len(), 1);
+    }
+
+    /// The target case: a TLS main listener with bearer auth, and a local
+    /// listener beside it that serves the same service in plain h2c with the
+    /// same auth. The main listener still speaks TLS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_listener_serves_plain_h2c_beside_a_tls_main_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_path, key_path, ck) = self_signed_to_files(dir.path());
+        let publisher = EventPublisher::new(edge(), 16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sink = GrpcEventSink::bind(
+            "127.0.0.1:0",
+            false,
+            publisher.clone(),
+            GrpcLimits::default(),
+            Some(auth_store()),
+            None,
+            None,
+            None,
+            None,
+            Some(GrpcTlsParams {
+                cert_path,
+                key_path,
+                mtls_enabled: false,
+                mtls_client_ca: None,
+                mtls_client_allow: vec![],
+                handshake_timeout: Duration::from_secs(5),
+            }),
+        )
+        .await
+        .expect("TLS bind");
+        let main = sink.local_addr().unwrap();
+        let local = sink.bind_local("127.0.0.1:0").await.expect("local bind");
+        assert_ne!(main, local);
+        publisher.attach_sinks(vec![Box::new(sink)], shutdown_rx.clone());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut client = connect_h2c(local).await;
+        let err = match within(client.subscribe(sub_req(None))).await {
+            Ok(_) => panic!("an anonymous Subscribe must be refused under auth"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        let err = match within(client.subscribe(sub_req(Some(NOSUB_TOKEN)))).await {
+            Ok(_) => panic!("a token without stream:subscribe must be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        let _stream = within(client.subscribe(sub_req(Some(SUB_TOKEN))))
+            .await
+            .expect("a stream:subscribe token is accepted on the local listener");
+
+        // The main listener is unchanged: it terminates TLS.
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let client_cfg = tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let tcp = tokio::net::TcpStream::connect(main).await.expect("tcp");
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        assert!(
+            connector.connect(name, tcp).await.is_ok(),
+            "the main listener still speaks TLS"
+        );
+        // And a plain h2c Subscribe there fails.
+        let plain_main = async {
+            let mut c = pb::node_event_stream_client::NodeEventStreamClient::connect(format!(
+                "http://{main}"
+            ))
+            .await
+            .ok()?;
+            c.subscribe(sub_req(Some(SUB_TOKEN))).await.ok()
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), plain_main)
+                .await
+                .ok()
+                .flatten()
+                .is_none(),
+            "plain h2c must not be served on the TLS main listener"
+        );
+        let _ = shutdown_tx.send(true);
+    }
+
+    /// The subscription cap is the server's, shared across the main and
+    /// local listeners: with a cap of one, a stream held on the main
+    /// listener refuses the next one on the local listener.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_listener_shares_the_subscription_cap() {
+        let publisher = EventPublisher::new(edge(), 16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sink = GrpcEventSink::bind(
+            "127.0.0.1:0",
+            false,
+            publisher.clone(),
+            GrpcLimits {
+                max_subscriptions: 1,
+                ..GrpcLimits::default()
+            },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind");
+        let main = sink.local_addr().unwrap();
+        let local = sink.bind_local("127.0.0.1:0").await.expect("local bind");
+        publisher.attach_sinks(vec![Box::new(sink)], shutdown_rx.clone());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut on_main = connect_h2c(main).await;
+        let held = on_main
+            .subscribe(sub_req(None))
+            .await
+            .expect("first stream");
+        let mut on_local = connect_h2c(local).await;
+        let err = match within(on_local.subscribe(sub_req(None))).await {
+            Ok(_) => panic!("the cap is shared; the local listener's stream is one too many"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        drop(held);
+        let _ = shutdown_tx.send(true);
     }
 
     /// A TLS-configured events listener actually terminates TLS: a client that
