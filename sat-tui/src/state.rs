@@ -557,7 +557,7 @@ impl ServerStatus {
         Self {
             addressindex: parse_addressindex(v.get("addressindex")),
             esplora: parse_listener_view(v.get("esplora")),
-            electrum: parse_listener_view(v.get("electrum")),
+            electrum: electrum_view(v),
             electrum_tls: parse_listener_view(v.get("electrum_tls")),
         }
     }
@@ -576,6 +576,28 @@ fn parse_addressindex(v: Option<&serde_json::Value>) -> ListenerView<AddressInde
             ListenerView::Bound(AddressIndexStatus { enabled, complete })
         }
         _ => ListenerView::Unknown,
+    }
+}
+
+/// The plain Electrum listener, or, when only PROXY listeners serve
+/// Electrum (`-electrumproxybind` without `-electrumbind`), the first of
+/// those marked `(proxy)`, so a serving Electrum never shows as off.
+fn electrum_view(v: &serde_json::Value) -> ListenerView<ListenerStatus> {
+    let plain = parse_listener_view(v.get("electrum"));
+    if !matches!(plain, ListenerView::NotBound) {
+        return plain;
+    }
+    let first_proxy = v
+        .get("electrum_proxy")
+        .and_then(|p| p.get("binds"))
+        .and_then(|b| b.as_array())
+        .and_then(|b| b.first())
+        .and_then(|b| b.as_str());
+    match first_proxy {
+        Some(bind) => ListenerView::Bound(ListenerStatus {
+            bind: format!("{bind} (proxy)"),
+        }),
+        None => plain,
     }
 }
 
@@ -3578,6 +3600,25 @@ mod tests {
         assert!(matches!(s.electrum_tls, ListenerView::NotBound));
         let ai = unwrap_bound(&s.addressindex);
         assert!(!ai.enabled);
+    }
+
+    #[test]
+    fn server_status_proxy_only_electrum_is_bound() {
+        let v = json!({
+            "esplora": { "bind": "127.0.0.1:3000" },
+            "electrum": null,
+            "electrum_proxy": { "binds": ["127.0.0.1:50010", "127.0.0.1:50011"] },
+            "electrum_tls": null,
+        });
+        let s = ServerStatus::from_json(&v);
+        assert_eq!(unwrap_bound(&s.electrum).bind, "127.0.0.1:50010 (proxy)");
+        // A plain listener still wins.
+        let v = json!({
+            "electrum": { "bind": "127.0.0.1:50001" },
+            "electrum_proxy": { "binds": ["127.0.0.1:50010"] },
+        });
+        let s = ServerStatus::from_json(&v);
+        assert_eq!(unwrap_bound(&s.electrum).bind, "127.0.0.1:50001");
     }
 
     #[test]

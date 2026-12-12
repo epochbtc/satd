@@ -3764,13 +3764,13 @@ impl Config {
             });
         let esplora_proxy_bind_max_sse_per_client = esplora_max_sse_per_client_set
             .unwrap_or(esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT);
-        let esplora_proxy_binds = {
-            let mut binds = cli.esploraproxybind.clone();
-            if binds.is_empty() {
-                binds = file_get_all("esploraproxybind");
-            }
-            binds
-        };
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let esplora_proxy_binds = merge_list(
+            cli.esploraproxybind.clone(),
+            file_get_all("esploraproxybind"),
+            None,
+        );
         validate_proxy_binds(
             "esploraproxybind",
             &esplora_proxy_binds,
@@ -4204,13 +4204,13 @@ impl Config {
             .electrum
             .or_else(|| file_get("electrum").map(|v| conf_bool(&v)))
             .unwrap_or(false);
-        let electrum_proxy_binds = {
-            let mut binds = cli.electrumproxybind.clone();
-            if binds.is_empty() {
-                binds = file_get_all("electrumproxybind");
-            }
-            binds
-        };
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let electrum_proxy_binds = merge_list(
+            cli.electrumproxybind.clone(),
+            file_get_all("electrumproxybind"),
+            None,
+        );
         // With `-electrumproxybind` and no `-electrumbind`, no plain
         // listener opens: an Electrum server reachable only through its
         // PROXY listeners (and a TLS one, if set). Otherwise the plain
@@ -17169,6 +17169,32 @@ testactivationheight=bip34@2
     /// Refused: a PROXY bind off loopback, one that does not parse, one
     /// given twice or equal to another listener of the server, an unknown
     /// `-esploraproxyauth`, and `-esploraproxyauth=none` with no PROXY bind.
+    /// Binds from `bitcoin.conf` and the command line add up, as for
+    /// `-rpcbind`; an address in both is refused as given twice.
+    #[test]
+    fn proxy_binds_merge_the_conf_file_and_the_command_line() {
+        let c = proxy_bind_config(
+            &[
+                "-electrum=1",
+                "-esploraproxybind=127.0.0.1:3010",
+                "-electrumproxybind=127.0.0.1:50010",
+            ],
+            Some("esploraproxybind=127.0.0.1:3011\nelectrumproxybind=127.0.0.1:50011\n"),
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "127.0.0.1:3011"]);
+        assert_eq!(
+            c.electrum_proxy_binds,
+            ["127.0.0.1:50010", "127.0.0.1:50011"]
+        );
+        let err = proxy_bind_config(
+            &["-esploraproxybind=127.0.0.1:3010"],
+            Some("esploraproxybind=127.0.0.1:3010\n"),
+        )
+        .expect_err("the same bind in the file and on the command line");
+        assert!(err.contains("given twice"), "{err}");
+    }
+
     #[test]
     fn proxy_bind_misconfigurations_are_refused() {
         for (args, needle) in [
