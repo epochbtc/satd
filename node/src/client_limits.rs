@@ -20,6 +20,11 @@ use crate::proxy_protocol::ClientAddr;
 /// the same as no entry, so entries are dropped once full; past this many
 /// keys that are all still draining, a new key is refused until some refill.
 pub const MAX_TRACKED_KEYS: usize = 100_000;
+/// How often, at most, a [`KeyedRate`] at [`MAX_TRACKED_KEYS`] sweeps its map
+/// for refilled buckets. The sweep walks every key under the lock every
+/// admission takes, so running it for each new key at the cap would let a
+/// client rotating keys serialize every other client behind it.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A token bucket: `burst` tokens, refilled at `per_sec` a second.
 #[derive(Debug, Clone, Copy)]
@@ -113,7 +118,16 @@ impl SharedRate {
 pub struct KeyedRate {
     spec: RateSpec,
     max_keys: usize,
-    buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    inner: Mutex<KeyedBuckets>,
+}
+
+#[derive(Debug, Default)]
+struct KeyedBuckets {
+    buckets: HashMap<IpAddr, Bucket>,
+    /// When the map was last swept at the cap.
+    last_sweep: Option<Instant>,
+    /// Sweeps run, for tests.
+    sweeps: u64,
 }
 
 impl KeyedRate {
@@ -125,7 +139,7 @@ impl KeyedRate {
         Self {
             spec,
             max_keys: max_keys.max(1),
-            buckets: Mutex::new(HashMap::new()),
+            inner: Mutex::new(KeyedBuckets::default()),
         }
     }
 
@@ -140,31 +154,48 @@ impl KeyedRate {
 
     /// Take `n` tokens from `key`'s bucket at `now`, or say how long until
     /// it has them.
+    ///
+    /// A key already tracked is served from its bucket whatever the map's
+    /// size. A new key at the cap triggers a sweep for refilled buckets at
+    /// most once per [`SWEEP_INTERVAL`]; between sweeps, or when a sweep
+    /// frees nothing, it is refused with a short retry.
     pub fn try_take_at(&self, key: IpAddr, n: f64, now: Instant) -> Result<(), Duration> {
-        let mut buckets = self.buckets.lock();
-        if !buckets.contains_key(&key) && buckets.len() >= self.max_keys {
-            let spec = self.spec;
-            buckets.retain(|_, b| !b.is_full(&spec, now));
-            if buckets.len() >= self.max_keys {
-                return Err(Duration::from_secs(1));
+        let spec = self.spec;
+        let mut inner = self.inner.lock();
+        if !inner.buckets.contains_key(&key) && inner.buckets.len() >= self.max_keys {
+            let due = inner
+                .last_sweep
+                .is_none_or(|t| now.saturating_duration_since(t) >= SWEEP_INTERVAL);
+            if due {
+                inner.last_sweep = Some(now);
+                inner.sweeps += 1;
+                inner.buckets.retain(|_, b| !b.is_full(&spec, now));
+            }
+            if inner.buckets.len() >= self.max_keys {
+                return Err(SWEEP_INTERVAL);
             }
         }
-        let spec = self.spec;
-        buckets
+        inner
+            .buckets
             .entry(key)
             .or_insert_with(|| Bucket::full(&spec, now))
             .take(&spec, n, now)
     }
 
     fn give_back(&self, key: IpAddr, n: f64) {
-        if let Some(b) = self.buckets.lock().get_mut(&key) {
+        if let Some(b) = self.inner.lock().buckets.get_mut(&key) {
             b.tokens = (b.tokens + n.min(self.spec.burst)).min(self.spec.burst);
         }
     }
 
     /// Keys tracked, for tests.
     pub fn tracked(&self) -> usize {
-        self.buckets.lock().len()
+        self.inner.lock().buckets.len()
+    }
+
+    /// Sweeps run at the cap, for tests.
+    pub fn sweeps(&self) -> u64 {
+        self.inner.lock().sweeps
     }
 }
 
@@ -357,6 +388,34 @@ mod tests {
         let t1 = t0 + Duration::from_secs(2);
         r.try_take_at(ip("192.0.2.3"), 1.0, t1).unwrap();
         assert_eq!(r.tracked(), 1);
+    }
+
+    /// At the cap, a stream of new keys sweeps the map once per
+    /// `SWEEP_INTERVAL`, not once per key; known keys are still served, and a
+    /// new key is admitted again after the next due sweep frees room.
+    #[test]
+    fn new_keys_at_the_cap_sweep_at_most_once_per_interval() {
+        let r = KeyedRate::with_max_keys(RateSpec::per_second(1, 1).unwrap(), 2);
+        let t0 = Instant::now();
+        r.try_take_at(ip("192.0.2.1"), 1.0, t0).unwrap();
+        r.try_take_at(ip("192.0.2.2"), 1.0, t0).unwrap();
+        for i in 3..200u8 {
+            let wait = r
+                .try_take_at(ip(&format!("192.0.2.{i}")), 1.0, t0)
+                .unwrap_err();
+            assert_eq!(wait, SWEEP_INTERVAL);
+        }
+        assert_eq!(r.sweeps(), 1, "one sweep for 197 new keys");
+        // A known key is unaffected (its bucket is empty, so it waits for
+        // its own refill, not the sweep).
+        let t_half = t0 + Duration::from_millis(500);
+        assert!(r.try_take_at(ip("192.0.2.1"), 0.5, t_half).is_ok());
+        assert!(r.try_take_at(ip("192.0.2.9"), 1.0, t_half).is_err());
+        assert_eq!(r.sweeps(), 1, "still within the interval");
+        // After the interval the next new key sweeps again and gets in.
+        let t2 = t0 + Duration::from_secs(2);
+        r.try_take_at(ip("192.0.2.9"), 1.0, t2).unwrap();
+        assert_eq!(r.sweeps(), 2);
     }
 
     #[test]
