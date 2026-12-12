@@ -274,6 +274,35 @@ here — it already requires the certificate and key.
 If a TLS-terminating reverse proxy fronts the node, keep the loopback bind and
 leave these options unset.
 
+### A plain local listener beside the TLS one
+
+A gateway or reverse proxy on the same host may only be able to speak plain
+HTTP/2 (h2c) to a loopback address, while remote clients use the TLS
+listener. `eventsgrpclocalbind` opens an extra listener for it beside
+`eventsgrpcbind`, leaving that listener and its clients as they are:
+
+```ini
+eventsgrpcbind      = 0.0.0.0:50051
+eventsgrpctlscert   = /etc/satd/events-cert.pem
+eventsgrpctlskey    = /etc/satd/events-key.pem
+eventsgrpcallowremote = 1
+eventsgrpcauth      = 1
+eventsgrpclocalbind = 127.0.0.1:50052
+```
+
+The local listener serves the same `NodeEventStream` service. It is never
+TLS, even when the certificate and key are set; they stay on `eventsgrpcbind`.
+It must be on a loopback address (`127.0.0.0/8` or `::1`), distinct from
+`eventsgrpcbind`; anything else is refused at startup, as is
+`eventsgrpclocalbind` without `eventsgrpcbind` (for a loopback-only server,
+set `eventsgrpcbind` to a loopback address instead). It is repeatable.
+`eventsgrpcauth` applies to it as to the main listener, with the same
+capabilities (`stream:subscribe`, `stream:watch`), and `eventsgrpcmaxconns`
+and `eventsgrpcmaxsubscriptions` are server-wide: they count connections and
+streams on every listener together, not per listener. `eventsgrpcallowremote`
+and mTLS do not apply to it. `getserverstatus` reports it as
+`events_grpc_local` (`{"binds": [...]}`, or `null` without the option).
+
 ## Operator limits
 
 Every remote-facing streaming surface is bounded, so it cannot be driven to
@@ -286,8 +315,8 @@ restart-classified; `0` means unlimited.
 | `streamwsmaxsockets` | 1024 | open sockets on the listener, counted at accept and held for the socket's life, an open WebSocket included (`0` disables) |
 | `streamwsmaxsubscriptions` | 256 | watch-set size per WS connection; an add past it is refused with `watch_add_rejected` |
 | `streamwsmaxmessagebytes` | 262144 | a single inbound WS control frame |
-| `eventsgrpcmaxconns` | 64 | concurrent gRPC connections |
-| `eventsgrpcmaxsubscriptions` | 256 | concurrent `Subscribe` + `Watch` streams, across all gRPC connections |
+| `eventsgrpcmaxconns` | 64 | concurrent gRPC connections, on the main and `eventsgrpclocalbind` listeners together |
+| `eventsgrpcmaxsubscriptions` | 256 | concurrent `Subscribe` + `Watch` streams, across all gRPC connections and listeners |
 | `streammaxresyncblocks` | 10000 | blocks the matcher will rescan after a lag, bounding catch-up |
 
 Admission shedding runs before authentication and request-body buffering. A
