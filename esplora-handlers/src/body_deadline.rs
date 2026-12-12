@@ -171,6 +171,7 @@ mod tests {
                     idle_timeout: Some(request_timeout),
                     write_timeout: None,
                 },
+                node::http_serve::ConnOptions::default(),
                 sd_rx,
             )
             .await

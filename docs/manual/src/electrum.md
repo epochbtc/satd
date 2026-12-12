@@ -91,7 +91,12 @@ version.
 | `--electrummaxconns=<n>` | `64` | Hard cap on simultaneously-open connections. |
 | `--electrummaxsubsperconn=<n>` | `10000` | Per-connection scripthash subscription cap. See [Subscription limits](#subscription-limits) for how it relates to the server-wide `--addrindexsubscriptions`. |
 | `--electrumrequesttimeout=<secs>` | `30` | Per-request handler timeout. A request still running after this long is answered with a `request timed out` error and its connection is closed. The handler's work cannot be interrupted, so the connection keeps its `--electrummaxconns` slot until that work ends. |
-| `--electrummaxconnsperip=<n>` | `12` | Most connections per IPv4 address or IPv6 /64 at once, over the plain and TLS listeners together; Fulcrum's `max_clients_per_ip` default. IPv6 is counted per /64 because a host usually holds a whole /64 and could otherwise rotate addresses for more slots; ElectrumX likewise groups sessions by subnet (`SESSION_GROUP_BY_SUBNET_IPV6`), though for cost throttling rather than a hard cap. IPv4 stays per address so users behind a shared NAT are not locked out together. A connection past it is closed at accept and takes no `--electrummaxconns` slot, so one address cannot fill the server. An IPv4-mapped IPv6 address counts as its IPv4 address. Loopback (`127.0.0.0/8`, `::1`) is exempt, as Fulcrum exempts localhost: behind a Tor onion service every client arrives from the local Tor daemon. Raise it if many users share one NAT address. `0` disables. |
+| `--electrummaxconnsperip=<n>` | `12` | Most connections per IPv4 address or IPv6 /64 at once, over the plain and TLS listeners together; Fulcrum's `max_clients_per_ip` default. IPv6 is counted per /64 because a host usually holds a whole /64 and could otherwise rotate addresses for more slots; ElectrumX likewise groups sessions by subnet (`SESSION_GROUP_BY_SUBNET_IPV6`), though for cost throttling rather than a hard cap. IPv4 stays per address so users behind a shared NAT are not locked out together. A connection past it is closed at accept and takes no `--electrummaxconns` slot, so one address cannot fill the server. An IPv4-mapped IPv6 address counts as its IPv4 address. Loopback (`127.0.0.0/8`, `::1`) is exempt, as Fulcrum exempts localhost: behind a Tor onion service every client arrives from the local Tor daemon. With `--electrumproxyprotocol=1` it counts the client the PROXY header names instead, nothing is exempt, and a connection past it is answered with code `1`, `excessive resource usage: this client holds N connections already`, before it is closed. Raise it if many users share one NAT address. `0` disables. |
+| `--electrumproxyprotocol=<0\|1>` | `0` | Read a PROXY protocol header (v1 or v2) at the start of every connection, on the plain and TLS listeners (before TLS), and apply the per-client limits to the client it names. Only a loopback peer may connect; a connection with no valid header within 5 seconds is closed. For an onion service or reverse proxy in front of Electrum: see [Behind an onion service or a reverse proxy](#behind-an-onion-service-or-a-reverse-proxy). |
+| `--electrumratelimit=<n>` | `100` with `--electrumproxyprotocol=1`, else `0` | Requests a second one client may send, each request in a batch counted, with 20 seconds' worth (2,000 at the default) at once. A request past it is answered with code `1`, `excessive resource usage: request rate limit; retry in Ns`, and not run; the rest of its batch still is. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--electrummaxsubsperclient=<n>` | `10000` with `--electrumproxyprotocol=1`, else `0` | Scripthash subscriptions one client may hold across all its connections. Past it a subscribe is answered with code `3`, `subscription cap reached (N for this client)`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. See [Subscription limits](#subscription-limits). |
+| `--broadcastratelimit=<n>` | `30` | Transactions a minute one client may broadcast through `blockchain.transaction.broadcast`, `broadcast_package` (each transaction counted) and Esplora's `POST /tx` together, with a minute's worth at once. A broadcast past it is answered with code `1`, `excessive resource usage: broadcast limit; retry in Ns`. Loopback clients are exempt unless they come through a PROXY listener, so the node's own wallet and tools are not limited. `0` disables. |
+| `--broadcastratelimittotal=<n>` | `300` | Transactions a minute all those clients together may broadcast through Electrum and Esplora. `0` disables. |
 | `--electrumidletimeout=<secs>` | `600` | Close a connection that completes no request for this long, as ElectrumX's `SESSION_TIMEOUT` (whose default this is). A subscription notification sent to the client does not count, nor does part of a request line, so neither a silent client nor one that trickles bytes keeps its `--electrummaxconns` slot. A wallet that only listens for notifications must send a request (`server.ping`) within the window, as it must for ElectrumX. `0` keeps idle connections open. |
 | `--electrummaxbatchrequests=<n>` | `345` | Max requests per JSON-RPC batch line. A batch over the cap is refused whole. Sparrow sends up to 250 `blockchain.transaction.get_merkle` calls in one batch when it verifies a wallet's transactions, so a cap below 250 fails verification for a wallet with more than that many. 345 is Fulcrum's default. |
 | `--electrummaxreplybytes=<n>` | `16777216` | Max bytes in one JSON-RPC batch reply. Once a batch's answers pass it, the rest of the batch is not run and the batch is answered with one `response too large` error (code -32600), as ElectrumX does past its `MAX_SEND`. A single request is not held to it. The default (16 MiB) clears Sparrow's page of 250 `get_merkle` answers (about 250 KB), a page of 100 transactions of an ordinary wallet, and a batch carrying the largest possible transaction in hex (8 MB). |
@@ -123,6 +128,68 @@ history grows past the cap gets no further status notifications.
 block and the mempool. `-addrindexmaxhistory=<n>` sets the cap, for Electrum
 and Esplora together; `0` removes it, and a request for a busy scripthash
 then reads its whole history again.
+
+## Behind an onion service or a reverse proxy
+
+A Tor onion service, HAProxy or nginx in front of the Electrum server
+forwards every client from loopback. Without more, the server sees one
+client: `--electrummaxconnsperip` exempts loopback, so one onion visitor can
+take all `--electrummaxconns` connections, and the per-client limits have
+nothing to tell clients apart by. With `--electrumproxyprotocol=1` the proxy
+sends a [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)
+header (version 1 or 2) at the start of each connection naming the client,
+and every per-client limit counts that client:
+
+- `--electrummaxconnsperip` (12) connections, with nothing exempt;
+- `--electrumratelimit` (100 a second) requests;
+- `--electrummaxsubsperclient` (10,000) scripthash subscriptions;
+- `--broadcastratelimit` (30 a minute) broadcasts, shared with Esplora.
+
+The defaults in brackets are the ones `--electrumproxyprotocol=1` turns on;
+each flag set explicitly wins. The server-wide caps stay the ceiling over all
+clients together: `--electrummaxconns`, `--addrindexsubscriptions` and
+`--broadcastratelimittotal`.
+
+With the option on, the header is read only from a loopback peer: a
+connection from any other address is closed at accept, since anyone who can
+reach the listener directly could name any client they liked. A connection
+that sends no valid header within 5 seconds is closed. The option applies to
+both listeners, so a wallet on the same host must also connect through the
+proxy (or the onion address); bind the listeners to loopback. Without the
+option nothing changes: no header is read and loopback stays exempt.
+
+For a Tor onion service, `HiddenServiceExportCircuitID haproxy` sends a
+version 1 header whose source address is `fc00:dead:beef:4dad::/64` with the
+circuit's id in the low 32 bits, so each Tor circuit is a client. Each
+address in that range is counted on its own; other IPv6 addresses are
+counted per /64, as without a proxy. In `torrc`:
+
+```text
+HiddenServiceDir ~/.tor/satd-electrum
+HiddenServicePort 50001 127.0.0.1:50001
+HiddenServiceExportCircuitID haproxy
+```
+
+and in `bitcoin.conf`:
+
+```ini
+electrum=1
+electrumbind=127.0.0.1:50001
+electrumproxyprotocol=1
+```
+
+`HiddenServiceExportCircuitID` applies to every port of the onion service,
+so an onion service that also forwards to Esplora needs
+`esploraproxyprotocol=1` too, or one onion service for each. A Tor client
+can open new circuits, so the per-client limits hold back one well-behaved
+wallet and slow a hostile client down; the server-wide caps, and Tor's own
+`HiddenServiceMaxStreams` and proof-of-work defense
+(`HiddenServicePoWDefensesEnabled`), bound the rest.
+
+HAProxy sends the header with `send-proxy` (version 1) or `send-proxy-v2` on
+the `server` line; nginx's `stream` module with `proxy_protocol on;`. A
+version 2 `LOCAL` header (a health check) and a version 1 `UNKNOWN` header
+are accepted and counted as the proxy's own address.
 
 ## Supported methods
 
@@ -307,7 +374,7 @@ the next pass.
 
 ### Subscription limits
 
-Two caps apply to `blockchain.scripthash.subscribe`:
+Three caps apply to `blockchain.scripthash.subscribe`:
 
 - `--electrummaxsubsperconn` (default `10000`) bounds one connection. A
   desktop wallet subscribes every address it has used plus its gap-limit
@@ -319,6 +386,11 @@ Two caps apply to `blockchain.scripthash.subscribe`:
   too. Once it is full, every further subscribe of a new scripthash is
   refused with `subscribe: subscription cap reached (N scripthashes)`,
   whichever connection asks.
+- `--electrummaxsubsperclient` (default `10000` with
+  `--electrumproxyprotocol=1`, else off) bounds one client across all its
+  connections, so a client that opens more connections gets no more of the
+  registry. Loopback clients are exempt unless they come through a PROXY
+  listener.
 
 With the defaults, five connections at their own cap fill the server-wide
 registry while 59 of the 64 connection slots are still free, and satd logs

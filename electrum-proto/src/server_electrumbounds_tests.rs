@@ -21,7 +21,7 @@ const SLOW: Duration = Duration::from_millis(1_500);
 /// `slow` sleeps the thread for [`SLOW`], then answers; every other method
 /// answers at once.
 fn slow_factory() -> ConnectionFactory {
-    Arc::new(|_max_subs: usize| {
+    Arc::new(|_ctx: ConnContext| {
         let (_tx, rx) = mpsc::channel(1);
         let dispatch: BoxedDispatch = Box::new(|req: Request| {
             if req.method == "slow" {
@@ -353,7 +353,7 @@ async fn silent_and_trickling_connections_are_closed_and_free_their_slot() {
 /// that keeps sending requests stays open past it.
 #[tokio::test]
 async fn notifications_do_not_keep_a_connection_open() {
-    let notifying: ConnectionFactory = Arc::new(|_max_subs: usize| {
+    let notifying: ConnectionFactory = Arc::new(|_ctx: ConnContext| {
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             let notif = serde_json::to_string(&Notification::new(
@@ -522,23 +522,42 @@ fn mapped_addresses_share_a_count_and_guards_give_back() {
     let conns = Arc::new(PerIpConns::new(1));
     let v4: std::net::IpAddr = "192.0.2.7".parse().unwrap();
     let mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
-    let guard = conns.try_take(v4).expect("the first");
-    assert!(conns.try_take(mapped).is_none(), "the same address");
-    assert!(conns.try_take("192.0.2.8".parse().unwrap()).is_some());
+    let guard = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(v4))
+        .expect("the first");
+    assert!(
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(mapped))
+            .is_none(),
+        "the same address"
+    );
+    assert!(
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(
+                "192.0.2.8".parse().unwrap()
+            ))
+            .is_some()
+    );
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _held = guard;
         panic!("the connection's task panics");
     }));
     assert!(caught.is_err());
     assert_eq!(conns.held_by(v4), 0, "given back by the panic's unwind");
-    assert!(conns.try_take(mapped).is_some());
     assert!(
-        Arc::new(PerIpConns::new(0)).try_take(v4).is_some(),
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(mapped))
+            .is_some()
+    );
+    assert!(
+        Arc::new(PerIpConns::new(0))
+            .try_take(&node::proxy_protocol::ClientAddr::direct(v4))
+            .is_some(),
         "0 disables"
     );
     let loopback: std::net::IpAddr = "127.0.0.9".parse().unwrap();
-    let first = conns.try_take(loopback);
-    let second = conns.try_take(loopback);
+    let first = conns.try_take(&node::proxy_protocol::ClientAddr::direct(loopback));
+    let second = conns.try_take(&node::proxy_protocol::ClientAddr::direct(loopback));
     assert!(first.is_some() && second.is_some(), "loopback is exempt");
 }
 
@@ -605,17 +624,36 @@ fn ipv6_is_counted_per_64() {
     let a: std::net::IpAddr = "2001:db8:1:2::a".parse().unwrap();
     let same_64: std::net::IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
     let other_64: std::net::IpAddr = "2001:db8:1:3::a".parse().unwrap();
-    let _held = conns.try_take(a).expect("the first in its /64");
+    let _held = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(a))
+        .expect("the first in its /64");
     assert!(
-        conns.try_take(same_64).is_none(),
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(same_64))
+            .is_none(),
         "another address in the same /64 shares the count"
     );
     assert_eq!(conns.held_by(same_64), 1);
-    let _other = conns.try_take(other_64).expect("another /64");
+    let _other = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(other_64))
+        .expect("another /64");
     let lo: std::net::IpAddr = "::1".parse().unwrap();
-    let (x, y) = (conns.try_take(lo), conns.try_take(lo));
+    let (x, y) = (
+        conns.try_take(&node::proxy_protocol::ClientAddr::direct(lo)),
+        conns.try_take(&node::proxy_protocol::ClientAddr::direct(lo)),
+    );
     assert!(x.is_some() && y.is_some(), "::1 is exempt");
     // IPv4 stays per address.
-    let _v4 = conns.try_take("192.0.2.1".parse().unwrap()).unwrap();
-    assert!(conns.try_take("192.0.2.2".parse().unwrap()).is_some());
+    let _v4 = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(
+            "192.0.2.1".parse().unwrap(),
+        ))
+        .unwrap();
+    assert!(
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(
+                "192.0.2.2".parse().unwrap()
+            ))
+            .is_some()
+    );
 }

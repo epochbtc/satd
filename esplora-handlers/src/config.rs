@@ -81,7 +81,44 @@ pub struct EsploraConfig {
     /// paged `/txs` routes read one page and are not capped. Defaults to
     /// [`node_index::DEFAULT_MAX_HISTORY_ENTRIES`], the Electrum cap.
     pub max_history_entries: usize,
+    /// `-esploraproxyprotocol`: read a PROXY protocol header (v1 or v2) at
+    /// the start of every connection on both listeners, before TLS, and key
+    /// the per-client limits on the client it names. Only a loopback peer
+    /// may connect; one that sends no valid header within
+    /// [`node::proxy_protocol::HEADER_TIMEOUT`] is closed.
+    pub proxy_protocol: bool,
+    /// `-esploraratelimit`: requests a second one client key may send, with
+    /// [`RATE_BURST_SECS`] seconds' worth at once. Past it: 429 with
+    /// `Retry-After`. Local clients (loopback, not through a PROXY
+    /// listener) are exempt. `0` disables.
+    pub rate_limit: u32,
+    /// `-esploramaxinflightperclient`: requests one client key may have in
+    /// flight at once. Past it: 429. Local clients are exempt. `0` disables.
+    pub max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient`: SSE streams one client key may hold open.
+    /// Past it: 429. Local clients are exempt. `0` disables.
+    pub max_sse_per_client: usize,
+    /// The broadcast limit `POST /tx` shares with Electrum
+    /// (`-broadcastratelimit`, `-broadcastratelimittotal`). `None` disables.
+    pub broadcast_limiter: Option<Arc<node::client_limits::BroadcastLimiter>>,
 }
+
+/// `-esploraratelimit`'s default with `-esploraproxyprotocol=1`: requests a
+/// second per client key. A browser page or a wallet scan sends a few
+/// hundred requests at once; the bucket holds [`RATE_BURST_SECS`] seconds'
+/// worth (1,000). `0` (the default without PROXY protocol) turns it off.
+pub const DEFAULT_PROXY_RATE_LIMIT: u32 = 50;
+/// How many seconds' worth of `-esploraratelimit` a client may send at once.
+pub const RATE_BURST_SECS: u32 = 20;
+/// `-esploramaxinflightperclient`'s default with `-esploraproxyprotocol=1`.
+/// A browser opens six connections to a host and a wallet library runs a
+/// handful of requests in parallel, so 16 leaves room for both. `0` (the
+/// default without PROXY protocol) turns it off.
+pub const DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT: usize = 16;
+/// `-esploramaxsseperclient`'s default with `-esploraproxyprotocol=1`: a
+/// page watching the tip and a few addresses. `0` (the default without
+/// PROXY protocol) turns it off.
+pub const DEFAULT_PROXY_MAX_SSE_PER_CLIENT: usize = 8;
 
 impl Default for EsploraConfig {
     fn default() -> Self {
@@ -107,6 +144,11 @@ impl Default for EsploraConfig {
             auth: EsploraAuth::None,
             auth_bearer: None,
             max_history_entries: node_index::DEFAULT_MAX_HISTORY_ENTRIES,
+            proxy_protocol: false,
+            rate_limit: 0,
+            max_inflight_per_client: 0,
+            max_sse_per_client: 0,
+            broadcast_limiter: None,
         }
     }
 }

@@ -21,6 +21,7 @@ pub mod auth;
 pub mod blocking;
 pub mod body_deadline;
 pub mod chain_tip;
+pub mod client_limits;
 pub mod config;
 pub mod encode;
 pub mod error;
