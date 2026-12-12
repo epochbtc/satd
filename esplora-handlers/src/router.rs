@@ -36,6 +36,27 @@ pub enum RouterBuildError {
 /// invalid — callers (the daemon) MUST treat this as a hard startup
 /// error rather than running an unauthenticated listener (review H1).
 pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
+    Ok(build_routers(state)?.main)
+}
+
+/// The routers for the Esplora listeners: `main` for the plain and TLS
+/// listeners, `proxy` for the `-esploraproxybind` listeners.
+///
+/// Both serve the same routes through the same server-wide caps (the
+/// concurrency limit, the body budget, the SSE and work permits), and both
+/// carry the server's CORS and prefix. They differ in two things only: the
+/// `proxy` router's auth is `-esploraproxyauth` (the server's, or none),
+/// and its per-client limits take their PROXY-on defaults. Where those
+/// limits come to the same values as `main`'s, one set of counters serves
+/// both.
+#[derive(Clone)]
+pub struct EsploraRouters {
+    pub main: Router,
+    pub proxy: Router,
+}
+
+/// Build [`EsploraRouters`]; see [`build_router`] for the errors.
+pub fn build_routers(state: EsploraState) -> Result<EsploraRouters, RouterBuildError> {
     let cfg = state.config.clone();
 
     // Build the route table first; auth, CORS, and prefix nesting are
@@ -200,19 +221,47 @@ pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
     // userpass) is configured OR bearer tokens are enabled (`-esploraauthbearer`).
     let expected = AuthExpectation::build(&cfg.auth, cfg.auth_bearer.clone())
         .map_err(RouterBuildError::Auth)?;
-    let routes = if expected.is_enabled() {
-        let expected = Arc::new(expected);
-        routes.layer(axum::middleware::from_fn_with_state(
+    let expected = expected.is_enabled().then(|| Arc::new(expected));
+    let main_limits = Arc::new(crate::client_limits::ClientLimits::from_config(&cfg));
+    let proxy_limits = if cfg.proxy_bind_rate_limit == cfg.rate_limit
+        && cfg.proxy_bind_max_inflight_per_client == cfg.max_inflight_per_client
+        && cfg.proxy_bind_max_sse_per_client == cfg.max_sse_per_client
+    {
+        Arc::clone(&main_limits)
+    } else {
+        Arc::new(crate::client_limits::ClientLimits::for_proxy_binds(&cfg))
+    };
+    let proxy_auth = match cfg.proxy_bind_auth {
+        crate::config::ProxyBindAuth::Inherit => expected.clone(),
+        crate::config::ProxyBindAuth::None => None,
+    };
+    // The routes and the layers above are cloned into both routers, and a
+    // clone shares its layers' state, so the server-wide caps hold over
+    // both, as they do over the plain and TLS listeners.
+    Ok(EsploraRouters {
+        main: wrap_listener(routes.clone(), &cfg, expected, main_limits)?,
+        proxy: wrap_listener(routes, &cfg, proxy_auth, proxy_limits)?,
+    })
+}
+
+/// Apply one listener kind's auth and per-client limits around `routes`,
+/// then the server's CORS and prefix.
+fn wrap_listener(
+    routes: Router,
+    cfg: &EsploraConfig,
+    expected: Option<Arc<AuthExpectation>>,
+    client_limits: Arc<crate::client_limits::ClientLimits>,
+) -> Result<Router, RouterBuildError> {
+    let routes = match expected {
+        Some(expected) => routes.layer(axum::middleware::from_fn_with_state(
             expected,
             crate::auth::require_auth,
-        ))
-    } else {
-        routes
+        )),
+        None => routes,
     };
 
     // Per-client limits, outside auth (so a client guessing credentials is
     // rate limited too) and inside CORS (so a browser can read the 429).
-    let client_limits = Arc::new(crate::client_limits::ClientLimits::from_config(&cfg));
     let routes = if client_limits.is_active() {
         routes.layer(axum::middleware::from_fn_with_state(
             client_limits,
@@ -223,7 +272,7 @@ pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
     };
 
     let routes = if !cfg.cors_origins.is_empty() {
-        routes.layer(build_cors_layer(&cfg)?)
+        routes.layer(build_cors_layer(cfg)?)
     } else {
         routes
     };

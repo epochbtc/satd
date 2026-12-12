@@ -81,7 +81,7 @@ version.
 | Flag | Default | Notes |
 |---|---|---|
 | `--electrum=<0\|1>` | `0` | Enable the Electrum server. Requires `--addressindex=1` and `--txindex=1`. |
-| `--electrumbind=<addr:port>` | `127.0.0.1:50001` | Plain-TCP listener bind. |
+| `--electrumbind=<addr:port>` | `127.0.0.1:50001`, or none with `--electrumproxybind` | Plain-TCP listener bind. When `--electrumproxybind` is given and this is not, no plain listener opens. |
 | `--electrumtlsbind=<addr:port>` | none | TLS listener bind (standard port 50002). Requires cert + key. |
 | `--electrumtlscert=<path>` | none | PEM TLS certificate. |
 | `--electrumtlskey=<path>` | none | PEM TLS private key. |
@@ -93,8 +93,9 @@ version.
 | `--electrumrequesttimeout=<secs>` | `30` | Per-request handler timeout. A request still running after this long is answered with a `request timed out` error and its connection is closed. The handler's work cannot be interrupted, so the connection keeps its `--electrummaxconns` slot until that work ends. |
 | `--electrummaxconnsperip=<n>` | `12` | Most connections per IPv4 address or IPv6 /64 at once, over the plain and TLS listeners together; Fulcrum's `max_clients_per_ip` default. IPv6 is counted per /64 because a host usually holds a whole /64 and could otherwise rotate addresses for more slots; ElectrumX likewise groups sessions by subnet (`SESSION_GROUP_BY_SUBNET_IPV6`), though for cost throttling rather than a hard cap. IPv4 stays per address so users behind a shared NAT are not locked out together. A connection past it is closed at accept and takes no `--electrummaxconns` slot, so one address cannot fill the server. An IPv4-mapped IPv6 address counts as its IPv4 address. Loopback (`127.0.0.0/8`, `::1`) is exempt, as Fulcrum exempts localhost: behind a Tor onion service every client arrives from the local Tor daemon. With `--electrumproxyprotocol=1` it counts the client the PROXY header names instead, nothing is exempt, and a connection past it is answered with code `1`, `excessive resource usage: this client holds N connections already`, before it is closed. Raise it if many users share one NAT address. `0` disables. |
 | `--electrumproxyprotocol=<0\|1>` | `0` | Read a PROXY protocol header (v1 or v2) at the start of every connection, on the plain and TLS listeners (before TLS), and apply the per-client limits to the client it names. Only a loopback peer may connect; a connection with no valid header within 5 seconds is closed. For an onion service or reverse proxy in front of Electrum: see [Behind an onion service or a reverse proxy](#behind-an-onion-service-or-a-reverse-proxy). |
-| `--electrumratelimit=<n>` | `100` with `--electrumproxyprotocol=1`, else `0` | Requests a second one client may send, each request in a batch counted, with 20 seconds' worth (2,000 at the default) at once. A request past it is answered with code `1`, `excessive resource usage: request rate limit; retry in Ns`, and not run; the rest of its batch still is. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
-| `--electrummaxsubsperclient=<n>` | `10000` with `--electrumproxyprotocol=1`, else `0` | Scripthash subscriptions one client may hold across all its connections. Past it a subscribe is answered with code `3`, `subscription cap reached (N for this client)`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. See [Subscription limits](#subscription-limits). |
+| `--electrumproxybind=<addr:port>` | none | An extra plain-TCP listener that requires a PROXY protocol header on every connection, as `--electrumproxyprotocol=1` does for the others: loopback peers only, the header within 5 seconds, the per-client limits keyed on the client it names. Must be a loopback address. Repeat for several. The other listeners are unchanged. See [A PROXY listener beside the others](#a-proxy-listener-beside-the-others). |
+| `--electrumratelimit=<n>` | `100` with `--electrumproxyprotocol=1` or on a `--electrumproxybind` listener, else `0` | Requests a second one client may send, each request in a batch counted, with 20 seconds' worth (2,000 at the default) at once. A request past it is answered with code `1`, `excessive resource usage: request rate limit; retry in Ns`, and not run; the rest of its batch still is. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--electrummaxsubsperclient=<n>` | `10000` with `--electrumproxyprotocol=1` or on a `--electrumproxybind` listener, else `0` | Scripthash subscriptions one client may hold across all its connections. Past it a subscribe is answered with code `3`, `subscription cap reached (N for this client)`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. See [Subscription limits](#subscription-limits). |
 | `--broadcastratelimit=<n>` | `30` | Transactions a minute one client may broadcast through `blockchain.transaction.broadcast`, `broadcast_package` (each transaction counted) and Esplora's `POST /tx` together, with a minute's worth at once. Every attempt counts, including one the mempool refuses or that does not decode. A broadcast past it is answered with code `1`, `excessive resource usage: broadcast limit; retry in Ns`. Loopback clients are exempt unless they come through a PROXY listener, so the node's own wallet and tools are not limited. `0` disables. |
 | `--broadcastratelimittotal=<n>` | `300` | Transactions a minute all those clients together may broadcast through Electrum and Esplora. `0` disables. |
 | `--electrumidletimeout=<secs>` | `600` | Close a connection that completes no request for this long, as ElectrumX's `SESSION_TIMEOUT` (whose default this is). A subscription notification sent to the client does not count, nor does part of a request line, so neither a silent client nor one that trickles bytes keeps its `--electrummaxconns` slot. A wallet that only listens for notifications must send a request (`server.ping`) within the window, as it must for ElectrumX. `0` keeps idle connections open. |
@@ -190,6 +191,56 @@ HAProxy sends the header with `send-proxy` (version 1) or `send-proxy-v2` on
 the `server` line; nginx's `stream` module with `proxy_protocol on;`. A
 version 2 `LOCAL` header (a health check) and a version 1 `UNKNOWN` header
 are accepted and counted as the proxy's own address.
+
+### A PROXY listener beside the others
+
+`--electrumproxyprotocol=1` covers every listener of the server, so local
+applications already using the existing listener would have to go through
+the proxy too. `--electrumproxybind=<addr:port>` instead opens an extra
+listener for the proxy alone, and leaves the others exactly as they were:
+no header read there, loopback still exempt.
+
+A `--electrumproxybind` listener follows the same rules as
+`--electrumproxyprotocol=1`: only a loopback peer may connect, a connection
+without a valid header within 5 seconds is closed, and
+`--electrummaxconnsperip` counts the header's client with nothing exempt.
+Its per-client limits take the defaults `--electrumproxyprotocol=1` turns
+on (`--electrumratelimit` 100, `--electrummaxsubsperclient` 10,000) unless
+set explicitly, while the other listeners keep theirs (off, unless set).
+`--broadcastratelimit` applies to its clients as to any client that is not
+local. The server-wide caps (`--electrummaxconns`,
+`--addrindexsubscriptions`, `--broadcastratelimittotal`) count all
+listeners together. The listener is plain TCP: a Tor onion service already
+encrypts the connection. Its address must be a loopback address and must
+differ from the other listeners'; satd refuses to start otherwise.
+
+When `--electrumproxybind` is given and `--electrumbind` is not, no plain
+listener opens: the server is reachable only through its PROXY listeners
+(and the TLS listener, if `--electrumtlsbind` is set). This is how to run
+Electrum for an onion service alone, with no Electrum port open to local or
+remote clients. Give `--electrumbind` as well to keep a plain listener.
+
+An onion service for Electrum alone, with no other Electrum port, in
+`torrc`:
+
+```text
+HiddenServiceDir ~/.tor/satd-electrum
+HiddenServicePort 50001 127.0.0.1:50011
+HiddenServiceExportCircuitID haproxy
+```
+
+and in `bitcoin.conf`:
+
+```ini
+electrum=1
+electrumproxybind=127.0.0.1:50011
+```
+
+To keep a plain listener for local wallets as well, add
+`electrumbind=127.0.0.1:50001`. The Electrum server has no credentials of
+its own, so there is no auth setting for the PROXY listener; see
+[A PROXY listener beside the others](esplora.md#a-proxy-listener-beside-the-others)
+in the Esplora chapter for that server's.
 
 ## Supported methods
 
