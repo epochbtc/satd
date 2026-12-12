@@ -106,13 +106,6 @@ impl SharedRate {
     pub fn try_take_at(&self, n: f64, now: Instant) -> Result<(), Duration> {
         self.bucket.lock().take(&self.spec, n, now)
     }
-
-    /// Give back `n` tokens taken by [`Self::try_take_at`], when a later
-    /// check refused the request they were taken for.
-    fn give_back(&self, n: f64) {
-        let mut b = self.bucket.lock();
-        b.tokens = (b.tokens + n.min(self.spec.burst)).min(self.spec.burst);
-    }
 }
 
 /// A token bucket per client key.
@@ -251,6 +244,10 @@ pub const DEFAULT_BROADCAST_TOTAL_PER_MIN: u32 = 300;
 /// in total, counted in transactions. A local client (loopback, not through
 /// a PROXY listener) is not limited, so the node's own wallet and tools
 /// broadcast as before.
+///
+/// An attempt is charged when it arrives, before the transaction is decoded
+/// or checked, so a refused or malformed broadcast counts as much as one
+/// that is relayed: a client cannot probe the mempool for free.
 #[derive(Debug)]
 pub struct BroadcastLimiter {
     per_client: Option<KeyedRate>,
@@ -311,21 +308,6 @@ impl BroadcastLimiter {
             });
         }
         Ok(())
-    }
-
-    /// Give back `n` transactions charged to `client`, for a request that a
-    /// later check refused before it broadcast anything.
-    pub fn refund(&self, client: &ClientAddr, n: usize) {
-        if client.is_local() {
-            return;
-        }
-        let n = n.max(1) as f64;
-        if let Some(rate) = &self.per_client {
-            rate.give_back(client.key(), n);
-        }
-        if let Some(total) = &self.total {
-            total.give_back(n);
-        }
     }
 }
 
@@ -426,15 +408,5 @@ mod tests {
         lim.check_at(&proxied, 1, t0).unwrap();
         assert!(lim.check_at(&proxied, 1, t0).is_err());
         assert!(BroadcastLimiter::new(0, 0).is_none());
-    }
-
-    #[test]
-    fn a_refund_gives_the_budget_back() {
-        let lim = BroadcastLimiter::new(1, 0).unwrap();
-        let a = ClientAddr::direct(ip("192.0.2.1"));
-        let t0 = Instant::now();
-        lim.check_at(&a, 1, t0).unwrap();
-        lim.refund(&a, 1);
-        lim.check_at(&a, 1, t0).unwrap();
     }
 }

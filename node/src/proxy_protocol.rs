@@ -195,6 +195,16 @@ fn parse_v2(buf: &[u8]) -> Result<(ProxyHeader, usize), ProxyError> {
     if payload > V2_MAX_PAYLOAD {
         return Err(ProxyError::Malformed("v2 header longer than satd accepts"));
     }
+    let len = 16 + payload;
+    // A LOCAL header (a proxy's own connection, such as a health check)
+    // carries no client: the spec says its address block is ignored, so its
+    // length is not checked against the family.
+    if local {
+        if buf.len() < len {
+            return Err(ProxyError::Incomplete);
+        }
+        return Ok((ProxyHeader { source: None }, len));
+    }
     // The address block's length for TCP/UDP over IPv4 (0x11, 0x12) and
     // IPv6 (0x21, 0x22). Other families carry no address satd uses.
     let addr_len = match fam {
@@ -209,12 +219,8 @@ fn parse_v2(buf: &[u8]) -> Result<(ProxyHeader, usize), ProxyError> {
             "v2 length shorter than its addresses",
         ));
     }
-    let len = 16 + payload;
     if buf.len() < len {
         return Err(ProxyError::Incomplete);
-    }
-    if local {
-        return Ok((ProxyHeader { source: None }, len));
     }
     let a = &buf[16..len];
     let source = match fam {
@@ -339,7 +345,7 @@ impl ClientAddr {
 
     /// The key per-client limits count this client under; see [`client_key`].
     pub fn key(&self) -> IpAddr {
-        client_key(self.ip)
+        client_key(self.ip, self.via_proxy)
     }
 }
 
@@ -350,14 +356,17 @@ pub const TOR_CIRCUIT_PREFIX: u128 = 0xfc00_dead_beef_4dad_u128 << 64;
 /// The key `ip` is counted under: an IPv4 address (an IPv4-mapped IPv6
 /// address counting as the IPv4 address it maps) as itself, an IPv6 address
 /// as its /64, since a host is usually given a whole /64 and could otherwise
-/// rotate through it. Tor's circuit-id range is the exception: each address
-/// in it is a different onion circuit, so each is its own key.
-pub fn client_key(ip: IpAddr) -> IpAddr {
+/// rotate through it. Tor's circuit-id range is the exception, but only for
+/// an address a PROXY header named (`via_proxy`): each such address is a
+/// different onion circuit, so each is its own key. A client that connects
+/// directly from an address in that range is an ordinary IPv6 host and is
+/// keyed by its /64, so it cannot rotate through the range for more budget.
+pub fn client_key(ip: IpAddr, via_proxy: bool) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let bits = u128::from(v6);
             let mask = !((1u128 << 64) - 1);
-            if bits & mask == TOR_CIRCUIT_PREFIX {
+            if via_proxy && bits & mask == TOR_CIRCUIT_PREFIX {
                 IpAddr::V6(v6)
             } else {
                 IpAddr::V6(Ipv6Addr::from(bits & mask))
@@ -398,14 +407,32 @@ mod tests {
             "fc00:dead:beef:4dad::1b2c".parse::<IpAddr>().unwrap()
         );
         // Each circuit is its own key; an ordinary IPv6 client is its /64.
-        assert_eq!(client_key(src.ip()), src.ip());
+        assert_eq!(client_key(src.ip(), true), src.ip());
         assert_ne!(
-            client_key("fc00:dead:beef:4dad::1".parse().unwrap()),
-            client_key("fc00:dead:beef:4dad::2".parse().unwrap())
+            client_key("fc00:dead:beef:4dad::1".parse().unwrap(), true),
+            client_key("fc00:dead:beef:4dad::2".parse().unwrap(), true)
         );
         assert_eq!(
-            client_key("2001:db8:1:2::1".parse().unwrap()),
-            client_key("2001:db8:1:2::ffff".parse().unwrap())
+            client_key("2001:db8:1:2::1".parse().unwrap(), true),
+            client_key("2001:db8:1:2::ffff".parse().unwrap(), true)
+        );
+    }
+
+    /// Only a PROXY header's address in the Tor range is keyed on its own: a
+    /// client connecting directly from that range is keyed by its /64, so it
+    /// cannot rotate addresses for more budget.
+    #[test]
+    fn a_direct_client_in_the_tor_range_is_keyed_by_its_64() {
+        let a: IpAddr = "fc00:dead:beef:4dad::1".parse().unwrap();
+        let b: IpAddr = "fc00:dead:beef:4dad::2".parse().unwrap();
+        assert_eq!(ClientAddr::direct(a).key(), ClientAddr::direct(b).key());
+        let header = |ip| ProxyHeader {
+            source: Some(SocketAddr::new(ip, 1)),
+        };
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_ne!(
+            ClientAddr::proxied(&header(a), lo).key(),
+            ClientAddr::proxied(&header(b), lo).key()
         );
     }
 
@@ -524,6 +551,21 @@ mod tests {
         for i in 1..16 {
             assert_eq!(parse(&h[..i]), Err(ProxyError::Incomplete), "{i}");
         }
+    }
+
+    /// A LOCAL header's address block is ignored, so one shorter than its
+    /// family's addresses (or empty) is still the proxy's own connection.
+    #[test]
+    fn a_v2_local_header_with_a_short_body_is_accepted() {
+        let h = v2_header(0, 0x21, &[1, 2, 3, 4], &[]);
+        assert_eq!(parse(&h), Ok((ProxyHeader { source: None }, h.len())));
+        let h = v2_header(0, 0x11, &[], &[]);
+        assert_eq!(parse(&h), Ok((ProxyHeader { source: None }, 16)));
+        // The same short body on a PROXY header is still refused.
+        assert!(matches!(
+            parse(&v2_header(1, 0x21, &[1, 2, 3, 4], &[])),
+            Err(ProxyError::Malformed(_))
+        ));
     }
 
     #[tokio::test]

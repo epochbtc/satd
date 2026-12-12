@@ -174,12 +174,12 @@ impl PerIpConns {
         }
     }
 
-    /// The key `ip` is counted under: the address for IPv4 (an IPv4-mapped
-    /// IPv6 address counting as the IPv4 address it maps), its /64 for IPv6,
-    /// but each address in Tor's circuit-id range on its own (see
-    /// [`node::proxy_protocol::client_key`]).
+    /// The key a direct client from `ip` is counted under: the address for
+    /// IPv4 (an IPv4-mapped IPv6 address counting as the IPv4 address it
+    /// maps), its /64 for IPv6 (see [`node::proxy_protocol::client_key`]).
+    #[cfg(test)]
     fn group(ip: std::net::IpAddr) -> std::net::IpAddr {
-        node::proxy_protocol::client_key(ip)
+        node::proxy_protocol::client_key(ip, false)
     }
 
     /// A slot for a connection from `client`, or `None` when its address
@@ -191,7 +191,7 @@ impl PerIpConns {
         if self.max == 0 || (self.exempt_loopback && client.is_local()) {
             return Some(PerIpGuard(None));
         }
-        let ip = Self::group(client.ip);
+        let ip = client.key();
         let mut held = self.held.lock();
         let n = held.entry(ip).or_insert(0);
         if *n >= self.max {

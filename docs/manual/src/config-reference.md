@@ -365,7 +365,7 @@ startup error.
 | `esploraratelimit` | 50 with `esploraproxyprotocol=1`, else 0 | restart | satd | Esplora requests a second per client, 20 s' worth at once; past it 429 with `Retry-After`. Loopback exempt unless through a PROXY listener. `0` disables. |
 | `esploramaxinflightperclient` | 16 with `esploraproxyprotocol=1`, else 0 | restart | satd | Esplora requests in flight per client; past it 429. Loopback exempt unless through a PROXY listener. `0` disables. |
 | `esploramaxsseperclient` | 8 with `esploraproxyprotocol=1`, else 0 | restart | satd | Esplora SSE streams per client; past it 429. Loopback exempt unless through a PROXY listener. `0` disables. |
-| `broadcastratelimit` | 30 | restart | satd | Transactions a minute one client may broadcast through Electrum (`broadcast`, `broadcast_package`, each transaction counted) and Esplora `POST /tx` together. Loopback exempt unless through a PROXY listener. `0` disables. |
+| `broadcastratelimit` | 30 | restart | satd | Transactions a minute one client may broadcast through Electrum (`broadcast`, `broadcast_package`, each transaction counted) and Esplora `POST /tx` together; every attempt counts, refused or malformed ones included. Loopback exempt unless through a PROXY listener. `0` disables. |
 | `broadcastratelimittotal` | 300 | restart | satd | Transactions a minute all non-exempt clients together may broadcast through Electrum and Esplora. `0` disables. |
 | `esploraauth` | none | restart | satd | Esplora auth mode: `none`\|`cookie`\|`userpass`. |
 | `esploraauthbearer` | false | restart | satd | Honor bearer tokens (`esplora:read`) on the Esplora server (requires `authfile`). |
