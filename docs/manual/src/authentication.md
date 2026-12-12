@@ -208,6 +208,12 @@ The server computes `SHA-256(token)`, looks the digest up in the loaded
 table with a constant-time guard, then checks expiry. A blank token can
 never authenticate.
 
+`sat-cli` presents a token with `-rpcbearerfile=<file>` or the
+`SATD_RPCBEARER` environment variable, and reaches an endpoint with a path,
+such as a gateway's, with `-rpcurl=<url>`; see [`sat-cli` against an
+endpoint URL or with a bearer
+token](configuration.md#sat-cli-against-an-endpoint-url-or-with-a-bearer-token).
+
 ## Quotas & rate limits
 
 - **Rate limit.** A per-token token bucket (`"<n>/s"`, burst equal to the

@@ -70,6 +70,8 @@ fn run(signer_argv: &[String], extra: &[String]) -> Result<String, String> {
     let output = Command::new(&signer_argv[0])
         .args(&signer_argv[1..])
         .args(extra)
+        // The signer has no use for an RPC bearer token: do not hand it on.
+        .env_remove(crate::remote::BEARER_ENV)
         .output()
         .map_err(|e| format!("failed to run signer '{}': {e}", signer_argv[0]))?;
 

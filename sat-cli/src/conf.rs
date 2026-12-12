@@ -291,6 +291,9 @@ pub struct CliConn {
     pub signet: bool,
     pub rpcconnect: Option<String>,
     pub rpcport: Option<u16>,
+    /// `-rpcurl` gives the endpoint: the file's `rpcconnect` and `rpcport`
+    /// are then not read at all, so a bad value there cannot get in the way.
+    pub rpcurl: bool,
     pub rpcuser: Option<String>,
     pub rpcpassword: Option<String>,
     pub rpccookiefile: Option<PathBuf>,
@@ -368,11 +371,12 @@ pub fn resolve(
     let host = cli
         .rpcconnect
         .clone()
-        .or_else(|| from_file("rpcconnect"))
+        .or_else(|| (!cli.rpcurl).then(|| from_file("rpcconnect")).flatten())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
     let port = match cli.rpcport {
         Some(p) => p,
+        None if cli.rpcurl => chain.default_rpc_port(),
         None => match from_file("rpcport") {
             Some(v) => v
                 .parse::<u16>()
@@ -466,6 +470,20 @@ mod tests {
         assert_eq!(c.chain, Chain::Regtest);
         assert_eq!(c.port, 18443);
         assert_eq!(c.creds, Creds::UserPass("user".into(), "gn0cchi".into()));
+    }
+
+    #[test]
+    fn rpcurl_does_not_read_the_files_endpoint() {
+        let body = "regtest=1\nrpcconnect=node.example\nrpcport=notaport\nrpcpassword=p\n";
+        assert!(resolve_str(&CliConn::default(), body).is_err());
+        let cli = CliConn {
+            rpcurl: true,
+            ..Default::default()
+        };
+        let c = resolve_str(&cli, body).unwrap();
+        assert_eq!(c.host, "127.0.0.1");
+        assert_eq!(c.port, Chain::Regtest.default_rpc_port());
+        assert_eq!(c.creds, Creds::UserPass(String::new(), "p".into()));
     }
 
     #[test]

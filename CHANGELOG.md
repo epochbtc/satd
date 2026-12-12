@@ -13,6 +13,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 - NAP: a node with both `-nap=1` and `-napaggregator=1` counts its own publisher's attestations in its aggregate (`source` `local`), so `listnapaggregate` and `getnapreport` show a submission without a second node.
 - New bearer-token capability `nap:submit`: `submitnapattestation` alone, implied by `rpc:write`, never by `rpc:read`, so a site's gateway can submit attestations without node control.
+- `sat-cli -rpcurl=<url>` calls a JSON-RPC endpoint at a full URL with a path (such as a gateway's `POST /rpc`), and `-rpcbearerfile=<file>` (or the `SATD_RPCBEARER` environment variable) authenticates with a bearer token instead of the cookie or a password.
 
 ## Releases
 
