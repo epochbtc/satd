@@ -56,7 +56,8 @@ pub use error::JsonRpcError;
 pub use extras::{ElectrumExtras, RocksElectrumExtras, TxConfirmation, TxMerkleProof};
 pub use merkle::{compute_merkle_branch, merkle_root};
 pub use server::{
-    BoxedDispatch, ConnectionFactory, ElectrumServer, ElectrumServerError, state_connection_factory,
+    BoxedDispatch, ConnContext, ConnectionFactory, ElectrumServer, ElectrumServerError,
+    state_connection_factory,
 };
 pub use state::ElectrumState;
 pub use status::compute_status_hash;

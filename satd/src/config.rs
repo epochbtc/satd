@@ -924,6 +924,26 @@ pub struct Config {
     /// requests in flight and never sees a socket that sends nothing;
     /// this one does. `0` disables the cap.
     pub esplora_max_sockets: usize,
+    /// `-esploraproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Esplora connection and key the per-client limits on it.
+    pub esplora_proxy_protocol: bool,
+    /// `-esploraratelimit`: requests a second per client key (`0` off;
+    /// default 50 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_rate_limit: u32,
+    /// `-esploramaxinflightperclient`: requests in flight per client key
+    /// (`0` off; default 16 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient`: SSE streams per client key (`0` off;
+    /// default 8 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_sse_per_client: usize,
+    /// `-broadcastratelimit`: transactions a minute one client key may
+    /// broadcast through Electrum and Esplora together. Local clients
+    /// (loopback, not through a PROXY listener) are exempt. `0` disables.
+    pub broadcast_rate_limit: u32,
+    /// `-broadcastratelimittotal`: transactions a minute all non-local
+    /// clients together may broadcast through Electrum and Esplora. `0`
+    /// disables.
+    pub broadcast_rate_limit_total: u32,
     /// Hard cap on simultaneously-open SSE streams. Separate from
     /// `esplora_max_conns` because the request concurrency layer
     /// does not bound long-lived streaming bodies (review M2). `0`
@@ -983,6 +1003,16 @@ pub struct Config {
     /// `-electrummaxconnsperip`: connections one IPv4 address or IPv6 /64
     /// may hold at once (loopback exempt). `0` disables.
     pub electrum_max_conns_per_ip: usize,
+    /// `-electrumproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Electrum connection and key the per-client limits on it.
+    pub electrum_proxy_protocol: bool,
+    /// `-electrumratelimit`: requests a second per client key (`0` off;
+    /// default 100 with `-electrumproxyprotocol=1`, else 0).
+    pub electrum_rate_limit: u32,
+    /// `-electrummaxsubsperclient`: scripthash subscriptions per client key
+    /// across its connections (`0` off; default 10000 with
+    /// `-electrumproxyprotocol=1`, else 0).
+    pub electrum_max_subs_per_client: usize,
     /// Per-connection scripthash subscription cap.
     pub electrum_max_subs_per_conn: usize,
     /// Per-request timeout (seconds). Wraps the dispatch path
@@ -3665,6 +3695,45 @@ impl Config {
             .esplorasseconns
             .or(file_value("esplorasseconns", &file_get)?)
             .unwrap_or(esplora_max_conns);
+        // The per-client limits default on behind a PROXY listener, where
+        // every client arrives from the proxy, and off otherwise, so a
+        // listener without one serves as before.
+        let esplora_proxy_protocol = cli
+            .esploraproxyprotocol
+            .or_else(|| file_get("esploraproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        let esplora_rate_limit = cli
+            .esploraratelimit
+            .or(file_value("esploraratelimit", &file_get)?)
+            .unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_RATE_LIMIT
+            } else {
+                0
+            });
+        let esplora_max_inflight_per_client = cli
+            .esploramaxinflightperclient
+            .or(file_value("esploramaxinflightperclient", &file_get)?)
+            .unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT
+            } else {
+                0
+            });
+        let esplora_max_sse_per_client = cli
+            .esploramaxsseperclient
+            .or(file_value("esploramaxsseperclient", &file_get)?)
+            .unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT
+            } else {
+                0
+            });
+        let broadcast_rate_limit = cli
+            .broadcastratelimit
+            .or(file_value("broadcastratelimit", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_PER_CLIENT_PER_MIN);
+        let broadcast_rate_limit_total = cli
+            .broadcastratelimittotal
+            .or(file_value("broadcastratelimittotal", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_TOTAL_PER_MIN);
         let esplora_auth = cli
             .esploraauth
             .or_else(|| file_get("esploraauth"))
@@ -4114,6 +4183,26 @@ impl Config {
             .electrummaxsubsperconn
             .or(file_value("electrummaxsubsperconn", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_SUBS_PER_CONN);
+        let electrum_proxy_protocol = cli
+            .electrumproxyprotocol
+            .or_else(|| file_get("electrumproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        let electrum_rate_limit = cli
+            .electrumratelimit
+            .or(file_value("electrumratelimit", &file_get)?)
+            .unwrap_or(if electrum_proxy_protocol {
+                electrum_proto::config::DEFAULT_PROXY_RATE_LIMIT
+            } else {
+                0
+            });
+        let electrum_max_subs_per_client = cli
+            .electrummaxsubsperclient
+            .or(file_value("electrummaxsubsperclient", &file_get)?)
+            .unwrap_or(if electrum_proxy_protocol {
+                electrum_proto::config::DEFAULT_PROXY_MAX_SUBS_PER_CLIENT
+            } else {
+                0
+            });
         let electrum_request_timeout = cli
             .electrumrequesttimeout
             .or(file_value("electrumrequesttimeout", &file_get)?)
@@ -4810,6 +4899,12 @@ impl Config {
             esplora_request_timeout,
             esplora_max_conns,
             esplora_max_sockets,
+            esplora_proxy_protocol,
+            esplora_rate_limit,
+            esplora_max_inflight_per_client,
+            esplora_max_sse_per_client,
+            broadcast_rate_limit,
+            broadcast_rate_limit_total,
             esplora_sse_max_conns,
             esplora_auth,
             esplora_cookie_file,
@@ -4825,6 +4920,9 @@ impl Config {
             electrum_mtls_client_allow,
             electrum_max_conns,
             electrum_max_conns_per_ip,
+            electrum_proxy_protocol,
+            electrum_rate_limit,
+            electrum_max_subs_per_client,
             electrum_max_subs_per_conn,
             electrum_request_timeout,
             electrum_idle_timeout,
@@ -6465,6 +6563,51 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Esplora connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Esplora."
+    )]
+    pub esploraproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests a second per client, with 20 seconds' worth at once; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 50 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploraratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests in flight per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 16 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxinflightperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora SSE streams per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 8 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxsseperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute one client may broadcast through Electrum and Esplora together (a package counts each); loopback exempt without PROXY protocol; 0 disables (default: 30)"
+    )]
+    pub broadcastratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute all non-loopback clients together may broadcast through Electrum and Esplora; 0 disables (default: 300)"
+    )]
+    pub broadcastratelimittotal: Option<u32>,
+
+    #[arg(
+        long,
         value_name = "MODE",
         help = "Esplora authentication: none|cookie|userpass (default: none)"
     )]
@@ -6570,6 +6713,30 @@ pub struct CliArgs {
         help = "Most Electrum connections per IPv4 address or IPv6 /64, loopback exempt; 0 disables (default: 12)"
     )]
     pub electrummaxconnsperip: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Electrum connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Electrum."
+    )]
+    pub electrumproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Electrum requests a second per client, each request in a batch counted, with 20 seconds' worth at once; loopback exempt without PROXY protocol; 0 disables (default: 100 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrumratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Scripthash subscriptions per client across its Electrum connections; loopback exempt without PROXY protocol; 0 disables (default: 10000 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrummaxsubsperclient: Option<usize>,
 
     #[arg(
         long,
@@ -10463,9 +10630,11 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "networkactive",
     "esplora",
     "esploramtls",
+    "esploraproxyprotocol",
     "esploraauthbearer",
     "electrum",
     "electrummtls",
+    "electrumproxyprotocol",
     "rpcmtls",
     "rpcdisableauth",
     "rpcauthbearer",
@@ -10794,6 +10963,12 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "esploramaxconns",
         "esplorasseconns",
         "esploramaxsockets",
+        "esploraproxyprotocol",
+        "esploraratelimit",
+        "esploramaxinflightperclient",
+        "esploramaxsseperclient",
+        "broadcastratelimit",
+        "broadcastratelimittotal",
         "esploraauth",
         "esploraauthbearer",
         "esploracookiefile",
@@ -10808,6 +10983,9 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummtlsclientallow",
         "electrummaxconns",
         "electrummaxconnsperip",
+        "electrumproxyprotocol",
+        "electrumratelimit",
+        "electrummaxsubsperclient",
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
         "electrumidletimeout",
@@ -11701,6 +11879,12 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "esploramaxconns",
     "esplorasseconns",
     "esploramaxsockets",
+    "esploraproxyprotocol",
+    "esploraratelimit",
+    "esploramaxinflightperclient",
+    "esploramaxsseperclient",
+    "broadcastratelimit",
+    "broadcastratelimittotal",
     "esploraauth",
     "esploraauthbearer",
     "esploracookiefile",
@@ -11716,6 +11900,9 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummtlsclientallow",
     "electrummaxconns",
     "electrummaxconnsperip",
+    "electrumproxyprotocol",
+    "electrumratelimit",
+    "electrummaxsubsperclient",
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
     "electrumidletimeout",
@@ -16036,6 +16223,12 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -16050,6 +16243,9 @@ testactivationheight=bip34@2
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
             electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrumidletimeout: None,
@@ -16369,6 +16565,12 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -16383,6 +16585,9 @@ testactivationheight=bip34@2
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
             electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrumidletimeout: None,
@@ -20575,6 +20780,8 @@ notarealkey=1
             "assumevalidage",
             "bantime",
             "broadcastconfirmpeers",
+            "broadcastratelimit",
+            "broadcastratelimittotal",
             "compactiondiagintervalsecs",
             "compactionintervalsecs",
             "compactionl0at",
@@ -20586,10 +20793,15 @@ notarealkey=1
             "electrummaxconns",
             "electrummaxconnsperip",
             "electrummaxreplybytes",
+            "electrummaxsubsperclient",
             "electrummaxsubsperconn",
+            "electrumratelimit",
             "electrumrequesttimeout",
             "esploramaxconns",
+            "esploramaxinflightperclient",
             "esploramaxsockets",
+            "esploramaxsseperclient",
+            "esploraratelimit",
             "esplorarequesttimeout",
             "esplorasseconns",
             "eventsgrpcmaxconns",

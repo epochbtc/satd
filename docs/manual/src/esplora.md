@@ -43,6 +43,12 @@ Last verified against routes: 2026-05-05.
 | `--esploramaxconns=<n>` | `256` | Cap on concurrent in-flight requests. `0` disables the cap. The address and scripthash routes do their reads on a blocking thread; a read still running after its request timed out keeps counting against this cap until it ends. Does not bound long-lived SSE streams; see [Live updates](#live-updates-server-sent-events). |
 | `--esplorasseconns=<n>` | same as `--esploramaxconns` | Hard cap on simultaneously open SSE streams (`/blocks/sse`, `/address/:addr/sse`, `/scripthash/:hash/sse`). Each open stream holds a permit until the client disconnects; over-cap connections receive 503. `0` disables the cap. |
 | `--esploramaxsockets=<n>` | `1024` | Hard cap on open sockets across both Esplora listeners, counted at accept, idle keep-alive connections included. Over the cap a socket is closed at accept. `--esploramaxconns` bounds requests in flight and never sees a socket that sends nothing; this does. `0` disables. A keep-alive connection idle for longer than `--esplorarequesttimeout` is closed. |
+| `--esploraproxyprotocol=<bool>` | `0` | Read a PROXY protocol header (v1 or v2) at the start of every connection, on the plain and TLS listeners (before TLS), and apply the per-client limits to the client it names. Only a loopback peer may connect; a connection with no valid header within 5 seconds is closed. See [Behind an onion service or a reverse proxy](#behind-an-onion-service-or-a-reverse-proxy). |
+| `--esploraratelimit=<n>` | `50` with `--esploraproxyprotocol=1`, else `0` | Requests a second one client may send, with 20 seconds' worth (1,000 at the default) at once. Past it: `429 Too Many Requests` with `Retry-After`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--esploramaxinflightperclient=<n>` | `16` with `--esploraproxyprotocol=1`, else `0` | Requests one client may have in flight at once, counted from before its body is read until its response head is ready. Past it: `429` with `Retry-After: 1`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--esploramaxsseperclient=<n>` | `8` with `--esploraproxyprotocol=1`, else `0` | SSE streams one client may hold open. Past it: `429` with `Retry-After: 1`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--broadcastratelimit=<n>` | `30` | Transactions a minute one client may broadcast through `POST /tx` and Electrum's broadcast methods together, with a minute's worth at once. Every attempt counts, including one the mempool refuses or that does not decode. Past it: `429` with `Retry-After`. Loopback clients are exempt unless they come through a PROXY listener, so the node's own wallet and tools are not limited. `0` disables. |
+| `--broadcastratelimittotal=<n>` | `300` | Transactions a minute all those clients together may broadcast through Esplora and Electrum. `0` disables. |
 
 `POST /tx` has a fixed 1 MiB body limit at the route layer. A witness-heavy
 400 KB raw transaction hex-encodes to about 800 KB, so 1 MiB leaves margin and
@@ -159,9 +165,71 @@ stream holds a permit until the client disconnects. This cap is distinct from
 the request-handling cap, which does not bound long-lived streaming bodies.
 Over-cap connections receive 503 immediately at the SSE entry point.
 
+With `--esploramaxsseperclient` (on by default behind a PROXY listener), one
+client may hold that many streams; the next is answered with `429`. A
+stream's slot is held for as long as the stream is open.
+
 A subscriber that lags the broadcast channel skips ahead: the broadcast never
 panics but can drop intermediate events. On reconnect, refresh state through
 the standard endpoints (`/address/:addr` or `/blocks/tip/{hash,height}`).
+
+## Behind an onion service or a reverse proxy
+
+A Tor onion service, HAProxy or nginx in front of Esplora forwards every
+client from loopback, so without more the server cannot tell them apart:
+one visitor can take every `--esploramaxconns` slot and every SSE stream.
+With `--esploraproxyprotocol=1` the proxy sends a
+[PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)
+header (version 1 or 2) at the start of each connection naming the client,
+and the per-client limits count that client:
+
+| Limit | Default with `--esploraproxyprotocol=1` |
+|---|---|
+| `--esploraratelimit` | 50 requests a second, 1,000 at once |
+| `--esploramaxinflightperclient` | 16 requests in flight |
+| `--esploramaxsseperclient` | 8 SSE streams |
+| `--broadcastratelimit` | 30 `POST /tx` a minute, shared with Electrum |
+
+Each flag set explicitly wins. A refusal is `429 Too Many Requests` with a
+`Retry-After` header in seconds. The server-wide caps stay the ceiling over
+all clients together: `--esploramaxsockets`, `--esploramaxconns`,
+`--esplorasseconns` and `--broadcastratelimittotal`.
+
+With the option on, the header is read only from a loopback peer: a
+connection from any other address is closed at accept, since anyone who can
+reach the listener directly could name any client they liked. A connection
+that sends no valid header within 5 seconds is closed. The option applies to
+both listeners, so a client on the same host must also come through the
+proxy; bind the listeners to loopback. Without the option nothing changes:
+no header is read and loopback clients are not limited.
+
+For a Tor onion service, `HiddenServiceExportCircuitID haproxy` names each
+Tor circuit by an address in `fc00:dead:beef:4dad::/64` (the circuit id in
+the low 32 bits); each such address is its own client, and other IPv6
+addresses are counted per /64. In `torrc`:
+
+```text
+HiddenServiceDir ~/.tor/satd-esplora
+HiddenServicePort 80 127.0.0.1:3000
+HiddenServiceExportCircuitID haproxy
+```
+
+and in `bitcoin.conf`:
+
+```ini
+esplorabind=127.0.0.1:3000
+esploraproxyprotocol=1
+```
+
+`HiddenServiceExportCircuitID` applies to every port of the onion service,
+so one that also forwards to the Electrum server needs
+`electrumproxyprotocol=1` too. Tor Browser keeps one circuit per site for a
+while, so a visitor is usually one client; a client that opens new circuits
+on purpose is slowed rather than stopped, and the server-wide caps and Tor's
+own `HiddenServiceMaxStreams` and proof-of-work defense bound the rest. A
+web gateway in front of Esplora that forwards several visitors over one
+connection should send the header per visitor's connection, or apply its own
+per-visitor limits.
 
 ## Wire-shape gotchas
 

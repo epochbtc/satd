@@ -79,6 +79,22 @@ pub const DEFAULT_MAX_BROADCAST_PACKAGE_TXS: usize = 25;
 /// uses 10 seconds. Wallets that poll this every 10s naturally
 /// see one rebuild per poll cycle.
 pub const DEFAULT_FEE_HISTOGRAM_TTL_SECS: u64 = 10;
+/// `-electrumratelimit`'s default with `-electrumproxyprotocol=1`: requests
+/// a second one client key may send, each request in a batch counted. A
+/// wallet's first sync sends a few thousand requests; the bucket holds
+/// [`RATE_BURST_SECS`] seconds' worth (2,000), so a sync of that size runs
+/// at full speed and one larger is held to 100 a second. `0` (the default
+/// without PROXY protocol) turns it off.
+pub const DEFAULT_PROXY_RATE_LIMIT: u32 = 100;
+/// How many seconds' worth of `-electrumratelimit` a client may send at once.
+pub const RATE_BURST_SECS: u32 = 20;
+/// `-electrummaxsubsperclient`'s default with `-electrumproxyprotocol=1`:
+/// scripthash subscriptions one client key may hold across all its
+/// connections. One connection's cap (`-electrummaxsubsperconn`), so one
+/// large wallet still loads, but a client opening more connections gets no
+/// more of the server-wide registry (`-addrindexsubscriptions`). `0` (the
+/// default without PROXY protocol) turns it off.
+pub const DEFAULT_PROXY_MAX_SUBS_PER_CLIENT: usize = DEFAULT_MAX_SUBS_PER_CONN;
 
 /// Configuration available to method handlers + transport.
 ///
@@ -176,6 +192,26 @@ pub struct ElectrumConfig {
     /// M5). The first call after expiry rebuilds; subsequent calls
     /// within the window return the cached JSON.
     pub fee_histogram_ttl: Duration,
+    /// `-electrumproxyprotocol`: read a PROXY protocol header (v1 or v2)
+    /// at the start of every connection on both listeners, before TLS, and
+    /// key the per-client limits on the client it names. Only a loopback
+    /// peer may connect; one that sends no valid header within
+    /// [`node::proxy_protocol::HEADER_TIMEOUT`] is closed. With it on,
+    /// `max_conns_per_ip` counts the header's client and nothing is exempt.
+    pub proxy_protocol: bool,
+    /// `-electrumratelimit`: requests a second one client key may send
+    /// (each request in a batch counted), with [`RATE_BURST_SECS`] seconds'
+    /// worth at once. A request past it is answered with an error and not
+    /// run. Local clients (loopback, not through a PROXY listener) are
+    /// exempt. `0` disables.
+    pub rate_limit: u32,
+    /// `-electrummaxsubsperclient`: scripthash subscriptions one client key
+    /// may hold across its connections. Local clients are exempt. `0`
+    /// disables.
+    pub max_subs_per_client: usize,
+    /// The broadcast limit Electrum shares with Esplora
+    /// (`-broadcastratelimit`, `-broadcastratelimittotal`). `None` disables.
+    pub broadcast_limiter: Option<std::sync::Arc<node::client_limits::BroadcastLimiter>>,
 }
 
 impl Default for ElectrumConfig {
@@ -202,6 +238,10 @@ impl Default for ElectrumConfig {
             max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             max_broadcast_package_txs: DEFAULT_MAX_BROADCAST_PACKAGE_TXS,
             fee_histogram_ttl: Duration::from_secs(DEFAULT_FEE_HISTOGRAM_TTL_SECS),
+            proxy_protocol: false,
+            rate_limit: 0,
+            max_subs_per_client: 0,
+            broadcast_limiter: None,
         }
     }
 }

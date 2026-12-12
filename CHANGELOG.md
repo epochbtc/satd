@@ -14,6 +14,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 - NAP: a node with both `-nap=1` and `-napaggregator=1` counts its own publisher's attestations in its aggregate (`source` `local`), so `listnapaggregate` and `getnapreport` show a submission without a second node.
 - New bearer-token capability `nap:submit`: `submitnapattestation` alone, implied by `rpc:write`, never by `rpc:read`, so a site's gateway can submit attestations without node control.
 - `sat-cli -rpcurl=<url>` calls a JSON-RPC endpoint at a full URL with a path (such as a gateway's `POST /rpc`), and `-rpcbearerfile=<file>` (or the `SATD_RPCBEARER` environment variable) authenticates with a bearer token instead of the cookie or a password.
+- Electrum and Esplora behind an onion service or reverse proxy: `-electrumproxyprotocol` and `-esploraproxyprotocol` (off by default) read a PROXY protocol v1/v2 header from a loopback proxy and key per-client limits on the client it names, with new per-client caps (`-electrumratelimit`, `-electrummaxsubsperclient`, `-esploraratelimit`, `-esploramaxinflightperclient`, `-esploramaxsseperclient`) on by default behind a proxy. A broadcast limit for Electrum and Esplora, per client (`-broadcastratelimit`, 30/min) and in total (`-broadcastratelimittotal`, 300/min), is **on by default for non-loopback clients**.
 
 ## Releases
 

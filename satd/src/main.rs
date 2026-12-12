@@ -4469,6 +4469,13 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         }
     }
 
+    // One broadcast limit shared by Electrum and Esplora, so a client
+    // cannot double its budget by using both.
+    let broadcast_limiter = node::client_limits::BroadcastLimiter::new(
+        config.broadcast_rate_limit,
+        config.broadcast_rate_limit_total,
+    );
+
     // Start the Esplora REST server if enabled. Refuses to bind when
     // `--addressindex=0` so operators don't end up with an HTTP
     // surface that 503's every read-side endpoint. Also requires
@@ -4584,6 +4591,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     None
                 },
                 max_history_entries: config.address_history_cap(),
+                proxy_protocol: config.esplora_proxy_protocol,
+                rate_limit: config.esplora_rate_limit,
+                max_inflight_per_client: config.esplora_max_inflight_per_client,
+                max_sse_per_client: config.esplora_max_sse_per_client,
+                broadcast_limiter: broadcast_limiter.clone(),
             };
             // Semaphore sized for SSE only — distinct from the request
             // concurrency layer which doesn't bound long-lived streams
@@ -4729,10 +4741,14 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // The plain and TLS arms share the same `router` (axum's
             // Router is Clone-cheap). They observe the same shutdown
             // watch, so SIGTERM stops both surfaces.
+            let esplora_conn = node::http_serve::ConnOptions {
+                proxy_protocol: config.esplora_proxy_protocol,
+            };
             api_handle.spawn(esplora_handlers::serve_plain(
                 listener,
                 router.clone(),
                 esplora_limits.clone(),
+                esplora_conn,
                 shutdown_rx.clone(),
             ));
             if let Some((_tls_bind, tls_listener, acceptor)) = tls_setup {
@@ -4747,6 +4763,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     allow,
                     router.clone(),
                     esplora_limits,
+                    esplora_conn,
                     shutdown_rx.clone(),
                 ));
             }
@@ -4843,6 +4860,10 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             max_reply_bytes: config.electrum_max_reply_bytes,
             max_broadcast_package_txs: config.electrum_max_broadcast_package_txs,
             fee_histogram_ttl: std::time::Duration::from_secs(config.electrum_fee_histogram_ttl),
+            proxy_protocol: config.electrum_proxy_protocol,
+            rate_limit: config.electrum_rate_limit,
+            max_subs_per_client: config.electrum_max_subs_per_client,
+            broadcast_limiter: broadcast_limiter.clone(),
         };
         // The registry of subscribed scripthashes is server-wide and shared
         // with Esplora's SSE streams. Say so when fewer connections than

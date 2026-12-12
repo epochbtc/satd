@@ -168,7 +168,7 @@ pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
         .merge(chain_routes)
         .with_state(state);
 
-    // Outermost to innermost: CORS, auth, the body read, the concurrency
+    // Outermost to innermost: CORS, the per-client limits, auth, the body read, the concurrency
     // limit, the timeout, then the routes. Auth runs before anything reads a
     // body, and the body is read before the request takes a concurrency
     // slot (see `crate::body_deadline`), so a client that trickles a body
@@ -205,6 +205,18 @@ pub fn build_router(state: EsploraState) -> Result<Router, RouterBuildError> {
         routes.layer(axum::middleware::from_fn_with_state(
             expected,
             crate::auth::require_auth,
+        ))
+    } else {
+        routes
+    };
+
+    // Per-client limits, outside auth (so a client guessing credentials is
+    // rate limited too) and inside CORS (so a browser can read the 429).
+    let client_limits = Arc::new(crate::client_limits::ClientLimits::from_config(&cfg));
+    let routes = if client_limits.is_active() {
+        routes.layer(axum::middleware::from_fn_with_state(
+            client_limits,
+            crate::client_limits::enforce,
         ))
     } else {
         routes

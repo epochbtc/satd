@@ -16,7 +16,9 @@
 use std::time::Duration;
 
 use axum::Router;
-use node::http_serve::{ListenerLimits, TlsTransport, Transport, serve_http_listener};
+use node::http_serve::{
+    ConnOptions, ListenerLimits, TlsTransport, Transport, serve_http_listener_with,
+};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
@@ -35,19 +37,23 @@ pub fn tls_handshake_timeout(request_timeout_secs: u64) -> Duration {
     }
 }
 
-/// Serve `router` on the plain listener until `shutdown` flips.
+/// Serve `router` on the plain listener until `shutdown` flips. With
+/// `conn.proxy_protocol` each connection starts with a PROXY header (see
+/// [`node::proxy_protocol`]).
 pub async fn serve_plain(
     listener: TcpListener,
     router: Router,
     limits: ListenerLimits,
+    conn: ConnOptions,
     shutdown: watch::Receiver<bool>,
 ) {
-    serve_http_listener(
+    serve_http_listener_with(
         "esplora",
         listener,
         Transport::Plain,
         router,
         limits,
+        conn,
         shutdown,
     )
     .await
@@ -69,6 +75,7 @@ pub async fn serve_tls(
     allow: tls_config::ClientAllowList,
     router: Router,
     limits: ListenerLimits,
+    conn: ConnOptions,
     shutdown: watch::Receiver<bool>,
 ) {
     let transport = Transport::Tls(TlsTransport {
@@ -77,7 +84,16 @@ pub async fn serve_tls(
         mtls_enabled,
         allow,
     });
-    serve_http_listener("esplora-tls", listener, transport, router, limits, shutdown).await
+    serve_http_listener_with(
+        "esplora-tls",
+        listener,
+        transport,
+        router,
+        limits,
+        conn,
+        shutdown,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -143,6 +159,7 @@ mod tests {
             tls_config::ClientAllowList::default(),
             ping_router(),
             no_limits(),
+            ConnOptions::default(),
             sd_rx,
         ));
 
@@ -188,6 +205,7 @@ mod tests {
             tls_config::ClientAllowList::default(),
             ping_router(),
             no_limits(),
+            ConnOptions::default(),
             sd_rx,
         ));
 
@@ -294,6 +312,7 @@ mod tests {
             tls_config::ClientAllowList::new(allow),
             ping_router(),
             no_limits(),
+            ConnOptions::default(),
             sd_rx,
         ));
         // The tempdir may go; the acceptor has read the PEM files already.
@@ -413,6 +432,7 @@ mod tests {
                 idle_timeout: None,
                 write_timeout: None,
             },
+            ConnOptions::default(),
             sd_rx,
         ));
 
@@ -462,5 +482,72 @@ mod tests {
 
         sd_tx.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+    }
+
+    /// Answers `/who` with the client the listener tagged the request with.
+    fn who_router() -> Router {
+        Router::new().route(
+            "/who",
+            get(
+                |axum::Extension(c): axum::Extension<node::proxy_protocol::ClientAddr>| async move {
+                    format!("{} {}", c.ip, c.via_proxy)
+                },
+            ),
+        )
+    }
+
+    /// Send `head` then a `GET /who` on a fresh connection, and return the
+    /// response body, or `None` when the server closed it unanswered.
+    async fn who(addr: std::net::SocketAddr, head: &[u8]) -> Option<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(head).await.unwrap();
+        let _ = s
+            .write_all(b"GET /who HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).to_string();
+        text.split("\r\n\r\n").nth(1).map(str::to_string)
+    }
+
+    async fn plain(conn: ConnOptions) -> (std::net::SocketAddr, watch::Sender<bool>) {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        tokio::spawn(serve_plain(tcp, who_router(), no_limits(), conn, sd_rx));
+        (addr, sd_tx)
+    }
+
+    /// With `-esploraproxyprotocol=1` the request's client is the header's;
+    /// a connection with no header, or a malformed one, is closed unanswered.
+    #[tokio::test]
+    async fn the_proxy_header_names_the_client() {
+        let (addr, _sd) = plain(ConnOptions {
+            proxy_protocol: true,
+        })
+        .await;
+        let got = who(addr, b"PROXY TCP6 fc00:dead:beef:4dad::2a ::1 65535 80\r\n").await;
+        assert_eq!(got.as_deref(), Some("fc00:dead:beef:4dad::2a true"));
+        let got = who(addr, b"PROXY UNKNOWN\r\n").await;
+        assert_eq!(
+            got.as_deref(),
+            Some("127.0.0.1 true"),
+            "no address: the proxy's"
+        );
+        assert_eq!(who(addr, b"").await, None, "no header");
+        assert_eq!(
+            who(addr, b"PROXY TCP4 x y 1 2\r\n").await,
+            None,
+            "a malformed header"
+        );
+    }
+
+    /// With the option off (the default) nothing is read before the request
+    /// and the client is the TCP peer.
+    #[tokio::test]
+    async fn without_the_option_the_peer_is_the_client() {
+        let (addr, _sd) = plain(ConnOptions::default()).await;
+        assert_eq!(who(addr, b"").await.as_deref(), Some("127.0.0.1 false"));
     }
 }
