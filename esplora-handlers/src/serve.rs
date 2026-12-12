@@ -59,6 +59,29 @@ pub async fn serve_plain(
     .await
 }
 
+/// Serve `router` on a `-esploraproxybind` listener until `shutdown` flips.
+/// Every connection must start with a PROXY header, from a loopback peer,
+/// whatever `-esploraproxyprotocol` says (see [`node::proxy_protocol`]).
+pub async fn serve_proxy(
+    listener: TcpListener,
+    router: Router,
+    limits: ListenerLimits,
+    shutdown: watch::Receiver<bool>,
+) {
+    serve_http_listener_with(
+        "esplora-proxy",
+        listener,
+        Transport::Plain,
+        router,
+        limits,
+        ConnOptions {
+            proxy_protocol: true,
+        },
+        shutdown,
+    )
+    .await
+}
+
 /// Serve `router` on the TLS listener until `shutdown` flips.
 ///
 /// When `mtls_enabled` is `true` the acceptor was built with

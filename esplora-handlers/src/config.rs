@@ -98,6 +98,20 @@ pub struct EsploraConfig {
     /// `-esploramaxsseperclient`: SSE streams one client key may hold open.
     /// Past it: 429. Local clients are exempt. `0` disables.
     pub max_sse_per_client: usize,
+    /// `-esploraproxyauth`: the auth the `-esploraproxybind` listeners
+    /// apply. [`ProxyBindAuth::Inherit`] (the default) is `auth` and
+    /// `auth_bearer`, as on the other listeners; [`ProxyBindAuth::None`]
+    /// serves those listeners without credentials.
+    pub proxy_bind_auth: ProxyBindAuth,
+    /// `-esploraratelimit` on the `-esploraproxybind` listeners: the
+    /// explicit value, else [`DEFAULT_PROXY_RATE_LIMIT`].
+    pub proxy_bind_rate_limit: u32,
+    /// `-esploramaxinflightperclient` on the `-esploraproxybind` listeners:
+    /// the explicit value, else [`DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT`].
+    pub proxy_bind_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient` on the `-esploraproxybind` listeners: the
+    /// explicit value, else [`DEFAULT_PROXY_MAX_SSE_PER_CLIENT`].
+    pub proxy_bind_max_sse_per_client: usize,
     /// The broadcast limit `POST /tx` shares with Electrum
     /// (`-broadcastratelimit`, `-broadcastratelimittotal`). `None` disables.
     pub broadcast_limiter: Option<Arc<node::client_limits::BroadcastLimiter>>,
@@ -148,7 +162,34 @@ impl Default for EsploraConfig {
             rate_limit: 0,
             max_inflight_per_client: 0,
             max_sse_per_client: 0,
+            proxy_bind_auth: ProxyBindAuth::Inherit,
+            proxy_bind_rate_limit: DEFAULT_PROXY_RATE_LIMIT,
+            proxy_bind_max_inflight_per_client: DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT,
+            proxy_bind_max_sse_per_client: DEFAULT_PROXY_MAX_SSE_PER_CLIENT,
             broadcast_limiter: None,
+        }
+    }
+}
+
+/// `-esploraproxyauth`: the auth on the `-esploraproxybind` listeners.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProxyBindAuth {
+    /// The server's auth (`-esploraauth`, `-esploraauthbearer`), as on the
+    /// other listeners.
+    #[default]
+    Inherit,
+    /// No credentials: for a wallet behind an onion service, which sends
+    /// none. The other listeners keep the server's auth.
+    None,
+}
+
+impl std::str::FromStr for ProxyBindAuth {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "inherit" => Ok(Self::Inherit),
+            "none" => Ok(Self::None),
+            other => Err(format!("expected inherit or none, got {other:?}")),
         }
     }
 }

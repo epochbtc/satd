@@ -17354,6 +17354,63 @@ fn test_getserverstatus_esplora_bound_carries_bind() {
     node.stop();
 }
 
+/// `--electrumproxybind` without `--electrumbind` runs Electrum with only
+/// its PROXY listener open: `getserverstatus` reports no plain listener and
+/// the PROXY one, which serves a connection that opens with a header. An
+/// `--esploraproxybind` listener is reported beside the plain Esplora one.
+#[test]
+fn test_getserverstatus_reports_proxy_only_electrum() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let electrum_port = find_available_port();
+    let esplora_port = find_available_port();
+    let esplora_proxy_port = find_available_port();
+    let electrum_arg = format!("--electrumproxybind=127.0.0.1:{electrum_port}");
+    let esplora_arg = format!("--esplorabind=127.0.0.1:{esplora_port}");
+    let esplora_proxy_arg = format!("--esploraproxybind=127.0.0.1:{esplora_proxy_port}");
+    let mut node = TestNode::start(&[
+        "--electrum=1",
+        &electrum_arg,
+        "--esplora=1",
+        &esplora_arg,
+        &esplora_proxy_arg,
+    ]);
+    let v = node.rpc_call("getserverstatus").unwrap();
+    let res = &v["result"];
+    assert!(
+        res["electrum"].is_null(),
+        "no plain listener; got {}",
+        res["electrum"]
+    );
+    assert_eq!(
+        res["electrum_proxy"]["binds"],
+        serde_json::json!([format!("127.0.0.1:{electrum_port}")])
+    );
+    assert_eq!(
+        res["esplora_proxy"]["binds"],
+        serde_json::json!([format!("127.0.0.1:{esplora_proxy_port}")])
+    );
+    assert!(
+        res["esplora"]["bind"].is_string(),
+        "the plain Esplora listener stays"
+    );
+
+    let mut sock = TcpStream::connect(format!("127.0.0.1:{electrum_port}")).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    sock.write_all(b"PROXY TCP6 fc00:dead:beef:4dad::1 ::1 65535 50001\r\n")
+        .unwrap();
+    sock.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.ping\",\"params\":[]}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&sock).read_line(&mut line).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(line.trim_end()).expect("a JSON line");
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert!(reply["error"].is_null(), "{reply}");
+    node.stop();
+}
+
 /// Regression test for PR #127 L3: `getconfig` must not surface
 /// `electrum.tls_bind` when Electrum itself is disabled. v1 of PR #127
 /// gated `electrum.bind` on `enabled` but left `tls_bind` ungated.

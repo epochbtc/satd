@@ -55,6 +55,10 @@ pub enum ElectrumServerError {
     MtlsWithoutTls,
     #[error("mtls misconfigured: mtls_enabled set without mtls_client_ca")]
     MtlsMissingCa,
+    #[error("no listener: no plain bind, no TLS bind and no PROXY bind")]
+    NoListener,
+    #[error("PROXY bind {0} is not a loopback address")]
+    ProxyBindNotLoopback(SocketAddr),
 }
 
 /// Boxed sync dispatcher owned by a single connection. `FnMut` so the
@@ -120,13 +124,16 @@ pub fn state_connection_factory(state: Arc<ElectrumState>) -> ConnectionFactory 
 /// Pre-bound Electrum TCP server. Construct via [`Self::bind`]; run
 /// via [`Self::serve`] until the supplied shutdown watch flips.
 ///
-/// Holds two optional listeners — `listener` for plain TCP (always
-/// present unless removed) and `tls` for the rustls-wrapped variant.
-/// Both share the same connection cap, dispatch factory, and
-/// shutdown watch.
+/// Holds up to three kinds of listener — `listener` for plain TCP
+/// (absent when only PROXY listeners were asked for), `tls` for the
+/// rustls-wrapped variant, and `proxy_listeners` (`-electrumproxybind`),
+/// plain TCP listeners that require a PROXY header. All share the same
+/// connection cap, dispatch factory, and shutdown watch.
 pub struct ElectrumServer {
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     tls: Option<(TcpListener, TlsAcceptor)>,
+    /// `-electrumproxybind`: every connection starts with a PROXY header.
+    proxy_listeners: Vec<TcpListener>,
     /// Compiled allowlist applied after a successful mTLS handshake.
     /// `is_empty()` short-circuits to "any CA-signed cert is accepted".
     /// Held alongside the acceptor so `handle_tls_accept` doesn't have
@@ -140,6 +147,12 @@ pub struct ElectrumServer {
     rate: Option<Arc<KeyedRate>>,
     /// `-electrummaxsubsperclient`.
     client_subs: Option<Arc<KeyedCount>>,
+    /// `-electrumratelimit` on the PROXY listeners (`proxy_bind_rate_limit`);
+    /// the same limiter as `rate` when the two values agree.
+    proxy_rate: Option<Arc<KeyedRate>>,
+    /// `-electrummaxsubsperclient` on the PROXY listeners; the same count as
+    /// `client_subs` when the two values agree.
+    proxy_client_subs: Option<Arc<KeyedCount>>,
 }
 
 /// Connections held per IPv4 address or IPv6 /64, for `max_conns_per_ip`,
@@ -255,13 +268,26 @@ impl ElectrumServer {
         config: ElectrumConfig,
         factory: ConnectionFactory,
     ) -> Result<Self, ElectrumServerError> {
-        let listener =
-            TcpListener::bind(config.bind)
-                .await
-                .map_err(|source| ElectrumServerError::Bind {
-                    addr: config.bind,
-                    source,
-                })?;
+        if config.bind.is_none() && config.tls_bind.is_none() && config.proxy_binds.is_empty() {
+            return Err(ElectrumServerError::NoListener);
+        }
+        // A PROXY listener admits only loopback peers, so one bound to any
+        // other address could serve nobody but would look open.
+        if let Some(addr) = config
+            .proxy_binds
+            .iter()
+            .find(|a| !node::proxy_protocol::trusted_peer(a.ip()))
+        {
+            return Err(ElectrumServerError::ProxyBindNotLoopback(*addr));
+        }
+        let listener = match config.bind {
+            Some(addr) => Some(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|source| ElectrumServerError::Bind { addr, source })?,
+            ),
+            None => None,
+        };
 
         // Validate mTLS configuration up front so a misconfiguration
         // becomes a startup-fatal error rather than per-handshake
@@ -307,6 +333,15 @@ impl ElectrumServer {
             }
         };
 
+        let mut proxy_listeners = Vec::with_capacity(config.proxy_binds.len());
+        for &addr in &config.proxy_binds {
+            proxy_listeners.push(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|source| ElectrumServerError::Bind { addr, source })?,
+            );
+        }
+
         let allow = tls_config::ClientAllowList::new(config.mtls_client_allow.iter().cloned());
 
         let semaphore = Arc::new(Semaphore::new(
@@ -316,9 +351,26 @@ impl ElectrumServer {
         let rate = RateSpec::per_second(config.rate_limit, crate::config::RATE_BURST_SECS)
             .map(|spec| Arc::new(KeyedRate::new(spec)));
         let client_subs = KeyedCount::new(config.max_subs_per_client);
+        // The PROXY listeners' limits take their PROXY-on defaults. Where
+        // they come to the same value as the other listeners' (an explicit
+        // setting, or `-electrumproxyprotocol=1`), one limiter serves both,
+        // so a client is one client whichever listener it uses.
+        let proxy_rate = if config.proxy_bind_rate_limit == config.rate_limit {
+            rate.clone()
+        } else {
+            RateSpec::per_second(config.proxy_bind_rate_limit, crate::config::RATE_BURST_SECS)
+                .map(|spec| Arc::new(KeyedRate::new(spec)))
+        };
+        let proxy_client_subs =
+            if config.proxy_bind_max_subs_per_client == config.max_subs_per_client {
+                client_subs.clone()
+            } else {
+                KeyedCount::new(config.proxy_bind_max_subs_per_client)
+            };
         Ok(Self {
             listener,
             tls,
+            proxy_listeners,
             allow,
             factory,
             config: Arc::new(config),
@@ -326,6 +378,8 @@ impl ElectrumServer {
             per_ip,
             rate,
             client_subs,
+            proxy_rate,
+            proxy_client_subs,
         })
     }
 
@@ -345,9 +399,25 @@ impl ElectrumServer {
     }
 
     /// Returns the plain-TCP bound address. Useful in tests where
-    /// `bind` was `127.0.0.1:0` and the OS picked the port.
+    /// `bind` was `127.0.0.1:0` and the OS picked the port. An error of
+    /// kind `NotFound` when there is no plain listener.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        match &self.listener {
+            Some(l) => l.local_addr(),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no plain Electrum listener",
+            )),
+        }
+    }
+
+    /// The PROXY listeners' bound addresses (`-electrumproxybind`), in the
+    /// order given.
+    pub fn local_proxy_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        self.proxy_listeners
+            .iter()
+            .map(TcpListener::local_addr)
+            .collect()
     }
 
     /// Returns the TLS bound address if TLS is configured.
@@ -362,12 +432,19 @@ impl ElectrumServer {
     /// same per-conn handler regardless of transport.
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) {
         tracing::info!(
-            bind = %self.config.bind,
+            bind = ?self.config.bind,
             tls_bind = ?self.config.tls_bind,
+            proxy_binds = ?self.config.proxy_binds,
             max_conns = self.config.max_conns,
             "Electrum server listening"
         );
         loop {
+            let plain_accept = async {
+                match &self.listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            };
             // Match shape lets us conditionally enable the TLS arm
             // without blocking on a never-ready future when TLS isn't
             // configured.
@@ -383,7 +460,7 @@ impl ElectrumServer {
                     tracing::info!("Electrum server shutdown signal received");
                     return;
                 }
-                accept = self.listener.accept() => {
+                accept = plain_accept => {
                     if !self.handle_plain_accept(accept, &shutdown) {
                         // Brief backoff on a failed accept (EMFILE), so the
                         // loop does not spin.
@@ -395,8 +472,34 @@ impl ElectrumServer {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
+                accept = accept_any(&self.proxy_listeners) => {
+                    if !self.handle_proxy_accept(accept, &shutdown) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
             }
         }
+    }
+
+    /// Handle one accept on a PROXY listener (`-electrumproxybind`); see
+    /// [`Self::handle_plain_accept`].
+    fn handle_proxy_accept(
+        &self,
+        accept: io::Result<(TcpStream, SocketAddr)>,
+        shutdown: &watch::Receiver<bool>,
+    ) -> bool {
+        let (stream, peer) = match accept {
+            Ok(v) => v,
+            Err(e) => {
+                static ACCEPT_ERRORS: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
+                if let Some(suppressed) = ACCEPT_ERRORS.tick() {
+                    tracing::warn!(error = %e, suppressed, "Electrum PROXY listener accept error");
+                }
+                return false;
+            }
+        };
+        self.admit(stream, peer, None, true, shutdown);
+        true
     }
 
     /// Handle one accept on the plain listener. `false` means the accept
@@ -418,7 +521,7 @@ impl ElectrumServer {
                 return false;
             }
         };
-        self.admit(stream, peer, None, shutdown);
+        self.admit(stream, peer, None, false, shutdown);
         true
     }
 
@@ -442,27 +545,30 @@ impl ElectrumServer {
             Some((_, a)) => a.clone(),
             None => return true, // unreachable when accept arm is gated
         };
-        self.admit(stream, peer, Some(acceptor), shutdown);
+        self.admit(stream, peer, Some(acceptor), false, shutdown);
         true
     }
 
-    /// Admit one accepted connection, from either listener (`tls` is the
-    /// TLS listener's acceptor), and spawn its task.
+    /// Admit one accepted connection, from any listener (`tls` is the
+    /// TLS listener's acceptor; `proxy_listener` marks a `-electrumproxybind`
+    /// listener), and spawn its task.
     ///
     /// Without PROXY protocol the per-IP slot is taken here, before the
-    /// `max_conns` slot, so a refused address takes none. With it, only a
-    /// loopback peer is admitted; the connection takes a `max_conns` slot,
-    /// its task reads the header (before any TLS), and the per-IP slot is
-    /// taken for the header's client.
+    /// `max_conns` slot, so a refused address takes none. With it (on every
+    /// listener with `-electrumproxyprotocol=1`, on a PROXY listener always),
+    /// only a loopback peer is admitted; the connection takes a `max_conns`
+    /// slot, its task reads the header (before any TLS), and the per-IP slot
+    /// is taken for the header's client.
     fn admit(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
         tls: Option<TlsAcceptor>,
+        proxy_listener: bool,
         shutdown: &watch::Receiver<bool>,
     ) {
         let is_tls = tls.is_some();
-        let per_ip = if self.config.proxy_protocol {
+        let per_ip = if self.config.proxy_protocol || proxy_listener {
             if !node::proxy_protocol::trusted_peer(peer.ip()) {
                 warn_proxy_refusal(peer, "peer is not loopback");
                 drop(stream);
@@ -513,8 +619,13 @@ impl ElectrumServer {
         let conn_shutdown = shutdown.clone();
         let allow = self.allow.clone();
         let per_ip_conns = Arc::clone(&self.per_ip);
-        let rate = self.rate.clone();
-        let client_subs = self.client_subs.clone();
+        // A PROXY listener's own limits (their PROXY-on defaults); the
+        // others keep the server's.
+        let (rate, client_subs) = if proxy_listener {
+            (self.proxy_rate.clone(), self.proxy_client_subs.clone())
+        } else {
+            (self.rate.clone(), self.client_subs.clone())
+        };
         tokio::spawn(async move {
             let _permit = permit;
             let mut stream = stream;
@@ -634,6 +745,23 @@ impl ElectrumServer {
             }
         });
     }
+}
+
+/// Accept on whichever of `listeners` has a connection first; never ready
+/// when there are none.
+async fn accept_any(listeners: &[TcpListener]) -> io::Result<(TcpStream, SocketAddr)> {
+    if listeners.is_empty() {
+        return std::future::pending().await;
+    }
+    std::future::poll_fn(|cx| {
+        for listener in listeners {
+            if let std::task::Poll::Ready(accept) = listener.poll_accept(cx) {
+                return std::task::Poll::Ready(accept);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 /// Log a connection a PROXY protocol listener refused, at most 5 lines a
@@ -1154,7 +1282,7 @@ mod tests {
 
     fn fixed_config() -> ElectrumConfig {
         ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             max_conns: 4,
             ..Default::default()
         }
@@ -1436,7 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn at_capacity_rejection_response() {
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             max_conns: 1,
             ..Default::default()
         };
@@ -1491,7 +1619,7 @@ mod tests {
             .unwrap();
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(cert_path),
             tls_key_path: Some(key_path),
@@ -1538,7 +1666,7 @@ mod tests {
     #[tokio::test]
     async fn tls_partial_config_is_a_hard_error() {
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: None, // missing key path too
             tls_key_path: None,
@@ -1665,7 +1793,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1708,7 +1836,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1786,7 +1914,7 @@ mod tests {
         write_file(&ca_path, &good_ca.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1865,7 +1993,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1917,7 +2045,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1978,7 +2106,7 @@ mod tests {
         write_file(&cert_path, &cert.cert.pem());
         write_file(&key_path, &cert.key_pair.serialize_pem());
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(cert_path),
             tls_key_path: Some(key_path),
@@ -1998,7 +2126,7 @@ mod tests {
         let ca_path = dir.path().join("ca.pem");
         write_file(&ca_path, "fake");
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: None,
             mtls_enabled: true,
             mtls_client_ca: Some(ca_path),

@@ -43,6 +43,19 @@ impl ClientLimits {
         }
     }
 
+    /// The limits on the `-esploraproxybind` listeners: their PROXY-on
+    /// defaults unless set explicitly (see [`EsploraConfig`]'s
+    /// `proxy_bind_*` fields). The broadcast limit is the one shared.
+    pub fn for_proxy_binds(cfg: &EsploraConfig) -> Self {
+        Self {
+            rate: RateSpec::per_second(cfg.proxy_bind_rate_limit, RATE_BURST_SECS)
+                .map(KeyedRate::new),
+            in_flight: KeyedCount::new(cfg.proxy_bind_max_inflight_per_client),
+            sse: KeyedCount::new(cfg.proxy_bind_max_sse_per_client),
+            broadcast: cfg.broadcast_limiter.clone(),
+        }
+    }
+
     /// Whether any limit is on; the router leaves the layer out otherwise.
     pub fn is_active(&self) -> bool {
         self.rate.is_some()

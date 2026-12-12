@@ -26,6 +26,8 @@ pub mod config;
 pub mod encode;
 pub mod error;
 pub mod handlers;
+#[cfg(test)]
+mod proxy_bind_tests;
 pub mod router;
 pub mod serve;
 pub mod state;
@@ -33,10 +35,10 @@ pub mod state;
 mod test_support;
 
 pub use blocking::work_permits_for;
-pub use config::{EsploraAuth, EsploraConfig};
+pub use config::{EsploraAuth, EsploraConfig, ProxyBindAuth};
 pub use error::EsploraError;
-pub use router::{RouterBuildError, build_router};
-pub use serve::{serve_plain, serve_tls, tls_handshake_timeout};
+pub use router::{EsploraRouters, RouterBuildError, build_router, build_routers};
+pub use serve::{serve_plain, serve_proxy, serve_tls, tls_handshake_timeout};
 pub use state::EsploraState;
 // Re-export the shared TLS-config surface so callers that already
 // depend on this crate (e.g. `satd/main.rs`) don't also need a direct

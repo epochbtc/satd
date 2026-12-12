@@ -312,6 +312,9 @@ struct ServerListenerStatusInner {
     esplora: Option<String>,
     electrum: Option<String>,
     electrum_tls: Option<String>,
+    /// `-esploraproxybind` / `-electrumproxybind` listeners, once bound.
+    esplora_proxy: Option<Vec<String>>,
+    electrum_proxy: Option<Vec<String>>,
     stratum: Option<String>,
     stratum_tls: Option<String>,
     stratum_v2: Option<String>,
@@ -332,6 +335,12 @@ impl ServerListenerStatus {
     }
     pub fn set_electrum_tls(&self, bind: String) {
         self.inner.write().electrum_tls = Some(bind);
+    }
+    pub fn set_esplora_proxy(&self, binds: Vec<String>) {
+        self.inner.write().esplora_proxy = Some(binds);
+    }
+    pub fn set_electrum_proxy(&self, binds: Vec<String>) {
+        self.inner.write().electrum_proxy = Some(binds);
     }
     pub fn set_stratum(&self, bind: String) {
         self.inner.write().stratum = Some(bind);
@@ -377,10 +386,11 @@ impl ServerListenerStatus {
     pub fn esplora_serving(&self) -> bool {
         self.inner.read().esplora.is_some()
     }
-    /// Whether the Electrum server is bound, on its plain or TLS listener.
+    /// Whether the Electrum server is bound, on its plain, TLS or PROXY
+    /// listeners.
     pub fn electrum_serving(&self) -> bool {
         let inner = self.inner.read();
-        inner.electrum.is_some() || inner.electrum_tls.is_some()
+        inner.electrum.is_some() || inner.electrum_tls.is_some() || inner.electrum_proxy.is_some()
     }
 }
 
@@ -4458,6 +4468,18 @@ pub async fn start(
         resp.insert("esplora".into(), listener(snap.esplora));
         resp.insert("electrum".into(), listener(snap.electrum));
         resp.insert("electrum_tls".into(), listener(snap.electrum_tls));
+        // The PROXY listeners: `null`, or `{"binds": [...]}`.
+        let proxy_listeners = |binds: Option<Vec<String>>| -> serde_json::Value {
+            match binds {
+                Some(b) => serde_json::json!({ "binds": b }),
+                None => serde_json::Value::Null,
+            }
+        };
+        resp.insert("esplora_proxy".into(), proxy_listeners(snap.esplora_proxy));
+        resp.insert(
+            "electrum_proxy".into(),
+            proxy_listeners(snap.electrum_proxy),
+        );
         resp.insert("stratum".into(), listener(snap.stratum));
         resp.insert("stratum_tls".into(), listener(snap.stratum_tls));
         resp.insert("stratum_v2".into(), listener(snap.stratum_v2));

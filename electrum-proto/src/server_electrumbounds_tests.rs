@@ -35,7 +35,7 @@ fn slow_factory() -> ConnectionFactory {
 
 fn config(request_timeout: Duration, max_conns: usize) -> ElectrumConfig {
     ElectrumConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
+        bind: Some("127.0.0.1:0".parse().unwrap()),
         max_conns,
         request_timeout,
         ..Default::default()

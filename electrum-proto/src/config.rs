@@ -103,9 +103,12 @@ pub const DEFAULT_PROXY_MAX_SUBS_PER_CLIENT: usize = DEFAULT_MAX_SUBS_PER_CONN;
 /// reaching back through an `Arc`.
 #[derive(Debug, Clone)]
 pub struct ElectrumConfig {
-    /// `host:port` to bind. Defaults to loopback on the standard
-    /// Electrum plain-TCP port (50001).
-    pub bind: SocketAddr,
+    /// `host:port` to bind the plain-TCP listener. Defaults to loopback on
+    /// the standard Electrum plain-TCP port (50001). `None` opens no plain
+    /// listener: the daemon leaves it out when `-electrumproxybind` is given
+    /// without `-electrumbind`, so only the PROXY listeners (and the TLS
+    /// one, if any) are open.
+    pub bind: Option<SocketAddr>,
     /// Server name reported by `server.version` and
     /// `server.features.server_version`. `None` reports
     /// `satd-electrs-electrumx-compatible/<version>`.
@@ -209,6 +212,18 @@ pub struct ElectrumConfig {
     /// may hold across its connections. Local clients are exempt. `0`
     /// disables.
     pub max_subs_per_client: usize,
+    /// `-electrumproxybind`: extra plain-TCP listeners that require a PROXY
+    /// protocol header on every connection, whatever `proxy_protocol` says,
+    /// with the same rules (loopback peers only, the header within
+    /// [`node::proxy_protocol::HEADER_TIMEOUT`], `max_conns_per_ip` counting
+    /// the header's client). The other listeners are unchanged by them.
+    pub proxy_binds: Vec<SocketAddr>,
+    /// `-electrumratelimit` on the `proxy_binds` listeners: the explicit
+    /// value, else [`DEFAULT_PROXY_RATE_LIMIT`].
+    pub proxy_bind_rate_limit: u32,
+    /// `-electrummaxsubsperclient` on the `proxy_binds` listeners: the
+    /// explicit value, else [`DEFAULT_PROXY_MAX_SUBS_PER_CLIENT`].
+    pub proxy_bind_max_subs_per_client: usize,
     /// The broadcast limit Electrum shares with Esplora
     /// (`-broadcastratelimit`, `-broadcastratelimittotal`). `None` disables.
     pub broadcast_limiter: Option<std::sync::Arc<node::client_limits::BroadcastLimiter>>,
@@ -217,7 +232,7 @@ pub struct ElectrumConfig {
 impl Default for ElectrumConfig {
     fn default() -> Self {
         Self {
-            bind: "127.0.0.1:50001".parse().unwrap(),
+            bind: Some("127.0.0.1:50001".parse().unwrap()),
             tls_bind: None,
             tls_cert_path: None,
             tls_key_path: None,
@@ -241,6 +256,9 @@ impl Default for ElectrumConfig {
             proxy_protocol: false,
             rate_limit: 0,
             max_subs_per_client: 0,
+            proxy_binds: Vec::new(),
+            proxy_bind_rate_limit: DEFAULT_PROXY_RATE_LIMIT,
+            proxy_bind_max_subs_per_client: DEFAULT_PROXY_MAX_SUBS_PER_CLIENT,
             broadcast_limiter: None,
         }
     }

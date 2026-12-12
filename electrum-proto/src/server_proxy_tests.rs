@@ -25,7 +25,7 @@ fn echo_factory() -> ConnectionFactory {
 
 fn proxy_config() -> ElectrumConfig {
     ElectrumConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
+        bind: Some("127.0.0.1:0".parse().unwrap()),
         max_conns: 16,
         proxy_protocol: true,
         ..Default::default()
@@ -148,7 +148,7 @@ async fn a_missing_or_malformed_header_closes_the_connection() {
 #[tokio::test]
 async fn with_the_option_off_no_header_is_read() {
     let (addr, _sd) = start(ElectrumConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
+        bind: Some("127.0.0.1:0".parse().unwrap()),
         ..Default::default()
     })
     .await;
@@ -246,7 +246,7 @@ async fn broadcasts_are_limited_per_client() {
 #[tokio::test]
 async fn a_local_client_is_not_broadcast_limited() {
     let (addr, _sd) = start(ElectrumConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
+        bind: Some("127.0.0.1:0".parse().unwrap()),
         broadcast_limiter: node::client_limits::BroadcastLimiter::new(1, 1),
         rate_limit: 1,
         ..Default::default()
@@ -261,4 +261,141 @@ async fn a_local_client_is_not_broadcast_limited() {
         .await;
         assert!(recv(&mut c).await.unwrap().get("result").is_some(), "{id}");
     }
+}
+
+/// Start a server with `cfg` and return its plain listener's address (if
+/// any) and its PROXY listeners' addresses.
+async fn start_with_proxy_binds(
+    cfg: ElectrumConfig,
+) -> (Option<SocketAddr>, Vec<SocketAddr>, watch::Sender<bool>) {
+    let server = ElectrumServer::bind_with_factory(cfg, echo_factory())
+        .await
+        .unwrap();
+    let plain = server.local_addr().ok();
+    let proxy = server.local_proxy_addrs().unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    tokio::spawn(server.serve(sd_rx));
+    (plain, proxy, sd_tx)
+}
+
+fn loopback_any() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+/// `-electrumproxybind` beside a plain listener: the plain one serves as
+/// before (no header read, loopback exempt from the per-IP cap), the PROXY
+/// one closes a connection without a header and serves one with it.
+#[tokio::test]
+async fn a_proxy_bind_beside_a_plain_bind() {
+    let (plain, proxy, _sd) = start_with_proxy_binds(ElectrumConfig {
+        bind: Some(loopback_any()),
+        proxy_binds: vec![loopback_any()],
+        max_conns: 16,
+        max_conns_per_ip: 1,
+        ..Default::default()
+    })
+    .await;
+    let plain = plain.expect("a plain listener");
+    let [proxy] = proxy[..] else {
+        panic!("one PROXY listener")
+    };
+    // The plain listener: no header, and loopback is not held to the cap.
+    let mut p1 = connect_with(plain, b"").await;
+    let mut p2 = connect_with(plain, b"").await;
+    assert!(answers(&mut p1, 1).await && answers(&mut p2, 2).await);
+    // The PROXY listener: a header is required...
+    let mut bare = connect_with(proxy, b"").await;
+    assert!(!answers(&mut bare, 3).await, "no header");
+    // ...and the header's client is held to the per-IP cap.
+    let mut c1 = circuit(proxy, 7).await;
+    assert!(answers(&mut c1, 4).await);
+    let mut c2 = circuit(proxy, 7).await;
+    let refusal = recv(&mut c2).await.expect("an error line before the close");
+    assert_eq!(refusal["error"]["code"], 1);
+    let mut other = circuit(proxy, 8).await;
+    assert!(answers(&mut other, 5).await);
+}
+
+/// The PROXY listeners take the per-client limits at their PROXY-on
+/// defaults (here an explicit rate), while a plain listener's loopback
+/// clients stay exempt.
+#[tokio::test]
+async fn the_proxy_bind_has_its_own_limits() {
+    let (plain, proxy, _sd) = start_with_proxy_binds(ElectrumConfig {
+        bind: Some(loopback_any()),
+        proxy_binds: vec![loopback_any()],
+        max_conns: 16,
+        rate_limit: 0,
+        proxy_bind_rate_limit: 1,
+        ..Default::default()
+    })
+    .await;
+    let plain = plain.unwrap();
+    let batch: Vec<Value> = (0..30).map(|i| call(i, "server.ping", json!([]))).collect();
+    let mut c = circuit(proxy[0], 1).await;
+    send(&mut c, &Value::Array(batch.clone())).await;
+    let reply = recv(&mut c).await.expect("a batch reply");
+    let refused = reply
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["error"]["code"] == 1)
+        .count();
+    assert_eq!(refused, 10, "20 of 30 within the burst, the rest refused");
+    let mut local = connect_with(plain, b"").await;
+    send(&mut local, &Value::Array(batch)).await;
+    let reply = recv(&mut local).await.expect("a batch reply");
+    assert!(
+        reply
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["error"].is_null()),
+        "a local client on the plain listener is not limited"
+    );
+}
+
+/// Electrum with only a PROXY listener: no plain listener opens, and the
+/// PROXY one serves.
+#[tokio::test]
+async fn a_server_with_only_a_proxy_bind() {
+    let (plain, proxy, _sd) = start_with_proxy_binds(ElectrumConfig {
+        bind: None,
+        proxy_binds: vec![loopback_any()],
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(plain, None, "no plain listener");
+    let mut c = circuit(proxy[0], 1).await;
+    assert!(answers(&mut c, 1).await);
+    let mut bare = connect_with(proxy[0], b"").await;
+    assert!(!answers(&mut bare, 2).await);
+}
+
+/// A server with no listener at all, or a PROXY bind off loopback, is
+/// refused at bind.
+#[tokio::test]
+async fn proxy_bind_misconfigurations_are_refused() {
+    let none = ElectrumServer::bind_with_factory(
+        ElectrumConfig {
+            bind: None,
+            ..Default::default()
+        },
+        echo_factory(),
+    )
+    .await;
+    assert!(matches!(none, Err(ElectrumServerError::NoListener)));
+    let public = ElectrumServer::bind_with_factory(
+        ElectrumConfig {
+            bind: None,
+            proxy_binds: vec!["0.0.0.0:0".parse().unwrap()],
+            ..Default::default()
+        },
+        echo_factory(),
+    )
+    .await;
+    assert!(matches!(
+        public,
+        Err(ElectrumServerError::ProxyBindNotLoopback(_))
+    ));
 }
