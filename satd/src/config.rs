@@ -10825,7 +10825,6 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "server",
     "daemon",
     "events-grpc-allow-remote",
-    "events-grpc-local-bind",
     "events-grpc-mtls",
     "events-grpc-tls-cert",
     "events-grpc-tls-key",
@@ -11035,10 +11034,17 @@ fn validate_events_grpc_local_binds(binds: &[String], main: Option<&String>) -> 
         if seen.contains(&addr) {
             return Err(format!("--events-grpc-local-bind={raw} is given twice"));
         }
-        if main_addr == Some(addr) {
+        // The same address, or the same port under a wildcard main bind
+        // (0.0.0.0 or [::], which also takes loopback), would fail later at
+        // bind time with a vaguer error.
+        let overlaps_main = main_addr.is_some_and(|m| {
+            let (mi, ai) = (m.ip().to_canonical(), addr.ip().to_canonical());
+            m.port() == addr.port() && (mi == ai || mi.is_unspecified())
+        });
+        if overlaps_main {
             return Err(format!(
-                "--events-grpc-local-bind={raw} is the same address as --events-grpc-bind; a \
-                 local listener needs an address of its own"
+                "--events-grpc-local-bind={raw} overlaps --events-grpc-bind (same address, or \
+                 the same port under a wildcard bind); a local listener needs a port of its own"
             ));
         }
         seen.push(addr);
@@ -17424,7 +17430,31 @@ testactivationheight=bip34@2
             (
                 vec![main, "--events-grpc-local-bind=127.0.0.1:50051"],
                 None,
-                "same address as --events-grpc-bind",
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=0.0.0.0:50051",
+                    "--events-grpc-local-bind=127.0.0.1:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=[::]:50051",
+                    "--events-grpc-local-bind=[::1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=127.0.0.1:50051",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
             ),
             (
                 vec!["--events-grpc-local-bind=127.0.0.1:50052"],
