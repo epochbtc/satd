@@ -481,6 +481,7 @@ the `zmqpub*` keys in [Bitcoin Core ZMQ](#bitcoin-core-zmq) below.)
 | `eventsnodeid` | auto (persisted to `<datadir>/node_id`) | restart | satd | Stable per-node identifier (32-char hex) stamped on events envelopes. |
 | `eventsregion` | none | restart | satd | Optional region tag (≤8 ASCII bytes) on events envelopes. |
 | `eventsgrpcbind` | off | restart | satd | host:port to bind the events gRPC streaming server. |
+| `eventsgrpclocalbind` | none | restart | satd | Repeatable. An extra events gRPC listener beside `eventsgrpcbind`, for a gateway or reverse proxy on the same host: same service, same `eventsgrpcauth`, the server-wide `eventsgrpcmaxconns` and `eventsgrpcmaxsubscriptions` shared with the main listener, but always plain h2c (never TLS, even with `eventsgrpctlscert` set). Must be a loopback address distinct from `eventsgrpcbind`; requires `eventsgrpcbind`. |
 | `eventsgrpcallowremote` | false | restart | satd | Permit `eventsgrpcbind` on a non-loopback address (requires `eventsgrpcauth` or `eventsgrpcmtls`; with `eventsgrpcauth`, also requires `eventsgrpctlscert`/`eventsgrpctlskey` so the bearer token is never sent in cleartext). |
 | `eventsgrpcauth` | false | restart | satd | Require bearer tokens (`stream:subscribe`) on events gRPC (requires `authfile`). |
 | `eventsgrpcmaxconns` | 64 (`0` disables) | restart | satd | Hard cap on simultaneously-open events gRPC connections. |

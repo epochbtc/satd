@@ -33,7 +33,7 @@
 //!                       (esploramaxconns + esplorasseconns if 0)
 //!          + Electrum:  listeners + electrummaxconns
 //!          + Stratum:   listeners + stratummaxconns
-//!          + events gRPC: 1 + eventsgrpcmaxconns
+//!          + events gRPC: listeners + eventsgrpcmaxconns
 //!          + streamws:  1 + streamwsmaxsockets (streamwsmaxconns if 0)
 //!          + MCP HTTP:  1 + 128
 //!          + metrics:   1 + 64, and 1 + 64 for its TLS listener
@@ -406,7 +406,12 @@ pub fn needs(config: &Config) -> Vec<(&'static str, Need)> {
         ));
     }
     if config.events_grpc_bind.is_some() {
-        items.push(("events grpc listener", fixed(1)));
+        // The main listener and the `--events-grpc-local-bind` ones; the
+        // connection cap is shared across them all.
+        items.push((
+            "events grpc listener",
+            fixed(1 + config.events_grpc_local_binds.len() as u64),
+        ));
         items.push((
             "events grpc",
             cap_need(

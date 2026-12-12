@@ -2621,6 +2621,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // constructed later, for the RPC server). Capturing the post-bind
     // address means an OS-assigned `:0` port surfaces concretely.
     let mut events_grpc_bound: Option<String> = None;
+    let mut events_grpc_local_bound: Vec<String> = Vec::new();
     let mut streamws_bound: Option<String> = None;
     if let Some(bind) = config.events_grpc_bind.as_deref() {
         match satd_events::GrpcEventSink::bind(
@@ -2681,11 +2682,26 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         )
         .await
         {
-            Ok(sink) => {
+            Ok(mut sink) => {
                 events_grpc_bound = sink.local_addr().ok().map(|a| a.to_string());
+                // `--events-grpc-local-bind`: plain loopback listeners beside
+                // the main one, same service, auth and caps. `Config::load`
+                // already refused a non-loopback, repeated or colliding bind;
+                // `bind_local` refuses off-loopback again on its own.
+                for local in &config.events_grpc_local_binds {
+                    match sink.bind_local(local).await {
+                        Ok(addr) => events_grpc_local_bound.push(addr.to_string()),
+                        Err(e) => {
+                            tracing::error!("events gRPC local listener: {e}");
+                            auth.cleanup();
+                            node::shutdown::exit_now(1);
+                        }
+                    }
+                }
                 tracing::info!(
                     target: "events",
                     bind,
+                    local_binds = ?events_grpc_local_bound,
                     allow_remote = config.events_grpc_allow_remote,
                     tls = config.events_grpc_tls_cert.is_some(),
                     mtls = config.events_grpc_mtls,
@@ -3754,6 +3770,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // bind time, above) now that the status record exists.
     if let Some(addr) = events_grpc_bound {
         listener_status.set_events_grpc(addr);
+    }
+    if !events_grpc_local_bound.is_empty() {
+        listener_status.set_events_grpc_local(events_grpc_local_bound);
     }
     if let Some(addr) = streamws_bound {
         listener_status.set_streamws(addr);

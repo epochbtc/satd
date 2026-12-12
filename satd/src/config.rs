@@ -1561,6 +1561,13 @@ pub struct Config {
     /// **unauthenticated and unencrypted**; non-loopback bindings are
     /// rejected unless `events_grpc_allow_remote` is also set.
     pub events_grpc_bind: Option<String>,
+    /// `--events-grpc-local-bind` (repeatable): extra events gRPC listeners
+    /// beside `events_grpc_bind`, serving the same service with the same
+    /// auth and the same server-wide caps, but always plain h2c (never TLS,
+    /// even when `events_grpc_tls_cert` is set) and on loopback addresses
+    /// only. For a gateway or reverse proxy on the same host. Requires
+    /// `events_grpc_bind`.
+    pub events_grpc_local_binds: Vec<String>,
     /// Permit `events_grpc_bind` to point at a non-loopback address.
     /// Default `false`. Operators must enable this explicitly *and*
     /// place the server behind a firewall, mTLS terminator, or auth
@@ -3947,6 +3954,18 @@ impl Config {
                     .to_string(),
             );
         }
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind`; an address
+        // given twice is refused below.
+        let events_grpc_local_binds = merge_list(
+            cli.events_grpc_local_bind.clone(),
+            file_get_all("eventsgrpclocalbind"),
+            None,
+        );
+        let events_grpc_bind = cli
+            .events_grpc_bind
+            .clone()
+            .or_else(|| file_get("eventsgrpcbind"));
+        validate_events_grpc_local_binds(&events_grpc_local_binds, events_grpc_bind.as_ref())?;
         let streamws_auth = cli
             .streamws_auth
             .or_else(|| file_get("streamwsauth").map(|v| conf_bool(&v)))
@@ -5407,7 +5426,8 @@ impl Config {
             fast_start_sha256,
             events_node_id: cli.events_node_id.or_else(|| file_get("eventsnodeid")),
             events_region: cli.events_region.or_else(|| file_get("eventsregion")),
-            events_grpc_bind: cli.events_grpc_bind.or_else(|| file_get("eventsgrpcbind")),
+            events_grpc_bind,
+            events_grpc_local_binds,
             events_grpc_allow_remote,
             events_grpc_max_conns: cli
                 .events_grpc_max_conns
@@ -7963,6 +7983,13 @@ pub struct CliArgs {
         help = "host:port to bind the events gRPC streaming server. Loopback bind is unauthenticated by default; a remote bind requires --events-grpc-allow-remote AND either --events-grpc-mtls, or --events-grpc-auth together with --events-grpc-tls-cert/--events-grpc-tls-key. Default: disabled"
     )]
     pub events_grpc_bind: Option<String>,
+
+    #[arg(
+        long = "events-grpc-local-bind",
+        value_name = "ADDR",
+        help = "Open an extra events gRPC listener beside --events-grpc-bind, on a loopback address only, always plain h2c (never TLS), with the same auth and server-wide caps; for a gateway or reverse proxy on the same host. Requires --events-grpc-bind (repeat for several)"
+    )]
+    pub events_grpc_local_bind: Vec<String>,
 
     #[arg(
         long = "events-grpc-allow-remote",
@@ -10798,6 +10825,7 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "server",
     "daemon",
     "events-grpc-allow-remote",
+    "events-grpc-local-bind",
     "events-grpc-mtls",
     "events-grpc-tls-cert",
     "events-grpc-tls-key",
@@ -10966,6 +10994,56 @@ fn resolve_reachable(
         nets.onion = false;
     }
     Ok(nets)
+}
+
+/// Check `--events-grpc-local-bind` values: each an `addr:port` on a
+/// loopback address, none repeated, none the same as `--events-grpc-bind`
+/// (`main`), and only with `main` set. A local listener is plain h2c, so one
+/// off loopback would expose an unencrypted stream (and any bearer token
+/// sent on it) to the network; that is refused, not warned about.
+fn validate_events_grpc_local_binds(binds: &[String], main: Option<&String>) -> Result<(), String> {
+    if binds.is_empty() {
+        return Ok(());
+    }
+    if main.is_none() {
+        return Err(
+            "--events-grpc-local-bind requires --events-grpc-bind (it adds a listener beside \
+             that one). For a loopback-only events gRPC server, set --events-grpc-bind to a \
+             loopback address instead."
+                .to_string(),
+        );
+    }
+    let main_addr = main.and_then(|m| m.parse::<SocketAddr>().ok());
+    let mut seen: Vec<SocketAddr> = Vec::with_capacity(binds.len());
+    for raw in binds {
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            format!(
+                "invalid --events-grpc-local-bind {raw:?}: {e}. Use [host]:port notation for IPv6."
+            )
+        })?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} is not a loopback address. A local listener is \
+                 plain h2c with no TLS; bind it to 127.0.0.1 or [::1], and use \
+                 --events-grpc-bind with TLS for remote clients."
+            ));
+        }
+        // Port 0 asks the OS for a free port, so it never clashes.
+        if addr.port() == 0 {
+            continue;
+        }
+        if seen.contains(&addr) {
+            return Err(format!("--events-grpc-local-bind={raw} is given twice"));
+        }
+        if main_addr == Some(addr) {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} is the same address as --events-grpc-bind; a \
+                 local listener needs an address of its own"
+            ));
+        }
+        seen.push(addr);
+    }
+    Ok(())
 }
 
 /// Check `-esploraproxybind` / `-electrumproxybind` values (`flag`): each
@@ -12156,6 +12234,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "eventsnodeid",
     "eventsregion",
     "eventsgrpcbind",
+    "eventsgrpclocalbind",
     "eventsgrpcallowremote",
     "eventsgrpcauth",
     "eventsgrpcmaxconns",
@@ -16565,6 +16644,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -16910,6 +16990,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -17243,6 +17324,117 @@ testactivationheight=bip34@2
         }
         // `inherit` (the default) is accepted without a bind.
         assert!(proxy_bind_config(&["-esploraproxyauth=inherit"], None).is_ok());
+    }
+
+    /// Without `--events-grpc-local-bind` nothing changes: no local
+    /// listeners, the main bind as given.
+    #[test]
+    fn events_grpc_local_binds_default_to_none() {
+        let c = proxy_bind_config(&[], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind, None);
+        let c = proxy_bind_config(&["--events-grpc-bind=127.0.0.1:50051"], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind.as_deref(), Some("127.0.0.1:50051"));
+    }
+
+    /// Local binds beside a main bind, repeatable, from the command line
+    /// (both spellings) and `bitcoin.conf`, which add up.
+    #[test]
+    fn events_grpc_local_binds_are_read_and_merged() {
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=0.0.0.0:50051",
+                "--events-grpc-local-bind=127.0.0.1:50052",
+                "-events-grpc-local-bind=[::1]:50053",
+                "--events-grpc-allow-remote=1",
+                "--events-grpc-mtls=1",
+                "--events-grpc-tls-cert=/nonexistent/cert.pem",
+                "--events-grpc-tls-key=/nonexistent/key.pem",
+                "--events-grpc-mtls-client-ca=/nonexistent/ca.pem",
+            ],
+            Some("eventsgrpclocalbind=127.0.0.1:50054\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.events_grpc_local_binds,
+            ["127.0.0.1:50052", "[::1]:50053", "127.0.0.1:50054"]
+        );
+        // From the file alone, with the main bind there too.
+        let c = proxy_bind_config(
+            &[],
+            Some("eventsgrpcbind=127.0.0.1:50051\neventsgrpclocalbind=127.0.0.1:50052\n"),
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds, ["127.0.0.1:50052"]);
+        // Port 0 may repeat: the OS picks a free port for each.
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds.len(), 2);
+    }
+
+    /// Refused: a local bind off loopback, one that does not parse, one
+    /// given twice (also across the file and the command line), one on the
+    /// main bind's address, and a local bind with no main bind.
+    #[test]
+    fn events_grpc_local_bind_misconfigurations_are_refused() {
+        let main = "--events-grpc-bind=127.0.0.1:50051";
+        for (args, conf, needle) in [
+            (
+                vec![main, "--events-grpc-local-bind=0.0.0.0:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=192.0.2.7:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=[::]:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=localhost:50052"],
+                None,
+                "invalid --events-grpc-local-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                ],
+                None,
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50052"],
+                Some("eventsgrpclocalbind=127.0.0.1:50052\n"),
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50051"],
+                None,
+                "same address as --events-grpc-bind",
+            ),
+            (
+                vec!["--events-grpc-local-bind=127.0.0.1:50052"],
+                None,
+                "requires --events-grpc-bind",
+            ),
+        ] {
+            let err = proxy_bind_config(&args, conf).expect_err(&format!("{args:?} refused"));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
     }
 
     #[test]

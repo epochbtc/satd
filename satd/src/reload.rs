@@ -1283,6 +1283,7 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("eventsnodeid", events_node_id),
         restart!("eventsregion", events_region),
         restart!("eventsgrpcbind", events_grpc_bind),
+        restart!("eventsgrpclocalbind", events_grpc_local_binds),
         restart!("eventsgrpcallowremote", events_grpc_allow_remote),
         restart!("eventsgrpcauth", events_grpc_auth),
         // gRPC admission caps are applied when the sink is built at

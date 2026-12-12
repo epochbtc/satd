@@ -320,6 +320,8 @@ struct ServerListenerStatusInner {
     stratum_v2: Option<String>,
     rpc_tls: Option<String>,
     events_grpc: Option<String>,
+    /// `--events-grpc-local-bind` listeners, once bound.
+    events_grpc_local: Option<Vec<String>>,
     streamws: Option<String>,
 }
 
@@ -370,6 +372,9 @@ impl ServerListenerStatus {
     }
     pub fn set_events_grpc(&self, bind: String) {
         self.inner.write().events_grpc = Some(bind);
+    }
+    pub fn set_events_grpc_local(&self, binds: Vec<String>) {
+        self.inner.write().events_grpc_local = Some(binds);
     }
     pub fn set_streamws(&self, bind: String) {
         self.inner.write().streamws = Some(bind);
@@ -4490,6 +4495,12 @@ pub async fn start(
         // also lets the streaming E2E harness discover the port without a
         // fixed-port TOCTOU.
         resp.insert("events_grpc".into(), listener(snap.events_grpc));
+        // The plain loopback listeners beside it: `null`, or
+        // `{"binds": [...]}` like the PROXY listeners above.
+        resp.insert(
+            "events_grpc_local".into(),
+            proxy_listeners(snap.events_grpc_local),
+        );
         resp.insert("streamws".into(), listener(snap.streamws));
         #[cfg(feature = "block-filter-index")]
         {
