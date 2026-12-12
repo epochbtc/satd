@@ -11031,7 +11031,8 @@ fn validate_events_grpc_local_binds(binds: &[String], main: Option<&String>) -> 
         if addr.port() == 0 {
             continue;
         }
-        if seen.contains(&addr) {
+        let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if seen.contains(&canonical) {
             return Err(format!("--events-grpc-local-bind={raw} is given twice"));
         }
         // The same address, or the same port under a wildcard main bind
@@ -11047,7 +11048,7 @@ fn validate_events_grpc_local_binds(binds: &[String], main: Option<&String>) -> 
                  the same port under a wildcard bind); a local listener needs a port of its own"
             ));
         }
-        seen.push(addr);
+        seen.push(canonical);
     }
     Ok(())
 }
@@ -17455,6 +17456,15 @@ testactivationheight=bip34@2
                 ],
                 None,
                 "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50052",
+                ],
+                None,
+                "given twice",
             ),
             (
                 vec!["--events-grpc-local-bind=127.0.0.1:50052"],
