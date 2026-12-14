@@ -334,13 +334,15 @@ pub fn block_script_flags(chain: Chain, height: u32, hash: &BlockHash) -> u32 {
         .iter()
         .find(|(net, h, _)| *net == chain && h == hash)
         .map_or(ALWAYS_ON_FLAGS, |(_, _, flags)| *flags);
-    base | buried_flags(chain, height)
+    base | buried_flags(chain, height) | crate::validation::checksigmux::script_flags(chain)
 }
 
 /// [`block_script_flags`] for a block that is not mined yet: the mempool's,
 /// a template's. No exception can apply to it.
 pub fn script_verify_flags(chain: Chain, height: u32) -> u32 {
-    ALWAYS_ON_FLAGS | buried_flags(chain, height)
+    ALWAYS_ON_FLAGS
+        | buried_flags(chain, height)
+        | crate::validation::checksigmux::script_flags(chain)
 }
 
 /// The flags Core gives every block but its exceptions.
@@ -439,13 +441,19 @@ pub const STANDARD_SCRIPT_VERIFY_FLAGS: u32 = {
 /// flag outside the consensus set (`btck_ScriptVerificationFlags_ALL`). The node's own
 /// verifier then checks the same inputs under the block's flags, as Core's
 /// `ConsensusScriptChecks` does, and stays the authority on validity.
+///
+/// On regtest under `-test=checksigmux` the prototype's flags are added, so
+/// a P2MR spend is checked as P2MR here and not discouraged as an unknown
+/// witness version.
 pub fn verify_policy_scripts(tx: &Transaction, prev_outputs: &[TxOut]) -> Result<(), ScriptError> {
-    consensus::verify_transaction(tx, prev_outputs, STANDARD_SCRIPT_VERIFY_FLAGS).map_err(
-        |(idx, e)| ScriptError::VerifyFailed {
+    let flags =
+        STANDARD_SCRIPT_VERIFY_FLAGS | crate::validation::checksigmux::script_flags_any_chain();
+    consensus::verify_transaction(tx, prev_outputs, flags).map_err(|(idx, e)| {
+        ScriptError::VerifyFailed {
             input: idx,
             reason: e.to_string(),
-        },
-    )
+        }
+    })
 }
 
 /// Script inputs the connect path has verified since startup.

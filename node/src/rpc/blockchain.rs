@@ -348,6 +348,9 @@ fn block_script_flag_names(chain: Chain, height: u32, hash: &BlockHash) -> Vec<&
         (consensus::VERIFY_CHECKLOCKTIMEVERIFY, "CHECKLOCKTIMEVERIFY"),
         (consensus::VERIFY_CHECKSEQUENCEVERIFY, "CHECKSEQUENCEVERIFY"),
         (consensus::VERIFY_NULLDUMMY, "NULLDUMMY"),
+        // The CHECKSIGMUX prototype's flags (regtest, `-test=checksigmux`).
+        (consensus::flags::VERIFY_P2MR, "P2MR"),
+        (consensus::flags::VERIFY_CHECKSIGMUX, "CHECKSIGMUX"),
     ]
     .into_iter()
     .filter(|(bit, _)| flags & bit != 0)

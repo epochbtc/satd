@@ -104,9 +104,32 @@ pub const ALL_FLAGS: u32 = (1u32 << (MAX_FLAGS_BIT + 1)) - 1;
 /// sets are built from `ALL_FLAGS` and never include it either.
 pub const VERIFY_MINIMALIF_BASE: u32 = 1 << 31;
 
-/// Check if a flags value contains only recognized bits.
+/// Prototype, not a Bitcoin Core flag: validate SegWit version 2 outputs
+/// with a 32-byte program as P2MR (BIP 360, draft v0.13.0). Without it they
+/// are an unknown witness version, valid unchecked, as Core treats them.
+///
+/// Set only on regtest under `-test=checksigmux` (the `prototype/checksigmux`
+/// branch). libbitcoinkernel knows neither this bit nor
+/// [`VERIFY_CHECKSIGMUX`], so the node refuses the switch unless the Rust
+/// engine runs alone.
+pub const VERIFY_P2MR: u32 = 1 << 21;
+
+/// Prototype, not a Bitcoin Core flag: run tapscript leaves of version
+/// `0xc2` under the CHECKSIGMUX rules (pqc-workgroup draft v0.0.1), in P2TR
+/// and P2MR outputs alike. Without it leaf version `0xc2` is an unknown leaf
+/// version, valid unchecked. Set as [`VERIFY_P2MR`] is.
+pub const VERIFY_CHECKSIGMUX: u32 = 1 << 22;
+
+/// The prototype's consensus flags, [`VERIFY_P2MR`] and
+/// [`VERIFY_CHECKSIGMUX`]. Outside [`ALL_FLAGS`], which mirrors Core's
+/// flag set, so Core's script tests and the differential harness, which
+/// build their flag sets from it, never set them.
+pub const PROTOTYPE_FLAGS: u32 = VERIFY_P2MR | VERIFY_CHECKSIGMUX;
+
+/// Check if a flags value contains only recognized bits: Core's, and the
+/// prototype's [`PROTOTYPE_FLAGS`].
 pub fn valid_flags(flags: u32) -> bool {
-    flags & !ALL_FLAGS == 0
+    flags & !(ALL_FLAGS | PROTOTYPE_FLAGS) == 0
 }
 
 /// Helper to check if a specific flag is set.
@@ -126,5 +149,16 @@ mod tests {
     #[test]
     fn all_pre_taproot_is_libconsensus_verify_all_without_taproot() {
         assert_eq!(VERIFY_ALL_PRE_TAPROOT, 0b1110_0001_0101);
+    }
+
+    /// The prototype's flags are accepted, lie outside Core's set and the
+    /// BIP 322 extension, and do not overlap each other.
+    #[test]
+    fn prototype_flags_are_valid_and_outside_cores_set() {
+        assert!(valid_flags(PROTOTYPE_FLAGS | ALL_FLAGS));
+        assert_eq!(PROTOTYPE_FLAGS & ALL_FLAGS, 0);
+        assert_eq!(PROTOTYPE_FLAGS & VERIFY_MINIMALIF_BASE, 0);
+        assert_eq!(VERIFY_P2MR & VERIFY_CHECKSIGMUX, 0);
+        assert!(!valid_flags(1 << 23));
     }
 }
