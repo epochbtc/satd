@@ -26,7 +26,16 @@ struct Fixture {
 /// A plain listener and a PROXY listener over a regtest chain, with the
 /// server's auth at `u:p` and `cfg` for the rest.
 async fn serve(cfg: EsploraConfig) -> Fixture {
+    serve_with_permits(cfg, None).await
+}
+
+/// [`serve`], with `permits` as the server's work permits.
+async fn serve_with_permits(
+    cfg: EsploraConfig,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
+) -> Fixture {
     let (mut state, dir) = crate::test_support::regtest_state();
+    state.work_permits = permits;
     state.config = Arc::new(EsploraConfig {
         auth: EsploraAuth::UserPass {
             username: "u".into(),
@@ -148,5 +157,54 @@ async fn the_proxy_bind_has_its_own_limits() {
     assert!(refused, "the PROXY listener's rate limit applies");
     for _ in 0..burst + 2 {
         assert!(is(&status(f.plain, b"", BASIC).await, "200"));
+    }
+}
+
+/// The whole response to `GET path` sent after `head` (with the server's
+/// auth): its status line and its body.
+async fn get(addr: SocketAddr, head: &[u8], path: &str) -> (String, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(head).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: t\r\n{BASIC}Connection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    (
+        head.lines().next().unwrap_or("").to_owned(),
+        body.to_owned(),
+    )
+}
+
+/// A request past `-esplorarequesttimeout` is answered 503 with a body that
+/// names the timeout, on the plain listener and behind a PROXY-protocol
+/// proxy alike, as every other Esplora error names its cause. The timeout
+/// used to answer with an empty body, so an address whose history took too
+/// long to read looked like a server that was down. The test holds the one
+/// work permit, so the address read waits for it until the timeout, as a
+/// read over a large history runs past it.
+///
+/// Perturbation: go back to `TimeoutLayer::with_status_code`.
+#[tokio::test]
+async fn a_timed_out_request_names_the_timeout() {
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let _held = Arc::clone(&permits).acquire_owned().await.unwrap();
+    let f = serve_with_permits(
+        EsploraConfig {
+            request_timeout: Duration::from_millis(200),
+            ..Default::default()
+        },
+        Some(permits),
+    )
+    .await;
+    let path = "/address/bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080/utxo";
+    for (addr, head) in [(f.plain, &b""[..]), (f.proxy, HEADER)] {
+        let (status, body) = get(addr, head, path).await;
+        assert!(status.contains(" 503 "), "{status}");
+        assert!(
+            body.contains("Request timed out after 200ms"),
+            "the 503 must say why, got {body:?}"
+        );
     }
 }
