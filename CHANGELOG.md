@@ -19,6 +19,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 - Events gRPC: `--events-grpc-local-bind` (`eventsgrpclocalbind`, repeatable, loopback only, requires `--events-grpc-bind`) opens an extra plain h2c listener beside the main one, for a gateway or reverse proxy on the same host, with the same auth and the server-wide caps shared; it is never TLS, and the main listener is unchanged. `getserverstatus` gains `events_grpc_local`.
 - Go events SDK: a stream the server refuses at open (`Unauthenticated`, `PermissionDenied`, `OutOfRange`, `ResourceExhausted`, or a non-gRPC answer from a reverse proxy or CDN) is now reported as that error, not as `ErrNodeTooOld`.
 - Electrum: a request past `-electrumrequesttimeout`, or whose handler fails, is answered under its own `id` (each request's, in a batch) before the connection closes, instead of a null-`id` error a client drops (or nothing); Esplora's timeout `503` now has a `Request timed out after …` body.
+- Rust events SDK (`satd-events-client`): a resilient subscription now reconnects after a transport-level connection drop (reported by tonic as `Unknown`), `ResourceExhausted` with a `retry-after` header becomes `StreamError::RateLimited` and the resilient helper waits that long, and `ClientBuilder::connect_timeout` bounds the connect.
 
 ## Releases
 

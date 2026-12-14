@@ -871,6 +871,7 @@ pub struct StreamClientBuilder {
     /// has explicitly accepted sending the token over an unencrypted endpoint.
     allow_insecure_token: bool,
     keepalive: Option<(Duration, Duration)>,
+    connect_timeout: Option<Duration>,
     allow_old_node: bool,
     #[cfg(feature = "tls")]
     tls: Option<TlsSettings>,
@@ -885,6 +886,7 @@ impl std::fmt::Debug for StreamClientBuilder {
             // the plaintext waiver is in force.
             .field("allow_insecure_token", &self.allow_insecure_token)
             .field("keepalive", &self.keepalive)
+            .field("connect_timeout", &self.connect_timeout)
             .field("allow_old_node", &self.allow_old_node);
         #[cfg(feature = "tls")]
         d.field("tls", &self.tls.is_some());
@@ -1011,6 +1013,15 @@ impl StreamClientBuilder {
         self
     }
 
+    /// Give up connecting after `timeout`, failing
+    /// [`connect`](Self::connect) with [`StreamError::Connect`]. Without it an
+    /// unreachable host can leave `connect` waiting on the operating system's
+    /// own (long) timeout. It bounds only the initial connect, not streams.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
     /// Connect the transport and return a ready [`StreamClient`].
     pub async fn connect(self) -> Result<StreamClient, StreamError> {
         // Captured before the match below moves `self.token`; the credential
@@ -1068,6 +1079,9 @@ impl StreamClientBuilder {
 
         let mut endpoint = Endpoint::from_shared(self.endpoint)
             .map_err(|e| StreamError::InvalidEndpoint(e.to_string()))?;
+        if let Some(timeout) = self.connect_timeout {
+            endpoint = endpoint.connect_timeout(timeout);
+        }
         if let Some((interval, timeout)) = self.keepalive {
             endpoint = endpoint
                 .http2_keep_alive_interval(interval)
@@ -1159,6 +1173,7 @@ impl StreamClient {
             token: None,
             allow_insecure_token: false,
             keepalive: None,
+            connect_timeout: None,
             allow_old_node: false,
             #[cfg(feature = "tls")]
             tls: None,
@@ -2432,5 +2447,214 @@ mod head_cursor_tests {
         .await;
         let asked = node.from_cursors.lock().unwrap().clone();
         assert_eq!(asked, vec![None, Some(HEAD)]);
+    }
+}
+
+/// Resilient reconnects after a refused open (`retry-after`) and after the
+/// connection is cut under a live stream, plus the connect timeout.
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use satd_events_proto::v1::node_event_stream_server::{NodeEventStream, NodeEventStreamServer};
+    use tokio_stream::Stream;
+
+    use crate::ResilientConfig;
+    use crate::resilience::Backoff;
+
+    type EventResult = Result<pb::NodeEvent, tonic::Status>;
+    type BoxStream = std::pin::Pin<Box<dyn Stream<Item = EventResult> + Send>>;
+
+    /// Refuses the first `refuse` opens with RESOURCE_EXHAUSTED carrying
+    /// `retry-after: 1`; every later stream sends one heartbeat and parks.
+    #[derive(Clone, Default)]
+    struct Node {
+        refuse: usize,
+        opens: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl NodeEventStream for Node {
+        type SubscribeStream = BoxStream;
+        type WatchStream = BoxStream;
+
+        async fn subscribe(
+            &self,
+            _: tonic::Request<pb::SubscribeRequest>,
+        ) -> Result<tonic::Response<BoxStream>, tonic::Status> {
+            let n = self.opens.fetch_add(1, Ordering::SeqCst);
+            if n < self.refuse {
+                let mut s = tonic::Status::resource_exhausted("slow down");
+                s.metadata_mut().insert("retry-after", "1".parse().unwrap());
+                return Err(s);
+            }
+            let hb = Ok(pb::NodeEvent {
+                schema_version: satd_events_proto::SCHEMA_VERSION,
+                body: Some(pb::node_event::Body::Heartbeat(pb::Heartbeat {
+                    uptime_ns: 1,
+                })),
+                ..Default::default()
+            });
+            let stream = tokio_stream::StreamExt::chain(
+                tokio_stream::iter(vec![hb]),
+                tokio_stream::pending(),
+            );
+            let mut resp = tonic::Response::new(Box::pin(stream) as BoxStream);
+            let md = resp.metadata_mut();
+            md.insert(compat::VERSION_HEADER, compat::SDK_VERSION.parse().unwrap());
+            md.insert(compat::SCHEMA_HEADER, "1".parse().unwrap());
+            Ok(resp)
+        }
+
+        async fn watch(
+            &self,
+            _: tonic::Request<tonic::Streaming<pb::SubscribeControl>>,
+        ) -> Result<tonic::Response<BoxStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+    }
+
+    async fn serve(node: Node) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(NodeEventStreamServer::new(node))
+                .serve_with_incoming(incoming),
+        );
+        addr
+    }
+
+    fn fast() -> Backoff {
+        Backoff {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(5),
+            multiplier: 2.0,
+            max_retries: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_surfaced_and_honoured_by_the_resilient_helper() {
+        let node = Node {
+            refuse: 1,
+            ..Default::default()
+        };
+        let addr = serve(node.clone()).await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+
+        // A plain open reports the refusal as RateLimited with the hint.
+        let err = client
+            .subscribe(SubscribeOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(
+            matches!(err, StreamError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(1)),
+            "{err:?}"
+        );
+
+        // The resilient helper waits out the hint, though its own backoff is 5 ms.
+        let node = Node {
+            refuse: 1,
+            ..Default::default()
+        };
+        let addr = serve(node.clone()).await;
+        let client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        );
+        let t = Instant::now();
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("recovers")
+            .expect("no error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert_eq!(node.opens.load(Ordering::SeqCst), 2);
+        assert!(
+            t.elapsed() >= Duration::from_millis(990),
+            "reconnected after {:?}, before the 1 s retry-after",
+            t.elapsed()
+        );
+    }
+
+    /// A TCP relay whose connections can be cut from the test, to model a
+    /// connection dying under a live stream.
+    async fn relay(
+        upstream: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let held = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut down, _)) = listener.accept().await {
+                let Ok(mut up) = tokio::net::TcpStream::connect(upstream).await else {
+                    continue;
+                };
+                let h = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                });
+                held.lock().unwrap().push(h);
+            }
+        });
+        (addr, conns)
+    }
+
+    #[tokio::test]
+    async fn a_connection_cut_under_a_live_stream_is_reconnected() {
+        let node = Node::default();
+        let upstream = serve(node.clone()).await;
+        let (addr, conns) = relay(upstream).await;
+        let client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        );
+        assert!(matches!(sub.next().await, Ok(Event::Heartbeat { .. })));
+
+        // Cut every relayed connection: the stream ends with a local transport
+        // error, not a status from the server.
+        for h in conns.lock().unwrap().drain(..) {
+            h.abort();
+        }
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("reconnects instead of hanging")
+            .expect("the drop is retried, not returned");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert!(node.opens.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// An address nothing answers (TEST-NET-1, reserved for documentation). On a
+    /// host with a route the SYN is dropped and only the timeout ends the wait;
+    /// on one without, the connect fails at once. Either way it must fail, and
+    /// quickly.
+    #[tokio::test]
+    async fn connect_timeout_bounds_an_unreachable_host() {
+        let t = Instant::now();
+        let res = StreamClient::builder("http://192.0.2.1:9")
+            .connect_timeout(Duration::from_millis(300))
+            .connect()
+            .await;
+        assert!(matches!(res, Err(StreamError::Connect(_))), "connected?");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
 }

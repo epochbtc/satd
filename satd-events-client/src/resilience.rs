@@ -496,7 +496,12 @@ impl ResilientSubscription {
                     {
                         return Err(self.last_error.take().unwrap_or(StreamError::ControlClosed));
                     }
-                    let delay = self.config.backoff.delay_for(self.reconnect_attempts - 1);
+                    let mut delay = self.config.backoff.delay_for(self.reconnect_attempts - 1);
+                    // A server-given `retry-after` is a floor on the wait.
+                    if let Some(hint) = self.last_error.as_ref().and_then(|e| e.retry_after_hint())
+                    {
+                        delay = delay.max(hint);
+                    }
                     tokio::time::sleep(delay).await;
                 }
                 match self.connect_once().await {

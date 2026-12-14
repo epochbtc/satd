@@ -64,11 +64,15 @@ pub enum StreamError {
     #[error("resource exhausted: {0}")]
     QuotaExhausted(#[source] Box<tonic::Status>),
 
-    /// Reserved for explicit rate-limit signaling in the resilience layer; not
-    /// produced yet. The server answers an over-rate `SetCursor` re-anchor
-    /// in-band, as [`Event::CursorRejected`](crate::Event::CursorRejected) with
+    /// A `RESOURCE_EXHAUSTED` status that carries a `retry-after` metadata value
+    /// (whole seconds): the server, or a gateway in front of it, said how long to
+    /// wait. Without that value the same status is
+    /// [`QuotaExhausted`](Self::QuotaExhausted). The resilient helpers wait at
+    /// least `retry_after` before reconnecting. (The server answers an over-rate
+    /// `SetCursor` re-anchor in-band, as
+    /// [`Event::CursorRejected`](crate::Event::CursorRejected) with
     /// [`CursorRejectReason::RateLimited`](crate::CursorRejectReason::RateLimited),
-    /// not with a status.
+    /// not with a status.)
     #[error("rate limited")]
     RateLimited {
         /// Suggested backoff before retrying, if known.
@@ -155,7 +159,12 @@ impl StreamError {
         match status.code() {
             Code::Unauthenticated => StreamError::Unauthenticated(Box::new(status)),
             Code::PermissionDenied => StreamError::PermissionDenied(Box::new(status)),
-            Code::ResourceExhausted => StreamError::QuotaExhausted(Box::new(status)),
+            Code::ResourceExhausted => match retry_after_secs(&status) {
+                Some(secs) => StreamError::RateLimited {
+                    retry_after: Some(Duration::from_secs(secs)),
+                },
+                None => StreamError::QuotaExhausted(Box::new(status)),
+            },
             _ => StreamError::Transport(Box::new(status)),
         }
     }
@@ -164,8 +173,10 @@ impl StreamError {
     ///
     /// `true` for transport failures the gRPC layer marks transient
     /// (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED`,
-    /// `RESOURCE_EXHAUSTED`), for connection failures, and for the reserved
-    /// `RateLimited`. `false` for permanent conditions — bad endpoint/token,
+    /// `RESOURCE_EXHAUSTED`), for connection failures, for
+    /// `RateLimited`, and for a connection dropped under a live stream (an h2,
+    /// hyper or I/O error, which tonic reports as `UNKNOWN`). `false` for
+    /// permanent conditions — bad endpoint/token,
     /// `PERMISSION_DENIED`, client-side argument errors. `Unauthenticated` is
     /// reported non-retryable: a blind retry with the same token will not help;
     /// the caller should re-auth and reconnect deliberately. `NodeTooOld` and
@@ -177,17 +188,57 @@ impl StreamError {
             StreamError::Connect(_) => true,
             StreamError::RateLimited { .. } => true,
             StreamError::QuotaExhausted(_) => true,
-            StreamError::Transport(s) => matches!(
-                s.code(),
-                Code::Unavailable
-                    | Code::DeadlineExceeded
-                    | Code::Aborted
-                    | Code::Cancelled
-                    | Code::ResourceExhausted
-            ),
+            StreamError::Transport(s) => {
+                matches!(
+                    s.code(),
+                    Code::Unavailable
+                        | Code::DeadlineExceeded
+                        | Code::Aborted
+                        | Code::Cancelled
+                        | Code::ResourceExhausted
+                ) || is_connection_drop(s)
+            }
             _ => false,
         }
     }
+
+    /// The server's suggested wait before retrying, when it gave one
+    /// ([`RateLimited`](Self::RateLimited)), capped at five minutes.
+    pub(crate) fn retry_after_hint(&self) -> Option<Duration> {
+        match self {
+            StreamError::RateLimited { retry_after } => retry_after.map(|d| d.min(MAX_RETRY_AFTER)),
+            _ => None,
+        }
+    }
+}
+
+/// Longest `retry-after` the resilient helpers will honour.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+fn retry_after_secs(status: &tonic::Status) -> Option<u64> {
+    status
+        .metadata()
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether `status` is the client's own report of a connection that went away
+/// (an h2, hyper or I/O error) rather than an answer from the server.
+///
+/// tonic reports an abrupt close mid-stream as `Unknown` ("h2 protocol error:
+/// error reading a body from connection"), or `Internal` for an h2 reset, where
+/// the Go SDK sees `Unavailable`. A status decoded from the wire never has a
+/// `source`; one built from a local transport error always does, which is what
+/// tells a dropped connection from an `Unknown` the server sent on purpose
+/// (that one must not be retried forever).
+fn is_connection_drop(status: &tonic::Status) -> bool {
+    use std::error::Error;
+    matches!(status.code(), tonic::Code::Unknown | tonic::Code::Internal)
+        && status.source().is_some()
 }
 
 impl From<tonic::Status> for StreamError {
@@ -199,5 +250,57 @@ impl From<tonic::Status> for StreamError {
 impl From<tonic::transport::Error> for StreamError {
     fn from(e: tonic::transport::Error) -> Self {
         StreamError::Connect(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::{Code, Status};
+
+    fn with_retry_after(code: Code, value: &str) -> Status {
+        let mut s = Status::new(code, "slow down");
+        s.metadata_mut()
+            .insert("retry-after", value.parse().unwrap());
+        s
+    }
+
+    #[test]
+    fn resource_exhausted_with_retry_after_is_rate_limited() {
+        let e = StreamError::from_status(with_retry_after(Code::ResourceExhausted, "7"));
+        assert!(
+            matches!(e, StreamError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(7)),
+            "{e:?}"
+        );
+        assert!(e.is_retryable());
+        assert_eq!(e.retry_after_hint(), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn retry_after_is_capped_and_needs_a_number() {
+        let e = StreamError::from_status(with_retry_after(Code::ResourceExhausted, "999999"));
+        assert_eq!(e.retry_after_hint(), Some(MAX_RETRY_AFTER));
+        // Not seconds (an HTTP date, say): stay a plain quota error.
+        let e = StreamError::from_status(with_retry_after(
+            Code::ResourceExhausted,
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+        ));
+        assert!(matches!(e, StreamError::QuotaExhausted(_)), "{e:?}");
+        let e = StreamError::from_status(Status::resource_exhausted("full"));
+        assert!(matches!(e, StreamError::QuotaExhausted(_)), "{e:?}");
+        assert_eq!(e.retry_after_hint(), None);
+    }
+
+    #[test]
+    fn a_local_transport_drop_is_retryable_but_a_server_unknown_is_not() {
+        // What tonic builds when the connection dies under a stream.
+        let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        let dropped = Status::from_error(Box::new(io));
+        assert_eq!(dropped.code(), Code::Unknown);
+        assert!(StreamError::from_status(dropped).is_retryable());
+
+        // An `Unknown` (or `Internal`) the server sent has no local source.
+        assert!(!StreamError::from_status(Status::unknown("boom")).is_retryable());
+        assert!(!StreamError::from_status(Status::internal("boom")).is_retryable());
     }
 }
