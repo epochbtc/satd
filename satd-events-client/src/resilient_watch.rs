@@ -68,6 +68,7 @@ use crate::client::{
 };
 use crate::error::StreamError;
 use crate::event::{Cursor, CursorRejectReason, Event, WatchAddRejectReason, WatchAddRejected};
+use crate::resilience::BARE_ENDING_LIMIT;
 use crate::resilience::{Backoff, CursorStore, NoopCursorStore};
 
 /// A boxed integrator error returned by a watch-set loader.
@@ -1272,6 +1273,12 @@ pub struct ResilientWatch {
     add_retry_attempts: HashMap<Vec<u8>, u32>,
     /// The most recent retryable error, surfaced if `max_retries` is exhausted.
     last_error: Option<StreamError>,
+    /// Whether the current stream has delivered an event since it opened.
+    delivered: bool,
+    /// Consecutive streams that ended with a bare `Unknown`/`Internal` status
+    /// after delivering events. Events do not reset it, so a server that fails
+    /// this way every time still surfaces the error.
+    bare_endings: u32,
 }
 
 impl ResilientWatch {
@@ -1293,6 +1300,8 @@ impl ResilientWatch {
             pending_add_retries: Vec::new(),
             add_retry_attempts: HashMap::new(),
             last_error: None,
+            delivered: false,
+            bare_endings: 0,
         }
     }
 
@@ -1836,11 +1845,26 @@ impl ResilientWatch {
                     {
                         return Err(self.last_error.take().unwrap_or(StreamError::ControlClosed));
                     }
-                    let delay = self.config.backoff.delay_for(self.reconnect_attempts - 1);
+                    let mut delay = self.config.backoff.delay_for(self.reconnect_attempts - 1);
+                    // A server-given `retry-after` is a floor on the wait.
+                    if let Some(hint) = self.last_error.as_ref().and_then(|e| e.retry_after()) {
+                        delay = delay.max(hint);
+                    }
                     tokio::time::sleep(delay).await;
                 }
                 match self.connect().await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // A server `retry-after` applied to the attempt that
+                        // just succeeded; it must not floor a later reconnect.
+                        if self
+                            .last_error
+                            .as_ref()
+                            .is_some_and(|e| e.retry_after().is_some())
+                        {
+                            self.last_error = None;
+                        }
+                        self.delivered = false;
+                    }
                     Err(e) if is_reconnectable(&e) => {
                         self.teardown();
                         self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
@@ -1875,6 +1899,7 @@ impl ResilientWatch {
             };
             match msg {
                 Ok(Some(ev)) => {
+                    self.delivered = true;
                     self.reconnect_attempts = 0;
                     self.last_error = None;
                     let cur = self.stream.as_ref().and_then(|s| s.cursor().copied());
@@ -1885,10 +1910,21 @@ impl ResilientWatch {
                     // Handled internally (a transient re-anchor retry): loop.
                 }
                 Ok(None) => {
+                    self.bare_endings = 0;
                     self.teardown();
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                 }
-                Err(e) if e.is_retryable() => {
+                Err(e) if e.is_retryable() || (self.delivered && e.is_unclassified_status()) => {
+                    if !e.is_retryable() {
+                        self.bare_endings = self.bare_endings.saturating_add(1);
+                        if self.bare_endings
+                            > self.config.backoff.max_retries.unwrap_or(BARE_ENDING_LIMIT)
+                        {
+                            return Err(e);
+                        }
+                    } else {
+                        self.bare_endings = 0;
+                    }
                     self.teardown();
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                     self.last_error = Some(e);
