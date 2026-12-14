@@ -684,6 +684,11 @@ pub struct Config {
     /// active on regtest; satd keeps it behind this switch until Core
     /// releases it. `main` installs it as it does `regtest_bip94`.
     pub regtest_bip54: bool,
+    /// satd's `-test=checksigmux` (regtest only, prototype branch): enforce
+    /// P2MR (BIP 360) and CHECKSIGMUX leaves from genesis. Refused unless
+    /// `-consensus=rust`, since libbitcoinkernel does not know the rules.
+    /// `main` installs it as it does `regtest_bip54`.
+    pub regtest_checksigmux: bool,
     /// Core's `-test=addrman` (regtest only): a deterministic address book,
     /// with a fixed slot key and seeded randomness. `main` sets it on the
     /// peer manager before `peers.dat` is read.
@@ -3311,7 +3316,7 @@ impl Config {
         // other option (`reindex_after_failure_noninteractive_yes`) is
         // refused by name, since accepting and ignoring it would run the
         // node differently from what the caller asked for.
-        let (regtest_bip94, regtest_bip54, test_addrman) = {
+        let (regtest_bip94, regtest_bip54, regtest_checksigmux, test_addrman) = {
             let mut values: Vec<String> = cli.test.clone();
             values.extend(file_get_all("test"));
             if !values.is_empty() && chain != Chain::Regtest {
@@ -3319,15 +3324,17 @@ impl Config {
             }
             let mut bip94 = false;
             let mut bip54 = false;
+            let mut checksigmux = false;
             let mut addrman = false;
             for v in &values {
                 match v.as_str() {
                     "bip94" => bip94 = true,
                     "bip54" => bip54 = true,
+                    "checksigmux" => checksigmux = true,
                     "addrman" => addrman = true,
                     "reindex_after_failure_noninteractive_yes" => {
                         return Err(format!(
-                            "satd does not support -test={v}; it supports -test=addrman, -test=bip94 and -test=bip54 only."
+                            "satd does not support -test={v}; it supports -test=addrman, -test=bip94, -test=bip54 and -test=checksigmux only."
                         ));
                     }
                     _ => eprintln!(
@@ -3335,7 +3342,7 @@ impl Config {
                     ),
                 }
             }
-            (bip94, bip54, addrman)
+            (bip94, bip54, checksigmux, addrman)
         };
 
         // `-vbparams=deployment:start:end[:min_activation_height]`
@@ -4831,6 +4838,17 @@ impl Config {
                 None => from_file.unwrap_or(ConsensusEngine::CppShadow),
             }
         };
+        // The CHECKSIGMUX prototype's rules exist only in the Rust engine.
+        // libbitcoinkernel refuses their flags, and a shadow engine would
+        // treat every P2MR spend as an unknown witness version, valid
+        // unchecked, and so disagree on every invalid one.
+        if regtest_checksigmux && consensus != ConsensusEngine::Rust {
+            return Err(
+                "-test=checksigmux requires -consensus=rust: the prototype's rules exist only \
+                 in the Rust engine"
+                    .to_string(),
+            );
+        }
 
         let dbcache_size = {
             let parse = |raw: &str| {
@@ -4926,6 +4944,7 @@ impl Config {
             regtest_bip94,
             test_addrman,
             regtest_bip54,
+            regtest_checksigmux,
             mocktime,
             mempoolfullrbf,
             maxmempool,
@@ -6392,7 +6411,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "OPTION",
-        help = "Regtest only: pass a test-only option (repeatable). satd supports addrman (use deterministic addrman), bip94 (enforce BIP94 consensus rules) and bip54 (enforce BIP54 consensus rules); matches Core's -test"
+        help = "Regtest only: pass a test-only option (repeatable). satd supports addrman (use deterministic addrman), bip94 (enforce BIP94 consensus rules), bip54 (enforce BIP54 consensus rules) and checksigmux (prototype: enforce P2MR and CHECKSIGMUX leaves; needs -consensus=rust); matches Core's -test"
     )]
     pub test: Vec<String>,
 
@@ -15691,6 +15710,42 @@ rpcport=8332
         assert_eq!(cfg.alert_mempool_full_pct, 75);
         assert_eq!(cfg.alert_peer_floor, 0, "0 must disable, not fall back");
         assert_eq!(cfg.alert_reorg_depth, 6);
+    }
+
+    /// The CHECKSIGMUX prototype's `-test=checksigmux`: accepted on regtest
+    /// with `-consensus=rust` only. Under any other engine it is refused,
+    /// since libbitcoinkernel does not know the rules; off regtest it is
+    /// refused as every `-test` option is.
+    #[test]
+    fn test_checksigmux_needs_regtest_and_the_rust_engine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = |args: &[&str]| {
+            let mut argv = vec!["satd", "--datadir", dir.path().to_str().unwrap()];
+            argv.extend_from_slice(args);
+            Config::from_cli(parse_cli(argv).unwrap())
+        };
+        assert!(!with(&["--regtest"]).unwrap().regtest_checksigmux);
+        let cfg = with(&["--regtest", "--test=checksigmux", "--consensus=rust"]).unwrap();
+        assert!(cfg.regtest_checksigmux && !cfg.regtest_bip54 && !cfg.test_addrman);
+        for engine in [None, Some("cpp"), Some("cpp-shadow"), Some("rust-shadow")] {
+            let flag;
+            let mut args = vec!["--regtest", "--test=checksigmux"];
+            if let Some(e) = engine {
+                flag = format!("--consensus={e}");
+                args.push(&flag);
+            }
+            let Err(err) = with(&args) else {
+                panic!("{engine:?}: accepted")
+            };
+            assert!(
+                err.contains("requires -consensus=rust"),
+                "{engine:?}: {err}"
+            );
+        }
+        let Err(err) = with(&["--test=checksigmux", "--consensus=rust"]) else {
+            panic!("accepted off regtest")
+        };
+        assert!(err.contains("only be used with regtest"), "{err}");
     }
 
     /// Core's `-test=addrman`: accepted on regtest (it was refused by name),

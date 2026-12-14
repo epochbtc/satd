@@ -790,6 +790,16 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         node::validation::pow::set_regtest_bip54().expect("regtest BIP 54 installed twice");
     }
 
+    // Same for `-test=checksigmux` (regtest only, `-consensus=rust` only).
+    if config.regtest_checksigmux {
+        node::validation::checksigmux::set_regtest_checksigmux()
+            .expect("regtest CHECKSIGMUX installed twice");
+        tracing::warn!(
+            "Prototype: P2MR and CHECKSIGMUX leaves are enforced on this regtest chain \
+             (-test=checksigmux). Draft rules, unaudited cryptography."
+        );
+    }
+
     // `-mocktime=N`: install the mock clock at startup (regtest only).
     if let Some(t) = config.mocktime
         && t > 0
