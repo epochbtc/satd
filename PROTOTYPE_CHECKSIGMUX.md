@@ -20,6 +20,17 @@ The draft assigns only `0x02`. Every other flag this branch uses is a
 placeholder in `0xE0`–`0xEF`, chosen here, and not a proposal for the
 final value.
 
+| Flag | Scheme | Key data | Signature data | Cost | Specification |
+|---|---|---|---|---|---|
+| `0x02` | BIP 340 Schnorr | 32 | 64 | 50 | `schnorr-bip340.mediawiki`, CHECKSIGMUX `ae38afd0` |
+| `0xE0` (placeholder) | bk383 Schnorr | 48 | 96 | 147 | `bip-bk-schnorr`, `bip-bk-tapscript`, rbitcoin-org/bips `cd00adba` |
+| `0xE1` (placeholder) | bk511 Schnorr | 64 | 128 | 195 | same |
+| `0xE2` (placeholder) | Finney-512 Schnorr | 64 | 128 | 190 | "The Big Beautiful Curve" v0.4.1, shocknet-justin/bips `813866b6` |
+
+Sizes are bytes, after the flag and before the `hash_type` byte. Each cost
+is the proposal's own per-check figure. The three curves share one verifier,
+`consensus/src/mux/weierstrass.rs`, which takes each curve as constants.
+
 ## What this is not
 
 - **Not a proposal.** The branch implements other people's drafts as they
@@ -67,7 +78,7 @@ the node sets on regtest under the switch
 | Switch, regtest and engine guards | done |
 | P2MR outputs and spends | done |
 | Leaf version `0xc2`, flag `0x02` | done |
-| bk383, bk511, Finney-512 | to do |
+| bk383, bk511, Finney-512 | done |
 | P-521, SHRINCS | to do |
 | Relay and mining policy by flag | to do |
 | Regtest walkthrough tooling | to do |

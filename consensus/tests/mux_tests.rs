@@ -288,7 +288,8 @@ fn a_flag_0x02_key_of_the_wrong_size_fails_verification() {
 
 #[test]
 fn a_reserved_flag_passes_and_is_discouraged() {
-    for flag in [0x00, 0x01, 0x03, 0xe0, 0xff] {
+    // Outside 0x02 and the prototype's placeholder range 0xE0-0xEF.
+    for flag in [0x00, 0x01, 0x03, 0xdf, 0xf0, 0xff] {
         for key in [vec![flag], vec![flag, 1, 2, 3]] {
             let script = checksig_script(&key);
             let (control, spk) = p2mr(MUX, &script);
@@ -348,7 +349,7 @@ fn checksigadd_mixes_schemes_in_one_threshold() {
     // 2-of-2: a flag 0x02 key and a key of a reserved flag. Each signer
     // needs to know nothing of the other's scheme.
     let signer = Signer::new(0x11);
-    let other = vec![0xe7, 9, 9, 9];
+    let other = vec![0x77, 9, 9, 9];
     let script = [
         push(&signer.mux_key()),
         vec![OP_CHECKSIG],
@@ -378,7 +379,7 @@ fn checksigadd_mixes_schemes_in_one_threshold() {
 
 #[test]
 fn checksigadd_refuses_an_n_over_four_bytes() {
-    let script = [push(&[0xe7]), vec![OP_CHECKSIGADD]].concat();
+    let script = [push(&[0x77]), vec![OP_CHECKSIGADD]].concat();
     let (control, spk) = p2mr(MUX, &script);
     let (tx, prevs) = spend(&spk, vec![vec![1], vec![1, 0, 0, 0, 0], script, control]);
     assert_eq!(verify(&tx, &prevs, CONSENSUS), Err(ScriptError::ScriptNum));
@@ -478,7 +479,7 @@ fn reserved_flags_cost_nothing() {
     let mut script = Vec::new();
     for _ in 0..40 {
         script.extend([OP_DUP]);
-        script.extend(push(&[0xe9]));
+        script.extend(push(&[0x79]));
         script.push(OP_CHECKSIGVERIFY);
     }
     script.extend([OP_DROP, OP_TRUE]);
@@ -532,4 +533,197 @@ fn a_p2tr_output_spends_through_a_0xc2_leaf() {
         verify(&changed, &prevs, CONSENSUS),
         Err(ScriptError::MuxSig)
     );
+}
+
+/// A signer for any of the prototype's schemes, the key `flag || pubkey`.
+enum AnySigner {
+    Bip340(Signer),
+    Bk383([u8; 48]),
+    Bk511([u8; 64]),
+    Finney512([u8; 64]),
+}
+
+impl AnySigner {
+    fn all() -> Vec<AnySigner> {
+        let mut bk383 = [0x31; 48];
+        bk383[0] = 0x11;
+        let mut bk511 = [0x32; 64];
+        bk511[0] = 0x12;
+        let mut finney = [0x33; 64];
+        finney[0] = 0x13;
+        vec![
+            AnySigner::Bip340(Signer::new(0x11)),
+            AnySigner::Bk383(bk383),
+            AnySigner::Bk511(bk511),
+            AnySigner::Finney512(finney),
+        ]
+    }
+
+    fn flag(&self) -> u8 {
+        match self {
+            AnySigner::Bip340(_) => consensus::mux::FLAG_BIP340,
+            AnySigner::Bk383(_) => consensus::mux::FLAG_BK383,
+            AnySigner::Bk511(_) => consensus::mux::FLAG_BK511,
+            AnySigner::Finney512(_) => consensus::mux::FLAG_FINNEY512,
+        }
+    }
+
+    fn key(&self) -> Vec<u8> {
+        use consensus::mux::{bk, finney};
+        let data = match self {
+            AnySigner::Bip340(s) => s.xonly().to_vec(),
+            AnySigner::Bk383(sk) => bk::bk383().public_key(sk).unwrap(),
+            AnySigner::Bk511(sk) => bk::bk511().public_key(sk).unwrap(),
+            AnySigner::Finney512(sk) => finney::public_key(sk).unwrap(),
+        };
+        [&[self.flag()][..], &data].concat()
+    }
+
+    /// `signature_data || SIGHASH_ALL` over the CHECKSIGMUX message.
+    fn sign(&self, tx: &Transaction, prevs: &[TxOut], script: &[u8]) -> Vec<u8> {
+        use consensus::mux::{bk, finney};
+        let msg = message(tx, prevs, MUX, script, self.flag());
+        let mut sig = match self {
+            AnySigner::Bip340(s) => s.sign(msg),
+            AnySigner::Bk383(sk) => bk::bk383().sign(sk, &msg, &[0; 32]).unwrap(),
+            AnySigner::Bk511(sk) => bk::bk511().sign(sk, &msg, &[0; 32]).unwrap(),
+            AnySigner::Finney512(sk) => finney::sign(sk, &msg, &[0; 64]).unwrap(),
+        };
+        sig.push(SIGHASH_ALL);
+        sig
+    }
+}
+
+#[test]
+fn every_scheme_spends_under_its_flag() {
+    for signer in AnySigner::all() {
+        let scheme = consensus::mux::scheme(signer.flag()).unwrap();
+        let key = signer.key();
+        assert_eq!(key.len(), 1 + scheme.key_len, "{}", scheme.name);
+        let script = checksig_script(&key);
+        let (control, spk) = p2mr(MUX, &script);
+        let (mut tx, prevs) = spend(&spk, vec![]);
+        let sig = signer.sign(&tx, &prevs, &script);
+        assert_eq!(sig.len(), scheme.sig_len + 1, "{}", scheme.name);
+        tx.input[0].witness = Witness::from_slice(&[sig.clone(), script.clone(), control.clone()]);
+        assert_eq!(verify(&tx, &prevs, CONSENSUS), Ok(()), "{}", scheme.name);
+
+        // The signature covers the outputs.
+        let mut changed = tx.clone();
+        changed.output[0].value = Amount::from_sat(89_999);
+        assert_eq!(
+            verify(&changed, &prevs, CONSENSUS),
+            Err(ScriptError::MuxSig),
+            "{}",
+            scheme.name
+        );
+
+        // One byte short or long of the scheme's size fails.
+        for bad in [
+            [&sig[..sig.len() - 2], &[SIGHASH_ALL][..]].concat(),
+            [&sig[..sig.len() - 1], &[0, SIGHASH_ALL][..]].concat(),
+        ] {
+            let mut tx = tx.clone();
+            tx.input[0].witness = Witness::from_slice(&[bad, script.clone(), control.clone()]);
+            assert_eq!(
+                verify(&tx, &prevs, CONSENSUS),
+                Err(ScriptError::MuxSig),
+                "{}",
+                scheme.name
+            );
+        }
+
+        // The same key data under another defined flag fails.
+        let other = if signer.flag() == consensus::mux::FLAG_BK511 {
+            consensus::mux::FLAG_FINNEY512
+        } else {
+            consensus::mux::FLAG_BK511
+        };
+        let swapped = [&[other][..], &key[1..]].concat();
+        let script2 = checksig_script(&swapped);
+        let (control2, spk2) = p2mr(MUX, &script2);
+        let (mut tx2, prevs2) = spend(&spk2, vec![]);
+        let sig2 = signer.sign(&tx2, &prevs2, &script2);
+        tx2.input[0].witness = Witness::from_slice(&[sig2, script2, control2]);
+        // Charged at the other scheme's cost, which may exceed the budget.
+        let budget = 50 + tx2.input[0].witness.size() as i64;
+        let want = if consensus::mux::scheme(other).unwrap().cost <= budget {
+            ScriptError::MuxSig
+        } else {
+            ScriptError::TapscriptValidationWeight
+        };
+        assert_eq!(
+            verify(&tx2, &prevs2, CONSENSUS),
+            Err(want),
+            "{}",
+            scheme.name
+        );
+    }
+}
+
+#[test]
+fn each_scheme_charges_its_own_cost() {
+    // `k` checks of one signature: spends exactly while k·cost fits the
+    // budget of 50 + witness size.
+    for signer in AnySigner::all() {
+        let scheme = consensus::mux::scheme(signer.flag()).unwrap();
+        let mut seen = (false, false);
+        for k in 1..12 {
+            let mut script = Vec::new();
+            for _ in 1..k {
+                script.push(OP_DUP);
+                script.extend(push(&signer.key()));
+                script.push(OP_CHECKSIGVERIFY);
+            }
+            script.extend(checksig_script(&signer.key()));
+            let (control, spk) = p2mr(MUX, &script);
+            let (mut tx, prevs) = spend(&spk, vec![]);
+            let sig = signer.sign(&tx, &prevs, &script);
+            tx.input[0].witness = Witness::from_slice(&[sig, script, control]);
+            let budget = 50 + tx.input[0].witness.size() as i64;
+            let want = if k * scheme.cost <= budget {
+                seen.0 = true;
+                Ok(())
+            } else {
+                seen.1 = true;
+                Err(ScriptError::TapscriptValidationWeight)
+            };
+            assert_eq!(
+                verify(&tx, &prevs, CONSENSUS),
+                want,
+                "{} k {k}",
+                scheme.name
+            );
+        }
+        assert!(seen.0 && seen.1, "{}", scheme.name);
+    }
+}
+
+#[test]
+fn one_threshold_mixes_all_four_schemes() {
+    // 4-of-4 over bip340, bk383, bk511 and Finney-512 keys.
+    let signers = AnySigner::all();
+    let mut script = Vec::new();
+    for (i, s) in signers.iter().enumerate() {
+        script.extend(push(&s.key()));
+        script.push(if i == 0 { OP_CHECKSIG } else { OP_CHECKSIGADD });
+    }
+    script.extend([0x54, OP_NUMEQUAL]); // OP_4 OP_NUMEQUAL
+    let (control, spk) = p2mr(MUX, &script);
+    let (mut tx, prevs) = spend(&spk, vec![]);
+    let sigs: Vec<Vec<u8>> = signers
+        .iter()
+        .map(|s| s.sign(&tx, &prevs, &script))
+        .collect();
+    // The first key's signature is on top: push in reverse.
+    let mut witness: Vec<Vec<u8>> = sigs.iter().rev().cloned().collect();
+    witness.extend([script.clone(), control.clone()]);
+    tx.input[0].witness = Witness::from_slice(&witness);
+    assert_eq!(verify(&tx, &prevs, CONSENSUS), Ok(()));
+
+    // Without the Finney-512 signature it is 3 of 4.
+    let mut short = witness.clone();
+    short[0] = vec![];
+    tx.input[0].witness = Witness::from_slice(&short);
+    assert_eq!(verify(&tx, &prevs, CONSENSUS), Err(ScriptError::EvalFalse));
 }

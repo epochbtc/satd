@@ -231,7 +231,7 @@ fn a_checksigmux_leaf_spends_with_a_flag_0x02_signature() {
 #[test]
 fn a_reserved_flag_is_valid_but_not_relayed() {
     let node = TestNode::start(&["--test=checksigmux", "--consensus=rust"]);
-    let script = [&[2][..], &[0xe0, 1], &[0xac]].concat(); // <0xe0 01> OP_CHECKSIG
+    let script = [&[2][..], &[0xf0, 1], &[0xac]].concat(); // <0xf0 01> OP_CHECKSIG
     let (control, spk) = leaf_of_version(0xc2, &script);
     let (outpoint, value) = fund(&node, &spk);
     let tx = spend(outpoint, value, &[vec![1], script, control]);
