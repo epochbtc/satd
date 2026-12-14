@@ -221,6 +221,13 @@ pub enum LagPolicy {
     Surface,
 }
 
+/// How many consecutive streams may end with a bare `Unknown`/`Internal` status
+/// (after delivering events) before the helpers give up and return the error,
+/// when [`Backoff::max_retries`] is unset. Such a status is reconnected through
+/// because it may be a truncated stream or a proxy failure, but a server that
+/// sends it every time must not be retried forever.
+pub(crate) const BARE_ENDING_LIMIT: u32 = 5;
+
 /// Exponential reconnect backoff. Delays grow `initial * multiplier^attempt`,
 /// capped at `max`. No jitter is applied (a single client reconnecting to a
 /// single node needs none); add it externally if fanning many clients at one
@@ -373,6 +380,10 @@ pub struct ResilientSubscription {
     last_error: Option<StreamError>,
     /// Whether the current stream has delivered an event since it opened.
     delivered: bool,
+    /// Consecutive streams that ended with a bare `Unknown`/`Internal` status
+    /// after delivering events. Events do not reset it, so a server that fails
+    /// this way every time still surfaces the error.
+    bare_endings: u32,
 }
 
 impl ResilientSubscription {
@@ -394,6 +405,7 @@ impl ResilientSubscription {
             reconnect_attempts: 0,
             last_error: None,
             delivered: false,
+            bare_endings: 0,
         }
     }
 
@@ -501,8 +513,7 @@ impl ResilientSubscription {
                     }
                     let mut delay = self.config.backoff.delay_for(self.reconnect_attempts - 1);
                     // A server-given `retry-after` is a floor on the wait.
-                    if let Some(hint) = self.last_error.as_ref().and_then(|e| e.retry_after_hint())
-                    {
+                    if let Some(hint) = self.last_error.as_ref().and_then(|e| e.retry_after()) {
                         delay = delay.max(hint);
                     }
                     tokio::time::sleep(delay).await;
@@ -514,7 +525,7 @@ impl ResilientSubscription {
                         if self
                             .last_error
                             .as_ref()
-                            .is_some_and(|e| e.retry_after_hint().is_some())
+                            .is_some_and(|e| e.retry_after().is_some())
                         {
                             self.last_error = None;
                         }
@@ -552,12 +563,23 @@ impl ResilientSubscription {
                     // Event consumed internally (auto-resumed lag): loop.
                 }
                 Ok(None) => {
+                    self.bare_endings = 0;
                     // Server closed the stream cleanly; reconnect from resume,
                     // backing off since this connection yielded nothing new.
                     self.stream = None;
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                 }
                 Err(e) if e.is_retryable() || (self.delivered && e.is_unclassified_status()) => {
+                    if !e.is_retryable() {
+                        self.bare_endings = self.bare_endings.saturating_add(1);
+                        if self.bare_endings
+                            > self.config.backoff.max_retries.unwrap_or(BARE_ENDING_LIMIT)
+                        {
+                            return Err(e);
+                        }
+                    } else {
+                        self.bare_endings = 0;
+                    }
                     self.stream = None;
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                     self.last_error = Some(e);

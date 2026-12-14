@@ -2491,6 +2491,11 @@ mod reconnect_tests {
         empty_open: bool,
         /// The first stream sends a heartbeat, then a bare `Internal` status.
         internal_after_event: bool,
+        /// Every stream sends a heartbeat, then a bare `Internal` status.
+        internal_always: bool,
+        /// The refusals are UNAVAILABLE (a gateway's 503) rather than
+        /// RESOURCE_EXHAUSTED.
+        unavailable: bool,
         /// Every open fails with a bare `Internal` status.
         internal_at_open: bool,
         opens: Arc<AtomicUsize>,
@@ -2507,7 +2512,11 @@ mod reconnect_tests {
         ) -> Result<tonic::Response<BoxStream>, tonic::Status> {
             let n = self.opens.fetch_add(1, Ordering::SeqCst);
             if n < self.refuse {
-                let mut s = tonic::Status::resource_exhausted("slow down");
+                let mut s = if self.unavailable {
+                    tonic::Status::unavailable("busy")
+                } else {
+                    tonic::Status::resource_exhausted("slow down")
+                };
                 s.metadata_mut().insert("retry-after", "1".parse().unwrap());
                 return Err(s);
             }
@@ -2523,7 +2532,7 @@ mod reconnect_tests {
             });
             let stream: BoxStream = if self.empty_open && n == self.refuse {
                 Box::pin(tokio_stream::iter(Vec::<EventResult>::new()))
-            } else if self.internal_after_event && n == 0 {
+            } else if self.internal_always || (self.internal_after_event && n == 0) {
                 Box::pin(tokio_stream::iter(vec![
                     hb,
                     Err(tonic::Status::internal("proxy glitch")),
@@ -2778,5 +2787,53 @@ mod reconnect_tests {
         assert!(res.is_err(), "connected?");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         drop(silent);
+    }
+
+    /// A server that delivers an event and then fails with a bare `Internal` on
+    /// every stream must surface the error, not be reconnected forever.
+    #[tokio::test]
+    async fn a_repeating_bare_internal_surfaces_after_the_bound() {
+        let node = Node {
+            internal_always: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Err(e) = sub.next().await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("must not reconnect forever");
+        assert!(matches!(err, StreamError::Transport(_)), "{err:?}");
+        assert_eq!(
+            node.opens.load(Ordering::SeqCst) as u32,
+            crate::resilience::BARE_ENDING_LIMIT + 1
+        );
+    }
+
+    /// A gateway's 503 with `Retry-After` reaches the client as UNAVAILABLE with
+    /// the header in the metadata; the helper waits it out.
+    #[tokio::test]
+    async fn retry_after_on_unavailable_floors_the_reconnect() {
+        let node = Node {
+            refuse: 1,
+            unavailable: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let t = Instant::now();
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("recovers")
+            .expect("no error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert!(
+            t.elapsed() >= Duration::from_millis(990),
+            "{:?}",
+            t.elapsed()
+        );
     }
 }

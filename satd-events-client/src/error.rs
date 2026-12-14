@@ -212,11 +212,17 @@ impl StreamError {
             if matches!(s.code(), tonic::Code::Unknown | tonic::Code::Internal))
     }
 
-    /// The server's suggested wait before retrying, when it gave one
-    /// ([`RateLimited`](Self::RateLimited)), capped at five minutes.
-    pub(crate) fn retry_after_hint(&self) -> Option<Duration> {
+    /// The wait before retrying that the server (or a gateway in front of it)
+    /// asked for, capped at five minutes: the hint on
+    /// [`RateLimited`](Self::RateLimited), or a numeric `retry-after` on an
+    /// `UNAVAILABLE` status (a gateway's HTTP 503 with `Retry-After`). The
+    /// resilient helpers use it as a floor on their backoff.
+    pub fn retry_after(&self) -> Option<Duration> {
         match self {
             StreamError::RateLimited { retry_after } => retry_after.map(|d| d.min(MAX_RETRY_AFTER)),
+            StreamError::Transport(s) if s.code() == tonic::Code::Unavailable => {
+                retry_after_secs(s).map(|n| Duration::from_secs(n).min(MAX_RETRY_AFTER))
+            }
             _ => None,
         }
     }
@@ -283,13 +289,22 @@ mod tests {
             "{e:?}"
         );
         assert!(e.is_retryable());
-        assert_eq!(e.retry_after_hint(), Some(Duration::from_secs(7)));
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn unavailable_with_retry_after_gives_a_hint_but_stays_transport() {
+        let e = StreamError::from_status(with_retry_after(Code::Unavailable, "9"));
+        assert!(matches!(e, StreamError::Transport(_)), "{e:?}");
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(9)));
+        let e = StreamError::from_status(Status::unavailable("x"));
+        assert_eq!(e.retry_after(), None);
     }
 
     #[test]
     fn retry_after_is_capped_and_needs_a_number() {
         let e = StreamError::from_status(with_retry_after(Code::ResourceExhausted, "999999"));
-        assert_eq!(e.retry_after_hint(), Some(MAX_RETRY_AFTER));
+        assert_eq!(e.retry_after(), Some(MAX_RETRY_AFTER));
         // Not seconds (an HTTP date, say): stay a plain quota error.
         let e = StreamError::from_status(with_retry_after(
             Code::ResourceExhausted,
@@ -298,7 +313,7 @@ mod tests {
         assert!(matches!(e, StreamError::QuotaExhausted(_)), "{e:?}");
         let e = StreamError::from_status(Status::resource_exhausted("full"));
         assert!(matches!(e, StreamError::QuotaExhausted(_)), "{e:?}");
-        assert_eq!(e.retry_after_hint(), None);
+        assert_eq!(e.retry_after(), None);
     }
 
     #[test]
