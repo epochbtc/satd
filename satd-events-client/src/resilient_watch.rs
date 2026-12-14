@@ -1272,6 +1272,8 @@ pub struct ResilientWatch {
     add_retry_attempts: HashMap<Vec<u8>, u32>,
     /// The most recent retryable error, surfaced if `max_retries` is exhausted.
     last_error: Option<StreamError>,
+    /// Whether the current stream has delivered an event since it opened.
+    delivered: bool,
 }
 
 impl ResilientWatch {
@@ -1293,6 +1295,7 @@ impl ResilientWatch {
             pending_add_retries: Vec::new(),
             add_retry_attempts: HashMap::new(),
             last_error: None,
+            delivered: false,
         }
     }
 
@@ -1845,7 +1848,18 @@ impl ResilientWatch {
                     tokio::time::sleep(delay).await;
                 }
                 match self.connect().await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // A server `retry-after` applied to the attempt that
+                        // just succeeded; it must not floor a later reconnect.
+                        if self
+                            .last_error
+                            .as_ref()
+                            .is_some_and(|e| e.retry_after_hint().is_some())
+                        {
+                            self.last_error = None;
+                        }
+                        self.delivered = false;
+                    }
                     Err(e) if is_reconnectable(&e) => {
                         self.teardown();
                         self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
@@ -1880,6 +1894,7 @@ impl ResilientWatch {
             };
             match msg {
                 Ok(Some(ev)) => {
+                    self.delivered = true;
                     self.reconnect_attempts = 0;
                     self.last_error = None;
                     let cur = self.stream.as_ref().and_then(|s| s.cursor().copied());
@@ -1893,7 +1908,7 @@ impl ResilientWatch {
                     self.teardown();
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                 }
-                Err(e) if e.is_retryable() => {
+                Err(e) if e.is_retryable() || (self.delivered && e.is_unclassified_status()) => {
                     self.teardown();
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                     self.last_error = Some(e);

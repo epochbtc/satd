@@ -202,6 +202,16 @@ impl StreamError {
         }
     }
 
+    /// A bare `Unknown` or `Internal` status. tonic also builds these locally
+    /// with no source (a stream truncated mid-frame, a proxy's bare HTTP 500),
+    /// so on its own the status cannot tell a deliberate server error from a
+    /// broken path. The resilient helpers treat one as a drop only on a stream
+    /// that had already delivered an event.
+    pub(crate) fn is_unclassified_status(&self) -> bool {
+        matches!(self, StreamError::Transport(s)
+            if matches!(s.code(), tonic::Code::Unknown | tonic::Code::Internal))
+    }
+
     /// The server's suggested wait before retrying, when it gave one
     /// ([`RateLimited`](Self::RateLimited)), capped at five minutes.
     pub(crate) fn retry_after_hint(&self) -> Option<Duration> {

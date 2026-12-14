@@ -1013,10 +1013,14 @@ impl StreamClientBuilder {
         self
     }
 
-    /// Give up connecting after `timeout`, failing
-    /// [`connect`](Self::connect) with [`StreamError::Connect`]. Without it an
-    /// unreachable host can leave `connect` waiting on the operating system's
-    /// own (long) timeout. It bounds only the initial connect, not streams.
+    /// Give up connecting after `timeout`. Without it an unreachable host can
+    /// leave [`connect`](Self::connect) waiting on the operating system's own
+    /// (long) timeout. The whole initial connect is bounded, TCP and TLS
+    /// handshake together: a refusal is [`StreamError::Connect`], a timeout is a
+    /// retryable [`StreamError::Transport`] with `DEADLINE_EXCEEDED`. The value
+    /// also bounds the TCP connect of every later reconnect the channel makes
+    /// (the resilient helpers' included), though not their TLS handshakes.
+    /// It never limits an open stream.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self
@@ -1107,7 +1111,18 @@ impl StreamClientBuilder {
             endpoint = endpoint.tls_config(cfg)?;
         }
 
-        let channel = endpoint.connect().await?;
+        // `Endpoint::connect_timeout` bounds only the TCP connect; the outer
+        // timeout also bounds a TLS or h2 handshake that stalls.
+        let channel = match self.connect_timeout {
+            Some(t) => tokio::time::timeout(t, endpoint.connect())
+                .await
+                .map_err(|_| {
+                    StreamError::Transport(Box::new(tonic::Status::deadline_exceeded(
+                        "connect timed out",
+                    )))
+                })??,
+            None => endpoint.connect().await?,
+        };
         Ok(StreamClient {
             inner: NodeEventStreamClient::new(channel),
             auth,
@@ -2472,6 +2487,12 @@ mod reconnect_tests {
     #[derive(Clone, Default)]
     struct Node {
         refuse: usize,
+        /// The stream after the refusals closes at once with no event.
+        empty_open: bool,
+        /// The first stream sends a heartbeat, then a bare `Internal` status.
+        internal_after_event: bool,
+        /// Every open fails with a bare `Internal` status.
+        internal_at_open: bool,
         opens: Arc<AtomicUsize>,
     }
 
@@ -2490,6 +2511,9 @@ mod reconnect_tests {
                 s.metadata_mut().insert("retry-after", "1".parse().unwrap());
                 return Err(s);
             }
+            if self.internal_at_open {
+                return Err(tonic::Status::internal("deliberate"));
+            }
             let hb = Ok(pb::NodeEvent {
                 schema_version: satd_events_proto::SCHEMA_VERSION,
                 body: Some(pb::node_event::Body::Heartbeat(pb::Heartbeat {
@@ -2497,11 +2521,20 @@ mod reconnect_tests {
                 })),
                 ..Default::default()
             });
-            let stream = tokio_stream::StreamExt::chain(
-                tokio_stream::iter(vec![hb]),
-                tokio_stream::pending(),
-            );
-            let mut resp = tonic::Response::new(Box::pin(stream) as BoxStream);
+            let stream: BoxStream = if self.empty_open && n == self.refuse {
+                Box::pin(tokio_stream::iter(Vec::<EventResult>::new()))
+            } else if self.internal_after_event && n == 0 {
+                Box::pin(tokio_stream::iter(vec![
+                    hb,
+                    Err(tonic::Status::internal("proxy glitch")),
+                ]))
+            } else {
+                Box::pin(tokio_stream::StreamExt::chain(
+                    tokio_stream::iter(vec![hb]),
+                    tokio_stream::pending(),
+                ))
+            };
+            let mut resp = tonic::Response::new(stream);
             let md = resp.metadata_mut();
             md.insert(compat::VERSION_HEADER, compat::SDK_VERSION.parse().unwrap());
             md.insert(compat::SCHEMA_HEADER, "1".parse().unwrap());
@@ -2654,7 +2687,96 @@ mod reconnect_tests {
             .connect_timeout(Duration::from_millis(300))
             .connect()
             .await;
-        assert!(matches!(res, Err(StreamError::Connect(_))), "connected?");
+        assert!(res.is_err(), "connected?");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    async fn sub_for(node: &Node) -> crate::ResilientSubscription {
+        let addr = serve(node.clone()).await;
+        let client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        )
+    }
+
+    /// A bare Internal after the stream was healthy (a truncated stream, a
+    /// proxy's mid-stream failure) is a drop; the same status at open is not.
+    #[tokio::test]
+    async fn a_bare_internal_after_an_event_reconnects_but_not_at_open() {
+        let node = Node {
+            internal_after_event: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        assert!(matches!(sub.next().await, Ok(Event::Heartbeat { .. })));
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("reconnects")
+            .expect("not returned as an error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert!(node.opens.load(Ordering::SeqCst) >= 2);
+
+        let node = Node {
+            internal_at_open: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let err = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .expect("must not loop")
+            .expect_err("a deliberate error at open is fatal");
+        assert!(matches!(err, StreamError::Transport(_)), "{err:?}");
+        assert_eq!(node.opens.load(Ordering::SeqCst), 1);
+    }
+
+    /// The retry-after floor belongs to the attempt it answered: after a
+    /// successful connect that closes empty, the next delay is the backoff's.
+    #[tokio::test]
+    async fn retry_after_does_not_floor_a_later_reconnect() {
+        let node = Node {
+            refuse: 1,
+            empty_open: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let t = Instant::now();
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("recovers")
+            .expect("no error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert_eq!(node.opens.load(Ordering::SeqCst), 3);
+        assert!(
+            t.elapsed() >= Duration::from_millis(990),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(1800),
+            "the 1 s hint floored the second reconnect too: {:?}",
+            t.elapsed()
+        );
+    }
+
+    /// A host that accepts the TCP connection and then never answers the TLS
+    /// handshake: only a bound on the whole connect ends the wait.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn connect_timeout_bounds_a_stalled_tls_handshake() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let t = Instant::now();
+        let res = StreamClient::builder(format!("https://{addr}"))
+            .tls()
+            .connect_timeout(Duration::from_millis(300))
+            .connect()
+            .await;
+        assert!(res.is_err(), "connected?");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        drop(silent);
     }
 }

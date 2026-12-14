@@ -371,6 +371,8 @@ pub struct ResilientSubscription {
     reconnect_attempts: u32,
     /// The most recent retryable error, surfaced if `max_retries` is exhausted.
     last_error: Option<StreamError>,
+    /// Whether the current stream has delivered an event since it opened.
+    delivered: bool,
 }
 
 impl ResilientSubscription {
@@ -391,6 +393,7 @@ impl ResilientSubscription {
             committed: None,
             reconnect_attempts: 0,
             last_error: None,
+            delivered: false,
         }
     }
 
@@ -505,7 +508,18 @@ impl ResilientSubscription {
                     tokio::time::sleep(delay).await;
                 }
                 match self.connect_once().await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // A server `retry-after` applied to the attempt that
+                        // just succeeded; it must not floor a later reconnect.
+                        if self
+                            .last_error
+                            .as_ref()
+                            .is_some_and(|e| e.retry_after_hint().is_some())
+                        {
+                            self.last_error = None;
+                        }
+                        self.delivered = false;
+                    }
                     Err(e) if e.is_retryable() => {
                         self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                         self.last_error = Some(e);
@@ -518,6 +532,7 @@ impl ResilientSubscription {
             let stream = self.stream.as_mut().expect("connected");
             match stream.message().await {
                 Ok(Some(ev)) => {
+                    self.delivered = true;
                     // A delivered event is progress: clear the backoff counter so
                     // the next reconnect (if any) starts fresh.
                     self.reconnect_attempts = 0;
@@ -542,7 +557,7 @@ impl ResilientSubscription {
                     self.stream = None;
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                 }
-                Err(e) if e.is_retryable() => {
+                Err(e) if e.is_retryable() || (self.delivered && e.is_unclassified_status()) => {
                     self.stream = None;
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                     self.last_error = Some(e);
