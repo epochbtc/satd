@@ -59,6 +59,8 @@ fn solve(spk: &Script) -> Spent {
         let program_len = spk.len() - 2;
         return match (version.to_num(), program_len) {
             (0, 20) | (0, 32) | (1, 32) => Spent::Known,
+            // P2MR (BIP 360), on regtest under `-test=checksigmux` only.
+            (2, 32) if p2mr_enforced() => Spent::Known,
             (0, _) => Spent::Nonstandard,
             _ => Spent::WitnessUnknown,
         };
@@ -71,6 +73,11 @@ fn solve(spk: &Script) -> Spent {
         return Spent::Known;
     }
     Spent::Nonstandard
+}
+
+/// Whether P2MR is a known output type: regtest under `-test=checksigmux`.
+fn p2mr_enforced() -> bool {
+    crate::validation::checksigmux::script_flags_any_chain() & consensus::flags::VERIFY_P2MR != 0
 }
 
 /// Core's `IsPayToAnchor`: `OP_1 <0x4e73>`.
@@ -319,6 +326,34 @@ pub fn is_witness_standard(tx: &Transaction, prevouts: &[TxOut]) -> bool {
                     return false;
                 }
             } else if stack.is_empty() {
+                return false;
+            }
+        }
+
+        // P2MR (BIP 360), on regtest under `-test=checksigmux` only:
+        // taproot's script-path rules, as above. No annex; tapscript items
+        // of at most 80 bytes. Elsewhere version 2 stays an unknown witness
+        // version, which the script flags discourage.
+        if version.to_num() == 2 && program_len == 32 && !p2sh && p2mr_enforced() {
+            let mut stack = &witness[..];
+            if stack.len() >= 2 && stack.last().is_some_and(|a| a.first() == Some(&ANNEX_TAG)) {
+                return false;
+            }
+            if stack.len() < 2 {
+                // Consensus fails it; no need to look further.
+                return false;
+            }
+            let (control, rest) = stack.split_last().expect("two items");
+            let (_script, items) = rest.split_last().expect("one item");
+            stack = items;
+            let Some(&leaf) = control.first() else {
+                return false;
+            };
+            if leaf & TAPROOT_LEAF_MASK == TAPROOT_LEAF_TAPSCRIPT
+                && stack
+                    .iter()
+                    .any(|item| item.len() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE)
+            {
                 return false;
             }
         }

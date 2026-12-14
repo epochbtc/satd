@@ -12,6 +12,9 @@ use crate::stack::{self, StackItem};
 const WITNESS_V0_KEYHASH_SIZE: usize = 20;
 const WITNESS_V0_SCRIPTHASH_SIZE: usize = 32;
 const WITNESS_V1_TAPROOT_SIZE: usize = 32;
+const WITNESS_V2_P2MR_SIZE: usize = 32;
+/// A P2MR control block: the control byte, then the Merkle path (BIP 360).
+const P2MR_CONTROL_BASE_SIZE: usize = 1;
 const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
 const MAX_STACK_SIZE: usize = 1000;
 const TAPROOT_LEAF_MASK: u8 = 0xfe;
@@ -266,6 +269,22 @@ pub fn verify_witness_program(
             }
             return Ok(());
         }
+    } else if wit_version == 2
+        && program.len() == WITNESS_V2_P2MR_SIZE
+        && !is_p2sh
+        && flags::has_flag(script_flags, flags::VERIFY_P2MR)
+    {
+        // P2MR, BIP 360 (prototype, `-test=checksigmux`): taproot's script
+        // path with no key path, no internal key and no tweak. Without the
+        // flag a version 2 program falls through to the unknown-version
+        // branch below, valid unchecked, as Core treats it.
+        return verify_p2mr(
+            witness_stack,
+            program,
+            script_flags,
+            checker,
+            &mut exec_data,
+        );
     } else if !is_p2sh && is_pay_to_anchor(wit_version, program) {
         // Pay-to-anchor is spendable without being discouraged, as in Core
         // (src/script/interpreter.cpp:1990).
@@ -280,6 +299,100 @@ pub fn verify_witness_program(
         // Other version/size/p2sh combinations return Ok for future softfork compatibility
         return Ok(());
     }
+}
+
+/// BIP 360's script validation for a P2MR output with the 32-byte Merkle
+/// root `program` (draft v0.13.0, "Script Validation"), steps in its order.
+fn verify_p2mr(
+    witness_stack: &[StackItem],
+    program: &[u8],
+    script_flags: u32,
+    checker: &dyn SignatureChecker,
+    exec_data: &mut ExecData,
+) -> Result<(), ScriptError> {
+    // "Fail if the witness stack does not have two or more elements."
+    if witness_stack.len() < 2 {
+        return Err(ScriptError::P2mrWitnessTooSmall);
+    }
+    let mut stack: Vec<StackItem> = witness_stack.to_vec();
+    let last_is_annex = stack.last().is_some_and(|e| e.first() == Some(&ANNEX_TAG));
+    // "Fail if the witness stack has exactly two elements and the first
+    // byte of the last element is 0x50."
+    if last_is_annex && stack.len() == 2 {
+        return Err(ScriptError::P2mrWitnessTooSmall);
+    }
+    // "If there are at least three witness elements, and the first byte of
+    // the last element is 0x50, this last element is called annex a and is
+    // removed from the witness stack."
+    if last_is_annex {
+        let annex = stack.pop().expect("three or more elements");
+        exec_data.annex_hash = annex_hash(&annex);
+        exec_data.annex_present = true;
+    } else {
+        exec_data.annex_present = false;
+    }
+    exec_data.annex_init = true;
+
+    // Two or more elements are left: the script s and the control block c.
+    let control = stack.pop().expect("two or more elements");
+    let script = stack.pop().expect("two or more elements");
+    // "c ... must have length 1 + 32 * m, for a value of m that is an
+    // integer between 0 and 128, inclusive."
+    if control.len() < P2MR_CONTROL_BASE_SIZE
+        || control.len()
+            > P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT
+        || !(control.len() - P2MR_CONTROL_BASE_SIZE).is_multiple_of(TAPROOT_CONTROL_NODE_SIZE)
+    {
+        return Err(ScriptError::P2mrWrongControlSize);
+    }
+    // "the last bit of c[0] is unused and must be 1."
+    if control[0] & 1 != 1 {
+        return Err(ScriptError::P2mrControlParity);
+    }
+    let leaf_version = control[0] & TAPROOT_LEAF_MASK;
+    let tapleaf_hash = compute_tapleaf_hash(leaf_version, &script);
+    // "If q != r, fail."
+    if p2mr_merkle_root(&control, &tapleaf_hash) != program {
+        return Err(ScriptError::WitnessProgramMismatch);
+    }
+    exec_data.tapleaf_hash = tapleaf_hash;
+    exec_data.tapleaf_hash_init = true;
+
+    // "Execute the script, according to the script rules specified in
+    // BIP 342 ... This implies that for the future leaf versions
+    // (non-0xC0) the execution must succeed."
+    if leaf_version == TAPROOT_LEAF_TAPSCRIPT {
+        exec_data.validation_weight_left =
+            witness_serialized_size(witness_stack) as i64 + VALIDATION_WEIGHT_OFFSET;
+        exec_data.validation_weight_left_init = true;
+        return execute_witness_script(
+            &stack,
+            &script,
+            script_flags,
+            SigVersion::Tapscript,
+            checker,
+            exec_data,
+        );
+    }
+    if flags::has_flag(
+        script_flags,
+        flags::VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION,
+    ) {
+        return Err(ScriptError::DiscourageUpgradableTaprootVersion);
+    }
+    Ok(())
+}
+
+/// BIP 360's Merkle root `r` for a P2MR control block (control byte, then
+/// the path) and a tapleaf hash: BIP 341's path walk without the internal
+/// key.
+pub fn p2mr_merkle_root(control: &[u8], tapleaf_hash: &[u8; 32]) -> [u8; 32] {
+    let mut k = *tapleaf_hash;
+    for node in control[P2MR_CONTROL_BASE_SIZE..].chunks_exact(TAPROOT_CONTROL_NODE_SIZE) {
+        let node: &[u8; 32] = node.try_into().expect("32-byte chunk");
+        k = compute_tapbranch_hash(&k, node);
+    }
+    k
 }
 
 /// The script path commitment check of Core's `VerifyWitnessProgram`: the
@@ -316,7 +429,7 @@ pub fn annex_hash(annex: &[u8]) -> [u8; 32] {
 }
 
 /// Compute BIP341 tapleaf hash:SHA256(SHA256("TapLeaf") || SHA256("TapLeaf") || leaf_version || compact_size(script.len()) || script)
-fn compute_tapleaf_hash(leaf_version: u8, script: &[u8]) -> [u8; 32] {
+pub fn compute_tapleaf_hash(leaf_version: u8, script: &[u8]) -> [u8; 32] {
     use bitcoin::hashes::{Hash, HashEngine, sha256};
     let tag_hash = sha256::Hash::hash(b"TapLeaf");
     let mut engine = sha256::Hash::engine();
@@ -331,7 +444,7 @@ fn compute_tapleaf_hash(leaf_version: u8, script: &[u8]) -> [u8; 32] {
 }
 
 /// Compute BIP341 tapbranch hash.
-fn compute_tapbranch_hash(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+pub fn compute_tapbranch_hash(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     use bitcoin::hashes::{Hash, HashEngine, sha256};
     let tag_hash = sha256::Hash::hash(b"TapBranch");
     let mut engine = sha256::Hash::engine();

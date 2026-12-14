@@ -71,6 +71,11 @@ pub enum ScriptError {
     TapscriptMinimalIf,
     TapscriptEmptyPubkey,
 
+    // P2MR (BIP 360), prototype only: no Core equivalent.
+    P2mrWitnessTooSmall,
+    P2mrWrongControlSize,
+    P2mrControlParity,
+
     // Constant scriptCode
     OpCodeSeparator,
     SigFindAndDelete,
@@ -137,6 +142,9 @@ impl ScriptError {
             Self::SchnorrSigHashtype => "Invalid Schnorr signature hash type",
             Self::SchnorrSig => "Invalid Schnorr signature",
             Self::TaprootWrongControlSize => "Invalid Taproot control block size",
+            Self::P2mrWitnessTooSmall => "P2MR witness lacks a script and control block",
+            Self::P2mrWrongControlSize => "Invalid P2MR control block size",
+            Self::P2mrControlParity => "P2MR control byte's last bit is not 1",
             Self::TapscriptValidationWeight => {
                 "Too much signature validation relative to witness weight"
             }
@@ -206,6 +214,9 @@ impl ScriptError {
             Self::SchnorrSigHashtype => "SCHNORR_SIG_HASHTYPE",
             Self::SchnorrSig => "SCHNORR_SIG",
             Self::TaprootWrongControlSize => "TAPROOT_WRONG_CONTROL_SIZE",
+            Self::P2mrWitnessTooSmall => "P2MR_WITNESS_TOO_SMALL",
+            Self::P2mrWrongControlSize => "P2MR_WRONG_CONTROL_SIZE",
+            Self::P2mrControlParity => "P2MR_CONTROL_PARITY",
             Self::TapscriptValidationWeight => "TAPSCRIPT_VALIDATION_WEIGHT",
             Self::TapscriptCheckMultiSig => "TAPSCRIPT_CHECKMULTISIG",
             Self::TapscriptMinimalIf => "TAPSCRIPT_MINIMALIF",
