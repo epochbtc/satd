@@ -75,6 +75,8 @@ pub enum ScriptError {
     P2mrWitnessTooSmall,
     P2mrWrongControlSize,
     P2mrControlParity,
+    MuxSigHashtype,
+    MuxSig,
 
     // Constant scriptCode
     OpCodeSeparator,
@@ -145,6 +147,8 @@ impl ScriptError {
             Self::P2mrWitnessTooSmall => "P2MR witness lacks a script and control block",
             Self::P2mrWrongControlSize => "Invalid P2MR control block size",
             Self::P2mrControlParity => "P2MR control byte's last bit is not 1",
+            Self::MuxSigHashtype => "Invalid CHECKSIGMUX signature hash type",
+            Self::MuxSig => "Invalid CHECKSIGMUX signature",
             Self::TapscriptValidationWeight => {
                 "Too much signature validation relative to witness weight"
             }
@@ -217,6 +221,8 @@ impl ScriptError {
             Self::P2mrWitnessTooSmall => "P2MR_WITNESS_TOO_SMALL",
             Self::P2mrWrongControlSize => "P2MR_WRONG_CONTROL_SIZE",
             Self::P2mrControlParity => "P2MR_CONTROL_PARITY",
+            Self::MuxSigHashtype => "MUX_SIG_HASHTYPE",
+            Self::MuxSig => "MUX_SIG",
             Self::TapscriptValidationWeight => "TAPSCRIPT_VALIDATION_WEIGHT",
             Self::TapscriptCheckMultiSig => "TAPSCRIPT_CHECKMULTISIG",
             Self::TapscriptMinimalIf => "TAPSCRIPT_MINIMALIF",

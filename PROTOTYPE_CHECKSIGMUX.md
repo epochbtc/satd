@@ -66,7 +66,7 @@ the node sets on regtest under the switch
 |---|---|
 | Switch, regtest and engine guards | done |
 | P2MR outputs and spends | done |
-| Leaf version `0xc2`, flag `0x02` | to do |
+| Leaf version `0xc2`, flag `0x02` | done |
 | bk383, bk511, Finney-512 | to do |
 | P-521, SHRINCS | to do |
 | Relay and mining policy by flag | to do |
