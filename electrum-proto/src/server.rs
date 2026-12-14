@@ -939,8 +939,12 @@ where
                 // fire because the dispatch finished on its first poll.
                 let mut owned = dispatch.take().expect("the dispatch comes back after every request");
                 let job_limits = limits.clone();
+                // Shared with the job, so a request that fails or times out
+                // can still be answered under its own id.
+                let line: Arc<str> = Arc::from(line);
+                let job_line = Arc::clone(&line);
                 let mut job = tokio::task::spawn_blocking(move || {
-                    let resp = process_request_limited(&mut owned, &line, max_batch, max_reply, &job_limits);
+                    let resp = process_request_limited(&mut owned, &job_line, max_batch, max_reply, &job_limits);
                     (owned, resp)
                 });
                 let response = match tokio::time::timeout(request_timeout, &mut job).await {
@@ -950,20 +954,35 @@ where
                     }
                     Ok(Err(e)) => {
                         // A panicking handler takes the connection's state
-                        // (its subscriptions) with it.
+                        // (its subscriptions) with it. The client is still
+                        // told, under its request's id, before the close.
                         tracing::warn!(
                             target = "electrum::server",
                             error = %e,
                             "request handler failed — closing connection",
                         );
+                        if let Some(resp_json) = failed_reply(
+                            &line,
+                            max_batch,
+                            &JsonRpcError::internal("request handler failed"),
+                        ) {
+                            let _ = tokio::time::timeout(request_timeout, async {
+                                write_line(&mut write_half, &resp_json).await?;
+                                write_half.shutdown().await.map_err(FramingError::from)
+                            })
+                            .await;
+                        }
                         return Ok(());
                     }
                     Err(_elapsed) => {
                         let err = JsonRpcError::bad_request(format!(
                             "request timed out after {}s", request_timeout.as_secs()
                         ));
-                        let resp = Response::error(Value::Null, err);
-                        let resp_json = serde_json::to_string(&resp).unwrap_or_default();
+                        // Under the request's own id (each request's, for a
+                        // batch): an error with a null id matches no request,
+                        // so a client drops it as an unsolicited line and
+                        // sees only the close.
+                        let resp_json = failed_reply(&line, max_batch, &err).unwrap_or_default();
                         tracing::warn!(
                             target = "electrum::server",
                             timeout_secs = request_timeout.as_secs(),
@@ -976,7 +995,9 @@ where
                         // timeout therefore cannot run more handlers at once
                         // than `--electrummaxconns`.
                         let _ = tokio::time::timeout(request_timeout, async {
-                            write_line(&mut write_half, &resp_json).await?;
+                            if !resp_json.is_empty() {
+                                write_line(&mut write_half, &resp_json).await?;
+                            }
                             write_half.shutdown().await.map_err(FramingError::from)
                         })
                         .await;
@@ -1129,6 +1150,37 @@ fn process_request_limited(
                 close: false,
             }
         }
+    }
+}
+
+/// The answer to a line whose requests were not answered because their
+/// work failed or ran past the request timeout: `err` under each request's
+/// own id, as the line would have been answered. A single request gets one
+/// error object, a batch an array of one error per request in it, and a
+/// line of notifications only gets nothing. A line that does not parse
+/// cannot get here (its parse error is answered at once), so the null-id
+/// error for it is only a fallback.
+///
+/// The ids are read again from the line rather than kept from the job, so a
+/// request that runs inside its timeout costs nothing extra.
+fn failed_reply(line: &str, max_batch: usize, err: &JsonRpcError) -> Option<String> {
+    match Requests::parse(line, max_batch) {
+        Ok(Requests::Single(req)) => {
+            let id = req.id?;
+            serde_json::to_string(&Response::error(id, err.clone())).ok()
+        }
+        Ok(Requests::Batch(reqs)) => {
+            let answers: Vec<Response> = reqs
+                .into_iter()
+                .filter_map(|req| req.id)
+                .map(|id| Response::error(id, err.clone()))
+                .collect();
+            if answers.is_empty() {
+                return None;
+            }
+            serde_json::to_string(&answers).ok()
+        }
+        Err(_) => serde_json::to_string(&Response::error(Value::Null, err.clone())).ok(),
     }
 }
 

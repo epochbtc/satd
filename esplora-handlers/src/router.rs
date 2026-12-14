@@ -13,7 +13,6 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::AuthExpectation;
@@ -29,6 +28,48 @@ pub enum RouterBuildError {
     InvalidCors { origin: String, detail: String },
     #[error("esplora prefix must start with '/' (got {0:?})")]
     InvalidPrefix(String),
+}
+
+/// `-esplorarequesttimeout`: a request still unanswered after `timeout` is
+/// answered `503` with a plain-text body naming the timeout, as every other
+/// Esplora error names its cause. tower-http's `TimeoutLayer` answered with
+/// an empty body, so a client could not tell a request that ran too long (an
+/// address with a large history, say) from a server that was down.
+///
+/// The timer is checked before the request, as `TimeoutLayer` checks it, so
+/// the status and the timing are unchanged; only the body is new. Dropping
+/// the request's future does not stop work already on the blocking pool
+/// (see [`crate::blocking`]).
+async fn request_timeout(
+    axum::extract::State(timeout): axum::extract::State<std::time::Duration>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    let path = req.uri().path().to_owned();
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(timeout) => {
+            static TIMEOUTS: node::warn_budget::WarnBudget =
+                node::warn_budget::WarnBudget::new(5, std::time::Duration::from_secs(60));
+            if let Some(suppressed) = TIMEOUTS.tick() {
+                tracing::warn!(
+                    target: "esplora::error",
+                    path = %path,
+                    timeout_secs = timeout.as_secs(),
+                    suppressed,
+                    "esplora request timed out",
+                );
+            }
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                format!("Request timed out after {timeout:?}"),
+            )
+                .into_response()
+        }
+        resp = next.run(req) => resp,
+    }
 }
 
 /// Construct the `Router` with all routes mounted under the configured
@@ -194,12 +235,13 @@ pub fn build_routers(state: EsploraState) -> Result<EsploraRouters, RouterBuildE
     // body, and the body is read before the request takes a concurrency
     // slot (see `crate::body_deadline`), so a client that trickles a body
     // holds none of the slots every other request needs (#1433).
-    let routes = routes
-        .layer(TraceLayer::new_for_http())
-        .layer(TimeoutLayer::with_status_code(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            cfg.request_timeout,
-        ));
+    let routes =
+        routes
+            .layer(TraceLayer::new_for_http())
+            .layer(axum::middleware::from_fn_with_state(
+                cfg.request_timeout,
+                request_timeout,
+            ));
 
     let routes = if cfg.max_concurrency > 0 {
         routes.layer(ConcurrencyLimitLayer::new(node::http_serve::clamp_cap(

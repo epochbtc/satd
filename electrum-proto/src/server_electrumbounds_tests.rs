@@ -657,3 +657,149 @@ fn ipv6_is_counted_per_64() {
             .is_some()
     );
 }
+
+/// `slow` as [`slow_factory`]; `boom` panics in its handler.
+fn slow_or_panicking_factory() -> ConnectionFactory {
+    Arc::new(|_ctx: ConnContext| {
+        let (_tx, rx) = mpsc::channel(1);
+        let dispatch: BoxedDispatch = Box::new(|req: Request| {
+            match req.method.as_str() {
+                "slow" => std::thread::sleep(SLOW),
+                "boom" => panic!("a handler panicked"),
+                _ => {}
+            }
+            Response::success(req.id.clone().unwrap_or(Value::Null), json!(req.method))
+        });
+        (dispatch, rx)
+    })
+}
+
+/// A server with a plain listener and a PROXY listener, both timing out at
+/// `request_timeout`: its plain address, its PROXY address, and the
+/// shutdown sender.
+async fn start_both(request_timeout: Duration) -> (SocketAddr, SocketAddr, watch::Sender<bool>) {
+    let server = ElectrumServer::bind_with_factory(
+        ElectrumConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            proxy_binds: vec!["127.0.0.1:0".parse().unwrap()],
+            max_conns: 8,
+            request_timeout,
+            ..Default::default()
+        },
+        slow_or_panicking_factory(),
+    )
+    .await
+    .unwrap();
+    let plain = server.local_addr().unwrap();
+    let [proxy] = server.local_proxy_addrs().unwrap()[..] else {
+        panic!("one PROXY listener")
+    };
+    let (sd_tx, sd_rx) = watch::channel(false);
+    tokio::spawn(server.serve(sd_rx));
+    (plain, proxy, sd_tx)
+}
+
+/// A connection to the plain listener, or through a loopback proxy (a PROXY
+/// v1 header naming a remote client first) to the PROXY listener.
+async fn connect_via(addr: SocketAddr, proxied: bool) -> BufReader<TcpStream> {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    if proxied {
+        s.write_all(b"PROXY TCP4 192.0.2.7 127.0.0.1 40000 50001\r\n")
+            .await
+            .unwrap();
+    }
+    BufReader::new(s)
+}
+
+async fn send_line(stream: &mut BufReader<TcpStream>, line: &Value) {
+    let w = stream.get_mut();
+    w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+}
+
+fn timed_out(answer: &Value) -> bool {
+    answer["error"]["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("timed out"))
+}
+
+/// A request past the timeout is answered under its own id before the close,
+/// on the plain listener and behind a PROXY-protocol proxy alike. An error
+/// with a null id matches no request: a client (electrum-client, for one)
+/// drops it as an unsolicited line and sees only the close, which is how a
+/// `get_balance` over a large history looked like a dropped connection.
+///
+/// Perturbation: answer the timeout with `Value::Null` as the id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_request_is_answered_under_its_own_id() {
+    let (plain, proxy, sd) = start_both(Duration::from_millis(300)).await;
+    for (addr, proxied) in [(plain, false), (proxy, true)] {
+        let mut conn = connect_via(addr, proxied).await;
+        send_line(
+            &mut conn,
+            &json!({"jsonrpc": "2.0", "id": 42, "method": "slow", "params": []}),
+        )
+        .await;
+        let answer = recv(&mut conn).await.expect("an answer before the close");
+        assert!(timed_out(&answer), "proxied={proxied}: {answer}");
+        assert_eq!(answer["id"], 42, "proxied={proxied}: {answer}");
+        assert_eq!(recv(&mut conn).await, None, "proxied={proxied}");
+    }
+    sd.send(true).unwrap();
+}
+
+/// A batch past the timeout gets one error per request in it, each under
+/// that request's id, in a batch array as its answer would have been;
+/// requests without an id get none.
+///
+/// Perturbation: answer the batch with one null-id error object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_batch_is_answered_per_request() {
+    let (plain, proxy, sd) = start_both(Duration::from_millis(300)).await;
+    for (addr, proxied) in [(plain, false), (proxy, true)] {
+        let mut conn = connect_via(addr, proxied).await;
+        send_line(
+            &mut conn,
+            &json!([
+                {"jsonrpc": "2.0", "id": 0, "method": "server.ping", "params": []},
+                {"jsonrpc": "2.0", "method": "server.ping", "params": []},
+                {"jsonrpc": "2.0", "id": "b", "method": "slow", "params": []},
+            ]),
+        )
+        .await;
+        let answer = recv(&mut conn).await.expect("an answer before the close");
+        let items = answer.as_array().unwrap_or_else(|| {
+            panic!("proxied={proxied}: a batch answer, got {answer}");
+        });
+        let ids: Vec<&Value> = items.iter().map(|a| &a["id"]).collect();
+        assert_eq!(ids, [&json!(0), &json!("b")], "proxied={proxied}: {answer}");
+        assert!(items.iter().all(timed_out), "proxied={proxied}: {answer}");
+        assert_eq!(recv(&mut conn).await, None, "proxied={proxied}");
+    }
+    sd.send(true).unwrap();
+}
+
+/// A handler that panics takes the connection with it, but the client is
+/// told first, under its request's id, instead of seeing a bare close.
+///
+/// Perturbation: return without writing on a failed job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_request_is_answered_before_the_close() {
+    let (plain, proxy, sd) = start_both(Duration::from_secs(10)).await;
+    for (addr, proxied) in [(plain, false), (proxy, true)] {
+        let mut conn = connect_via(addr, proxied).await;
+        send_line(
+            &mut conn,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "boom", "params": []}),
+        )
+        .await;
+        let answer = recv(&mut conn).await.expect("an answer before the close");
+        assert_eq!(answer["id"], 7, "proxied={proxied}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], -32603,
+            "proxied={proxied}: {answer}"
+        );
+        assert_eq!(recv(&mut conn).await, None, "proxied={proxied}");
+    }
+    sd.send(true).unwrap();
+}

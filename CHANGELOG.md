@@ -18,6 +18,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 - Electrum and Esplora PROXY listeners beside the existing ones: `-electrumproxybind` and `-esploraproxybind` (repeatable, loopback only) open extra listeners that require a PROXY header, with the per-client limits at their PROXY-on defaults, while the existing listeners are unchanged; `-esploraproxyauth=inherit|none` sets the Esplora PROXY listener's auth (default `inherit`), and `-electrumproxybind` without `-electrumbind` opens no plain Electrum listener. `getserverstatus` gains `esplora_proxy` and `electrum_proxy`.
 - Events gRPC: `--events-grpc-local-bind` (`eventsgrpclocalbind`, repeatable, loopback only, requires `--events-grpc-bind`) opens an extra plain h2c listener beside the main one, for a gateway or reverse proxy on the same host, with the same auth and the server-wide caps shared; it is never TLS, and the main listener is unchanged. `getserverstatus` gains `events_grpc_local`.
 - Go events SDK: a stream the server refuses at open (`Unauthenticated`, `PermissionDenied`, `OutOfRange`, `ResourceExhausted`, or a non-gRPC answer from a reverse proxy or CDN) is now reported as that error, not as `ErrNodeTooOld`.
+- Electrum: a request past `-electrumrequesttimeout`, or whose handler fails, is answered under its own `id` (each request's, in a batch) before the connection closes, instead of a null-`id` error a client drops (or nothing); Esplora's timeout `503` now has a `Request timed out after …` body.
 
 ## Releases
 
