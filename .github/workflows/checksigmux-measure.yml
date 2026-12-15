@@ -1,0 +1,54 @@
+# CHECKSIGMUX prototype (branch prototype/checksigmux only): the X7
+# measurements on a GitHub-hosted runner, so the published ratios come from
+# a machine anyone can name. The tables go to the job summary.
+name: CHECKSIGMUX measurements
+
+on:
+  push:
+    branches: [prototype/checksigmux]
+    paths:
+      - "consensus/**"
+      - ".github/workflows/checksigmux-measure.yml"
+  pull_request:
+    branches: [prototype/checksigmux]
+    paths:
+      - "consensus/**"
+      - ".github/workflows/checksigmux-measure.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: "Measurements (release, hosted)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Install Linux build deps
+        uses: ./.github/actions/build-deps
+
+      - name: Set up Rust toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: 1.93
+          override: true
+
+      - name: Cache Rust dependencies & target dir
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          save-if: false
+          shared-key: checksigmux-measure
+
+      - name: Measure
+        run: |
+          {
+            echo "## CHECKSIGMUX prototype measurements"
+            echo
+            echo "Runner: \`$(uname -m)\`, $(nproc) CPUs (GitHub-hosted ubuntu-24.04). Ratios only."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cargo test --locked --release -p consensus --test mux_measure -- --ignored --nocapture --test-threads=1
