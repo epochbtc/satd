@@ -6,13 +6,18 @@
 //!   (BSD-2-Clause), 16 vectors each for bk383 and bk511;
 //! - `test-data/finney512_vectors.json`: `bip-big-beautiful-curve/vectors.json`,
 //!   shocknet-justin/bips at 813866b65beaf336271f89a00cb0415ebe152268
-//!   (BSD-2-Clause), 8 signature cases and 3 spends.
+//!   (BSD-2-Clause), 8 signature cases and 3 spends;
+//! - `test-data/p521_ecdsa_sha512_fips186.json`: the 15 FIPS 186-4 SigGen
+//!   vectors for P-521 with SHA-512, as the RustCrypto `p521` crate 0.14.1
+//!   carries them;
+//! - `test-data/shrincs/`: the `shrincs` crate 0.2.0's fixtures from the
+//!   SHRINCS reference implementation (see its README).
 //!
 //! Verification must give each vector's result. Where a vector has the
 //! secret key, the test-only signer must also reproduce the published
 //! public key and signature byte for byte.
 
-use consensus::mux::{bk, finney};
+use consensus::mux::{bk, finney, p521, shrincs};
 
 fn hex(s: &str) -> Vec<u8> {
     hex::decode(s).unwrap()
@@ -137,4 +142,121 @@ fn finney512_vectors() {
         other[0] ^= 1;
         assert!(!finney::verify(&pk, &other, &sig[..128]), "{name}");
     }
+}
+
+/// `a − b` for big-endian byte strings of one length, `a ≥ b`.
+fn sub_be(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; a.len()];
+    let mut borrow = 0i16;
+    for i in (0..a.len()).rev() {
+        let d = i16::from(a[i]) - i16::from(b[i]) - borrow;
+        borrow = i16::from(d < 0);
+        out[i] = (d + 256 * borrow) as u8;
+    }
+    assert_eq!(borrow, 0);
+    out
+}
+
+#[test]
+fn p521_fips186_vectors() {
+    let data: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-data/p521_ecdsa_sha512_fips186.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    // The group order n of P-521.
+    let n = hex(
+        "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409",
+    );
+    assert_eq!(n.len(), 66);
+    let vectors = data["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 15);
+    for (i, v) in vectors.iter().enumerate() {
+        let f = |k: &str| hex(v[k].as_str().unwrap());
+        let (z, qx, qy, r, s) = (f("m"), f("q_x"), f("q_y"), f("r"), f("s"));
+        let parity = 0x02 | (qy[65] & 1);
+        let pk = [&[parity][..], &qx].concat();
+        let sig = [&r[..], &s].concat();
+        assert!(p521::verify_prehash(&pk, &z, &sig), "vector {i}");
+
+        // The other s, n − s, is valid too: plain ECDSA (user, 2026-12-14).
+        let high = [&r[..], &sub_be(&n, &s)].concat();
+        assert!(p521::verify_prehash(&pk, &z, &high), "vector {i}: n − s");
+
+        // A changed digest, the wrong parity, an uncompressed key, DER-sized
+        // or truncated signatures all fail.
+        let mut z2 = z.clone();
+        z2[0] ^= 1;
+        assert!(!p521::verify_prehash(&pk, &z2, &sig), "vector {i}");
+        let flipped = [&[parity ^ 1][..], &qx].concat();
+        assert!(!p521::verify_prehash(&flipped, &z, &sig), "vector {i}");
+        let uncompressed = [&[0x04][..], &qx, &qy].concat();
+        assert!(!p521::verify_prehash(&uncompressed, &z, &sig), "vector {i}");
+        assert!(!p521::verify_prehash(&pk, &z, &sig[..131]), "vector {i}");
+        assert!(
+            !p521::verify_prehash(&pk, &z, &[&sig[..], &[0]].concat()),
+            "vector {i}"
+        );
+    }
+}
+
+fn shrincs_rows(name: &str) -> Vec<Vec<Vec<u8>>> {
+    std::fs::read_to_string(format!(
+        "{}/test-data/shrincs/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+    .lines()
+    .skip(1)
+    .map(|l| l.split(',').map(hex).collect())
+    .collect()
+}
+
+#[test]
+fn shrincs_reference_fixtures() {
+    // pubkey, message, ctx, signature: the crate's `verify` must accept each,
+    // and refuse it with one byte changed. These fixtures use their own
+    // contexts; the prototype's wrapper fixes the context to
+    // "bitcoin/tapscript", so they go to the crate directly.
+    let mut count = 0;
+    for file in ["signatures.csv", "interop.csv", "stateful_deep.csv"] {
+        for row in shrincs_rows(file) {
+            let (pk, msg, ctx, sig) = (&row[0], &row[1], &row[2], &row[3]);
+            assert!(::shrincs::verify(msg, sig, ctx, pk), "{file}");
+            let mut bad = sig.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(!::shrincs::verify(msg, &bad, ctx, pk), "{file}");
+            count += 1;
+            // The cost follows the indicator byte.
+            let want = if sig[0] == 255 { 750 } else { 75 };
+            assert_eq!(shrincs::cost(sig), want);
+        }
+    }
+    assert_eq!(count, 10);
+}
+
+#[test]
+fn shrincs_wrapper_binds_the_tapscript_context_and_the_key_size() {
+    let kp = ::shrincs::keygen(
+        &[0x25; 48],
+        ::shrincs::TreeStructure::Unbalanced { depth: 2 },
+    )
+    .unwrap();
+    let msg = [7u8; 32];
+    let sig = ::shrincs::sign(&msg, shrincs::CONTEXT, &kp.secret, Some(0), None).unwrap();
+    let sig = sig.as_bytes();
+    assert_eq!(sig.len(), shrincs::SIG_MIN);
+    assert!(shrincs::verify(&kp.public, &msg, sig));
+    // Signed under another context: refused.
+    let other = ::shrincs::sign(&msg, b"", &kp.secret, Some(1), None).unwrap();
+    assert!(!shrincs::verify(&kp.public, &msg, other.as_bytes()));
+    // A key of another size: refused.
+    assert!(!shrincs::verify(
+        &[&kp.public[..], &[0]].concat(),
+        &msg,
+        sig
+    ));
 }

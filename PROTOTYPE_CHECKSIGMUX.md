@@ -26,9 +26,26 @@ final value.
 | `0xE0` (placeholder) | bk383 Schnorr | 48 | 96 | 147 | `bip-bk-schnorr`, `bip-bk-tapscript`, rbitcoin-org/bips `cd00adba` |
 | `0xE1` (placeholder) | bk511 Schnorr | 64 | 128 | 195 | same |
 | `0xE2` (placeholder) | Finney-512 Schnorr | 64 | 128 | 190 | "The Big Beautiful Curve" v0.4.1, shocknet-justin/bips `813866b6` |
+| `0xE3` (placeholder) | P-521 ECDSA, SHA-512 | 67 (SEC1 compressed) | 132 (`r \|\| s`) | 204 (provisional) | No draft; choices below |
+| `0xE4` (placeholder) | SHRINCS | 48 | 548–5,777 | 75 stateful, 750 stateless | SHRINCS v0.2.0 (bitcoin/bips#2407 `7bfbd444`) through `bip-checkshrincs` (rbitcoin-org/bips `cd00adba`) |
 
 Sizes are bytes, after the flag and before the `hash_type` byte. Each cost
-is the proposal's own per-check figure. The three curves share one verifier,
+is the proposal's own per-check figure, except P-521's.
+
+No draft specifies P-521 for a script. The 7 December design names the
+curve only. This branch uses ECDSA with SHA-512, a compressed key, a
+fixed-size `r || s` signature, and accepts either `s` (plain ECDSA, as
+hardware produces it). Its cost of 204 is the most a check may charge
+without an n-of-n script exhausting its own budget, the cap
+`bip-bk-tapscript` applies to its weights. Measured the way that draft
+measures (50 times the verification time relative to BIP 340), the RustCrypto
+`p521` crate would need about 844, more than a one-key spend's whole budget.
+
+SHRINCS under CHECKSIGMUX follows `bip-checkshrincs`, the only draft that
+puts it in a script: the context `bitcoin/tapscript` and its costs. The
+`key_version` is the flag, as CHECKSIGMUX requires. The pinned SHRINCS
+specification ships no test vectors yet; the tests use the reference
+implementation's vectors as the `shrincs` crate carries them. The three curves share one verifier,
 `consensus/src/mux/weierstrass.rs`, which takes each curve as constants.
 
 ## What this is not
@@ -79,7 +96,7 @@ the node sets on regtest under the switch
 | P2MR outputs and spends | done |
 | Leaf version `0xc2`, flag `0x02` | done |
 | bk383, bk511, Finney-512 | done |
-| P-521, SHRINCS | to do |
+| P-521, SHRINCS | done |
 | Relay and mining policy by flag | to do |
 | Regtest walkthrough tooling | to do |
 | Measurements | to do |
