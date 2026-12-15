@@ -240,8 +240,14 @@ pub fn eval_script(
     assert!(
         sig_version == SigVersion::Base
             || sig_version == SigVersion::WitnessV0
-            || sig_version == SigVersion::Tapscript
+            || sig_version.is_tapscript()
     );
+    // CHECKSIGMUX raises the element limit for leaf 0xc2.
+    let max_element_size = if sig_version == SigVersion::TapscriptMux {
+        crate::mux::MAX_ELEMENT_SIZE
+    } else {
+        MAX_SCRIPT_ELEMENT_SIZE
+    };
 
     // Script size limit (not enforced for tapscript)
     if (sig_version == SigVersion::Base || sig_version == SigVersion::WitnessV0)
@@ -270,7 +276,7 @@ pub fn eval_script(
             let (opcode, push_data) =
                 read_instruction(script, &mut pc).ok_or(ScriptError::BadOpcode)?;
 
-            if push_data.len() > MAX_SCRIPT_ELEMENT_SIZE {
+            if push_data.len() > max_element_size {
                 return Err(ScriptError::PushSize);
             }
 
@@ -370,7 +376,7 @@ pub fn eval_script(
                             let vch = stack.last().unwrap();
 
                             // Tapscript: mandatory minimal IF
-                            if sig_version == SigVersion::Tapscript {
+                            if sig_version.is_tapscript() {
                                 if vch.len() > 1 || (vch.len() == 1 && vch[0] != 1) {
                                     return Err(ScriptError::TapscriptMinimalIf);
                                 }
@@ -876,7 +882,7 @@ pub fn eval_script(
                     }
 
                     op::OP_CHECKMULTISIG | op::OP_CHECKMULTISIGVERIFY => {
-                        if sig_version == SigVersion::Tapscript {
+                        if sig_version.is_tapscript() {
                             return Err(ScriptError::TapscriptCheckMultiSig);
                         }
 
@@ -1086,6 +1092,9 @@ fn eval_checksig(
         SigVersion::Tapscript => {
             eval_checksig_tapscript(sig, pubkey, exec_data, script_flags, checker, success)
         }
+        SigVersion::TapscriptMux => {
+            eval_checksig_mux(sig, pubkey, exec_data, script_flags, checker, success)
+        }
         SigVersion::Taproot => {
             panic!("Key path spending in Taproot has no script");
         }
@@ -1135,6 +1144,59 @@ fn eval_checksig_pre_tapscript(
         return Err(ScriptError::SigNullFail);
     }
 
+    Ok(())
+}
+
+/// CHECKSIGMUX (leaf 0xc2) signature check, shared by OP_CHECKSIG,
+/// OP_CHECKSIGVERIFY and OP_CHECKSIGADD: the steps of the leaf version
+/// draft after the pops. `success` false means push the empty vector (or
+/// `n`); true means push 1 (or `n + 1`). See [`crate::mux`].
+fn eval_checksig_mux(
+    sig: &[u8],
+    pubkey: &[u8],
+    exec_data: &mut ExecData,
+    script_flags: u32,
+    checker: &dyn SignatureChecker,
+    success: &mut bool,
+) -> Result<(), ScriptError> {
+    // "If pubkey size is zero, fail."
+    let Some((&flag, pubkey_data)) = pubkey.split_first() else {
+        return Err(ScriptError::TapscriptEmptyPubkey);
+    };
+    // "If signature is empty, push the empty vector and continue."
+    let Some((&hash_type, signature_data)) = sig.split_last() else {
+        *success = false;
+        return Ok(());
+    };
+    *success = true;
+    // "If flag is reserved (i.e. not a defined scheme flag), push 0x01 and
+    // continue." Policy refuses it, as tapscript does an unknown key type.
+    let Some(scheme) = crate::mux::scheme(flag) else {
+        if flags::has_flag(script_flags, flags::VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) {
+            return Err(ScriptError::DiscourageUpgradablePubkeyType);
+        }
+        return Ok(());
+    };
+    // "Parse signature as signature_data || hash_type ...; fail if
+    // hash_type is invalid." Before verification, so nothing is charged.
+    if !crate::mux::is_valid_hash_type(hash_type) {
+        return Err(ScriptError::MuxSigHashtype);
+    }
+    // "Verify signature_data against pubkey_data and the transaction data
+    // using the signature verification algorithm defined for flag."
+    let msg = checker.mux_signature_message(hash_type, flag, exec_data);
+    let (ok, cost) = (scheme.verify)(pubkey_data, signature_data, msg.as_ref());
+    // "Decrement the sigops budget by sigops_cost and fail if this budget
+    // falls below zero." Takes precedence over a failed verification.
+    assert!(exec_data.validation_weight_left_init);
+    exec_data.validation_weight_left -= cost;
+    if exec_data.validation_weight_left < 0 {
+        return Err(ScriptError::TapscriptValidationWeight);
+    }
+    // "If not ok, fail."
+    if !ok {
+        return Err(ScriptError::MuxSig);
+    }
     Ok(())
 }
 

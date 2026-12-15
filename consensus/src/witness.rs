@@ -28,6 +28,21 @@ const ANNEX_TAG: u8 = 0x50;
 const VALIDATION_WEIGHT_OFFSET: i64 = 50;
 
 /// Execute a witness script with implicit cleanstack enforcement.
+/// The script rules a leaf version runs under: BIP 342 for 0xc0, and
+/// CHECKSIGMUX for 0xc2 when [`flags::VERIFY_CHECKSIGMUX`] is set. `None`
+/// for a leaf version with no rules (valid, discouraged under policy).
+fn tapscript_sig_version(leaf_version: u8, script_flags: u32) -> Option<SigVersion> {
+    if leaf_version == TAPROOT_LEAF_TAPSCRIPT {
+        Some(SigVersion::Tapscript)
+    } else if leaf_version == crate::mux::LEAF_VERSION_CHECKSIGMUX
+        && flags::has_flag(script_flags, flags::VERIFY_CHECKSIGMUX)
+    {
+        Some(SigVersion::TapscriptMux)
+    } else {
+        None
+    }
+}
+
 pub fn execute_witness_script(
     initial_stack: &[StackItem],
     exec_script: &[u8],
@@ -38,7 +53,7 @@ pub fn execute_witness_script(
 ) -> Result<(), ScriptError> {
     let mut stack: Vec<StackItem> = initial_stack.to_vec();
 
-    if sig_version == SigVersion::Tapscript {
+    if sig_version.is_tapscript() {
         // OP_SUCCESSx processing overrides everything
         if let Some(result) = scan_for_op_success(exec_script, script_flags) {
             return result;
@@ -50,8 +65,14 @@ pub fn execute_witness_script(
     }
 
     // Disallow stack item size > MAX_SCRIPT_ELEMENT_SIZE in witness stack
+    // (CHECKSIGMUX's own limit in leaf 0xc2)
+    let max_element_size = if sig_version == SigVersion::TapscriptMux {
+        crate::mux::MAX_ELEMENT_SIZE
+    } else {
+        MAX_SCRIPT_ELEMENT_SIZE
+    };
     for elem in &stack {
-        if elem.len() > MAX_SCRIPT_ELEMENT_SIZE {
+        if elem.len() > max_element_size {
             return Err(ScriptError::PushSize);
         }
     }
@@ -247,8 +268,8 @@ pub fn verify_witness_program(
             exec_data.tapleaf_hash_init = true;
             let leaf_version = control[0] & TAPROOT_LEAF_MASK;
 
-            if leaf_version == TAPROOT_LEAF_TAPSCRIPT {
-                // Tapscript (leaf version 0xc0)
+            if let Some(sig_version) = tapscript_sig_version(leaf_version, script_flags) {
+                // Tapscript (leaf version 0xc0), or CHECKSIGMUX (0xc2)
                 exec_data.validation_weight_left =
                     witness_serialized_size(witness_stack) as i64 + VALIDATION_WEIGHT_OFFSET;
                 exec_data.validation_weight_left_init = true;
@@ -256,7 +277,7 @@ pub fn verify_witness_program(
                     &stack,
                     &script,
                     script_flags,
-                    SigVersion::Tapscript,
+                    sig_version,
                     checker,
                     &mut exec_data,
                 );
@@ -361,7 +382,10 @@ fn verify_p2mr(
     // "Execute the script, according to the script rules specified in
     // BIP 342 ... This implies that for the future leaf versions
     // (non-0xC0) the execution must succeed."
-    if leaf_version == TAPROOT_LEAF_TAPSCRIPT {
+    // CHECKSIGMUX: "Future Tapscript-supporting output types (e.g.,
+    // P2TRv2, P2MR) ... may enforce leaf version 0xc2"; here under the same
+    // flag as for P2TR.
+    if let Some(sig_version) = tapscript_sig_version(leaf_version, script_flags) {
         exec_data.validation_weight_left =
             witness_serialized_size(witness_stack) as i64 + VALIDATION_WEIGHT_OFFSET;
         exec_data.validation_weight_left_init = true;
@@ -369,7 +393,7 @@ fn verify_p2mr(
             &stack,
             &script,
             script_flags,
-            SigVersion::Tapscript,
+            sig_version,
             checker,
             exec_data,
         );

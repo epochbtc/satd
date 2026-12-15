@@ -28,6 +28,7 @@ pub mod encoding;
 pub mod error;
 pub mod eval;
 pub mod flags;
+pub mod mux;
 pub mod scriptnum;
 pub mod sighash;
 pub mod stack;

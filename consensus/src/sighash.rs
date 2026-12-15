@@ -31,7 +31,7 @@ const SEQUENCE_LOCKTIME_MASK: u32 = 0x0000ffff;
 ///
 /// `VerifyOnly` omits the ecmult_gen tables (which are only needed for
 /// signing and ECDH), making the one-time allocation cheaper than `All`.
-fn secp_ctx() -> &'static Secp256k1<VerifyOnly> {
+pub(crate) fn secp_ctx() -> &'static Secp256k1<VerifyOnly> {
     static CTX: OnceLock<Secp256k1<VerifyOnly>> = OnceLock::new();
     CTX.get_or_init(Secp256k1::verification_only)
 }
@@ -174,6 +174,7 @@ impl<'a> TxSignatureChecker<'a> {
         &self,
         hash_type: u8,
         sig_version: SigVersion,
+        key_version: u8,
         exec_data: &ExecData,
     ) -> Option<[u8; 32]> {
         if !(hash_type <= 0x03 || (0x81..=0x83).contains(&hash_type)) {
@@ -209,11 +210,7 @@ impl<'a> TxSignatureChecker<'a> {
         if output_type == 0x01 {
             e.input(&tx_hashes.outputs);
         }
-        let ext_flag: u8 = if sig_version == SigVersion::Tapscript {
-            1
-        } else {
-            0
-        };
+        let ext_flag: u8 = if sig_version.is_tapscript() { 1 } else { 0 };
         e.input(&[(ext_flag << 1) | u8::from(exec_data.annex_present)]);
         if anyone_can_pay {
             let input = &self.tx.input[self.input_index];
@@ -240,9 +237,9 @@ impl<'a> TxSignatureChecker<'a> {
             });
             e.input(&(*single)?);
         }
-        if sig_version == SigVersion::Tapscript {
+        if sig_version.is_tapscript() {
             e.input(&exec_data.tapleaf_hash);
-            e.input(&[0x00]); // key_version
+            e.input(&[key_version]);
             exec_data
                 .codeseparator_pos
                 .consensus_encode(&mut e)
@@ -375,7 +372,7 @@ impl SignatureChecker for TxSignatureChecker<'_> {
             .map_err(|_| ScriptError::SchnorrSig)?;
 
         let sighash = self
-            .taproot_sighash(hash_type_byte, sig_version, exec_data)
+            .taproot_sighash(hash_type_byte, sig_version, 0x00, exec_data)
             .ok_or(ScriptError::SchnorrSigHashtype)?;
 
         let msg = Message::from_digest(sighash);
@@ -383,6 +380,15 @@ impl SignatureChecker for TxSignatureChecker<'_> {
             Ok(()) => Ok(true),
             Err(_) => Err(ScriptError::SchnorrSig),
         }
+    }
+
+    fn mux_signature_message(
+        &self,
+        hash_type: u8,
+        key_version: u8,
+        exec_data: &ExecData,
+    ) -> Option<[u8; 32]> {
+        self.taproot_sighash(hash_type, SigVersion::TapscriptMux, key_version, exec_data)
     }
 
     fn check_lock_time(&self, lock_time: &ScriptNum) -> bool {
@@ -511,7 +517,7 @@ pub fn taproot_sighash(
         }
         None => SigVersion::Taproot,
     };
-    checker.taproot_sighash(hash_type, sig_version, &exec_data)
+    checker.taproot_sighash(hash_type, sig_version, 0x00, &exec_data)
 }
 
 /// Remove OP_CODESEPARATOR (0xab) opcodes from a script for legacy sighash.

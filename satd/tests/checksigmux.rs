@@ -1,11 +1,15 @@
 //! The CHECKSIGMUX prototype on regtest (`-test=checksigmux`): P2MR
 //! (BIP 360) outputs mined, spent through the mempool and confirmed, and
-//! the same spend refused as non-standard without the switch.
+//! the same spend refused as non-standard without the switch; a CHECKSIGMUX
+//! leaf (0xc2) spent with a flag 0x02 (BIP 340) signature, and a reserved
+//! flag refused by policy.
 
 mod common;
 
+use bitcoin::consensus::Encodable as _;
 use bitcoin::consensus::encode::serialize_hex;
-use bitcoin::hashes::Hash as _;
+use bitcoin::hashes::{Hash as _, HashEngine as _, sha256};
+use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
 use bitcoin::taproot::{LeafVersion, TapLeafHash};
 use bitcoin::{
     Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
@@ -20,10 +24,45 @@ const ELSEWHERE: &str = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
 /// A one-leaf P2MR tree: the leaf script, its depth-zero control block
 /// (leaf version 0xc0, last bit 1) and the output script `OP_2 <root>`.
 fn one_leaf(script: &[u8]) -> (Vec<u8>, ScriptBuf) {
-    let root =
-        TapLeafHash::from_script(bitcoin::Script::from_bytes(script), LeafVersion::TapScript);
+    leaf_of_version(0xc0, script)
+}
+
+fn leaf_of_version(version: u8, script: &[u8]) -> (Vec<u8>, ScriptBuf) {
+    let version_ = LeafVersion::from_consensus(version).unwrap();
+    let root = TapLeafHash::from_script(bitcoin::Script::from_bytes(script), version_);
     let spk = ScriptBuf::from_bytes([&[0x52, 0x20][..], root.as_byte_array()].concat());
-    (vec![0xc1], spk)
+    (vec![version | 1], spk)
+}
+
+/// The CHECKSIGMUX signature message for input 0, `SIGHASH_ALL`, no annex
+/// or code separator: BIP 341 with ext_flag 1, then BIP 342's extension with
+/// `key_version` set to the key's scheme flag.
+fn mux_message(tx: &Transaction, prev: &TxOut, script: &[u8], key_version: u8) -> [u8; 32] {
+    let sha = |f: &dyn Fn(&mut sha256::HashEngine)| {
+        let mut e = sha256::Hash::engine();
+        f(&mut e);
+        sha256::Hash::from_engine(e).to_byte_array()
+    };
+    let leaf = TapLeafHash::from_script(
+        bitcoin::Script::from_bytes(script),
+        LeafVersion::from_consensus(0xc2).unwrap(),
+    );
+    let mut e = bitcoin::TapSighash::engine();
+    e.input(&[0x00, 0x01]);
+    tx.version.consensus_encode(&mut e).unwrap();
+    tx.lock_time.consensus_encode(&mut e).unwrap();
+    e.input(&sha(&|h| {
+        drop(tx.input[0].previous_output.consensus_encode(h))
+    }));
+    e.input(&sha(&|h| drop(prev.value.consensus_encode(h))));
+    e.input(&sha(&|h| drop(prev.script_pubkey.consensus_encode(h))));
+    e.input(&sha(&|h| drop(tx.input[0].sequence.consensus_encode(h))));
+    e.input(&sha(&|h| drop(tx.output[0].consensus_encode(h))));
+    e.input(&[2, 0, 0, 0, 0]); // ext_flag 1, no annex; input 0
+    e.input(leaf.as_byte_array());
+    e.input(&[key_version]);
+    e.input(&u32::MAX.to_le_bytes());
+    bitcoin::TapSighash::from_engine(e).to_byte_array()
 }
 
 /// Mine one block paying `spk`, mature it, and return the coinbase outpoint
@@ -146,6 +185,63 @@ fn without_the_switch_a_p2mr_spend_is_non_standard() {
     assert_eq!(
         r["reject-details"],
         json!("bad-txns-nonstandard-inputs, input 0 witness program is undefined"),
+        "{r}"
+    );
+}
+
+#[test]
+fn a_checksigmux_leaf_spends_with_a_flag_0x02_signature() {
+    let node = TestNode::start(&["--test=checksigmux", "--consensus=rust"]);
+    let secp = Secp256k1::new();
+    let keypair = Keypair::from_seckey_slice(&secp, &[0x11; 32]).unwrap();
+    let key = [&[0x02][..], &keypair.x_only_public_key().0.serialize()].concat();
+    let script = [&[33][..], &key, &[0xac]].concat(); // <0x02 || key> OP_CHECKSIG
+    let (control, spk) = leaf_of_version(0xc2, &script);
+    let (outpoint, value) = fund(&node, &spk);
+    let prev = TxOut {
+        value,
+        script_pubkey: spk,
+    };
+
+    let mut tx = spend(outpoint, value, &[]);
+    let msg = Message::from_digest(mux_message(&tx, &prev, &script, 0x02));
+    let mut sig = secp
+        .sign_schnorr_no_aux_rand(&msg, &keypair)
+        .as_ref()
+        .to_vec();
+
+    // A bare 64-byte signature fails: the hash_type byte is mandatory.
+    tx.input[0].witness = Witness::from_slice(&[sig.clone(), script.clone(), control.clone()]);
+    let r = accept(&node, &tx);
+    assert_eq!(r["allowed"], json!(false), "{r}");
+
+    sig.push(0x01); // SIGHASH_ALL
+    tx.input[0].witness = Witness::from_slice(&[sig, script, control]);
+    let r = accept(&node, &tx);
+    assert_eq!(r["allowed"], json!(true), "{r}");
+    let txid = node.rpc_ok("sendrawtransaction", vec![json!(serialize_hex(&tx))]);
+    let hashes = node.rpc_ok("generatetoaddress", vec![json!(1), json!(ELSEWHERE)]);
+    let block = node.rpc_ok("getblock", vec![hashes[0].clone(), json!(1)]);
+    assert!(
+        block["tx"].as_array().unwrap().contains(&txid),
+        "{txid} not in {block}"
+    );
+}
+
+#[test]
+fn a_reserved_flag_is_valid_but_not_relayed() {
+    let node = TestNode::start(&["--test=checksigmux", "--consensus=rust"]);
+    let script = [&[2][..], &[0xe0, 1], &[0xac]].concat(); // <0xe0 01> OP_CHECKSIG
+    let (control, spk) = leaf_of_version(0xc2, &script);
+    let (outpoint, value) = fund(&node, &spk);
+    let tx = spend(outpoint, value, &[vec![1], script, control]);
+    let r = accept(&node, &tx);
+    assert_eq!(r["allowed"], json!(false), "{r}");
+    assert!(
+        r["reject-reason"]
+            .as_str()
+            .unwrap()
+            .contains("Public key version reserved for soft-fork upgrades"),
         "{r}"
     );
 }
