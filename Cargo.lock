@@ -4780,6 +4780,9 @@ name = "satd-events-client"
 version = "0.8.1-pre"
 dependencies = [
  "bitcoin",
+ "bytes",
+ "http-body",
+ "http-body-util",
  "hyper-util",
  "prost",
  "satd-events-proto",
