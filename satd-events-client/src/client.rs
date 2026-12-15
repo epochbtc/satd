@@ -1194,9 +1194,15 @@ const NON_GRPC_READ: Duration = Duration::from_millis(300);
 /// or with a `+codec` or parameters. grpc-web (`application/grpc-web...`) is
 /// not: tonic does not speak it.
 fn is_grpc_content_type(content_type: &str) -> bool {
+    // Media types compare case-insensitively (RFC 9110 §8.3.1).
+    const GRPC: &str = "application/grpc";
     content_type
-        .strip_prefix("application/grpc")
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('+') || rest.starts_with(';'))
+        .get(..GRPC.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(GRPC))
+        && matches!(
+            content_type.as_bytes().get(GRPC.len()),
+            None | Some(b'+' | b';')
+        )
 }
 
 /// Install `ring` as the process-default rustls `CryptoProvider`, once. In this
@@ -1309,6 +1315,9 @@ impl StreamClient {
         } else {
             format!("content type {content_type:?}")
         };
+        // The answer's headers: tonic's status for it carries none, and a
+        // CDN's `retry-after` is among them.
+        let headers = resp.metadata().clone();
         let mut stream = resp.into_inner();
         let what = format!(
             "the server answered with {shown}, not gRPC (a reverse proxy or CDN in the way?)"
@@ -1322,9 +1331,23 @@ impl StreamClient {
         Err(StreamError::from_status(
             match tokio::time::timeout(NON_GRPC_READ, stream.message()).await {
                 Ok(Err(status)) => {
-                    tonic::Status::new(status.code(), format!("{what}: {}", status.message()))
+                    // The answer's headers, so a CDN's `retry-after`
+                    // reaches `retry_after()`, then anything tonic set.
+                    let mut out =
+                        tonic::Status::new(status.code(), format!("{what}: {}", status.message()));
+                    *out.metadata_mut() = headers.clone();
+                    for kv in status.metadata().iter() {
+                        if let tonic::metadata::KeyAndValueRef::Ascii(k, v) = kv {
+                            out.metadata_mut().insert(k.clone(), v.clone());
+                        }
+                    }
+                    out
                 }
-                Ok(Ok(_)) | Err(_) => tonic::Status::unavailable(what),
+                Ok(Ok(_)) | Err(_) => {
+                    let mut out = tonic::Status::unavailable(what);
+                    *out.metadata_mut() = headers;
+                    out
+                }
             },
         ))
     }
@@ -3133,6 +3156,7 @@ mod non_grpc_answer_tests {
                 };
                 Ok(tonic::codegen::http::Response::builder()
                     .status(code)
+                    .header("retry-after", "7")
                     .header("content-type", "text/html; charset=UTF-8")
                     .body(body)
                     .unwrap())
@@ -3185,6 +3209,7 @@ mod non_grpc_answer_tests {
             "application/grpc",
             "application/grpc+proto",
             "application/grpc; charset=utf-8",
+            "Application/gRPC",
         ] {
             assert!(is_grpc_content_type(ok), "{ok}");
         }
@@ -3218,6 +3243,22 @@ mod non_grpc_answer_tests {
         .map(|_| ())
         .expect_err("a stalled page opened a stream");
         assert!(err.to_string().contains("not gRPC"), "{err}");
+    }
+
+    /// A CDN's 429 keeps its `retry-after` hint through the rewrapped status.
+    #[tokio::test]
+    async fn a_non_grpc_answer_keeps_its_retry_after() {
+        let addr = serve(429, "").await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let err = client
+            .subscribe(SubscribeOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("a 429 opened a stream");
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(7)), "{err:?}");
     }
 
     /// A CDN's page has a body, which tonic tries to decode as gRPC: the
