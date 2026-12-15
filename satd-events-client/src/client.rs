@@ -1183,6 +1183,22 @@ impl StreamClientBuilder {
     }
 }
 
+/// How long [`StreamClient::refuse_non_grpc`] waits for the status of an
+/// answer that is not gRPC before giving up on it.
+#[cfg(not(test))]
+const NON_GRPC_READ: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const NON_GRPC_READ: Duration = Duration::from_millis(300);
+
+/// Whether a response's content type is gRPC proper, `application/grpc` alone
+/// or with a `+codec` or parameters. grpc-web (`application/grpc-web...`) is
+/// not: tonic does not speak it.
+fn is_grpc_content_type(content_type: &str) -> bool {
+    content_type
+        .strip_prefix("application/grpc")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('+') || rest.starts_with(';'))
+}
+
 /// Install `ring` as the process-default rustls `CryptoProvider`, once. In this
 /// workspace `tonic/tls` resolves to ring only, so rustls already auto-selects
 /// it; this is belt-and-suspenders for a build that *also* compiled `aws-lc-rs`
@@ -1285,7 +1301,7 @@ impl StreamClient {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if content_type.starts_with("application/grpc") {
+        if is_grpc_content_type(content_type) {
             return Ok(resp);
         }
         let shown = if content_type.is_empty() {
@@ -1301,12 +1317,16 @@ impl StreamClient {
         // body, `Internal` when it tried to decode an error page as gRPC (its
         // message then names the HTTP status). An `Internal` at open is not
         // retried.
-        Err(StreamError::from_status(match stream.message().await {
-            Err(status) => {
-                tonic::Status::new(status.code(), format!("{what}: {}", status.message()))
-            }
-            Ok(_) => tonic::Status::unavailable(what),
-        }))
+        // Bounded: a responder that sends its headers and then stalls the
+        // body would otherwise hold the open forever.
+        Err(StreamError::from_status(
+            match tokio::time::timeout(NON_GRPC_READ, stream.message()).await {
+                Ok(Err(status)) => {
+                    tonic::Status::new(status.code(), format!("{what}: {}", status.message()))
+                }
+                Ok(Ok(_)) | Err(_) => tonic::Status::unavailable(what),
+            },
+        ))
     }
 
     /// Apply the SDK ↔ node compatibility rule to a stream-opening response's
@@ -3067,6 +3087,23 @@ mod non_grpc_answer_tests {
     #[derive(Clone)]
     struct ErrorPage(u16, &'static str);
 
+    /// The page marker for a body that never sends a frame.
+    const STALL: &str = "stall";
+
+    struct StalledBody;
+
+    impl http_body::Body for StalledBody {
+        type Data = bytes::Bytes;
+        type Error = tonic::Status;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<bytes::Bytes>, tonic::Status>>> {
+            Poll::Pending
+        }
+    }
+
     impl tonic::server::NamedService for ErrorPage {
         const NAME: &'static str = "satd.events.v1.NodeEventStream";
     }
@@ -3083,7 +3120,9 @@ mod non_grpc_answer_tests {
         fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
             let (code, page) = (self.0, self.1);
             Box::pin(async move {
-                let body = if page.is_empty() {
+                let body = if page == STALL {
+                    tonic::body::boxed(StalledBody)
+                } else if page.is_empty() {
                     tonic::body::empty_body()
                 } else {
                     use http_body_util::BodyExt;
@@ -3138,6 +3177,47 @@ mod non_grpc_answer_tests {
                 "{code}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn grpc_web_and_other_types_are_not_grpc() {
+        for ok in [
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc; charset=utf-8",
+        ] {
+            assert!(is_grpc_content_type(ok), "{ok}");
+        }
+        for not in [
+            "",
+            "text/html; charset=UTF-8",
+            "application/grpc-web",
+            "application/grpc-web+proto",
+            "application/grpc-web-text",
+            "application/grpcx",
+        ] {
+            assert!(!is_grpc_content_type(not), "{not}");
+        }
+    }
+
+    /// Headers with a non-gRPC type, then a body that never comes: the open
+    /// gives up instead of hanging.
+    #[tokio::test]
+    async fn a_stalled_error_page_does_not_hang_the_open() {
+        let addr = serve(200, STALL).await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            NON_GRPC_READ + Duration::from_secs(5),
+            client.subscribe(SubscribeOptions::default()),
+        )
+        .await
+        .expect("the open hung")
+        .map(|_| ())
+        .expect_err("a stalled page opened a stream");
+        assert!(err.to_string().contains("not gRPC"), "{err}");
     }
 
     /// A CDN's page has a body, which tonic tries to decode as gRPC: the

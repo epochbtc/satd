@@ -81,6 +81,7 @@ tracing-subscriber = { workspace = true }
 # An HTTP error page with a body, as a CDN sends, in the non-gRPC answer tests.
 bytes = "1"
 http-body-util = "0.1"
+http-body = "1"
 
 # The prefix-privacy example uses `PrefixWatcher`, so it only builds with the
 # `bitcoin` feature (on by default). Gating it here keeps a

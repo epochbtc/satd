@@ -4781,6 +4781,7 @@ version = "0.8.1-pre"
 dependencies = [
  "bitcoin",
  "bytes",
+ "http-body",
  "http-body-util",
  "hyper-util",
  "prost",
