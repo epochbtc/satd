@@ -257,66 +257,69 @@ fn verify_times() {
     println!("(bip340 baseline on this machine: {base:.0} ns)");
 }
 
+/// The cost charged per check by the signer `name` (SHRINCS by its kind).
+fn cost_of(name: &str, key: &[u8]) -> i64 {
+    match name {
+        "shrincs stateless" => shrincs::COST_STATELESS,
+        "shrincs stateful" => shrincs::COST_STATEFUL,
+        _ => mux::scheme(key[0]).unwrap().cost,
+    }
+}
+
+/// The worst block the signer `name` allows, in seconds: `4,000,000 /
+/// cost` checks, at the time per check measured through the interpreter
+/// over N checks of one signature (`OP_2DUP OP_CHECKSIGVERIFY`), with
+/// enough 6,000-byte padding pushes to pay for them.
+fn signature_block(name: &str) -> (i64, f64, f64) {
+    const N: usize = 64;
+    let (_, key, _) = signers(&MSG)
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+        .unwrap();
+    let cost = cost_of(name, &key);
+    let mut script = Vec::new();
+    let padding = (N as i64 * cost) as usize;
+    for _ in 0..padding.div_ceil(6000) {
+        script.extend(push(&[0u8; 6000]));
+        script.push(OP_DROP);
+    }
+    script.extend(push(&key));
+    for _ in 0..N {
+        script.extend([OP_2DUP, OP_CHECKSIGVERIFY]);
+    }
+    script.extend([OP_2DROP, OP_1]);
+    // Sign the spend itself (the message commits to the leaf).
+    let (mut tx, prevs) = p2mr_spend(mux::LEAF_VERSION_CHECKSIGMUX, &script, &[]);
+    let msg = {
+        let checker = TxSignatureChecker::new(&tx, 0, prevs[0].value, &prevs);
+        let mut exec = ExecData::new();
+        exec.tapleaf_hash_init = true;
+        exec.tapleaf_hash = compute_tapleaf_hash(mux::LEAF_VERSION_CHECKSIGMUX, &script);
+        exec.codeseparator_pos_init = true;
+        exec.annex_init = true;
+        checker.mux_signature_message(0x01, key[0], &exec).unwrap()
+    };
+    let mut item = signers(&msg)
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+        .unwrap()
+        .2;
+    item.push(0x01);
+    tx.input[0].witness =
+        Witness::from_slice(&[item, script, vec![mux::LEAF_VERSION_CHECKSIGMUX | 1]]);
+    verify(&tx, &prevs);
+    let per_check = time(|| verify(&tx, &prevs)) / N as f64;
+    let checks = (BLOCK_WEIGHT / cost as f64).floor();
+    (cost, checks, checks * per_check / 1e9)
+}
+
 #[test]
 #[ignore]
 fn worst_case_blocks() {
-    // Measured per check: N checks of one signature through OP_2DUP
-    // OP_CHECKSIGVERIFY, with enough 6,000-byte padding pushes for the
-    // budget.
-    const N: usize = 64;
-    let probe = p2mr_spend(mux::LEAF_VERSION_CHECKSIGMUX, &[OP_1], &[]);
-    let msg_of = |script: &[u8], tx: &Transaction, prevs: &[TxOut], flag: u8| {
-        let checker = TxSignatureChecker::new(tx, 0, prevs[0].value, prevs);
-        let mut exec = ExecData::new();
-        exec.tapleaf_hash_init = true;
-        exec.tapleaf_hash = compute_tapleaf_hash(mux::LEAF_VERSION_CHECKSIGMUX, script);
-        exec.codeseparator_pos_init = true;
-        exec.annex_init = true;
-        checker.mux_signature_message(0x01, flag, &exec).unwrap()
-    };
-    drop(probe);
-
     let mut rows = Vec::new();
-    let mut baseline = None;
-    for (name, key, _) in signers(&MSG) {
-        let scheme = mux::scheme(key[0]).unwrap();
-        let cost = if name == "shrincs stateless" {
-            shrincs::COST_STATELESS
-        } else if name == "shrincs stateful" {
-            shrincs::COST_STATEFUL
-        } else {
-            scheme.cost
-        };
-        let mut script = Vec::new();
-        let padding = (N as i64 * cost) as usize;
-        for _ in 0..padding.div_ceil(6000) {
-            script.extend(push(&[0u8; 6000]));
-            script.push(OP_DROP);
-        }
-        script.extend(push(&key));
-        for _ in 0..N {
-            script.extend([OP_2DUP, OP_CHECKSIGVERIFY]);
-        }
-        script.extend([OP_2DROP, OP_1]);
-        // Sign the spend itself (the message commits to the leaf).
-        let (mut tx, prevs) = p2mr_spend(mux::LEAF_VERSION_CHECKSIGMUX, &script, &[]);
-        let msg = msg_of(&script, &tx, &prevs, key[0]);
-        let sig = signers(&msg)
-            .into_iter()
-            .find(|(n, _, _)| *n == name)
-            .unwrap()
-            .2;
-        let mut item = sig;
-        item.push(0x01);
-        let mut w: Vec<Vec<u8>> = vec![item];
-        w.push(script.clone());
-        w.push(vec![mux::LEAF_VERSION_CHECKSIGMUX | 1]);
-        tx.input[0].witness = Witness::from_slice(&w);
-        verify(&tx, &prevs);
-        let per_check = time(|| verify(&tx, &prevs)) / N as f64;
-        let checks = (BLOCK_WEIGHT / cost as f64).floor();
-        let block_s = checks * per_check / 1e9;
-        let base = *baseline.get_or_insert(block_s);
+    let (_, _, base) = signature_block("bip340");
+    for (name, _, _) in signers(&MSG) {
+        let (cost, checks, block_s) = signature_block(name);
         rows.push(vec![
             name.to_string(),
             cost.to_string(),
@@ -370,32 +373,15 @@ fn large_element_hashing() {
             format!("{:.2}", large / small),
         ]);
     }
-    // Against the worst signature block of today (BIP 340 at cost 50),
-    // measured the same way.
     report(
         "Hashing a large element (OP_DUP OP_hash OP_DROP, 3 weight units per hash), block time vs 520 bytes",
         &["hash", "520 bytes", "6,000 bytes"],
         &rows,
     );
     let ripemd_6000 = hashing_block(6000, OP_RIPEMD160);
-    let sig_block = {
-        // BIP 340 per check through the interpreter, as in worst_case_blocks.
-        let secp = Secp256k1::new();
-        let kp = Keypair::from_seckey_slice(&secp, &[0x11; 32]).unwrap();
-        let xonly = kp.x_only_public_key().0.serialize();
-        let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(MSG), &kp);
-        let verifier = Secp256k1::verification_only();
-        let per = time(|| {
-            verifier
-                .verify_schnorr(
-                    &schnorr::Signature::from_slice(sig.as_ref()).unwrap(),
-                    &Message::from_digest(MSG),
-                    &XOnlyPublicKey::from_slice(&xonly).unwrap(),
-                )
-                .is_ok()
-        });
-        (BLOCK_WEIGHT / 50.0) * per / 1e9
-    };
+    // The worst BIP 340 block, through the interpreter as in
+    // worst_case_blocks.
+    let (_, _, sig_block) = signature_block("bip340");
     report(
         "A block of 6,000-byte RIPEMD160 hashing against the worst BIP 340 signature block",
         &["block", "time ratio"],
