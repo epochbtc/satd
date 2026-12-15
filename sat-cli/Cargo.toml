@@ -23,6 +23,11 @@ satd-policy = { path = "../satd-policy" }
 # needs its own copy because it does not link `node` — there is no RocksDB in
 # the CLI, and signing must stay here rather than move to the daemon.
 satd-psbt = { path = "../satd-psbt" }
+# CHECKSIGMUX prototype (`sat-cli mux`, regtest only): the scheme table,
+# signature message and signers, with the same pins as `consensus`.
+consensus = { path = "../consensus" }
+p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa"] }
+shrincs = "=0.2.0"
 tls-config = { path = "../tls-config", features = ["client"] }
 
 [dev-dependencies]

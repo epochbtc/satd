@@ -1,0 +1,38 @@
+{
+  "bip341Fixture": {
+    "source": "https://github.com/bitcoin/bips/blob/e35a46ecf3031c21dc7f7fdb694986789a3a8144/bip-0341/wallet-test-vectors.json",
+    "gitBlob": "11261b00ba24afb90b62109505d9ca5ddd773b3b",
+    "keyPathSpendingIndex": 0,
+    "inputSpendingIndex": 1,
+    "sigHash": "325a644af47e8a5a2591cda0ab0723978537318f10e6a63d4eed783b96a71a4d"
+  },
+  "given": {
+    "txinIndex": 1,
+    "hashType": 131,
+    "extFlag": 1,
+    "annex": null,
+    "script": "02cafe7563ab68ac",
+    "codeSeparatorPos": 3
+  },
+  "epochAndSigMsg": "0083020000000065cd1d02d7b7cab57b1393ace2d064f4d4a2cb8af6def61273e127517d44759b6dafdd9900000000808f891b00000000225120147c9c57132f6e7ecddba9800bb0c4449251c92a1e60371ee77557b6620f3ea3ffffffffffcef8fb4ca7efc5433f591ecfc57391811ce1e186a3793024def5c884cba51d",
+  "cases": [
+    {
+      "leafVersion": 194,
+      "keyVersion": 66,
+      "extension": "87cc1b0b4035f74ac3f6c619b40d338f772a9e8790a0d28df2af9a05f3c296e64203000000",
+      "sigHash": "b0ce114d82008f2fa5140c10bdef1b030bd826aa7e46693bb9c6fc008f572a45"
+    },
+    {
+      "leafVersion": 194,
+      "keyVersion": 0,
+      "extension": "87cc1b0b4035f74ac3f6c619b40d338f772a9e8790a0d28df2af9a05f3c296e60003000000",
+      "sigHash": "388f6509f7d867430085012ff9975ec3da49a1a6b01f39231a49cfef4db59f70"
+    },
+    {
+      "leafVersion": 192,
+      "keyVersion": 0,
+      "extension": "5e538b668bf008e2af025494ce8550c796cc581bdd8144178bffaf7557f561800003000000",
+      "sigHash": "08eea97c92e6bf974a57b8984e01bd297159422ea3734dc39ea80ee3f0094521"
+    }
+  ]
+}

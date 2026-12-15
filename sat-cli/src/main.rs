@@ -27,6 +27,7 @@ use std::path::PathBuf;
 
 mod conf;
 mod convert;
+mod mux;
 mod policylint;
 mod remote;
 mod sign;
@@ -318,6 +319,12 @@ enum Cmd {
         #[arg(long)]
         allow_dangerous_filters: bool,
     },
+    /// CHECKSIGMUX prototype tooling (regtest only, offline): CHECKSIGMUX
+    /// keys, P2MR outputs with leaf version 0xc2 leaves, and leaf spends.
+    Mux {
+        #[command(subcommand)]
+        sub: MuxCmd,
+    },
     /// Bitcoin-Core-compatible raw RPC passthrough. Captures unknown
     /// subcommands so `sat-cli getblockchaininfo` still works. Arguments are
     /// converted as `bitcoin-cli` converts them: only those Core's table (or
@@ -326,6 +333,54 @@ enum Cmd {
     /// argument is parsed as JSON if it can be, else sent as a string.
     #[command(external_subcommand)]
     Raw(Vec<String>),
+}
+
+#[derive(Subcommand, Debug)]
+enum MuxCmd {
+    /// Print the CHECKSIGMUX public key (flag, then the scheme's key) of
+    /// each secret. A secret is SCHEME:HEX with SCHEME one of bip340, bk383,
+    /// bk511, finney512, p521, shrincs.
+    Key {
+        #[arg(required = true)]
+        secrets: Vec<String>,
+    },
+    /// Build a P2MR output with one leaf version 0xc2 leaf per LEAF, each
+    /// pk(KEY) or multi_a(K,KEY,...) with KEY a CHECKSIGMUX key in hex. Prints
+    /// the address, scriptPubKey and each leaf's script and control block.
+    Tree {
+        #[arg(required = true)]
+        leaves: Vec<String>,
+    },
+    /// Sign one input's leaf spend with the secrets given; each key of the
+    /// leaf without a secret gets an empty signature. Prints the
+    /// transaction with that input's witness filled in.
+    Sign {
+        /// The transaction, hex.
+        tx: String,
+        /// Every input's spent output, SCRIPTPUBKEY_HEX:SATS, in input order.
+        #[arg(long = "prevout", required = true)]
+        prevouts: Vec<String>,
+        /// The input to sign.
+        #[arg(long, default_value_t = 0)]
+        input: usize,
+        /// The leaf script, hex (from `mux tree`).
+        #[arg(long)]
+        script: String,
+        /// The leaf's control block, hex (from `mux tree`).
+        #[arg(long)]
+        control: String,
+        /// A signer, SCHEME:HEX (repeatable).
+        #[arg(long = "secret", required = true)]
+        secrets: Vec<String>,
+        /// The hash type byte appended to each signature (0x00 is invalid
+        /// under CHECKSIGMUX).
+        #[arg(long, default_value_t = 1)]
+        hash_type: u8,
+        /// A SHRINCS stateful signature at this index (never reuse one);
+        /// without it SHRINCS signs statelessly.
+        #[arg(long)]
+        shrincs_state: Option<u64>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -560,6 +615,9 @@ fn resolve_cmd(cmd: &Cmd) -> (String, Vec<serde_json::Value>) {
         }
         Cmd::Policylint { .. } => {
             unreachable!("policylint is handled locally before RPC dispatch")
+        }
+        Cmd::Mux { .. } => {
+            unreachable!("mux is handled locally before RPC dispatch")
         }
         Cmd::Raw(_) => {
             unreachable!("raw RPC arguments are converted by convert_raw")
@@ -879,6 +937,47 @@ impl OutputFormat {
     }
 }
 
+/// `sat-cli mux`: print the result as JSON, or the error; exit 0 or 1.
+fn run_mux(regtest: bool, sub: &MuxCmd) -> i32 {
+    if !regtest {
+        eprintln!("error: sat-cli mux is a regtest-only prototype; pass -regtest");
+        return 1;
+    }
+    let result = match sub {
+        MuxCmd::Key { secrets } => mux::key(secrets),
+        MuxCmd::Tree { leaves } => mux::tree(leaves),
+        MuxCmd::Sign {
+            tx,
+            prevouts,
+            input,
+            script,
+            control,
+            secrets,
+            hash_type,
+            shrincs_state,
+        } => mux::sign(&mux::SignArgs {
+            tx,
+            input: *input,
+            prevouts,
+            script,
+            control,
+            secrets,
+            hash_type: *hash_type,
+            shrincs_state: *shrincs_state,
+        }),
+    };
+    match result {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).expect("json"));
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
@@ -994,6 +1093,11 @@ async fn main() {
             *no_advisories,
             *allow_dangerous_filters,
         ));
+    }
+
+    // `mux` (CHECKSIGMUX prototype) is offline and regtest only.
+    if let Cmd::Mux { sub } = &cli.command {
+        std::process::exit(run_mux(cli.regtest, sub));
     }
 
     // `signpsbtwithkey` signs locally and makes no RPC call — handle it before
