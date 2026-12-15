@@ -125,6 +125,12 @@ pub enum ChainError {
     Disconnect(#[from] disconnect::DisconnectError),
     #[error("snapshot load failed: {0}")]
     Snapshot(String),
+    /// The snapshot's base block is not one Core's `ActivateSnapshot` would
+    /// build on: its header is part of an invalid chain, or the best header
+    /// does not descend from it. The text is Core's, verbatim, so the RPC
+    /// layer can wrap it the way Core does (#1343).
+    #[error("{0}")]
+    SnapshotBaseRejected(String),
     /// A `loadtxoutset` stream is in flight and the chainstate is
     /// deliberately frozen: every chain mutator refuses rather than
     /// interleave with the multi-minute coin stream. Transient — clears
@@ -257,6 +263,7 @@ impl ChainError {
             // of an error the connector does not expect.
             ChainError::Disconnect(_)
             | ChainError::Snapshot(_)
+            | ChainError::SnapshotBaseRejected(_)
             | ChainError::BlockNotFound
             | ChainError::InvalidArgument(_)
             | ChainError::ReactivationFailed(_)
@@ -1728,6 +1735,29 @@ impl ChainState {
         cur == *hash
     }
 
+    /// Core's `m_best_header->GetAncestor(height) == block`: whether the
+    /// best header's ancestor at `height` is `hash` (the best header itself
+    /// counts). Walks parent links from the best header with no limit, so
+    /// it is for one-off checks such as `loadtxoutset`, not hot paths. A
+    /// best header missing from the index, or a broken walk, answers "no".
+    pub fn best_header_descends_from(&self, hash: &BlockHash, height: u32) -> bool {
+        let mut cur = self.best_header_hash();
+        let Some(mut entry) = self.store.get_block_index(&cur) else {
+            return false;
+        };
+        if entry.height < height {
+            return false;
+        }
+        while entry.height > height {
+            cur = entry.header.prev_blockhash;
+            match self.store.get_block_index(&cur) {
+                Some(e) => entry = e,
+                None => return false,
+            }
+        }
+        cur == *hash
+    }
+
     /// The block `hash` as the start of a headers presync: its index entry
     /// and median time past. `None` if it is not in the index.
     pub fn headers_sync_chain_start(
@@ -2348,6 +2378,23 @@ impl ChainState {
                 "block index height {} for the snapshot base disagrees with the anchor height {}",
                 base_entry.height, anchor.height
             )));
+        }
+        // 2a. As Core's `ActivateSnapshot`: refuse a base header that is
+        //    part of an invalid chain, then one the best header does not
+        //    descend from (a forked headers chain with more work exists).
+        //    Both before any coin is read (#1343).
+        if base_entry.status == BlockStatus::Invalid {
+            return Err(ChainError::SnapshotBaseRejected(format!(
+                "The base block header ({}) is part of an invalid chain",
+                anchor.blockhash
+            )));
+        }
+        if !self.best_header_descends_from(&anchor.blockhash, anchor.height) {
+            return Err(ChainError::SnapshotBaseRejected(
+                "A forked headers-chain with more work than the chain with the snapshot base \
+                 block header exists. Please proceed to sync without AssumeUtxo."
+                    .into(),
+            ));
         }
         // 2b. Claim the chainstate. The fresh-chainstate check and the
         //    guard-flag set happen under `accept_lock`, so they cannot race
@@ -17651,6 +17698,128 @@ pub(crate) mod tests {
         assert!(!dst.has_background(), "handoff should drop the background");
         assert!(!bg_dir.exists(), "background DB dir should be removed");
         assert_eq!(dst.tip_height(), snap_height);
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    /// A 5-block source chain, its UTXO snapshot at the tip, and a fresh
+    /// node that has accepted the source chain's headers (#1343 tests).
+    fn snapshot_base_fixture() -> (
+        Vec<Block>,
+        crate::chain::assumeutxo::AssumeUtxoData,
+        std::path::PathBuf,
+        ChainState,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (src, src_dir) = make_chain_state();
+        let blocks = build_and_connect_chain(&src, 5);
+        let snap_path = src_dir.join("snap.dat");
+        let dump = src.dump_utxo_snapshot(&snap_path).unwrap();
+        let anchor = crate::chain::assumeutxo::AssumeUtxoData {
+            height: 5,
+            blockhash: src.tip_hash(),
+            nchaintx: 0,
+            hash_serialized_3: dump.hash_serialized_3,
+        };
+        let (dst, dst_dir) = make_chain_state();
+        for b in &blocks {
+            dst.accept_header(&b.header).unwrap();
+        }
+        (blocks, anchor, snap_path, dst, dst_dir, src_dir)
+    }
+
+    /// Accept `n` headers branching off genesis, distinct from the
+    /// `build_and_connect_chain` blocks by their timestamps.
+    fn accept_fork_headers(cs: &ChainState, n: u32) -> BlockHash {
+        let mut parent = bitcoin::constants::genesis_block(Network::Regtest).block_hash();
+        for h in 1..=n {
+            let b = build_test_block(parent, h, 1_400_000_000 + h);
+            cs.accept_header(&b.header).unwrap();
+            parent = b.block_hash();
+        }
+        parent
+    }
+
+    #[test]
+    fn load_utxo_snapshot_refuses_a_base_off_the_best_header_chain() {
+        let (_blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // A competing header chain with more work than the base's.
+        let fork_tip = accept_fork_headers(&dst, 6);
+        assert_eq!(dst.best_header_hash(), fork_tip);
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let err = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir.clone(), 64, -1)
+            .expect_err("a base off the best header chain must be refused");
+        assert!(
+            matches!(&err, ChainError::SnapshotBaseRejected(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "A forked headers-chain with more work than the chain with the snapshot base block \
+             header exists. Please proceed to sync without AssumeUtxo."
+        );
+        // Refused before any state changed.
+        assert_eq!(dst.tip_height(), 0);
+        assert!(!dst.has_background());
+        assert!(!bg_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn load_utxo_snapshot_refuses_a_base_in_an_invalid_chain() {
+        let (blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // Invalidating an ancestor marks the base header invalid too.
+        dst.invalidate_block(blocks[2].block_hash()).unwrap();
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let err = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir.clone(), 64, -1)
+            .expect_err("a base in an invalid chain must be refused");
+        assert!(
+            matches!(&err, ChainError::SnapshotBaseRejected(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The base block header ({}) is part of an invalid chain",
+                anchor.blockhash
+            )
+        );
+        assert_eq!(dst.tip_height(), 0);
+        assert!(!dst.has_background());
+        assert!(!bg_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn load_utxo_snapshot_accepts_a_base_below_the_best_header_beside_a_weaker_fork() {
+        let (blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // Two more headers on the base's chain, and a lower-work fork.
+        let b6 = build_test_block(blocks[4].block_hash(), 6, 1_300_000_006);
+        let b7 = build_test_block(b6.block_hash(), 7, 1_300_000_007);
+        dst.accept_header(&b6.header).unwrap();
+        dst.accept_header(&b7.header).unwrap();
+        accept_fork_headers(&dst, 4);
+        assert_eq!(dst.best_header_hash(), b7.block_hash());
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let summary = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir, 64, -1)
+            .expect("a base the best header descends from must load");
+        assert_eq!(summary.tip_height, 5);
+        assert_eq!(dst.tip_hash(), anchor.blockhash);
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
