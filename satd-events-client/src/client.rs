@@ -1190,6 +1190,27 @@ const NON_GRPC_READ: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const NON_GRPC_READ: Duration = Duration::from_millis(300);
 
+/// The HTTP status tonic names in the error it gives for an answer it could
+/// not decode: "... while receiving response with status: 503 Service
+/// Unavailable". Pinned by `an_error_page_with_a_body_takes_its_code_from_the_http_status`.
+fn http_status_in(message: &str) -> Option<u16> {
+    let (_, rest) = message.rsplit_once("with status: ")?;
+    rest.get(..3)?.parse().ok()
+}
+
+/// The gRPC code for an HTTP status, as tonic maps it for an answer without
+/// a `grpc-status` (gRPC's HTTP-to-gRPC status mapping).
+fn code_for_http(status: u16) -> tonic::Code {
+    match status {
+        400 => tonic::Code::Internal,
+        401 => tonic::Code::Unauthenticated,
+        403 => tonic::Code::PermissionDenied,
+        404 => tonic::Code::Unimplemented,
+        429 | 502 | 503 | 504 => tonic::Code::Unavailable,
+        _ => tonic::Code::Unknown,
+    }
+}
+
 /// Whether a response's content type is gRPC proper, `application/grpc` alone
 /// or with a `+codec` or parameters. grpc-web (`application/grpc-web...`) is
 /// not: tonic does not speak it.
@@ -1201,7 +1222,7 @@ fn is_grpc_content_type(content_type: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(GRPC))
         && matches!(
             content_type.as_bytes().get(GRPC.len()),
-            None | Some(b'+' | b';')
+            None | Some(b'+' | b';' | b' ' | b'\t')
         )
 }
 
@@ -1333,8 +1354,15 @@ impl StreamClient {
                 Ok(Err(status)) => {
                     // The answer's headers, so a CDN's `retry-after`
                     // reaches `retry_after()`, then anything tonic set.
-                    let mut out =
-                        tonic::Status::new(status.code(), format!("{what}: {}", status.message()));
+                    // With a body, tonic tried to decode the page as gRPC and
+                    // says `Internal`; its message names the HTTP status, so
+                    // take the code from that as it does for an empty body.
+                    let code = match status.code() {
+                        tonic::Code::Internal => http_status_in(status.message())
+                            .map_or(tonic::Code::Internal, code_for_http),
+                        code => code,
+                    };
+                    let mut out = tonic::Status::new(code, format!("{what}: {}", status.message()));
                     *out.metadata_mut() = headers.clone();
                     for kv in status.metadata().iter() {
                         if let tonic::metadata::KeyAndValueRef::Ascii(k, v) = kv {
@@ -3210,6 +3238,7 @@ mod non_grpc_answer_tests {
             "application/grpc+proto",
             "application/grpc; charset=utf-8",
             "Application/gRPC",
+            "application/grpc ; charset=utf-8",
         ] {
             assert!(is_grpc_content_type(ok), "{ok}");
         }
@@ -3259,6 +3288,28 @@ mod non_grpc_answer_tests {
             .map(|_| ())
             .expect_err("a 429 opened a stream");
         assert_eq!(err.retry_after(), Some(Duration::from_secs(7)), "{err:?}");
+    }
+
+    /// A page with a body gets its code from the HTTP status, as an empty one
+    /// does: a 503 page is retried, a 403 page is not.
+    #[tokio::test]
+    async fn an_error_page_with_a_body_takes_its_code_from_the_http_status() {
+        for (code, retryable) in [(503u16, true), (502, true), (403, false)] {
+            let addr = serve(code, "<!DOCTYPE html><title>Error</title>").await;
+            let mut client = StreamClient::builder(format!("http://{addr}"))
+                .connect()
+                .await
+                .unwrap();
+            let err = client
+                .subscribe(SubscribeOptions::default())
+                .await
+                .map(|_| ())
+                .expect_err("an error page opened a stream");
+            assert_eq!(err.is_retryable(), retryable, "{code}: {err:?}");
+            if code == 403 {
+                assert!(matches!(err, StreamError::PermissionDenied(_)), "{err:?}");
+            }
+        }
     }
 
     /// A CDN's page has a body, which tonic tries to decode as gRPC: the
