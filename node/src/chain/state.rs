@@ -736,6 +736,12 @@ pub struct ChainState {
     /// error before it hashes anything.
     #[cfg(test)]
     pub(crate) bg_handoff_faults: AtomicU32,
+    /// Test-only: run once by `load_utxo_snapshot` after the coin stream
+    /// and before it re-checks the base and adopts the tip, so a test can
+    /// change the header chain mid-load (#1343).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) snapshot_pre_adopt_hook: Mutex<Option<Box<dyn FnOnce(&ChainState) + Send>>>,
     /// Custom signet challenge script (BIP 325), set via
     /// `-signetchallenge`. When present (signet only), every accepted
     /// block's signet solution is verified against it and the P2P magic
@@ -1285,6 +1291,8 @@ impl ChainState {
                 bg_connect_faults: Default::default(),
                 #[cfg(test)]
                 bg_handoff_faults: Default::default(),
+                #[cfg(test)]
+                snapshot_pre_adopt_hook: Mutex::new(None),
                 signet_challenge: None,
                 genesis_hash,
                 accept_lock: std::sync::Arc::new(Mutex::new(())),
@@ -1440,6 +1448,8 @@ impl ChainState {
             bg_connect_faults: Default::default(),
             #[cfg(test)]
             bg_handoff_faults: Default::default(),
+            #[cfg(test)]
+            snapshot_pre_adopt_hook: Mutex::new(None),
             signet_challenge: None,
             genesis_hash,
             accept_lock: std::sync::Arc::new(Mutex::new(())),
@@ -2259,6 +2269,35 @@ impl ChainState {
         Ok(())
     }
 
+    /// Bitcoin Core's `ActivateSnapshot` base checks (#1343): refuse a base
+    /// header that is part of an invalid chain (`BLOCK_FAILED_VALID`), then
+    /// one the best header does not descend from at the snapshot height.
+    /// Core's text, verbatim. The caller holds `accept_lock`, so neither
+    /// `invalidateblock` nor a header commit can move the answer under it.
+    fn check_snapshot_base(
+        &self,
+        anchor: &crate::chain::assumeutxo::AssumeUtxoData,
+    ) -> Result<(), ChainError> {
+        if self
+            .store
+            .get_block_index(&anchor.blockhash)
+            .is_some_and(|e| e.status == BlockStatus::Invalid)
+        {
+            return Err(ChainError::SnapshotBaseRejected(format!(
+                "The base block header ({}) is part of an invalid chain",
+                anchor.blockhash
+            )));
+        }
+        if !self.best_header_descends_from(&anchor.blockhash, anchor.height) {
+            return Err(ChainError::SnapshotBaseRejected(
+                "A forked headers-chain with more work than the chain with the snapshot base \
+                 block header exists. Please proceed to sync without AssumeUtxo."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Re-seed the chainstate rows that describe genesis itself.
     ///
     /// `clear_chainstate` drops `chain_tx` and the transaction-ordinal
@@ -2379,23 +2418,6 @@ impl ChainState {
                 base_entry.height, anchor.height
             )));
         }
-        // 2a. As Core's `ActivateSnapshot`: refuse a base header that is
-        //    part of an invalid chain, then one the best header does not
-        //    descend from (a forked headers chain with more work exists).
-        //    Both before any coin is read (#1343).
-        if base_entry.status == BlockStatus::Invalid {
-            return Err(ChainError::SnapshotBaseRejected(format!(
-                "The base block header ({}) is part of an invalid chain",
-                anchor.blockhash
-            )));
-        }
-        if !self.best_header_descends_from(&anchor.blockhash, anchor.height) {
-            return Err(ChainError::SnapshotBaseRejected(
-                "A forked headers-chain with more work than the chain with the snapshot base \
-                 block header exists. Please proceed to sync without AssumeUtxo."
-                    .into(),
-            ));
-        }
         // 2b. Claim the chainstate. The fresh-chainstate check and the
         //    guard-flag set happen under `accept_lock`, so they cannot race
         //    a mutator mid-body: any in-flight connect finishes before the
@@ -2405,6 +2427,12 @@ impl ChainState {
         //    multi-minute coin stream, after which the rollback below would
         //    wipe its committed work (the #567 shape) or the adoption would
         //    clobber the advanced tip.
+        //
+        //    The base checks of Core's `ActivateSnapshot` (#1343) run here
+        //    too, before any coin is read: `invalidateblock` and header
+        //    commits take `accept_lock`, so neither can change the answer
+        //    between the check and the claim. They run again at step 5,
+        //    since headers keep arriving during the coin stream.
         let _load_guard = {
             let _accept = self.accept_lock.lock();
             if self.tip_height() != 0 {
@@ -2412,6 +2440,7 @@ impl ChainState {
                     "loadtxoutset requires a fresh chainstate (tip at genesis)".into(),
                 ));
             }
+            self.check_snapshot_base(&anchor)?;
             if self.snapshot_load_active.swap(true, Ordering::SeqCst) {
                 return Err(ChainError::Snapshot(
                     "another snapshot load is already in progress".into(),
@@ -2447,8 +2476,25 @@ impl ChainState {
             }
         };
 
-        // 5. Point the tip at the base block.
-        if let Err(e) = self.adopt_snapshot_tip(&anchor) {
+        #[cfg(test)]
+        {
+            let hook = self.snapshot_pre_adopt_hook.lock().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
+
+        // 5. Point the tip at the base block. The base checks run again
+        //    first, under `accept_lock` together with the adoption: header
+        //    commits are not stopped by the load, so a heavier fork that
+        //    left the base off the best header chain, or an invalidated
+        //    ancestor, may have arrived during the coin stream (#1343).
+        let adopted = {
+            let _accept = self.accept_lock.lock();
+            self.check_snapshot_base(&anchor)
+                .and_then(|()| self.adopt_snapshot_tip(&anchor))
+        };
+        if let Err(e) = adopted {
             self.rollback_snapshot_load();
             return Err(e);
         }
@@ -17767,6 +17813,45 @@ pub(crate) mod tests {
         assert_eq!(dst.tip_height(), 0);
         assert!(!dst.has_background());
         assert!(!bg_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn load_utxo_snapshot_rolls_back_when_a_heavier_fork_arrives_mid_load() {
+        let (_blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // Headers keep arriving during the coin stream: a heavier fork
+        // lands after the coins are in and before the tip is adopted.
+        *dst.snapshot_pre_adopt_hook.lock() = Some(Box::new(|cs: &ChainState| {
+            accept_fork_headers(cs, 6);
+        }));
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let err = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir.clone(), 64, -1)
+            .expect_err("a base the best header left mid-load must be refused");
+        assert!(
+            matches!(&err, ChainError::SnapshotBaseRejected(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "A forked headers-chain with more work than the chain with the snapshot base block \
+             header exists. Please proceed to sync without AssumeUtxo."
+        );
+        assert!(dst.snapshot_pre_adopt_hook.lock().is_none(), "hook ran");
+        // Rolled back: genesis tip, no background, no loaded coins.
+        assert_eq!(dst.tip_height(), 0);
+        assert_eq!(
+            dst.store.get_tip(),
+            Some(dst.chain.genesis_block().block_hash())
+        );
+        assert!(!dst.has_background());
+        assert!(!bg_dir.exists());
+        let (_, stats) = crate::storage::compressed_coin::hash_utxo_set(&*dst.store).unwrap();
+        assert_eq!(stats.coin_count, 0, "loaded coins must be cleared");
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
