@@ -236,6 +236,33 @@ token](configuration.md#sat-cli-against-an-endpoint-url-or-with-a-bearer-token).
 
 Operator and loopback principals are unlimited.
 
+### Usage counters
+
+The [metrics endpoint](observability.md#prometheus-metrics-endpoint) counts
+each token's requests, so you can see what a token uses before you set or
+tighten its `rate_limit`:
+
+```text
+satd_token_requests_total{token="site",surface="esplora"} 18233
+satd_token_throttled_total{token="site",surface="esplora"} 41
+```
+
+- `token` is the token's `id` from the authfile, never its secret.
+- `surface` is where the requests arrived: `rpc` (JSON-RPC over HTTP or
+  WebSocket), `esplora`, `mcp`, `grpc` (events gRPC) or `ws`
+  (`streamws`).
+- `satd_token_requests_total` counts every request charged to the
+  token's rate budget, throttled ones included, so a JSON-RPC batch adds
+  one per call. A token without a `rate_limit` is counted too.
+- `satd_token_throttled_total` counts the ones shed for being over budget.
+
+A row appears with a token's first request on a surface. The counters run
+for the life of the process: a token removed by a reload keeps its row
+until the node restarts. The operator and loopback principals are not
+counted, and nothing is exported without an `-authfile`. The MCP
+`get_metrics_snapshot` tool leaves these families out, since they name the
+authfile's tokens.
+
 ## Per-surface enablement
 
 Bearer support is opt-in per surface: the surface flag turns it on, and it

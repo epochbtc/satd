@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::capability::{Capability, CapabilitySet};
 use crate::error::DenyReason;
 use crate::quota::{Accounting, QuotaExceeded, RateDecision, RatePolicy, WatchLease, unlimited};
+use crate::usage::Surface;
 
 /// What kind of identity authenticated.
 #[derive(Clone, Debug)]
@@ -41,6 +42,9 @@ pub struct Principal {
     pub rate_limit: Option<RatePolicy>,
     /// Per-principal accounting, shared across this identity's connections.
     acct: Arc<dyn Accounting>,
+    /// The surface the carrier resolved this principal on, for the usage
+    /// counters. [`Surface::Other`] until [`on_surface`](Self::on_surface).
+    surface: Surface,
 }
 
 impl Principal {
@@ -55,6 +59,7 @@ impl Principal {
             watch_quota: None,
             rate_limit: None,
             acct: unlimited(),
+            surface: Surface::Other,
         }
     }
 
@@ -67,6 +72,7 @@ impl Principal {
             watch_quota: None,
             rate_limit: None,
             acct: unlimited(),
+            surface: Surface::Other,
         }
     }
 
@@ -84,7 +90,21 @@ impl Principal {
             watch_quota,
             rate_limit,
             acct,
+            surface: Surface::Other,
         }
+    }
+
+    /// Tag this principal with the surface it was resolved on, so the requests
+    /// it charges count under that surface in the per-token usage counters.
+    /// Each carrier calls this right after resolving a bearer token.
+    pub fn on_surface(mut self, surface: Surface) -> Principal {
+        self.surface = surface;
+        self
+    }
+
+    /// The surface this principal was tagged with.
+    pub fn surface(&self) -> Surface {
+        self.surface
     }
 
     /// A stable identifier for logging and accounting (never a secret):
@@ -123,11 +143,25 @@ impl Principal {
     /// Carriers call this after authentication and shed on
     /// [`Throttle`](RateDecision::Throttle) — never blocking, so a throttled
     /// consumption client can't backpressure the node.
+    ///
+    /// A token principal's call is also counted in the accounting backend's
+    /// usage counters, under its surface, whether or not the token has a
+    /// `rate_limit`.
     pub fn check_rate(&self) -> RateDecision {
-        match &self.rate_limit {
+        let decision = match &self.rate_limit {
             Some(policy) => self.acct.rate().check(self.id(), policy),
             None => RateDecision::Allow,
+        };
+        if let PrincipalKind::Token { id } = &self.kind
+            && let Some(usage) = self.acct.usage()
+        {
+            usage.record(
+                id,
+                self.surface,
+                matches!(decision, RateDecision::Throttle { .. }),
+            );
         }
+        decision
     }
 
     /// Acquire `n` watch units for a streaming subscription (one scripthash =
@@ -195,6 +229,44 @@ impl fmt::Debug for Principal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_counts_its_requests_and_throttles_under_its_surface() {
+        use crate::quota::LocalAccounting;
+        // A clock that never moves: a 1/s bucket allows one call, then sheds.
+        let acct: Arc<dyn Accounting> = Arc::new(LocalAccounting::with_clock(|| 1_000));
+        let p = Principal::token(
+            Arc::from("site"),
+            CapabilitySet::EMPTY,
+            None,
+            Some(RatePolicy::parse("1/s").unwrap()),
+            acct.clone(),
+        )
+        .on_surface(Surface::Esplora);
+        assert!(matches!(p.check_rate(), RateDecision::Allow));
+        assert!(matches!(p.check_rate(), RateDecision::Throttle { .. }));
+        // A token with no rate limit is still counted.
+        let q = Principal::token(
+            Arc::from("open"),
+            CapabilitySet::EMPTY,
+            None,
+            None,
+            acct.clone(),
+        );
+        assert!(matches!(q.check_rate(), RateDecision::Allow));
+        // The operator is never counted.
+        assert!(matches!(
+            Principal::operator().check_rate(),
+            RateDecision::Allow
+        ));
+
+        let snap = acct.usage().unwrap().snapshot();
+        let rows: Vec<(&str, &str, u64, u64)> = snap
+            .iter()
+            .map(|r| (&*r.token, r.surface.as_str(), r.requests, r.throttled))
+            .collect();
+        assert_eq!(rows, [("open", "other", 1, 0), ("site", "esplora", 2, 1)]);
+    }
 
     #[test]
     fn operator_has_all_caps() {
