@@ -23734,7 +23734,9 @@ mod tests {
             }],
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(1_000),
-                script_pubkey: bitcoin::ScriptBuf::new_op_return([seed]),
+                // Three bytes of data: 65 bytes without the witness, at
+                // `tx-size-small`'s floor.
+                script_pubkey: bitcoin::ScriptBuf::new_op_return([seed; 3]),
             }],
         }
     }

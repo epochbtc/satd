@@ -68,7 +68,7 @@ fn a_64_byte_transaction_is_refused_on_testnet5_only() {
     );
     assert_eq!(e.rpc_code(), -26);
 
-    // Elsewhere it goes on to the inputs, which it does not have.
+    // Elsewhere it is Core's policy floor, `tx-size-small`.
     for chain in [
         Chain::Main,
         Chain::Testnet3,
@@ -77,13 +77,14 @@ fn a_64_byte_transaction_is_refused_on_testnet5_only() {
         Chain::Regtest,
     ] {
         let e = admit(chain, &tx, &[]);
-        assert!(matches!(e, MempoolError::MissingInputs), "{chain:?}: {e:?}");
+        assert!(matches!(e, MempoolError::TxSizeSmall), "{chain:?}: {e:?}");
     }
-    // 63 and 65 bytes are not BIP 54's business.
-    for data in [0, 2] {
-        let e = admit(Chain::Testnet5, &small(prev(1), data), &[]);
-        assert!(matches!(e, MempoolError::MissingInputs), "{data}: {e:?}");
-    }
+    // 63 bytes is under the policy floor, 65 bytes clears it: neither is
+    // BIP 54's business.
+    let e = admit(Chain::Testnet5, &small(prev(1), 0), &[]);
+    assert!(matches!(e, MempoolError::TxSizeSmall), "{e:?}");
+    let e = admit(Chain::Testnet5, &small(prev(1), 2), &[]);
+    assert!(matches!(e, MempoolError::MissingInputs), "{e:?}");
 }
 
 /// `OP_0 OP_IF OP_CHECKMULTISIG×n OP_ENDIF OP_1`: never runs a signature

@@ -11,6 +11,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+- Mempool policy: a transaction under 65 bytes without its witness is refused as non-standard (`tx-size-small`) on every network, as in Bitcoin Core (CVE-2017-12842); `-acceptnonstdtxn` does not lift it.
 - `/metrics` counts each bearer token's requests and throttles by surface: `satd_token_requests_total` and `satd_token_throttled_total`, labelled `token` (the authfile `id`) and `surface`, with an `-authfile` only.
 - NAP: a node with both `-nap=1` and `-napaggregator=1` counts its own publisher's attestations in its aggregate (`source` `local`), so `listnapaggregate` and `getnapreport` show a submission without a second node.
 - New bearer-token capability `nap:submit`: `submitnapattestation` alone, implied by `rpc:write`, never by `rpc:read`, so a site's gateway can submit attestations without node control.
