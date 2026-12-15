@@ -444,10 +444,11 @@ pub const STANDARD_SCRIPT_VERIFY_FLAGS: u32 = {
 ///
 /// On regtest under `-test=checksigmux` the prototype's flags are added, so
 /// a P2MR spend is checked as P2MR here and not discouraged as an unknown
-/// witness version.
+/// witness version, along with the policy flag that refuses a CHECKSIGMUX
+/// scheme outside `-checksigmuxrelay`.
 pub fn verify_policy_scripts(tx: &Transaction, prev_outputs: &[TxOut]) -> Result<(), ScriptError> {
     let flags =
-        STANDARD_SCRIPT_VERIFY_FLAGS | crate::validation::checksigmux::script_flags_any_chain();
+        STANDARD_SCRIPT_VERIFY_FLAGS | crate::validation::checksigmux::policy_flags_any_chain();
     consensus::verify_transaction(tx, prev_outputs, flags).map_err(|(idx, e)| {
         ScriptError::VerifyFailed {
             input: idx,

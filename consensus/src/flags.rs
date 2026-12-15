@@ -120,16 +120,23 @@ pub const VERIFY_P2MR: u32 = 1 << 21;
 /// version, valid unchecked. Set as [`VERIFY_P2MR`] is.
 pub const VERIFY_CHECKSIGMUX: u32 = 1 << 22;
 
+/// Prototype, not a Bitcoin Core flag, and policy only: a CHECKSIGMUX
+/// check with a non-empty signature fails if its scheme's flag is not in
+/// the node's relay set ([`crate::mux::is_relayed`]). Block validation
+/// never sets it; the node's mempool policy does, under `-test=checksigmux`.
+pub const VERIFY_CHECKSIGMUX_RELAY: u32 = 1 << 23;
+
 /// The prototype's consensus flags, [`VERIFY_P2MR`] and
 /// [`VERIFY_CHECKSIGMUX`]. Outside [`ALL_FLAGS`], which mirrors Core's
 /// flag set, so Core's script tests and the differential harness, which
-/// build their flag sets from it, never set them.
+/// build their flag sets from it, never set them. The policy flag
+/// [`VERIFY_CHECKSIGMUX_RELAY`] is not one of them: blocks never carry it.
 pub const PROTOTYPE_FLAGS: u32 = VERIFY_P2MR | VERIFY_CHECKSIGMUX;
 
 /// Check if a flags value contains only recognized bits: Core's, and the
 /// prototype's [`PROTOTYPE_FLAGS`].
 pub fn valid_flags(flags: u32) -> bool {
-    flags & !(ALL_FLAGS | PROTOTYPE_FLAGS) == 0
+    flags & !(ALL_FLAGS | PROTOTYPE_FLAGS | VERIFY_CHECKSIGMUX_RELAY) == 0
 }
 
 /// Helper to check if a specific flag is set.
@@ -159,6 +166,10 @@ mod tests {
         assert_eq!(PROTOTYPE_FLAGS & ALL_FLAGS, 0);
         assert_eq!(PROTOTYPE_FLAGS & VERIFY_MINIMALIF_BASE, 0);
         assert_eq!(VERIFY_P2MR & VERIFY_CHECKSIGMUX, 0);
-        assert!(!valid_flags(1 << 23));
+        assert_eq!(PROTOTYPE_FLAGS & VERIFY_CHECKSIGMUX_RELAY, 0);
+        assert!(valid_flags(
+            PROTOTYPE_FLAGS | VERIFY_CHECKSIGMUX_RELAY | ALL_FLAGS
+        ));
+        assert!(!valid_flags(1 << 24));
     }
 }

@@ -997,6 +997,7 @@ fn field_specs() -> Vec<FieldSpec> {
             apply: None,
             sensitive: false,
         },
+        restart!("checksigmuxrelay", checksigmux_relay),
         restart!("mocktime", mocktime),
         restart!("consensus", consensus),
         // ---- Indexing ----

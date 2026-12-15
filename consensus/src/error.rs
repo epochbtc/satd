@@ -77,6 +77,7 @@ pub enum ScriptError {
     P2mrControlParity,
     MuxSigHashtype,
     MuxSig,
+    MuxFlagNotRelayed,
 
     // Constant scriptCode
     OpCodeSeparator,
@@ -149,6 +150,7 @@ impl ScriptError {
             Self::P2mrControlParity => "P2MR control byte's last bit is not 1",
             Self::MuxSigHashtype => "Invalid CHECKSIGMUX signature hash type",
             Self::MuxSig => "Invalid CHECKSIGMUX signature",
+            Self::MuxFlagNotRelayed => "CHECKSIGMUX signature scheme not relayed by this node",
             Self::TapscriptValidationWeight => {
                 "Too much signature validation relative to witness weight"
             }
@@ -223,6 +225,7 @@ impl ScriptError {
             Self::P2mrControlParity => "P2MR_CONTROL_PARITY",
             Self::MuxSigHashtype => "MUX_SIG_HASHTYPE",
             Self::MuxSig => "MUX_SIG",
+            Self::MuxFlagNotRelayed => "MUX_FLAG_NOT_RELAYED",
             Self::TapscriptValidationWeight => "TAPSCRIPT_VALIDATION_WEIGHT",
             Self::TapscriptCheckMultiSig => "TAPSCRIPT_CHECKMULTISIG",
             Self::TapscriptMinimalIf => "TAPSCRIPT_MINIMALIF",

@@ -1,8 +1,9 @@
 //! The CHECKSIGMUX prototype on regtest (`-test=checksigmux`): P2MR
 //! (BIP 360) outputs mined, spent through the mempool and confirmed, and
 //! the same spend refused as non-standard without the switch; a CHECKSIGMUX
-//! leaf (0xc2) spent with a flag 0x02 (BIP 340) signature, and a reserved
-//! flag refused by policy.
+//! leaf (0xc2) spent with a flag 0x02 (BIP 340) signature, a reserved
+//! flag refused by policy, and a scheme outside `-checksigmuxrelay` not
+//! relayed but valid in a block.
 
 mod common;
 
@@ -243,5 +244,57 @@ fn a_reserved_flag_is_valid_but_not_relayed() {
             .unwrap()
             .contains("Public key version reserved for soft-fork upgrades"),
         "{r}"
+    );
+}
+
+#[test]
+fn a_scheme_outside_the_relay_set_is_not_relayed_but_is_valid_in_a_block() {
+    // The node relays SHRINCS only, so a BIP 340 (flag 0x02) check is not
+    // relayed; a block that carries it is still valid.
+    let node = TestNode::start(&[
+        "--test=checksigmux",
+        "--consensus=rust",
+        "--checksigmuxrelay=shrincs",
+    ]);
+    let secp = Secp256k1::new();
+    let keypair = Keypair::from_seckey_slice(&secp, &[0x12; 32]).unwrap();
+    let key = [&[0x02][..], &keypair.x_only_public_key().0.serialize()].concat();
+    let script = [&[33][..], &key, &[0xac]].concat(); // <0x02 || key> OP_CHECKSIG
+    let (control, spk) = leaf_of_version(0xc2, &script);
+    let (outpoint, value) = fund(&node, &spk);
+    let prev = TxOut {
+        value,
+        script_pubkey: spk,
+    };
+    let mut tx = spend(outpoint, value, &[]);
+    let msg = Message::from_digest(mux_message(&tx, &prev, &script, 0x02));
+    let mut sig = secp
+        .sign_schnorr_no_aux_rand(&msg, &keypair)
+        .as_ref()
+        .to_vec();
+    sig.push(0x01);
+    tx.input[0].witness = Witness::from_slice(&[sig, script, control]);
+
+    let r = accept(&node, &tx);
+    assert_eq!(r["allowed"], json!(false), "{r}");
+    assert!(
+        r["reject-reason"]
+            .as_str()
+            .unwrap()
+            .contains("CHECKSIGMUX signature scheme not relayed by this node"),
+        "{r}"
+    );
+
+    let block = node.rpc_ok(
+        "generateblock",
+        vec![json!(ELSEWHERE), json!([serialize_hex(&tx)])],
+    );
+    let block = node.rpc_ok("getblock", vec![block["hash"].clone(), json!(1)]);
+    assert!(
+        block["tx"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(tx.compute_txid().to_string())),
+        "{block}"
     );
 }

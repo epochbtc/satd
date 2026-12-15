@@ -76,6 +76,24 @@ valid without checking it, so the two engines would disagree on every
 invalid spend. The node refuses to start with the switch under any other
 engine.
 
+### Choosing the schemes a node relays
+
+```sh
+satd -regtest -test=checksigmux -consensus=rust -checksigmuxrelay=bip340,shrincs
+```
+
+`-checksigmuxrelay` names the signature schemes the node relays and mines:
+`bip340`, `bk383`, `bk511`, `finney512`, `p521`, `shrincs`, or `none`. It
+can be given more than once or as a comma-separated list. Without it the
+node relays every defined scheme. A spend that checks a signature under
+another scheme is refused from the mempool with
+`CHECKSIGMUX signature scheme not relayed by this node`, so the node's
+block templates never include it. A block that contains one is still valid.
+This is the part of "each node chooses its schemes" that can work: the
+choice is relay policy, not consensus. An empty signature is never refused,
+since it checks nothing. A reserved flag stays non-standard on its own
+rule.
+
 Without the switch the branch behaves as satd's master does: version 2
 outputs and leaf version `0xc2` are unknown upgrade hooks, valid unchecked
 and non-standard to spend.
@@ -84,7 +102,8 @@ and non-standard to spend.
 
 The prototype adds two script flags outside Bitcoin Core's set,
 `VERIFY_P2MR` and `VERIFY_CHECKSIGMUX` (`consensus/src/flags.rs`), which
-the node sets on regtest under the switch
+the node sets on regtest under the switch, and one policy flag,
+`VERIFY_CHECKSIGMUX_RELAY`, which only the mempool's checks carry
 (`node/src/validation/checksigmux.rs`). The rules themselves live in the
 `consensus` crate, beside taproot's.
 
@@ -97,6 +116,6 @@ the node sets on regtest under the switch
 | Leaf version `0xc2`, flag `0x02` | done |
 | bk383, bk511, Finney-512 | done |
 | P-521, SHRINCS | done |
-| Relay and mining policy by flag | to do |
+| Relay and mining policy by flag | done |
 | Regtest walkthrough tooling | to do |
 | Measurements | to do |

@@ -49,6 +49,51 @@ pub fn script_flags_any_chain() -> u32 {
     script_flags(Chain::Regtest)
 }
 
+/// The prototype's policy flags: [`script_flags_any_chain`] and, under the
+/// switch, [`consensus::flags::VERIFY_CHECKSIGMUX_RELAY`], so a check under
+/// a scheme outside the relay set ([`set_relay`]) is not relayed or mined.
+/// Blocks never carry the relay flag.
+pub fn policy_flags_any_chain() -> u32 {
+    match script_flags_any_chain() {
+        0 => 0,
+        f => f | consensus::flags::VERIFY_CHECKSIGMUX_RELAY,
+    }
+}
+
+/// Parse `-checksigmuxrelay` values: scheme names as the scheme table has
+/// them (`bip340`, `bk383`, `bk511`, `finney512`, `p521`, `shrincs`), each
+/// value one name or a comma-separated list, or the single value `none`.
+pub fn parse_relay(values: &[String]) -> Result<Vec<u8>, String> {
+    let names: Vec<&str> = values
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .collect();
+    if names == ["none"] {
+        return Ok(Vec::new());
+    }
+    names
+        .into_iter()
+        .map(|n| {
+            consensus::mux::scheme_by_name(n)
+                .map(|s| s.flag)
+                .ok_or_else(|| {
+                    let known: Vec<&str> = consensus::mux::SCHEMES.iter().map(|s| s.name).collect();
+                    format!(
+                        "-checksigmuxrelay: unknown scheme {n:?}; the schemes are {} (or none)",
+                        known.join(", ")
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Relay and mine only the schemes `flags` names (pin P10), set once at
+/// start-up. Without a call every defined scheme is relayed.
+pub fn set_relay(flags: &[u8]) -> Result<(), String> {
+    consensus::mux::set_relayed(flags)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
