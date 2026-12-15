@@ -18,6 +18,10 @@
 //! BIP 340 signature and a bare 64-byte signature fails. The flag 0x02
 //! draft's 64-byte `SIGHASH_DEFAULT` form is unreachable under that rule.
 
+pub mod bk;
+pub mod finney;
+pub mod weierstrass;
+
 /// The CHECKSIGMUX leaf version.
 pub const LEAF_VERSION_CHECKSIGMUX: u8 = 0xc2;
 
@@ -32,6 +36,23 @@ pub const FLAG_BIP340: u8 = 0x02;
 /// charged whether verification succeeds or fails.
 pub const COST_BIP340: i64 = 50;
 
+// Placeholder flags (pin P1): no draft assigns a CHECKSIGMUX flag to these
+// schemes, so the prototype uses 0xE0-0xEF. They are not proposals.
+
+/// bk383 Schnorr: PLACEHOLDER flag.
+pub const FLAG_BK383: u8 = 0xe0;
+/// bk511 Schnorr: PLACEHOLDER flag.
+pub const FLAG_BK511: u8 = 0xe1;
+/// Finney-512 Schnorr: PLACEHOLDER flag.
+pub const FLAG_FINNEY512: u8 = 0xe2;
+
+/// bk383's cost: its weight in `bip-bk-tapscript`.
+pub const COST_BK383: i64 = 147;
+/// bk511's cost: its weight in `bip-bk-tapscript`.
+pub const COST_BK511: i64 = 195;
+/// Finney-512's cost: its per-check charge in the Finney-512 draft BIP.
+pub const COST_FINNEY512: i64 = 190;
+
 /// A scheme's verifier: `(pubkey_data, signature_data, message)` to
 /// `(result, cost)`.
 pub type VerifyFn = fn(&[u8], &[u8], Option<&[u8; 32]>) -> (bool, i64);
@@ -42,6 +63,12 @@ pub struct Scheme {
     pub flag: u8,
     /// A short name for logs, RPC and the walkthrough.
     pub name: &'static str,
+    /// `pubkey_data` length in bytes (after the flag).
+    pub key_len: usize,
+    /// `signature_data` length in bytes (before the hash_type byte).
+    pub sig_len: usize,
+    /// The cost charged per check with a non-empty signature.
+    pub cost: i64,
     /// Verify `signature_data` against `pubkey_data` and the signature
     /// message, which is `None` when it cannot be computed (the result is
     /// then false). Returns the result and the cost to charge, which must
@@ -50,11 +77,49 @@ pub struct Scheme {
 }
 
 /// The defined schemes. A flag not listed is reserved.
-pub static SCHEMES: &[Scheme] = &[Scheme {
-    flag: FLAG_BIP340,
-    name: "bip340",
-    verify: verify_bip340,
-}];
+pub static SCHEMES: &[Scheme] = &[
+    Scheme {
+        flag: FLAG_BIP340,
+        name: "bip340",
+        key_len: 32,
+        sig_len: 64,
+        cost: COST_BIP340,
+        verify: verify_bip340,
+    },
+    Scheme {
+        flag: FLAG_BK383,
+        name: "bk383",
+        key_len: 48,
+        sig_len: 96,
+        cost: COST_BK383,
+        verify: |pk, sig, msg| {
+            let ok = msg.is_some_and(|m| bk::bk383().verify(pk, m, sig));
+            (ok, COST_BK383)
+        },
+    },
+    Scheme {
+        flag: FLAG_BK511,
+        name: "bk511",
+        key_len: 64,
+        sig_len: 128,
+        cost: COST_BK511,
+        verify: |pk, sig, msg| {
+            let ok = msg.is_some_and(|m| bk::bk511().verify(pk, m, sig));
+            (ok, COST_BK511)
+        },
+    },
+    Scheme {
+        flag: FLAG_FINNEY512,
+        name: "finney512",
+        key_len: 64,
+        sig_len: 128,
+        cost: COST_FINNEY512,
+        verify: |pk, sig, msg| {
+            let ok = msg.is_some_and(|m| finney::verify(pk, m, sig));
+            (ok, COST_FINNEY512)
+        },
+    },
+];
 
 /// The scheme a flag selects, or `None` for a reserved flag.
 pub fn scheme(flag: u8) -> Option<&'static Scheme> {
@@ -96,7 +161,14 @@ mod tests {
                 a.name
             );
             let (ok, cost) = (a.verify)(&[], &[], None);
-            assert!(!ok && cost > 0, "{}", a.name);
+            assert!(!ok && cost > 0 && cost == a.cost, "{}", a.name);
+            let (ok, cost) = (a.verify)(&vec![0; a.key_len], &vec![0; a.sig_len], Some(&[0; 32]));
+            assert!(!ok && cost == a.cost, "{}", a.name);
+            assert!(
+                a.flag == FLAG_BIP340 || (0xe0..=0xef).contains(&a.flag),
+                "{}",
+                a.name
+            );
         }
         assert!(scheme(FLAG_BIP340).is_some());
         assert!(scheme(0x00).is_none() && scheme(0x01).is_none() && scheme(0xff).is_none());
