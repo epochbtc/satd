@@ -224,7 +224,9 @@ fn authenticate(
         })?;
     let mut scratch = String::new();
     let principal = match satd_auth::Credential::from_authorization(hdr, &mut scratch) {
-        Some(satd_auth::Credential::Bearer { token }) => store.resolve(token, now_unix()),
+        Some(satd_auth::Credential::Bearer { token }) => store
+            .resolve(token, now_unix())
+            .map(|p| p.on_surface(satd_auth::Surface::Grpc)),
         _ => None,
     }
     .ok_or_else(|| {

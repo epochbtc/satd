@@ -4434,6 +4434,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 ))
             }),
             listeners: Some(listener_status.clone()),
+            tokens: token_store.clone(),
         };
         // The TLS listener is set up before the plain one is spawned, and
         // every failure in it is fatal: an operator who asked for a

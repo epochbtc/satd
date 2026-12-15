@@ -811,7 +811,9 @@ fn mcp_evaluate(headers: &hyper::HeaderMap, store: &satd_auth::TokenStore) -> Mc
     };
     let mut scratch = String::new();
     let principal = match satd_auth::Credential::from_authorization(hdr, &mut scratch) {
-        Some(satd_auth::Credential::Bearer { token }) => store.resolve(token, mcp_now_unix()),
+        Some(satd_auth::Credential::Bearer { token }) => store
+            .resolve(token, mcp_now_unix())
+            .map(|p| p.on_surface(satd_auth::Surface::Mcp)),
         _ => None,
     };
     let Some((principal, profile)) =
