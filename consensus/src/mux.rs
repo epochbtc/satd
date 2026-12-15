@@ -159,6 +159,35 @@ pub static SCHEMES: &[Scheme] = &[
     },
 ];
 
+/// The defined flags this node relays and mines, when set (pin P10).
+static RELAYED: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
+
+/// Set the defined flags to relay and mine, once, at start-up. Every flag
+/// must be defined. Until it is set, every defined flag is relayed.
+pub fn set_relayed(flags: &[u8]) -> Result<(), String> {
+    let mut set = [false; 256];
+    for &f in flags {
+        if scheme(f).is_none() {
+            return Err(format!("flag {f:#04x} is not a defined CHECKSIGMUX scheme"));
+        }
+        set[usize::from(f)] = true;
+    }
+    RELAYED
+        .set(set)
+        .map_err(|_| "the CHECKSIGMUX relay set is already set".to_string())
+}
+
+/// Whether this node relays and mines checks under `flag`. Consulted only
+/// under [`crate::flags::VERIFY_CHECKSIGMUX_RELAY`], a policy flag.
+pub fn is_relayed(flag: u8) -> bool {
+    RELAYED.get().is_none_or(|set| set[usize::from(flag)])
+}
+
+/// The scheme named `name` in [`SCHEMES`].
+pub fn scheme_by_name(name: &str) -> Option<&'static Scheme> {
+    SCHEMES.iter().find(|s| s.name == name)
+}
+
 /// The scheme a flag selects, or `None` for a reserved flag.
 pub fn scheme(flag: u8) -> Option<&'static Scheme> {
     SCHEMES.iter().find(|s| s.flag == flag)

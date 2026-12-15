@@ -794,6 +794,10 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     if config.regtest_checksigmux {
         node::validation::checksigmux::set_regtest_checksigmux()
             .expect("regtest CHECKSIGMUX installed twice");
+        if let Some(flags) = &config.checksigmux_relay {
+            node::validation::checksigmux::set_relay(flags)
+                .expect("CHECKSIGMUX relay set installed twice");
+        }
         tracing::warn!(
             "Prototype: P2MR and CHECKSIGMUX leaves are enforced on this regtest chain \
              (-test=checksigmux). Draft rules, unaudited cryptography."

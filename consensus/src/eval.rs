@@ -1177,6 +1177,12 @@ fn eval_checksig_mux(
         }
         return Ok(());
     };
+    // Relay policy (pin P10): a defined scheme this node does not relay.
+    if flags::has_flag(script_flags, flags::VERIFY_CHECKSIGMUX_RELAY)
+        && !crate::mux::is_relayed(flag)
+    {
+        return Err(ScriptError::MuxFlagNotRelayed);
+    }
     // "Parse signature as signature_data || hash_type ...; fail if
     // hash_type is invalid." Before verification, so nothing is charged.
     if !crate::mux::is_valid_hash_type(hash_type) {

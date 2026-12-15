@@ -689,6 +689,10 @@ pub struct Config {
     /// `-consensus=rust`, since libbitcoinkernel does not know the rules.
     /// `main` installs it as it does `regtest_bip54`.
     pub regtest_checksigmux: bool,
+    /// `-checksigmuxrelay` (prototype): the CHECKSIGMUX schemes, by flag,
+    /// this node relays and mines; `None` for every defined scheme. Needs
+    /// `-test=checksigmux`. `main` installs it with the switch.
+    pub checksigmux_relay: Option<Vec<u8>>,
     /// Core's `-test=addrman` (regtest only): a deterministic address book,
     /// with a fixed slot key and seeded randomness. `main` sets it on the
     /// peer manager before `peers.dat` is read.
@@ -4842,6 +4846,17 @@ impl Config {
         // libbitcoinkernel refuses their flags, and a shadow engine would
         // treat every P2MR spend as an unknown witness version, valid
         // unchecked, and so disagree on every invalid one.
+        let checksigmux_relay = {
+            let mut values = cli.checksigmuxrelay.clone();
+            values.extend(file_get_all("checksigmuxrelay"));
+            if values.is_empty() {
+                None
+            } else if !regtest_checksigmux {
+                return Err("-checksigmuxrelay requires -test=checksigmux".to_string());
+            } else {
+                Some(node::validation::checksigmux::parse_relay(&values)?)
+            }
+        };
         if regtest_checksigmux && consensus != ConsensusEngine::Rust {
             return Err(
                 "-test=checksigmux requires -consensus=rust: the prototype's rules exist only \
@@ -4945,6 +4960,7 @@ impl Config {
             test_addrman,
             regtest_bip54,
             regtest_checksigmux,
+            checksigmux_relay,
             mocktime,
             mempoolfullrbf,
             maxmempool,
@@ -6414,6 +6430,14 @@ pub struct CliArgs {
         help = "Regtest only: pass a test-only option (repeatable). satd supports addrman (use deterministic addrman), bip94 (enforce BIP94 consensus rules), bip54 (enforce BIP54 consensus rules) and checksigmux (prototype: enforce P2MR and CHECKSIGMUX leaves; needs -consensus=rust); matches Core's -test"
     )]
     pub test: Vec<String>,
+
+    /// Prototype: the CHECKSIGMUX schemes to relay and mine.
+    #[arg(
+        long,
+        value_name = "SCHEMES",
+        help = "Prototype, with -test=checksigmux: relay and mine CHECKSIGMUX checks only under these signature schemes (repeatable or comma-separated: bip340, bk383, bk511, finney512, p521, shrincs; or none). Default: every defined scheme. Policy only: blocks with any scheme stay valid"
+    )]
+    pub checksigmuxrelay: Vec<String>,
 
     /// Core's `-vbparams=deployment:start:end[:min_activation_height]`
     /// (regtest only, repeatable).
@@ -11176,6 +11200,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "assumevalidage",
         "stopatheight",
         "test",
+        "checksigmuxrelay",
         "testactivationheight",
         "vbparams",
         "mempoolfullrbf",
@@ -12084,6 +12109,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "assumevalidage",
     "stopatheight",
     "test",
+    "checksigmuxrelay",
     "testactivationheight",
     "vbparams",
     "mocktime",
@@ -15748,6 +15774,43 @@ rpcport=8332
         assert!(err.contains("only be used with regtest"), "{err}");
     }
 
+    /// `-checksigmuxrelay`: scheme names, repeatable or comma-separated, or
+    /// `none`; only with `-test=checksigmux`.
+    #[test]
+    fn checksigmuxrelay_takes_scheme_names_under_the_switch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = |args: &[&str]| {
+            let mut argv = vec![
+                "satd",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+                "--regtest",
+                "--consensus=rust",
+            ];
+            argv.extend_from_slice(args);
+            Config::from_cli(parse_cli(argv).unwrap())
+        };
+        let on = "--test=checksigmux";
+        assert_eq!(with(&[on]).unwrap().checksigmux_relay, None);
+        let cfg = with(&[
+            on,
+            "--checksigmuxrelay=bip340,shrincs",
+            "--checksigmuxrelay=p521",
+        ])
+        .unwrap();
+        assert_eq!(cfg.checksigmux_relay, Some(vec![0x02, 0xe4, 0xe3]));
+        let cfg = with(&[on, "--checksigmuxrelay=none"]).unwrap();
+        assert_eq!(cfg.checksigmux_relay, Some(vec![]));
+        let Err(err) = with(&[on, "--checksigmuxrelay=ed25519"]) else {
+            panic!("an unknown scheme accepted")
+        };
+        assert!(err.contains("unknown scheme \"ed25519\""), "{err}");
+        let Err(err) = with(&["--checksigmuxrelay=bip340"]) else {
+            panic!("accepted without the switch")
+        };
+        assert!(err.contains("requires -test=checksigmux"), "{err}");
+    }
+
     /// Core's `-test=addrman`: accepted on regtest (it was refused by name),
     /// refused elsewhere with Core's message, as every `-test` option is.
     /// `reindex_after_failure_noninteractive_yes` is still refused.
@@ -16519,6 +16582,7 @@ testactivationheight=bip34@2
             stopatheight: None,
             testactivationheight: Vec::new(),
             test: Vec::new(),
+            checksigmuxrelay: Vec::new(),
             vbparams: Vec::new(),
             mocktime: None,
             mempoolfullrbf: None,
@@ -16865,6 +16929,7 @@ testactivationheight=bip34@2
             stopatheight: None,
             testactivationheight: Vec::new(),
             test: Vec::new(),
+            checksigmuxrelay: Vec::new(),
             vbparams: Vec::new(),
             mocktime: None,
             mempoolfullrbf: None,
