@@ -98,6 +98,42 @@ Without the switch the branch behaves as satd's master does: version 2
 outputs and leaf version `0xc2` are unknown upgrade hooks, valid unchecked
 and non-standard to spend.
 
+## Walkthrough
+
+`sat-cli mux` builds and signs CHECKSIGMUX spends offline (regtest only).
+Secrets are given as `SCHEME:HEX` on the command line, which is acceptable
+only for throwaway regtest keys.
+
+```sh
+# CHECKSIGMUX keys (flag, then the scheme's key)
+sat-cli -regtest mux key bip340:<32 bytes> p521:<66 bytes> shrincs:<48-byte seed>
+
+# A P2MR output: one 0xc2 leaf per argument
+sat-cli -regtest mux tree "pk(<KEY>)" "multi_a(2,<KEY1>,<KEY2>,<KEY3>)"
+sat-cli -regtest generatetoaddress 1 <address>
+
+# Sign a leaf spend; keys without a secret get an empty signature
+sat-cli -regtest mux sign <unsigned tx hex> --prevout <scriptPubKey>:<sats> \
+    --script <leaf script> --control <control block> \
+    --secret p521:<...> --secret shrincs:<...> --shrincs-state 0
+sat-cli -regtest sendrawtransaction <hex>
+```
+
+`satd/tests/checksigmux.rs` runs this end to end. One output carries a
+leaf per scheme and a 2-of-3 over P-521, SHRINCS and bk383, and every leaf
+is spent, relayed and mined.
+
+## Vectors
+
+- `consensus/test-data/checksigmux_spend_vectors.json`: 30 whole-transaction
+  spends, each with this interpreter's result. Every scheme has a valid
+  spend, a changed signature, hash type `0x00`, and a signature over
+  `key_version` 0 in place of the flag; the 2-of-3 has two signers, then
+  one. The test that writes the file (`consensus/tests/mux_export.rs`)
+  checks it is current.
+- The signature message matches the vectors proposed in
+  pqc-workgroup/CHECKSIGMUX#25 (`consensus/tests/mux_sigmsg_vectors.rs`).
+
 ## Layout
 
 The prototype adds two script flags outside Bitcoin Core's set,
@@ -117,5 +153,5 @@ the node sets on regtest under the switch, and one policy flag,
 | bk383, bk511, Finney-512 | done |
 | P-521, SHRINCS | done |
 | Relay and mining policy by flag | done |
-| Regtest walkthrough tooling | to do |
+| Regtest walkthrough tooling | done |
 | Measurements | to do |

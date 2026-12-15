@@ -3,7 +3,9 @@
 //! the same spend refused as non-standard without the switch; a CHECKSIGMUX
 //! leaf (0xc2) spent with a flag 0x02 (BIP 340) signature, a reserved
 //! flag refused by policy, and a scheme outside `-checksigmuxrelay` not
-//! relayed but valid in a block.
+//! relayed but valid in a block; and the walkthrough through `sat-cli mux`:
+//! one leaf per scheme and a mixed-scheme 2-of-3 in one P2MR output, every
+//! leaf spent, relayed and mined.
 
 mod common;
 
@@ -297,4 +299,112 @@ fn a_scheme_outside_the_relay_set_is_not_relayed_but_is_valid_in_a_block() {
             .contains(&json!(tx.compute_txid().to_string())),
         "{block}"
     );
+}
+
+/// `sat-cli -regtest mux ARGS...`, its JSON output.
+fn sat_cli_mux(args: &[&str]) -> serde_json::Value {
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_satd"))
+        .parent()
+        .unwrap()
+        .join("sat-cli");
+    let out = std::process::Command::new(&bin)
+        .arg("-regtest")
+        .arg("mux")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e} (build sat-cli first)", bin.display()));
+    assert!(
+        out.status.success(),
+        "sat-cli mux {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn the_walkthrough_spends_a_leaf_per_scheme_and_a_mixed_2_of_3() {
+    let node = TestNode::start(&["--test=checksigmux", "--consensus=rust"]);
+    let secrets = [
+        format!("bip340:{}", "11".repeat(32)),
+        format!("bk383:{}", "21".repeat(48)),
+        format!("bk511:{}", "22".repeat(64)),
+        format!("finney512:{}", "23".repeat(64)),
+        format!("p521:00{}", "24".repeat(65)),
+        format!("shrincs:{}", "25".repeat(48)),
+    ];
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let keys: Vec<String> = sat_cli_mux(&[&["key"][..], &refs].concat())
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["key"].as_str().unwrap().to_string())
+        .collect();
+
+    // One pk() leaf per scheme, then 2-of-3 over P-521, SHRINCS and bk383.
+    let mut leaves: Vec<String> = keys.iter().map(|k| format!("pk({k})")).collect();
+    leaves.push(format!("multi_a(2,{},{},{})", keys[4], keys[5], keys[1]));
+    let leaf_refs: Vec<&str> = leaves.iter().map(String::as_str).collect();
+    let tree = sat_cli_mux(&[&["tree"][..], &leaf_refs].concat());
+    let address = tree["address"].as_str().unwrap();
+    assert!(address.starts_with("bcrt1z"), "{address}");
+
+    // One coinbase per leaf, matured.
+    let hashes = node.rpc_ok(
+        "generatetoaddress",
+        vec![json!(leaves.len()), json!(address)],
+    );
+    node.rpc_ok("generatetoaddress", vec![json!(100), json!(ELSEWHERE)]);
+    let spk = tree["scriptPubKey"].as_str().unwrap();
+
+    let mut txids = Vec::new();
+    for (i, leaf) in tree["leaves"].as_array().unwrap().iter().enumerate() {
+        let block = node.rpc_ok("getblock", vec![hashes[i].clone(), json!(2)]);
+        let coinbase = &block["tx"][0];
+        let value = Amount::from_btc(coinbase["vout"][0]["value"].as_f64().unwrap()).unwrap();
+        let outpoint = OutPoint::new(coinbase["txid"].as_str().unwrap().parse().unwrap(), 0);
+        let unsigned = serialize_hex(&spend(outpoint, value, &[]));
+        let prevout = format!("{spk}:{}", value.to_sat());
+        let mut args = vec![
+            "sign".to_string(),
+            unsigned,
+            "--prevout".to_string(),
+            prevout,
+            "--script".to_string(),
+            leaf["script"].as_str().unwrap().to_string(),
+            "--control".to_string(),
+            leaf["control"].as_str().unwrap().to_string(),
+        ];
+        if i < 6 {
+            // The leaf's own scheme; SHRINCS stateless.
+            args.extend(["--secret".to_string(), secrets[i].clone()]);
+        } else {
+            // P-521 and SHRINCS (stateful, index 0) sign; bk383 does not.
+            args.extend([
+                "--secret".to_string(),
+                secrets[4].clone(),
+                "--secret".to_string(),
+                secrets[5].clone(),
+                "--shrincs-state".to_string(),
+                "0".to_string(),
+            ]);
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let signed = sat_cli_mux(&arg_refs);
+        let want_signed = if i < 6 { 1 } else { 2 };
+        assert_eq!(signed["signed"], json!(want_signed), "{leaf}");
+        let hex = signed["hex"].as_str().unwrap();
+        let tx: Transaction =
+            bitcoin::consensus::deserialize(&::hex::decode(hex).unwrap()).unwrap();
+        let r = accept(&node, &tx);
+        assert_eq!(r["allowed"], json!(true), "leaf {}: {r}", leaf["leaf"]);
+        txids.push(node.rpc_ok("sendrawtransaction", vec![json!(hex)]));
+    }
+    let hashes = node.rpc_ok("generatetoaddress", vec![json!(1), json!(ELSEWHERE)]);
+    let block = node.rpc_ok("getblock", vec![hashes[0].clone(), json!(1)]);
+    for txid in &txids {
+        assert!(
+            block["tx"].as_array().unwrap().contains(txid),
+            "{txid} not in {block}"
+        );
+    }
 }
