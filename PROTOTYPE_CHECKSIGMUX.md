@@ -134,6 +134,24 @@ is spent, relayed and mined.
 - The signature message matches the vectors proposed in
   pqc-workgroup/CHECKSIGMUX#25 (`consensus/tests/mux_sigmsg_vectors.rs`).
 
+## Measurements
+
+`consensus/tests/mux_measure.rs` (ignored; run it in release mode) measures:
+- each scheme's verification time against BIP 340 through libsecp256k1;
+- the slowest block each scheme's cost allows, with one signature checked
+  again and again;
+- the two denial-of-service cases the CHECKSIGMUX draft names for
+  6,000-byte elements: repeated hashing, and duplication to the stack
+  limit. This interpreter has neither the hash cache nor the copy-on-write
+  stack the draft relies on.
+
+The `checksigmux-measure` workflow runs it on a GitHub-hosted runner and
+puts the tables in the job summary. Those are the published figures. The
+bk and Finney-512 verifiers here are one generic short-Weierstrass
+implementation, far slower than an optimised library. Their worst-case
+blocks therefore overstate what those curves would cost in a real
+implementation. They show what the costs assume.
+
 ## Layout
 
 The prototype adds two script flags outside Bitcoin Core's set,
@@ -154,4 +172,4 @@ the node sets on regtest under the switch, and one policy flag,
 | P-521, SHRINCS | done |
 | Relay and mining policy by flag | done |
 | Regtest walkthrough tooling | done |
-| Measurements | to do |
+| Measurements | done |
