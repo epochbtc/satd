@@ -1261,6 +1261,54 @@ impl StreamClient {
             .clone()
     }
 
+    /// Turn an answer that is not gRPC into the error it stands for, before
+    /// the version rule reads its headers.
+    ///
+    /// Something between the client and the node (a reverse proxy or CDN
+    /// refusing the request with an HTTP error page) answers with an HTML or
+    /// other non-gRPC content type and no `satd-version` header. tonic opens
+    /// the stream anyway and only reports the HTTP status on the first read,
+    /// so without this the missing header read as a node older than 0.6.0
+    /// ([`StreamError::NodeTooOld`]). The first read gives the status tonic
+    /// infers from the HTTP code (403 `PermissionDenied`, 401
+    /// `Unauthenticated`, 404 `Unimplemented`, 429/502/503/504
+    /// `Unavailable`, ...), classified as any other status. A gRPC answer, or
+    /// one carrying the version header, passes through untouched.
+    async fn refuse_non_grpc<T>(
+        resp: tonic::Response<tonic::Streaming<T>>,
+    ) -> Result<tonic::Response<tonic::Streaming<T>>, StreamError> {
+        let md = resp.metadata();
+        if md.contains_key(compat::VERSION_HEADER) {
+            return Ok(resp);
+        }
+        let content_type = md
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if content_type.starts_with("application/grpc") {
+            return Ok(resp);
+        }
+        let shown = if content_type.is_empty() {
+            "no content type".to_string()
+        } else {
+            format!("content type {content_type:?}")
+        };
+        let mut stream = resp.into_inner();
+        let what = format!(
+            "the server answered with {shown}, not gRPC (a reverse proxy or CDN in the way?)"
+        );
+        // The code is tonic's: inferred from the HTTP status for an empty
+        // body, `Internal` when it tried to decode an error page as gRPC (its
+        // message then names the HTTP status). An `Internal` at open is not
+        // retried.
+        Err(StreamError::from_status(match stream.message().await {
+            Err(status) => {
+                tonic::Status::new(status.code(), format!("{what}: {}", status.message()))
+            }
+            Ok(_) => tonic::Status::unavailable(what),
+        }))
+    }
+
     /// Apply the SDK ↔ node compatibility rule to a stream-opening response's
     /// headers (`STABILITY_POLICY.md` → "Streaming API & SDK compatibility").
     fn check_compat(&self, md: &MetadataMap) -> Result<(), StreamError> {
@@ -1331,7 +1379,7 @@ impl StreamClient {
     /// capability when the server enforces auth.
     pub async fn subscribe(&mut self, opts: SubscribeOptions) -> Result<EventStream, StreamError> {
         let req = self.authed(opts.into_request());
-        let resp = self.inner.subscribe(req).await?;
+        let resp = Self::refuse_non_grpc(self.inner.subscribe(req).await?).await?;
         self.check_compat(resp.metadata())?;
         let head = crate::compat::head_cursor_from(resp.metadata());
         Ok(EventStream::new(resp.into_inner(), head))
@@ -1365,7 +1413,7 @@ impl StreamClient {
     pub async fn watch(&mut self) -> Result<(WatchHandle, EventStream), StreamError> {
         let (tx, rx) = mpsc::channel::<pb::SubscribeControl>(CONTROL_BUFFER);
         let req = self.authed(ReceiverStream::new(rx));
-        let resp = self.inner.watch(req).await?;
+        let resp = Self::refuse_non_grpc(self.inner.watch(req).await?).await?;
         self.check_compat(resp.metadata())?;
         let head = crate::compat::head_cursor_from(resp.metadata());
         Ok((
@@ -3000,6 +3048,118 @@ mod reconnect_tests {
             t.elapsed() >= Duration::from_millis(990),
             "{:?}",
             t.elapsed()
+        );
+    }
+}
+
+/// Something between the client and the node that answers without speaking
+/// gRPC: a reverse proxy or CDN refusing the request with an HTTP error page.
+#[cfg(test)]
+mod non_grpc_answer_tests {
+    use super::*;
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// Answers every request with `status` and an HTML content type, as a
+    /// CDN's error page does.
+    #[derive(Clone)]
+    struct ErrorPage(u16, &'static str);
+
+    impl tonic::server::NamedService for ErrorPage {
+        const NAME: &'static str = "satd.events.v1.NodeEventStream";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for ErrorPage {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+            let (code, page) = (self.0, self.1);
+            Box::pin(async move {
+                let body = if page.is_empty() {
+                    tonic::body::empty_body()
+                } else {
+                    use http_body_util::BodyExt;
+                    tonic::body::boxed(
+                        http_body_util::Full::new(bytes::Bytes::from_static(page.as_bytes()))
+                            .map_err(|e: Infallible| match e {}),
+                    )
+                };
+                Ok(tonic::codegen::http::Response::builder()
+                    .status(code)
+                    .header("content-type", "text/html; charset=UTF-8")
+                    .body(body)
+                    .unwrap())
+            })
+        }
+    }
+
+    async fn serve(code: u16, page: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ErrorPage(code, page))
+                .serve_with_incoming(incoming),
+        );
+        addr
+    }
+
+    #[tokio::test]
+    async fn an_http_error_page_is_not_reported_as_an_old_node() {
+        for code in [403u16, 404, 502, 503] {
+            let addr = serve(code, "").await;
+            let mut client = StreamClient::builder(format!("http://{addr}"))
+                .connect()
+                .await
+                .unwrap();
+            let err = client
+                .subscribe(SubscribeOptions::default())
+                .await
+                .map(|_| ())
+                .expect_err("an error page opened a stream");
+            match code {
+                403 => assert!(matches!(err, StreamError::PermissionDenied(_)), "{err:?}"),
+                502 | 503 => assert!(err.is_retryable(), "{code}: {err:?}"),
+                _ => assert!(matches!(err, StreamError::Transport(_)), "{code}: {err:?}"),
+            }
+            let err = client.watch().await.map(|_| ()).expect_err("watch opened");
+            assert!(
+                !matches!(err, StreamError::NodeTooOld { .. }),
+                "{code}: {err:?}"
+            );
+        }
+    }
+
+    /// A CDN's page has a body, which tonic tries to decode as gRPC: the
+    /// error says what came back rather than blaming the node's version.
+    #[tokio::test]
+    async fn an_error_page_with_a_body_says_it_was_not_grpc() {
+        let addr = serve(403, "<!DOCTYPE html><title>Forbidden</title>").await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let err = client
+            .subscribe(SubscribeOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("an error page opened a stream");
+        assert!(!matches!(err, StreamError::NodeTooOld { .. }), "{err:?}");
+        assert!(!err.is_retryable(), "{err:?}");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("not gRPC") && shown.contains("text/html"),
+            "{shown}"
         );
     }
 }
