@@ -875,6 +875,9 @@ pub struct StreamClientBuilder {
     allow_old_node: bool,
     #[cfg(feature = "tls")]
     tls: Option<TlsSettings>,
+    /// Checked `host:port` of a SOCKS5 proxy; checked at connect.
+    #[cfg(feature = "socks")]
+    socks5_proxy: Option<String>,
 }
 
 impl std::fmt::Debug for StreamClientBuilder {
@@ -890,6 +893,8 @@ impl std::fmt::Debug for StreamClientBuilder {
             .field("allow_old_node", &self.allow_old_node);
         #[cfg(feature = "tls")]
         d.field("tls", &self.tls.is_some());
+        #[cfg(feature = "socks")]
+        d.field("socks5_proxy", &self.socks5_proxy);
         d.finish()
     }
 }
@@ -1026,6 +1031,36 @@ impl StreamClientBuilder {
         self
     }
 
+    /// Connect through a SOCKS5 proxy at `proxy`: `host:port`, optionally
+    /// written `socks5h://host:port`. For Tor, `127.0.0.1:9050` (or Tor
+    /// Browser's `127.0.0.1:9150`), which reaches a node behind an onion
+    /// service:
+    ///
+    /// ```no_run
+    /// # async fn f() -> Result<(), satd_events_client::StreamError> {
+    /// let client = satd_events_client::StreamClient::builder("http://<56 characters>.onion")
+    ///     .socks5_proxy("127.0.0.1:9050")
+    ///     .insecure_bearer_token("<token>")
+    ///     .connect()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The proxy is given the endpoint's host name unresolved, so it does
+    /// the lookup (an onion address has no other), and every connection the
+    /// client makes, reconnects included, goes through it. TLS, when
+    /// configured, runs end to end inside the proxied connection, and the
+    /// bearer-token rules are unchanged: an `http://` onion endpoint needs
+    /// [`insecure_bearer_token`](Self::insecure_bearer_token), even though Tor
+    /// encrypts the circuit. No proxy authentication is sent. Requires the
+    /// `socks` feature (on by default).
+    #[cfg(feature = "socks")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "socks")))]
+    pub fn socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.socks5_proxy = Some(proxy.into());
+        self
+    }
+
     /// Connect the transport and return a ready [`StreamClient`].
     pub async fn connect(self) -> Result<StreamClient, StreamError> {
         // Captured before the match below moves `self.token`; the credential
@@ -1081,6 +1116,14 @@ impl StreamClientBuilder {
             )));
         }
 
+        #[cfg(feature = "socks")]
+        let socks5_proxy = self
+            .socks5_proxy
+            .as_deref()
+            .map(crate::socks::parse_proxy)
+            .transpose()
+            .map_err(StreamError::InvalidEndpoint)?;
+
         let mut endpoint = Endpoint::from_shared(self.endpoint)
             .map_err(|e| StreamError::InvalidEndpoint(e.to_string()))?;
         if let Some(timeout) = self.connect_timeout {
@@ -1111,17 +1154,25 @@ impl StreamClientBuilder {
             endpoint = endpoint.tls_config(cfg)?;
         }
 
-        // `Endpoint::connect_timeout` bounds only the TCP connect; the outer
+        let connecting = async {
+            #[cfg(feature = "socks")]
+            if let Some(proxy) = socks5_proxy {
+                return endpoint
+                    .connect_with_connector(crate::socks::SocksConnector::new(proxy))
+                    .await;
+            }
+            endpoint.connect().await
+        };
+        // `Endpoint::connect_timeout` bounds only the TCP connect (through a
+        // proxy, the connect to the proxy and its handshake); the outer
         // timeout also bounds a TLS or h2 handshake that stalls.
         let channel = match self.connect_timeout {
-            Some(t) => tokio::time::timeout(t, endpoint.connect())
-                .await
-                .map_err(|_| {
-                    StreamError::Transport(Box::new(tonic::Status::deadline_exceeded(
-                        "connect timed out",
-                    )))
-                })??,
-            None => endpoint.connect().await?,
+            Some(t) => tokio::time::timeout(t, connecting).await.map_err(|_| {
+                StreamError::Transport(Box::new(tonic::Status::deadline_exceeded(
+                    "connect timed out",
+                )))
+            })??,
+            None => connecting.await?,
         };
         Ok(StreamClient {
             inner: NodeEventStreamClient::new(channel),
@@ -1192,6 +1243,8 @@ impl StreamClient {
             allow_old_node: false,
             #[cfg(feature = "tls")]
             tls: None,
+            #[cfg(feature = "socks")]
+            socks5_proxy: None,
         }
     }
 
@@ -2578,6 +2631,119 @@ mod reconnect_tests {
             multiplier: 2.0,
             max_retries: None,
         }
+    }
+
+    /// A minimal SOCKS5 proxy (no auth, CONNECT only) that records each
+    /// target it is asked for, unresolved, and forwards every one to `to`.
+    #[cfg(feature = "socks")]
+    async fn socks5_proxy_to(
+        to: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<(String, u16)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    c.read_exact(&mut head).await?;
+                    let mut methods = vec![0u8; head[1] as usize];
+                    c.read_exact(&mut methods).await?;
+                    c.write_all(&[5, 0]).await?;
+                    let mut req = [0u8; 4];
+                    c.read_exact(&mut req).await?;
+                    let host = match req[3] {
+                        3 => {
+                            let mut len = [0u8; 1];
+                            c.read_exact(&mut len).await?;
+                            let mut name = vec![0u8; len[0] as usize];
+                            c.read_exact(&mut name).await?;
+                            String::from_utf8(name).unwrap()
+                        }
+                        1 => {
+                            let mut ip = [0u8; 4];
+                            c.read_exact(&mut ip).await?;
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        other => panic!("address type {other}"),
+                    };
+                    let port = c.read_u16().await?;
+                    log.lock().unwrap().push((host, port));
+                    let mut upstream = tokio::net::TcpStream::connect(to).await?;
+                    c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                    tokio::io::copy_bidirectional(&mut c, &mut upstream).await?;
+                    Ok::<_, std::io::Error>(())
+                });
+            }
+        });
+        (addr, asked)
+    }
+
+    /// The client reaches the node only through the proxy and hands it the
+    /// host name unresolved, as an onion address needs; the resilient helper
+    /// reopens its stream over the proxied channel after an error.
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn a_socks5_proxy_carries_every_connection_with_the_name_unresolved() {
+        let node = Node {
+            internal_after_event: true,
+            ..Default::default()
+        };
+        let addr = serve(node.clone()).await;
+        let (proxy, asked) = socks5_proxy_to(addr).await;
+        let onion = format!("{}.onion", "a".repeat(56));
+        let client = StreamClient::builder(format!("http://{onion}"))
+            .socks5_proxy(format!("socks5h://{proxy}"))
+            .insecure_bearer_token("t")
+            .connect_timeout(Duration::from_secs(10))
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        );
+        sub.next().await.expect("an event through the proxy");
+        sub.next().await.expect("an event after the reopen");
+        assert!(node.opens.load(Ordering::SeqCst) >= 2);
+        assert_eq!(asked.lock().unwrap().first(), Some(&(onion.clone(), 80)));
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|t| t == &(onion.clone(), 80))
+        );
+    }
+
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn a_bad_proxy_address_is_refused_and_a_dead_proxy_fails_to_connect() {
+        let err = StreamClient::builder("http://node.example:50051")
+            .socks5_proxy("http://127.0.0.1:9050")
+            .connect()
+            .await
+            .map(|_| ())
+            .expect_err("http proxy accepted");
+        assert!(matches!(err, StreamError::InvalidEndpoint(_)), "{err:?}");
+
+        // A port nothing listens on: the proxy connect is refused.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let res = StreamClient::builder("http://node.example:50051")
+            .socks5_proxy(dead_addr.to_string())
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await;
+        assert!(res.is_err(), "connected through a dead proxy");
     }
 
     #[tokio::test]

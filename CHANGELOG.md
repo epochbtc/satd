@@ -20,6 +20,7 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 - Go events SDK: a stream the server refuses at open (`Unauthenticated`, `PermissionDenied`, `OutOfRange`, `ResourceExhausted`, or a non-gRPC answer from a reverse proxy or CDN) is now reported as that error, not as `ErrNodeTooOld`.
 - Electrum: a request past `-electrumrequesttimeout`, or whose handler fails, is answered under its own `id` (each request's, in a batch) before the connection closes, instead of a null-`id` error a client drops (or nothing); Esplora's timeout `503` now has a `Request timed out after …` body.
 - Rust events SDK (`satd-events-client`): a resilient subscription now reconnects after a transport-level connection drop (reported by tonic as `Unknown`), `ResourceExhausted` with a `retry-after` header becomes `StreamError::RateLimited` and the resilient helper waits that long, and `ClientBuilder::connect_timeout` bounds the connect.
+- Rust events SDK (`satd-events-client`): `StreamClientBuilder::socks5_proxy(addr)` connects through a SOCKS5 proxy, with the host name resolved by the proxy, so the SDK reaches a node behind an onion service through Tor (new default-on `socks` feature).
 
 ## Releases
 

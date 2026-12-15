@@ -4780,11 +4780,13 @@ name = "satd-events-client"
 version = "0.8.1-pre"
 dependencies = [
  "bitcoin",
+ "hyper-util",
  "prost",
  "satd-events-proto",
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+ "tokio-socks",
  "tokio-stream",
  "tonic",
  "tracing",
