@@ -541,6 +541,9 @@ enum AnySigner {
     Bk383([u8; 48]),
     Bk511([u8; 64]),
     Finney512([u8; 64]),
+    P521(Box<p521::ecdsa::SigningKey>),
+    ShrincsStateful(Box<shrincs::Keypair>),
+    ShrincsStateless(Box<shrincs::Keypair>),
 }
 
 impl AnySigner {
@@ -556,6 +559,19 @@ impl AnySigner {
             AnySigner::Bk383(bk383),
             AnySigner::Bk511(bk511),
             AnySigner::Finney512(finney),
+            AnySigner::P521(Box::new({
+                let mut d = [0x34; 66];
+                d[0] = 0;
+                p521::ecdsa::SigningKey::from_slice(&d).unwrap()
+            })),
+            AnySigner::ShrincsStateful(Box::new(
+                shrincs::keygen(&[0x35; 48], shrincs::TreeStructure::Unbalanced { depth: 2 })
+                    .unwrap(),
+            )),
+            AnySigner::ShrincsStateless(Box::new(
+                shrincs::keygen(&[0x36; 48], shrincs::TreeStructure::Unbalanced { depth: 2 })
+                    .unwrap(),
+            )),
         ]
     }
 
@@ -565,6 +581,10 @@ impl AnySigner {
             AnySigner::Bk383(_) => consensus::mux::FLAG_BK383,
             AnySigner::Bk511(_) => consensus::mux::FLAG_BK511,
             AnySigner::Finney512(_) => consensus::mux::FLAG_FINNEY512,
+            AnySigner::P521(_) => consensus::mux::FLAG_P521,
+            AnySigner::ShrincsStateful(_) | AnySigner::ShrincsStateless(_) => {
+                consensus::mux::FLAG_SHRINCS
+            }
         }
     }
 
@@ -575,6 +595,8 @@ impl AnySigner {
             AnySigner::Bk383(sk) => bk::bk383().public_key(sk).unwrap(),
             AnySigner::Bk511(sk) => bk::bk511().public_key(sk).unwrap(),
             AnySigner::Finney512(sk) => finney::public_key(sk).unwrap(),
+            AnySigner::P521(sk) => sk.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
+            AnySigner::ShrincsStateful(kp) | AnySigner::ShrincsStateless(kp) => kp.public.to_vec(),
         };
         [&[self.flag()][..], &data].concat()
     }
@@ -588,6 +610,25 @@ impl AnySigner {
             AnySigner::Bk383(sk) => bk::bk383().sign(sk, &msg, &[0; 32]).unwrap(),
             AnySigner::Bk511(sk) => bk::bk511().sign(sk, &msg, &[0; 32]).unwrap(),
             AnySigner::Finney512(sk) => finney::sign(sk, &msg, &[0; 64]).unwrap(),
+            AnySigner::P521(sk) => {
+                use p521::ecdsa::signature::Signer as _;
+                let sig: p521::ecdsa::Signature = sk.sign(&msg);
+                sig.to_bytes().to_vec()
+            }
+            AnySigner::ShrincsStateful(kp) => {
+                let ctx = consensus::mux::shrincs::CONTEXT;
+                shrincs::sign(&msg, ctx, &kp.secret, Some(0), None)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()
+            }
+            AnySigner::ShrincsStateless(kp) => {
+                let ctx = consensus::mux::shrincs::CONTEXT;
+                shrincs::sign(&msg, ctx, &kp.secret, None, None)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()
+            }
         };
         sig.push(SIGHASH_ALL);
         sig
@@ -604,7 +645,7 @@ fn every_scheme_spends_under_its_flag() {
         let (control, spk) = p2mr(MUX, &script);
         let (mut tx, prevs) = spend(&spk, vec![]);
         let sig = signer.sign(&tx, &prevs, &script);
-        assert_eq!(sig.len(), scheme.sig_len + 1, "{}", scheme.name);
+        assert!(scheme.sig_len.contains(&(sig.len() - 1)), "{}", scheme.name);
         tx.input[0].witness = Witness::from_slice(&[sig.clone(), script.clone(), control.clone()]);
         assert_eq!(verify(&tx, &prevs, CONSENSUS), Ok(()), "{}", scheme.name);
 
@@ -663,31 +704,47 @@ fn every_scheme_spends_under_its_flag() {
 
 #[test]
 fn each_scheme_charges_its_own_cost() {
-    // `k` checks of one signature: spends exactly while k·cost fits the
-    // budget of 50 + witness size.
+    // `k` checks of one signature fit the budget of 50 + witness size
+    // exactly while k·cost does. A signer's signatures have one length, so
+    // the boundary is found with a placeholder of that length, and only the
+    // last k that fits and the first that does not are signed and verified.
+    let script_for = |key: &[u8], k: i64| {
+        let mut script = Vec::new();
+        for _ in 1..k {
+            script.push(OP_DUP);
+            script.extend(push(key));
+            script.push(OP_CHECKSIGVERIFY);
+        }
+        script.extend(checksig_script(key));
+        script
+    };
     for signer in AnySigner::all() {
         let scheme = consensus::mux::scheme(signer.flag()).unwrap();
-        let mut seen = (false, false);
-        for k in 1..12 {
-            let mut script = Vec::new();
-            for _ in 1..k {
-                script.push(OP_DUP);
-                script.extend(push(&signer.key()));
-                script.push(OP_CHECKSIGVERIFY);
-            }
-            script.extend(checksig_script(&signer.key()));
+        let key = signer.key();
+        let one = script_for(&key, 1);
+        let (_, spk) = p2mr(MUX, &one);
+        let (tx, prevs) = spend(&spk, vec![]);
+        let sig = signer.sign(&tx, &prevs, &one);
+        let per = (scheme.verify)(&[], &sig[..sig.len() - 1], None).1;
+        let fits = |k: i64| {
+            let script = script_for(&key, k);
+            let w = Witness::from_slice(&[vec![0; sig.len()], script, vec![MUX | 1]]);
+            k * per <= 50 + w.size() as i64
+        };
+        let last = (1..200)
+            .take_while(|&k| fits(k))
+            .last()
+            .expect("one check fits");
+        assert!(last < 199, "{}: the budget never runs out", scheme.name);
+        for (k, want) in [
+            (last, Ok(())),
+            (last + 1, Err(ScriptError::TapscriptValidationWeight)),
+        ] {
+            let script = script_for(&key, k);
             let (control, spk) = p2mr(MUX, &script);
             let (mut tx, prevs) = spend(&spk, vec![]);
             let sig = signer.sign(&tx, &prevs, &script);
             tx.input[0].witness = Witness::from_slice(&[sig, script, control]);
-            let budget = 50 + tx.input[0].witness.size() as i64;
-            let want = if k * scheme.cost <= budget {
-                seen.0 = true;
-                Ok(())
-            } else {
-                seen.1 = true;
-                Err(ScriptError::TapscriptValidationWeight)
-            };
             assert_eq!(
                 verify(&tx, &prevs, CONSENSUS),
                 want,
@@ -695,20 +752,20 @@ fn each_scheme_charges_its_own_cost() {
                 scheme.name
             );
         }
-        assert!(seen.0 && seen.1, "{}", scheme.name);
     }
 }
 
 #[test]
-fn one_threshold_mixes_all_four_schemes() {
-    // 4-of-4 over bip340, bk383, bk511 and Finney-512 keys.
+fn one_threshold_mixes_every_scheme() {
+    // n-of-n over BIP 340, bk383, bk511, Finney-512, P-521 and SHRINCS
+    // (stateful and stateless) keys.
     let signers = AnySigner::all();
     let mut script = Vec::new();
     for (i, s) in signers.iter().enumerate() {
         script.extend(push(&s.key()));
         script.push(if i == 0 { OP_CHECKSIG } else { OP_CHECKSIGADD });
     }
-    script.extend([0x54, OP_NUMEQUAL]); // OP_4 OP_NUMEQUAL
+    script.extend([0x50 + signers.len() as u8, OP_NUMEQUAL]); // OP_n OP_NUMEQUAL
     let (control, spk) = p2mr(MUX, &script);
     let (mut tx, prevs) = spend(&spk, vec![]);
     let sigs: Vec<Vec<u8>> = signers
@@ -721,7 +778,7 @@ fn one_threshold_mixes_all_four_schemes() {
     tx.input[0].witness = Witness::from_slice(&witness);
     assert_eq!(verify(&tx, &prevs, CONSENSUS), Ok(()));
 
-    // Without the Finney-512 signature it is 3 of 4.
+    // Without the last key's signature it is one short.
     let mut short = witness.clone();
     short[0] = vec![];
     tx.input[0].witness = Witness::from_slice(&short);

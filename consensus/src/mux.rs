@@ -20,6 +20,8 @@
 
 pub mod bk;
 pub mod finney;
+pub mod p521;
+pub mod shrincs;
 pub mod weierstrass;
 
 /// The CHECKSIGMUX leaf version.
@@ -46,12 +48,26 @@ pub const FLAG_BK511: u8 = 0xe1;
 /// Finney-512 Schnorr: PLACEHOLDER flag.
 pub const FLAG_FINNEY512: u8 = 0xe2;
 
+/// P-521 ECDSA: PLACEHOLDER flag.
+pub const FLAG_P521: u8 = 0xe3;
+/// SHRINCS: PLACEHOLDER flag.
+pub const FLAG_SHRINCS: u8 = 0xe4;
+
 /// bk383's cost: its weight in `bip-bk-tapscript`.
 pub const COST_BK383: i64 = 147;
 /// bk511's cost: its weight in `bip-bk-tapscript`.
 pub const COST_BK511: i64 = 195;
 /// Finney-512's cost: its per-check charge in the Finney-512 draft BIP.
 pub const COST_FINNEY512: i64 = 190;
+/// P-521's cost: PROVISIONAL, the prototype's own (user, 2026-12-14). No
+/// proposal gives one. Measured as `bip-bk-tapscript` measures (50 times the
+/// P-521 / BIP 340 verification time ratio, `tests/mux_verify_times.rs`),
+/// RustCrypto's `p521` needs about 844, but a one-key spend's budget is
+/// only about 258, so every such spend would fail. 204 is the cap
+/// `bip-bk-tapscript` applies to its own weights: the witness bytes one
+/// more check adds under CHECKSIGMUX (1 + 132 + 1 signature, 1 + 68 key
+/// push, 1 opcode), so an n-of-n script never exhausts its budget.
+pub const COST_P521: i64 = 204;
 
 /// A scheme's verifier: `(pubkey_data, signature_data, message)` to
 /// `(result, cost)`.
@@ -65,9 +81,9 @@ pub struct Scheme {
     pub name: &'static str,
     /// `pubkey_data` length in bytes (after the flag).
     pub key_len: usize,
-    /// `signature_data` length in bytes (before the hash_type byte).
-    pub sig_len: usize,
-    /// The cost charged per check with a non-empty signature.
+    /// `signature_data` lengths in bytes (before the hash_type byte).
+    pub sig_len: std::ops::RangeInclusive<usize>,
+    /// The highest cost charged per check with a non-empty signature.
     pub cost: i64,
     /// Verify `signature_data` against `pubkey_data` and the signature
     /// message, which is `None` when it cannot be computed (the result is
@@ -82,7 +98,7 @@ pub static SCHEMES: &[Scheme] = &[
         flag: FLAG_BIP340,
         name: "bip340",
         key_len: 32,
-        sig_len: 64,
+        sig_len: 64..=64,
         cost: COST_BIP340,
         verify: verify_bip340,
     },
@@ -90,7 +106,7 @@ pub static SCHEMES: &[Scheme] = &[
         flag: FLAG_BK383,
         name: "bk383",
         key_len: 48,
-        sig_len: 96,
+        sig_len: 96..=96,
         cost: COST_BK383,
         verify: |pk, sig, msg| {
             let ok = msg.is_some_and(|m| bk::bk383().verify(pk, m, sig));
@@ -101,7 +117,7 @@ pub static SCHEMES: &[Scheme] = &[
         flag: FLAG_BK511,
         name: "bk511",
         key_len: 64,
-        sig_len: 128,
+        sig_len: 128..=128,
         cost: COST_BK511,
         verify: |pk, sig, msg| {
             let ok = msg.is_some_and(|m| bk::bk511().verify(pk, m, sig));
@@ -112,11 +128,33 @@ pub static SCHEMES: &[Scheme] = &[
         flag: FLAG_FINNEY512,
         name: "finney512",
         key_len: 64,
-        sig_len: 128,
+        sig_len: 128..=128,
         cost: COST_FINNEY512,
         verify: |pk, sig, msg| {
             let ok = msg.is_some_and(|m| finney::verify(pk, m, sig));
             (ok, COST_FINNEY512)
+        },
+    },
+    Scheme {
+        flag: FLAG_P521,
+        name: "p521",
+        key_len: p521::KEY_LEN,
+        sig_len: p521::SIG_LEN..=p521::SIG_LEN,
+        cost: COST_P521,
+        verify: |pk, sig, msg| {
+            let ok = msg.is_some_and(|m| p521::verify(pk, m, sig));
+            (ok, COST_P521)
+        },
+    },
+    Scheme {
+        flag: FLAG_SHRINCS,
+        name: "shrincs",
+        key_len: shrincs::KEY_LEN,
+        sig_len: shrincs::SIG_MIN..=shrincs::SIG_MAX,
+        cost: shrincs::COST_STATELESS,
+        verify: |pk, sig, msg| {
+            let ok = msg.is_some_and(|m| shrincs::verify(pk, m, sig));
+            (ok, shrincs::cost(sig))
         },
     },
 ];
@@ -161,9 +199,12 @@ mod tests {
                 a.name
             );
             let (ok, cost) = (a.verify)(&[], &[], None);
-            assert!(!ok && cost > 0 && cost == a.cost, "{}", a.name);
-            let (ok, cost) = (a.verify)(&vec![0; a.key_len], &vec![0; a.sig_len], Some(&[0; 32]));
-            assert!(!ok && cost == a.cost, "{}", a.name);
+            assert!(!ok && cost > 0 && cost <= a.cost, "{}", a.name);
+            for len in [*a.sig_len.start(), *a.sig_len.end()] {
+                let sig = vec![0xff; len];
+                let (ok, cost) = (a.verify)(&vec![0; a.key_len], &sig, Some(&[0; 32]));
+                assert!(!ok && cost > 0 && cost <= a.cost, "{}", a.name);
+            }
             assert!(
                 a.flag == FLAG_BIP340 || (0xe0..=0xef).contains(&a.flag),
                 "{}",
@@ -172,6 +213,38 @@ mod tests {
         }
         assert!(scheme(FLAG_BIP340).is_some());
         assert!(scheme(0x00).is_none() && scheme(0x01).is_none() && scheme(0xff).is_none());
+    }
+
+    /// Each check costs at most the witness bytes it adds, so an n-of-n
+    /// script of one scheme never exhausts its budget (`bip-bk-tapscript`'s
+    /// rule): the signature item with its hash_type byte and length prefix,
+    /// the key push with its flag, and the opcode.
+    #[test]
+    fn no_check_costs_more_than_the_bytes_it_adds() {
+        fn compact_size(n: usize) -> usize {
+            if n < 0xfd { 1 } else { 3 }
+        }
+        fn push_size(n: usize) -> usize {
+            match n {
+                0..=75 => 1,
+                76..=255 => 2,
+                _ => 3,
+            }
+        }
+        for a in SCHEMES {
+            // Shortest signature as stateful (0xfe..), longest as stateless (0xff..).
+            for (len, fill) in [(*a.sig_len.start(), 0xfe), (*a.sig_len.end(), 0xff)] {
+                let (_, cost) = (a.verify)(&vec![0; a.key_len], &vec![fill; len], Some(&[0; 32]));
+                let item = len + 1;
+                let key = a.key_len + 1;
+                let added = compact_size(item) + item + push_size(key) + key + 1;
+                assert!(
+                    cost as usize <= added,
+                    "{} at {len} bytes: cost {cost} > {added}",
+                    a.name
+                );
+            }
+        }
     }
 
     #[test]
