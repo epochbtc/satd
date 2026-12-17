@@ -317,6 +317,41 @@ fn cores_bad_ports_are_skipped() {
     );
 }
 
+/// Port 0 is refused as a bad port is: no node listens there, and a SOCKS
+/// proxy may refuse the dial outright. An answer, a seed and an onion are
+/// all refused, and a book file written before the rule loads without one.
+/// Perturbation: let `dialable_port` take 0 and the admit, the seed and
+/// the load each keep it.
+#[test]
+fn port_zero_is_never_admitted_and_an_old_book_drops_it() {
+    let mut book = CrawlBook::default();
+    let r = book.admit(
+        &source(1),
+        &[ip_entry("1.2.3.4", 0), ip_entry("1.2.3.6", 8333)],
+        NOW,
+    );
+    assert_eq!((r.admitted, r.bad_port), (1, 1));
+    assert!(!book.seed(PeerAddr::Socket("1.2.3.7:0".parse().unwrap()), 0, NOW));
+    assert!(!book.seed(
+        PeerAddr::Onion {
+            host: format!("{}.onion", "a".repeat(56)),
+            port: 0,
+        },
+        0,
+        NOW
+    ));
+
+    // An old book: the kept entry under its own address and under port 0.
+    let kept = CrawlAddr::Peer(PeerAddr::Socket("1.2.3.6:8333".parse().unwrap()));
+    let zero = CrawlAddr::Peer(PeerAddr::Socket("1.2.3.6:0".parse().unwrap()));
+    let entry = book.get(&kept).cloned().unwrap();
+    assert!(book.insert(zero.clone(), entry, NOW));
+    assert!(book.get(&zero).is_some());
+    let back = CrawlBook::decode(&book.encode(MAGIC), MAGIC, NOW, BookParams::default()).unwrap();
+    assert!(back.get(&zero).is_none(), "port 0 is dropped on load");
+    assert!(back.get(&kept).is_some());
+}
+
 #[test]
 fn torv2_and_unknown_networks_are_refused() {
     let mut book = CrawlBook::default();

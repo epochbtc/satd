@@ -11,6 +11,8 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
+- Crawl: a `-crawlproxy` SOCKS5 reply 0x08 (address type not supported) now counts against that one target, not the proxy, and the crawl book refuses port 0 for IP and onion addresses (dropping any it loads). One such address could stall every clearnet crawl dial for hours.
+
 ## Releases
 
 | Version | Date | Notes |

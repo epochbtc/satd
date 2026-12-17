@@ -88,8 +88,9 @@ From each `getaddr` answer: at most 1,000 entries are considered (a larger
 answer is dropped whole) and at most 500 new addresses admitted. An entry
 is ignored when its time is older than `-crawlmaxage` (5 days) or more than
 10 minutes ahead, when its address is private, reserved, multicast or
-otherwise not public, or when its port is one Bitcoin Core's automatic
-dials avoid. A new address is admitted only while the book holds fewer
+otherwise not public, or when its port is 0 (for an IP or onion address;
+I2P has no ports) or one Bitcoin Core's automatic dials avoid. A book
+written by an earlier version drops its port-0 entries when it loads. A new address is admitted only while the book holds fewer
 than one address in its IPv6 `/64`, or fewer than 8 in its IPv4 `/24`. An
 address only one node ever named is dialled after the others, so one node
 flooding its answers cannot set the crawl's agenda. The book holds at most
@@ -353,18 +354,22 @@ crawlproxy=127.0.0.1:1081
   their targets before it is seen.
 - **Proxy or target.** A failure to reach the proxy, a failed SOCKS5
   greeting, or a CONNECT the proxy cannot serve (reply 0x07 command not
-  supported, 0x08 address type not supported, or an unassigned code) is
-  the proxy's. A reply the proxy gives for the target (0x01 general
-  failure, 0x02 not allowed by ruleset, 0x03 network unreachable, 0x04
-  host unreachable, 0x05 refused, 0x06 TTL expired), no reply in time, or
+  supported, or an unassigned code) is the proxy's. A reply the proxy
+  gives for the target (0x01 general failure, 0x02 not allowed by ruleset,
+  0x03 network unreachable, 0x04 host unreachable, 0x05 refused, 0x06 TTL
+  expired, 0x08 address type not supported), no reply in time, or
   the proxy closing instead of replying, is the target's, as a failed
   direct dial is (see the SSH dynamic forward note above). A request the
   proxy does not take in time is the proxy's. The proxy's TCP accept and
   greeting reply have 15 seconds of their own; the target's 5-second
   connect budget starts only once the proxy has greeted, so a proxy host
   slow to answer under load neither shortens the target's dial nor, short
-  of 15 seconds, counts as a failed proxy. A proxy host without IPv6
-  answers IPv6 CONNECTs with 0x08 or 0x04: add `-crawlnet=ipv4`.
+  of 15 seconds, counts as a failed proxy. 0x08 is the target's because
+  a proxy can give it for one address while it serves the rest (some
+  answer it for port 0); taken as the proxy's, one such address paused
+  every clearnet dial each time it came due. A proxy host without IPv6
+  answers IPv6 CONNECTs with 0x08 or 0x04, so every IPv6 node reads as
+  unreachable: add `-crawlnet=ipv4`.
 - `-crawlbind` does not apply to proxied dials, and a proxied session's
   `version` names the dummy address as the receiver, as an onion dial's
   does. DNS seeding is unchanged: under `-proxy` the onion seeds, else a
