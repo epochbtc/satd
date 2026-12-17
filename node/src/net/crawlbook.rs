@@ -21,7 +21,7 @@
 //! [`BookParams::max_age_secs`] or more than [`MAX_FUTURE_SECS`] ahead, when
 //! its address is not public unicast (private, reserved, multicast and the
 //! other ranges [`is_public_unicast`] refuses), when its port is one Core's
-//! `IsBadPort` avoids, or when its network is one the book does not know
+//! `IsBadPort` avoids (or 0, for an address the crawl dials), or when its network is one the book does not know
 //! (TORv2, unknown BIP 155 ids). A new IPv6 address is admitted only while
 //! the book holds fewer than [`IPV6_PER_64`] in its `/64`, a new IPv4 one
 //! while it holds fewer than [`BookParams::ipv4_per_24`] in its `/24`. Onion,
@@ -627,6 +627,7 @@ pub struct AdmitReport {
     pub in_future: usize,
     /// Not public unicast.
     pub not_public: usize,
+    /// One Core's `IsBadPort` avoids, or 0 for an IP or onion address.
     pub bad_port: usize,
     /// TORv2 or an unknown network id.
     pub unsupported: usize,
@@ -669,6 +670,13 @@ fn prefix(ip: IpAddr) -> Prefix {
         }
         IpAddr::V6(v6) => Prefix::V6(v6.octets()[..8].try_into().expect("8 bytes")),
     }
+}
+
+/// Whether the crawl dials an IP or onion address's `port`: not 0, where
+/// no node listens and which a SOCKS proxy may refuse outright, and not
+/// one Core's `IsBadPort` avoids ([`crate::net::is_bad_port`]).
+pub fn dialable_port(port: u16) -> bool {
+    port != 0 && !crate::net::is_bad_port(port)
 }
 
 /// Whether a crawl may admit `ip`: routable as Core judges it
@@ -958,7 +966,12 @@ impl CrawlBook {
                     continue;
                 }
             };
-            if crate::net::is_bad_port(m.port) {
+            let bad_port = match &addr {
+                CrawlAddr::Peer(_) => !dialable_port(m.port),
+                // I2P has no ports (Core gossips 0), and neither is dialled.
+                CrawlAddr::I2p { .. } | CrawlAddr::Cjdns { .. } => crate::net::is_bad_port(m.port),
+            };
+            if bad_port {
                 report.bad_port += 1;
                 continue;
             }
@@ -1017,7 +1030,7 @@ impl CrawlBook {
             PeerAddr::Socket(sa) => self.params.admits_ip(sa.ip()),
             PeerAddr::Onion { .. } => true,
         };
-        if !usable || crate::net::is_bad_port(addr.port()) {
+        if !usable || !dialable_port(addr.port()) {
             return false;
         }
         let addr = CrawlAddr::Peer(addr);
@@ -1465,6 +1478,9 @@ impl CrawlBook {
                 return Err("duplicate address".to_string());
             }
         }
+        // A book written before port 0 was refused can hold one, which
+        // would never be dialled: it is not kept.
+        entries.retain(|addr, _| !matches!(addr, CrawlAddr::Peer(p) if p.port() == 0));
         if !r.0.is_empty() {
             return Err("trailing bytes".to_string());
         }

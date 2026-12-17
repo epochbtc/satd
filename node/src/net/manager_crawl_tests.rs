@@ -2670,15 +2670,17 @@ async fn a_crawl_proxy_failure_is_never_held_against_the_target() {
     assert_eq!(*proxy.asked.lock(), vec![target.to_string()]);
 }
 
-/// A refusal the proxy reports for the target (SOCKS5 reply 0x05, and
-/// 0x01, general failure) is the target's: recorded as a failed dial,
-/// backed off, and not counted against the proxy. A reply the proxy gives
-/// for itself (0x08, address type not supported) is the proxy's.
+/// A refusal the proxy reports for the target (SOCKS5 reply 0x05; 0x01,
+/// general failure; 0x08, address type not supported, which a proxy gives
+/// for a port-0 target while it serves every other) is the target's:
+/// recorded as a failed dial, backed off, and not counted against the
+/// proxy. A reply the proxy gives for itself (0x07, CONNECT not supported)
+/// is the proxy's.
 /// Perturbation: treat every SOCKS reply as the proxy's and the refusal
-/// is not recorded.
+/// is not recorded; treat 0x08 as the proxy's and that target stays due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_socks_refusal_is_the_targets_failed_dial() {
-    for code in [0x05u8, 0x01] {
+    for code in [0x05u8, 0x01, 0x08] {
         let (pm, _dir) = mk_pm_with(None);
         let proxy = test_proxy(ProxyMode::Refuse(code)).await;
         let run = enable(&pm, with_crawl_proxy(proxy.addr));
@@ -2700,7 +2702,7 @@ async fn a_socks_refusal_is_the_targets_failed_dial() {
         );
     }
     let (pm, _dir) = mk_pm_with(None);
-    let proxy = test_proxy(ProxyMode::Refuse(0x08)).await;
+    let proxy = test_proxy(ProxyMode::Refuse(0x07)).await;
     let run = enable(&pm, with_crawl_proxy(proxy.addr));
     let target = PeerAddr::Socket("127.0.0.9:8333".parse().unwrap());
     crawl_once(&pm, &target).await;

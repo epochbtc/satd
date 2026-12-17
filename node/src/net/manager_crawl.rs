@@ -93,8 +93,8 @@
 //! ([`CrawlBook::release`]), the address stays due, proxied dials pause
 //! for [`PROXY_PAUSE`], and `getcrawlinfo` counts the failure; the log
 //! says once when the proxy fails and once when it answers again. A
-//! failure the proxy reports for the target (a SOCKS5 reply 0x01 to 0x06,
-//! or no reply in time) is the target's, as a failed direct dial is, with
+//! failure the proxy reports for the target (a SOCKS5 reply 0x01 to 0x06
+//! or 0x08, or no reply in time) is the target's, as a failed direct dial is, with
 //! one backstop: [`PROXY_SILENT_STREAK`] dials in a row with no answer from
 //! any target (no success, no refusal) put the proxy down too, and while
 //! it is down such a dial is the proxy's. A success or a refusal (0x05)

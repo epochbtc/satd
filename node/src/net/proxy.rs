@@ -188,14 +188,16 @@ async fn socks5_connect<'t>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Socks5Failure {
     /// The proxy itself: it could not be reached, its greeting failed, or
-    /// it answered the CONNECT in a way that says it cannot serve it
-    /// (command or address type not supported, an unassigned reply code,
-    /// a malformed reply). Nothing is known of the target.
+    /// it answered the CONNECT in a way that says it cannot serve any
+    /// (command not supported, an unassigned reply code, a malformed
+    /// reply). Nothing is known of the target.
     Proxy(String),
     /// The proxy took the CONNECT and got no answer from the target: reply
     /// 0x01 (general failure), 0x02 (not allowed by ruleset: the proxy's
     /// own policy, given without contacting the target), 0x03 (network
-    /// unreachable), 0x04 (host unreachable) or 0x06 (TTL expired), no
+    /// unreachable), 0x04 (host unreachable), 0x06 (TTL expired) or 0x08
+    /// (address type not supported, which a proxy gives for one target it
+    /// will not dial, such as port 0), no
     /// reply by the deadline, or the proxy closing the connection instead
     /// of replying. The target's, but also what a proxy whose own uplink is
     /// down gives for every target.
@@ -312,7 +314,11 @@ pub async fn connect_socks5_staged(
         0x05 => Some("connection refused"),
         0x06 => Some("TTL expired"),
         0x07 => return Err(proxy_err("CONNECT not supported")),
-        0x08 => return Err(proxy_err("address type not supported")),
+        // The target's: a proxy can refuse one destination this way while
+        // it serves the rest (some answer 0x08 for port 0 or for an
+        // unspecified address). Held against the proxy, that one address
+        // stayed due and paused every proxied dial each time it came round.
+        0x08 => Some("address type not supported"),
         code => return Err(proxy_err(&format!("unassigned reply code {code:#04x}"))),
     };
     if let Some(reason) = reason {
@@ -783,12 +789,13 @@ mod tests {
     /// A staged dial tells the proxy's failures from the target's: a
     /// proxy nothing listens on, one that never greets, or one that refuses
     /// the greeting fails as the proxy; a CONNECT the proxy cannot serve
-    /// (0x07, 0x08, an unassigned code) too, and a request the proxy does
-    /// not take by the deadline. Replies 0x01, 0x03, 0x04 and 0x06, no reply
+    /// (0x07, an unassigned code) too, and a request the proxy does not
+    /// take by the deadline. Replies 0x01, 0x03, 0x04, 0x06 and 0x08, no reply
     /// in time, and a close instead of a reply are the target's, no answer;
     /// 0x02 (the proxy's ruleset, which never asked the target) too; 0x05
     /// the target's, a refusal.
     /// Perturbation: map 0x05 to `Proxy` and the refused case fails here;
+    /// map 0x08 to `Proxy` and the target's case fails;
     /// leave the request's write unbounded and the blocked write outlives
     /// the test's own bound.
     #[tokio::test]
@@ -815,7 +822,7 @@ mod tests {
                 Err(Socks5Failure::Proxy(_))
             ));
         }
-        for code in [0x07u8, 0x08, 0x09, 0xff] {
+        for code in [0x07u8, 0x09, 0xff] {
             let (p, _t) = staged_proxy(Staged::Reply(code)).await;
             let got = staged(p, "203.0.113.7:8333").await;
             assert!(
@@ -823,7 +830,7 @@ mod tests {
                 "{code:#04x}: {got:?}"
             );
         }
-        for code in [0x01u8, 0x02, 0x03, 0x04, 0x06] {
+        for code in [0x01u8, 0x02, 0x03, 0x04, 0x06, 0x08] {
             let (p, _t) = staged_proxy(Staged::Reply(code)).await;
             let got = staged(p, "203.0.113.7:8333").await;
             assert!(
