@@ -326,6 +326,7 @@ mod tests {
         let log = ReorgLog::open(&dir, 8).unwrap();
         let (tx, _rx) = mpsc::channel::<ReorgRecord>(1);
         log.set_webhook_sender(tx);
+        assert_eq!(log.webhook_drops(), 0);
         for i in 0..5u8 {
             log.record(ReorgRecord::new(
                 i as u32,
@@ -336,8 +337,33 @@ mod tests {
                 vec![],
             ));
         }
-        // Channel capacity 1, rx never drained → at least some drops.
-        assert!(log.webhook_drops() > 0, "expected at least one drop");
+        // Channel capacity 1, rx never drained: the first is queued and the
+        // other four are dropped.
+        assert_eq!(log.webhook_drops(), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reopening with a smaller capacity than the file holds keeps the
+    /// newest `capacity` records, no fewer.
+    #[test]
+    fn reopen_keeps_the_newest_capacity_records() {
+        let dir = tempdir();
+        {
+            let log = ReorgLog::open(&dir, 8).unwrap();
+            for i in 0..5u8 {
+                log.record(ReorgRecord::new(
+                    i as u32,
+                    dummy_hash(i),
+                    dummy_hash(i + 100),
+                    i as u32 + 1,
+                    vec![],
+                    vec![],
+                ));
+            }
+        }
+        let log = ReorgLog::open(&dir, 3).unwrap();
+        let heights: Vec<u32> = log.history(3600).iter().map(|r| r.fork_height).collect();
+        assert_eq!(heights, vec![2, 3, 4]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

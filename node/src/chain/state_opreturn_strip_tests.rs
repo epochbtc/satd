@@ -575,3 +575,73 @@ fn an_in_place_restore_between_the_byte_read_and_the_record_lookup_is_not_corrup
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// An in-place restore is refused when the caller's height is not the
+/// entry's, and the record stays; at the entry's height it goes through.
+#[test]
+fn an_in_place_restore_at_another_height_is_refused() {
+    let (cs, dir) = make_chain_state();
+    let blocks = chain_with_a_big_op_return(&cs);
+    let b = &blocks[101];
+    let hash = b.block_hash();
+    strip(&cs, b);
+    let height = cs.store.get_block_index(&hash).expect("indexed").height;
+
+    assert!(matches!(
+        cs.restore_stripped_in_place(b, height + 1),
+        Ok(None)
+    ));
+    assert!(
+        cs.store.get_opreturn_strip(&hash).unwrap().is_some(),
+        "the record stays"
+    );
+    assert_eq!(cs.get_block(&hash), None, "still stripped");
+
+    assert!(matches!(
+        cs.restore_stripped_in_place(b, height),
+        Ok(Some(BlockDataRepair::Repaired { .. }))
+    ));
+    assert_eq!(cs.store.get_opreturn_strip(&hash).unwrap(), None);
+    assert_eq!(cs.get_block(&hash).as_ref(), Some(b));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `holds_strip_record` answers for the block asked about: a node with a
+/// stripped block holds no record for the block's parent.
+#[test]
+fn holds_strip_record_is_per_block() {
+    let (cs, dir) = make_chain_state();
+    let blocks = chain_with_a_big_op_return(&cs);
+    strip(&cs, &blocks[101]);
+    cs.load_opreturn_strip_state().unwrap();
+    assert!(cs.holds_strip_record(&blocks[101].block_hash()));
+    assert!(!cs.holds_strip_record(&blocks[100].block_hash()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Under `-restoreopreturns` the worker status and the counts are what the
+/// downloader last reported; a report without counts keeps the last ones.
+#[test]
+fn the_restore_reports_the_downloaders_status_and_counts() {
+    let (cs, dir) = make_chain_state();
+    let blocks = chain_with_a_big_op_return(&cs);
+    strip(&cs, &blocks[101]);
+    cs.load_opreturn_strip_state().unwrap();
+    cs.request_opreturn_restore();
+    assert_eq!(cs.opreturn_restore_progress(), None, "no pass yet");
+
+    let p = RestoreProgress {
+        total_blocks: 1,
+        remaining_blocks: 1,
+        peers: 2,
+        ..Default::default()
+    };
+    cs.set_opreturn_restore_status(WorkerStatus::Restoring, Some(p));
+    assert_eq!(cs.opreturn_strip_worker_status(), WorkerStatus::Restoring);
+    assert_eq!(cs.opreturn_restore_progress(), Some(p));
+
+    cs.set_opreturn_restore_status(WorkerStatus::Running, None);
+    assert_eq!(cs.opreturn_strip_worker_status(), WorkerStatus::Running);
+    assert_eq!(cs.opreturn_restore_progress(), Some(p));
+    let _ = std::fs::remove_dir_all(dir);
+}

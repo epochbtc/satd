@@ -72,3 +72,33 @@ impl ChainEvent {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::Hash;
+
+    /// A block event's own height; a reorg's new tip height.
+    #[test]
+    fn each_event_reports_its_height() {
+        let h = |b: u8| BlockHash::from_byte_array([b; 32]);
+        let connected = ChainEvent::BlockConnected {
+            hash: h(1),
+            height: 7,
+        };
+        let disconnected = ChainEvent::BlockDisconnected {
+            hash: h(2),
+            height: 8,
+        };
+        let reorg = ChainEvent::Reorg {
+            from_height: 9,
+            old_tip: h(3),
+            to_height: 10,
+            new_tip: h(4),
+        };
+        assert_eq!(connected.height(), 7);
+        assert_eq!(disconnected.height(), 8);
+        assert_eq!(reorg.height(), 10);
+        assert_eq!(reorg.hash(), &h(4));
+    }
+}
