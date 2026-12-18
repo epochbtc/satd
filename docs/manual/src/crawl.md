@@ -582,7 +582,7 @@ than a country is read at all.
 | `limits` | The limits in force: after the ceilings and the file-descriptor fitting. `networks` are those the crawl dials; `bind` whether `-crawlbind` is set (not the address). |
 | `proxy` | `set`: whether `-crawlproxy` is set (never its address). `failures`: the dials it failed since start, the proxy's failures and not the targets' (see [Crawling through a proxy](#crawling-through-a-proxy--crawlproxy)). |
 | `book` | Entries in the book and its cap; entries per network, and those ever reached. I2P and CJDNS are learned only. |
-| `reachable` | Addresses whose last completed handshake is within the liveness window, per dialled network. This is the crawl's count of the reachable network. |
+| `reachable` | Addresses whose last completed handshake is within `-crawlreachablefor` (default `-crawlliveness`), per dialled network. This is the crawl's count of the reachable network. |
 | `transport` | The reachable addresses in five classes that add up to `reachable.total`: `v2_and_v1`, `v1_only` (v1 worked and the last BIP 324 attempt failed), `v1_v2_untried` (v1 worked and BIP 324 was never tried, the node not advertising it), `v2_only` (a v1 attempt failed within the liveness window of a BIP 324 success), `v2_unconfirmed` (BIP 324 worked, v1 not checked yet). `v2_advertised` counts those whose address was last advertised with `NODE_P2P_V2` (in a `getaddr` answer or the address book), whatever their own `version` said. Shares are of `reachable.total`. |
 | `families` | The reachable addresses per implementation family their handshake matched, `high` or `low` (a mismatch counts under the family observed), and `unknown`: no row matched and the user agent names no family. A family's count never includes a claim, a fake or a closed-early address. |
 | `claimed` | The reachable addresses no row matched whose user agent names a family (confidence `claimed`), per family. Never in `families`. |
@@ -636,7 +636,7 @@ Without `verbose`, each row is:
 |---|---|
 | `addr` | The address: `ip:port`, `[ipv6]:port`, `<host>.onion:port`, `<base32>.b32.i2p:port`. |
 | `network` | `ipv4`, `ipv6`, `onion`, `i2p` or `cjdns`. |
-| `reachable` | A handshake within the liveness window. |
+| `reachable` | A handshake within `-crawlreachablefor` (default `-crawlliveness`). |
 | `last_success` | The last completed handshake, Unix seconds; null if never. |
 | `transport` | Its transport class, as in `getcrawlinfo`; null if never reached. |
 | `family` | The implementation family its last handshake matched; null if none, a claimed, fake or closed-early one included. |
