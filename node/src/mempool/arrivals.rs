@@ -106,8 +106,12 @@ impl ArrivalTracker {
         }
         // The same for the levels, whether or not anything was waiting: left
         // in the future, `updated` would discount every new arrival by its
-        // distance behind it until the clock caught up.
-        self.updated = self.updated.min(now);
+        // distance behind it until the clock caught up. The warm-up start
+        // moves back by the same step, so the time already counted towards
+        // warm-up is kept and a warm tracker does not read cold.
+        let step = self.updated.saturating_sub(now);
+        self.updated -= step;
+        self.started = self.started.map(|s| s.saturating_sub(step));
         while let Some(&(txid, entered)) = self.pending.front() {
             if now < entered + MIN_RESIDENCE_SECS {
                 break;
@@ -277,6 +281,21 @@ mod tests {
             (got - want).abs() < want * 1e-9,
             "arrival discounted after the step back: {got} vs {want}"
         );
+    }
+
+    /// A warm tracker stays warm across a clock step back.
+    #[test]
+    fn a_clock_step_back_keeps_a_warm_tracker_warm() {
+        let mut t = tracker();
+        for i in 0..(WARM_AFTER_ARRIVALS as u32) {
+            t.note(txid(i), 10_000);
+        }
+        let later = 10_000 + WARM_AFTER_SECS + MIN_RESIDENCE_SECS;
+        t.promote(later, |_| Some((20_000, 400)));
+        assert!(t.rates(later).warm);
+        // The clock steps back an hour.
+        t.promote(6_400, |_| Some((20_000, 400)));
+        assert!(t.rates(6_400).warm, "warm-up start left in the future");
     }
 
     /// A transaction evicted and re-admitted while it waits out its
