@@ -4211,6 +4211,86 @@ fn the_export_and_the_census_file_are_the_last_census() {
     assert!(lines.contains(&b.to_string()) && !lines.contains(&late.to_string()));
 }
 
+/// The last census written survives a restart (D29): a second manager
+/// over the same files holds it as `census.last` and exports it before
+/// its own first pass completes, numbers its first pass after it, and
+/// keeps none older than `CENSUS_KEEP_SECS` or whose file is gone.
+/// Perturbation: drop the restore at crawl start and `census.last` is
+/// null after the restart; drop `number_passes_after` and the first pass
+/// after the restart is pass 1 again.
+#[test]
+fn the_last_census_survives_a_restart() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    let b = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 2], 8333)));
+    let reach = |run: &crawl_conn::CrawlRun, peer: &PeerAddr, at: u64| {
+        let token = run.book.lock().mark_dialling(peer, at).unwrap();
+        let ok = SessionResult {
+            v2: Attempt::Failed,
+            v1: Attempt::Ok,
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(peer, Some(token), SessionKind::Liveness, ok, at);
+    };
+    for peer in [&a, &b] {
+        assert!(run.book.lock().seed(peer.clone(), 0, now));
+    }
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    reach(run, &a, now);
+    reach(run, &b, now + 1);
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 10);
+    assert!(pm.crawl_census_file_tick(now + 20));
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    assert!(snaps.join(crawlsnapshot::CENSUS_LAST_FILE).is_file());
+
+    // The restart: a new manager over the same files, its book read back
+    // with both nodes in it.
+    let restarted = || {
+        let (pm2, dir2) = mk_pm_with(None);
+        let run2 = enable(&pm2, with_files(dir.path()));
+        for peer in [&a, &b] {
+            assert!(run2.book.lock().seed(peer.clone(), 0, now));
+            reach(run2, peer, now + 1);
+        }
+        (pm2, dir2)
+    };
+    let (pm2, _dir2) = restarted();
+    assert!(pm2.get_crawl_info()["census"]["last"].is_null());
+    assert!(pm2.crawl_restore_census(now + 30));
+    let info = pm2.get_crawl_info();
+    let last = &info["census"]["last"];
+    assert_eq!(last["pass"], 1, "{info}");
+    assert_eq!(last["started"], now);
+    assert_eq!(last["finished"], now + 10);
+    assert_eq!(last["addresses"], 2);
+    assert_eq!(last["reachable"]["total"], 2, "{info}");
+    let snap = pm2.dump_crawl_snapshot(true).unwrap();
+    assert_eq!(snap["satd"]["source"], "census", "{snap}");
+    assert_eq!(snap["total_nodes"], 2);
+    assert!(!pm2.crawl_restore_census(now + 31), "kept once");
+    // Its first pass follows the census kept.
+    let run2 = pm2.crawl.get().unwrap();
+    *run2.first_pass_at.lock() = Some(now + 40);
+    pm2.crawl_pass_upkeep(run2, now + 40);
+    assert_eq!(pm2.get_crawl_info()["census"]["current"]["pass"], 2);
+
+    // Too old to keep.
+    let (pm3, _dir3) = restarted();
+    assert!(!pm3.crawl_restore_census(now + 10 + crawlsnapshot::CENSUS_KEEP_SECS + 1));
+    assert!(pm3.get_crawl_info()["census"]["last"].is_null());
+    // Its file pruned: nothing kept.
+    std::fs::remove_file(snaps.join(crawlsnapshot::census_file_name(now + 10))).unwrap();
+    let (pm4, _dir4) = restarted();
+    assert!(!pm4.crawl_restore_census(now + 30));
+}
+
 /// Two passes that complete before a file check both get their census
 /// files, oldest first, one per check.
 /// Perturbation: write only the current census and pass 1's file is
