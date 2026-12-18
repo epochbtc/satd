@@ -318,6 +318,32 @@ mod tests {
         BlockHash::from_byte_array([b; 32])
     }
 
+    /// The walk stops at `floor` without reading the floor block's own
+    /// entry: only its descendants need to be in the index.
+    #[test]
+    fn ancestors_down_to_a_floor_does_not_read_the_floor_entry() {
+        use bitcoin::hashes::Hash as _;
+        // Ids 4 and 5 at heights 3 and 4; id 3 (height 2) is not indexed.
+        let idx = index(&[(4, 3, 3), (5, 4, 4)]);
+        let get = |h: &BlockHash| idx.get(h).cloned();
+        let chain = ancestors_down_to(&hash(5), 4, 2, &get).expect("the floor is not read");
+        assert_eq!(
+            chain,
+            vec![
+                BlockHash::all_zeros(),
+                BlockHash::all_zeros(),
+                hash(3),
+                hash(4),
+                hash(5)
+            ]
+        );
+        assert_eq!(
+            ancestors_down_to(&hash(5), 4, 1, &get),
+            None,
+            "below the floor's parent the gap shows"
+        );
+    }
+
     /// Main chain 1..=10 (ids 1..=10), a branch forking at 3: ids 23..=29 at
     /// heights 4..=10. The assumevalid block is 5.
     fn fixture() -> std::collections::HashMap<BlockHash, BlockIndexEntry> {

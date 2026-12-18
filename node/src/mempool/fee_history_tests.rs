@@ -695,3 +695,11 @@ fn conservative_takes_the_97_5th_percentile_of_outcomes() {
     assert_eq!(e.source, HistorySource::Plain);
     assert_eq!((e.economical, e.conservative), (1_381, 1_391));
 }
+
+/// `clamp(N/4, 3, 144)`.
+#[test]
+fn lookback_is_a_quarter_of_the_target_clamped() {
+    assert_eq!(lookback(48), 12);
+    assert_eq!(lookback(6), 3);
+    assert_eq!(lookback(1008), 144);
+}

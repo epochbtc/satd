@@ -103,8 +103,11 @@ impl ArrivalTracker {
             for p in &mut self.pending {
                 p.1 = p.1.min(now);
             }
-            self.updated = self.updated.min(now);
         }
+        // The same for the levels, whether or not anything was waiting: left
+        // in the future, `updated` would discount every new arrival by its
+        // distance behind it until the clock caught up.
+        self.updated = self.updated.min(now);
         while let Some(&(txid, entered)) = self.pending.front() {
             if now < entered + MIN_RESIDENCE_SECS {
                 break;
@@ -182,6 +185,17 @@ mod tests {
         ArrivalTracker::new(vec![1_000, 10_000, 100_000])
     }
 
+    /// A rate falls in the highest band whose lower bound it reaches, and in
+    /// none below the lowest.
+    #[test]
+    fn a_rate_falls_in_the_highest_band_it_reaches() {
+        let t = tracker();
+        assert_eq!(t.band_of(999), None);
+        assert_eq!(t.band_of(1_000), Some(0));
+        assert_eq!(t.band_of(10_000), Some(1));
+        assert_eq!(t.band_of(250_000), Some(2));
+    }
+
     #[test]
     fn young_transactions_do_not_count() {
         let mut t = tracker();
@@ -240,6 +254,29 @@ mod tests {
             "both counted after ten seconds of the new clock"
         );
         assert!(t.rates(6_400 + MIN_RESIDENCE_SECS).bands[1].1 > 0.0);
+    }
+
+    /// A clock step back while nothing waits must not leave the levels
+    /// stamped in the future: an arrival on the new clock counts in full,
+    /// as it would on a tracker that never saw the old clock.
+    #[test]
+    fn a_clock_step_back_with_an_empty_queue_does_not_discount_arrivals() {
+        let mut t = tracker();
+        t.rates(10_000);
+        // The clock steps back an hour with nothing pending.
+        t.note(txid(1), 6_400);
+        t.promote(6_400 + MIN_RESIDENCE_SECS, |_| Some((20_000, 400)));
+        let got = t.rates(6_400 + MIN_RESIDENCE_SECS).bands[1].1;
+
+        let mut fresh = tracker();
+        fresh.note(txid(1), 6_400);
+        fresh.promote(6_400 + MIN_RESIDENCE_SECS, |_| Some((20_000, 400)));
+        let want = fresh.rates(6_400 + MIN_RESIDENCE_SECS).bands[1].1;
+        assert!(want > 0.0);
+        assert!(
+            (got - want).abs() < want * 1e-9,
+            "arrival discounted after the step back: {got} vs {want}"
+        );
     }
 
     /// A transaction evicted and re-admitted while it waits out its
