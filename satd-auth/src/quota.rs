@@ -212,6 +212,11 @@ pub trait Accounting: Send + Sync {
     fn rate(&self) -> &dyn RateLimiter;
     /// The watch-set quota store for this principal.
     fn quota(&self) -> Arc<dyn QuotaStore>;
+    /// Per-token request and throttle counters, if this backend keeps them.
+    /// The unlimited no-op (operator, loopback) keeps none.
+    fn usage(&self) -> Option<&UsageCounters> {
+        None
+    }
 }
 
 /// No-op accounting for unlimited principals (operator, loopback): every rate
@@ -264,6 +269,8 @@ pub(crate) fn unlimited() -> Arc<dyn Accounting> {
 // ----------------------------------------------------------------------------
 
 use dashmap::DashMap;
+
+use crate::usage::UsageCounters;
 
 /// Real (wall-clock) millisecond clock for the token bucket.
 fn system_millis() -> u64 {
@@ -402,6 +409,7 @@ impl QuotaStore for LocalQuotaStore {
 pub struct LocalAccounting {
     rate: LocalRateLimiter,
     quota: Arc<LocalQuotaStore>,
+    usage: UsageCounters,
 }
 
 impl LocalAccounting {
@@ -409,6 +417,7 @@ impl LocalAccounting {
         Self {
             rate: LocalRateLimiter::new(),
             quota: Arc::new(LocalQuotaStore::new()),
+            usage: UsageCounters::new(),
         }
     }
     /// Construct with an injected rate-limiter clock (tests).
@@ -416,6 +425,7 @@ impl LocalAccounting {
         Self {
             rate: LocalRateLimiter::with_clock(clock),
             quota: Arc::new(LocalQuotaStore::new()),
+            usage: UsageCounters::new(),
         }
     }
 }
@@ -432,6 +442,9 @@ impl Accounting for LocalAccounting {
     }
     fn quota(&self) -> Arc<dyn QuotaStore> {
         self.quota.clone()
+    }
+    fn usage(&self) -> Option<&UsageCounters> {
+        Some(&self.usage)
     }
 }
 

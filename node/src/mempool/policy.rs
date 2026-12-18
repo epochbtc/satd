@@ -17,6 +17,10 @@ pub const DEFAULT_MIN_RELAY_FEE_RATE: u64 = 100;
 /// Maximum standard transaction weight (400,000 weight units).
 pub const MAX_STANDARD_TX_WEIGHT: usize = 400_000;
 
+/// Core's `MIN_STANDARD_TX_NONWITNESS_SIZE`: a transaction under 65 bytes
+/// without its witness is not relayed (`tx-size-small`, CVE-2017-12842).
+pub const MIN_STANDARD_TX_NONWITNESS_SIZE: usize = 65;
+
 /// The most dust outputs a standard transaction may carry (Core's
 /// `MAX_DUST_OUTPUTS_PER_TX`, `src/policy/policy.h`). One is permitted so that
 /// ephemeral dust — a zero-fee anchor swept by a child — stays relayable;

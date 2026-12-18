@@ -563,6 +563,22 @@ fn field_specs() -> Vec<FieldSpec> {
             }
         };
     }
+    // restart-required, for a key that resolves to two fields (a per-client
+    // limit's value on the ordinary listeners and on the PROXY binds).
+    macro_rules! restart_pair {
+        ($key:expr, $a:ident, $b:ident) => {
+            FieldSpec {
+                key: $key,
+                diff: |old, new| {
+                    let o = format!("{:?}", (&old.$a, &old.$b));
+                    let n = format!("{:?}", (&new.$a, &new.$b));
+                    if o != n { Some((o, n)) } else { None }
+                },
+                apply: None,
+                sensitive: false,
+            }
+        };
+    }
     // restart-required AND secret: report the change but redact the values.
     macro_rules! restart_secret {
         ($key:expr, $field:ident) => {
@@ -1086,6 +1102,7 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("crawltorconcurrency", crawltorconcurrency),
         restart!("crawlrate", crawlrate),
         restart!("crawlliveness", crawlliveness),
+        restart!("crawlreachablefor", crawlreachablefor),
         restart!("crawlmaxage", crawlmaxage),
         restart!("crawlnet", crawlnet),
         restart!("crawlbind", crawlbind),
@@ -1130,6 +1147,28 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("esploramaxconns", esplora_max_conns),
         restart!("esplorasseconns", esplora_sse_max_conns),
         restart!("esploramaxsockets", esplora_max_sockets),
+        restart!("esploraproxyprotocol", esplora_proxy_protocol),
+        // Each per-client limit resolves to two values, one for the PROXY
+        // binds; a change to either needs a restart.
+        restart_pair!(
+            "esploraratelimit",
+            esplora_rate_limit,
+            esplora_proxy_bind_rate_limit
+        ),
+        restart_pair!(
+            "esploramaxinflightperclient",
+            esplora_max_inflight_per_client,
+            esplora_proxy_bind_max_inflight_per_client
+        ),
+        restart_pair!(
+            "esploramaxsseperclient",
+            esplora_max_sse_per_client,
+            esplora_proxy_bind_max_sse_per_client
+        ),
+        restart!("esploraproxybind", esplora_proxy_binds),
+        restart!("esploraproxyauth", esplora_proxy_auth),
+        restart!("broadcastratelimit", broadcast_rate_limit),
+        restart!("broadcastratelimittotal", broadcast_rate_limit_total),
         restart!("esploraauth", esplora_auth),
         restart!("esploraauthbearer", esplora_auth_bearer),
         restart!("esploracookiefile", esplora_cookie_file),
@@ -1146,6 +1185,18 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("addrindexmaxhistory", addrindexmaxhistory),
         restart!("electrummaxconns", electrum_max_conns),
         restart!("electrummaxconnsperip", electrum_max_conns_per_ip),
+        restart!("electrumproxyprotocol", electrum_proxy_protocol),
+        restart_pair!(
+            "electrumratelimit",
+            electrum_rate_limit,
+            electrum_proxy_bind_rate_limit
+        ),
+        restart_pair!(
+            "electrummaxsubsperclient",
+            electrum_max_subs_per_client,
+            electrum_proxy_bind_max_subs_per_client
+        ),
+        restart!("electrumproxybind", electrum_proxy_binds),
         restart!("electrummaxsubsperconn", electrum_max_subs_per_conn),
         restart!("electrumrequesttimeout", electrum_request_timeout),
         restart!("electrumidletimeout", electrum_idle_timeout),
@@ -1233,6 +1284,7 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("eventsnodeid", events_node_id),
         restart!("eventsregion", events_region),
         restart!("eventsgrpcbind", events_grpc_bind),
+        restart!("eventsgrpclocalbind", events_grpc_local_binds),
         restart!("eventsgrpcallowremote", events_grpc_allow_remote),
         restart!("eventsgrpcauth", events_grpc_auth),
         // gRPC admission caps are applied when the sink is built at

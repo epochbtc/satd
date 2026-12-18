@@ -200,6 +200,13 @@ impl TokenStore {
         ))
     }
 
+    /// The per-token usage counters of the attached accounting backend; `None`
+    /// until [`with_accounting`](Self::with_accounting) attaches one that keeps
+    /// them.
+    pub fn usage(&self) -> Option<&crate::UsageCounters> {
+        self.accounting.usage()
+    }
+
     /// The file path this store loads from.
     pub fn path(&self) -> &Path {
         &self.path

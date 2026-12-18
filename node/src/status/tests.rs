@@ -147,6 +147,7 @@ fn fixture(n: u32) -> Fixture {
         webhooks: None,
         status: None,
         listeners: None,
+        tokens: None,
     };
     let sources = StatusSources::new(
         crate::rpc::server::ServerListenerStatus::new(),

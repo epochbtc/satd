@@ -85,8 +85,16 @@ pub fn features(state: &ElectrumState) -> Result<Value, JsonRpcError> {
         .get_block_hash_by_height(0)
         .map(|h| h.to_string())
         .unwrap_or_default();
+    // The plain listener, or with none (`-electrumproxybind` alone) the
+    // first PROXY listener, which is plain TCP as well.
+    let tcp = state
+        .config
+        .bind
+        .or_else(|| state.config.proxy_binds.first().copied());
     let mut host_entry = serde_json::Map::new();
-    host_entry.insert("tcp_port".into(), json!(state.config.bind.port()));
+    if let Some(tcp) = tcp {
+        host_entry.insert("tcp_port".into(), json!(tcp.port()));
+    }
     if let Some(tls) = state.config.tls_bind {
         host_entry.insert("ssl_port".into(), json!(tls.port()));
     }
@@ -96,10 +104,9 @@ pub fn features(state: &ElectrumState) -> Result<Value, JsonRpcError> {
     // bound socket, which is good enough for clients that round-trip
     // the structure (Sparrow, Electrum desktop) and don't validate
     // hostnames.
-    hosts.insert(
-        state.config.bind.ip().to_string(),
-        Value::Object(host_entry),
-    );
+    if let Some(host) = tcp.or(state.config.tls_bind) {
+        hosts.insert(host.ip().to_string(), Value::Object(host_entry));
+    }
     Ok(json!({
         "genesis_hash": genesis_hash,
         "hosts": hosts,

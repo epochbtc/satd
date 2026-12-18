@@ -459,9 +459,9 @@ preserved; the satd extension is opt-in per request or per flag.
   testnet5 and, on regtest, only under `-test=bip54` (#35793 makes it always
   active on regtest). On other networks the mempool keeps Core v31's
   policy: the legacy sigop limit refuses as `bad-txns-nonstandard-inputs`
-  (#35793: `bad-txns-legacy-sigops` everywhere), and BIP 54's 64-byte rule
-  (#35793: `txn-size-64` everywhere) is not applied. Revisited when Core
-  releases BIP 54.
+  (#35793: `bad-txns-legacy-sigops` everywhere), and a 64-byte transaction
+  is refused as Core v31's policy `tx-size-small` (#35793: `txn-size-64`
+  everywhere). Revisited when Core releases BIP 54.
 
 - **`-v2only`** — refuse peers that do not speak the BIP 324 v2 encrypted
   transport. Core's `-v2transport` (offer/accept v2, fall back to v1) is

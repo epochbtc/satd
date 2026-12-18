@@ -28,6 +28,7 @@ use std::path::PathBuf;
 mod conf;
 mod convert;
 mod policylint;
+mod remote;
 mod sign;
 mod sign_v2;
 mod signer;
@@ -79,6 +80,33 @@ struct Cli {
 
     #[arg(long, help = "RPC port", global = true)]
     rpcport: Option<u16>,
+
+    /// The full JSON-RPC endpoint, for a server that is not a node's own
+    /// listener: `https://node.example/rpc`. Sets the scheme, host, port
+    /// (default 80 / 443) and path, so it cannot be combined with
+    /// `-rpcconnect`, `-rpcport` or `-rpctls`; config-file `rpcconnect` and
+    /// `rpcport` are ignored.
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Full RPC endpoint URL (http:// or https://, with a path); replaces -rpcconnect/-rpcport/-rpctls",
+        global = true
+    )]
+    rpcurl: Option<String>,
+
+    /// Send `Authorization: Bearer <token>` instead of the cookie or
+    /// user/password, for satd's `-rpcauthbearer` layer or a gateway that
+    /// speaks it. The file holds the token alone (a trailing newline is
+    /// fine). Without this option the token may come from the
+    /// `SATD_RPCBEARER` environment variable; never from a command-line
+    /// value, which `ps` would show.
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Authenticate with the bearer token in FILE (else $SATD_RPCBEARER)",
+        global = true
+    )]
+    rpcbearerfile: Option<PathBuf>,
 
     #[arg(long, help = "RPC username", global = true)]
     rpcuser: Option<String>,
@@ -391,6 +419,8 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         "generate",
         "rpcconnect",
         "rpcport",
+        "rpcurl",
+        "rpcbearerfile",
         "rpcuser",
         "rpcpassword",
         "rpccookiefile",
@@ -862,6 +892,18 @@ async fn main() {
     // stdin.
     let stdin_rpcpass = take_flag(&mut normalized, "stdinrpcpass");
     let stdin_args = take_flag(&mut normalized, "stdin");
+    // Refused later in any case (`remote::resolve_bearer`); refused here too,
+    // so the password is not prompted for or read off a pipe first.
+    if stdin_rpcpass
+        && normalized
+            .iter()
+            .any(|a| a == "--rpcbearerfile" || a.starts_with("--rpcbearerfile="))
+    {
+        eprintln!(
+            "error: -rpcbearerfile cannot be combined with -stdinrpcpass: choose one credential"
+        );
+        std::process::exit(1);
+    }
     let (rpcpass_from_stdin, stdin_lines) = if stdin_rpcpass || stdin_args {
         match read_stdin_args(stdin_rpcpass, stdin_args) {
             Ok(read) => read,
@@ -993,6 +1035,7 @@ async fn main() {
         signet: cli.signet,
         rpcconnect: cli.rpcconnect.clone(),
         rpcport: cli.rpcport,
+        rpcurl: cli.rpcurl.is_some(),
         rpcuser: cli.rpcuser.clone(),
         // Core's `ForceSetArg("-rpcpassword", ...)`: stdin wins.
         rpcpassword: rpcpass_from_stdin.or_else(|| cli.rpcpassword.clone()),
@@ -1025,13 +1068,66 @@ async fn main() {
         ));
     }
 
+    // `-rpcurl` replaces `-rpcconnect` / `-rpcport` / `-rpctls`; a bearer
+    // token (`-rpcbearerfile`, else `SATD_RPCBEARER`) replaces the cookie
+    // and user/password. Neither changes anything when unused.
+    let rpc_url = match cli.rpcurl.as_deref().map(remote::parse_rpc_url).transpose() {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(u) = &rpc_url {
+        let flags = remote::EndpointFlags {
+            rpcconnect: cli.rpcconnect.is_some(),
+            rpcport: cli.rpcport.is_some(),
+            rpctls: cli.rpctls,
+        };
+        let tls_material = cli.rpccacert.is_some() || cli.rpcclientcert.is_some();
+        if let Err(e) = remote::check_url_conflicts(u, flags, tls_material) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+    let bearer = match remote::resolve_bearer(
+        cli.rpcbearerfile.as_deref(),
+        std::env::var_os(remote::BEARER_ENV),
+        remote::CredentialFlags {
+            rpcuser: cli.rpcuser.is_some(),
+            rpcpassword: cli.rpcpassword.is_some(),
+            rpccookiefile: cli.rpccookiefile.is_some(),
+            stdinrpcpass: stdin_rpcpass,
+        },
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let remote_mode = rpc_url.is_some() || bearer.is_some();
+
     // A missing cookie is fatal now unless `-rpcwait` is set, in which case
     // it is read again on every attempt: the node writes it as it starts.
-    let credentials = |fatal: bool| -> Option<(String, String)> {
+    // The value is the whole `Authorization` header.
+    let credentials = |fatal: bool| -> Option<zeroize::Zeroizing<String>> {
+        if let Some((token, _)) = &bearer {
+            return Some(zeroize::Zeroizing::new(format!(
+                "Bearer {}",
+                token.as_str()
+            )));
+        }
+        let basic = |user: &str, pass: &str| {
+            zeroize::Zeroizing::new(format!(
+                "Basic {}",
+                BASE64.encode(format!("{}:{}", user, pass))
+            ))
+        };
         match &conn.creds {
-            conf::Creds::UserPass(u, p) => Some((u.clone(), p.clone())),
+            conf::Creds::UserPass(u, p) => Some(basic(u, p)),
             conf::Creds::Cookie(path) => match read_cookie_file(path) {
-                Ok(creds) => Some(creds),
+                Ok((u, p)) => Some(basic(&u, &p)),
                 Err(e) if fatal => {
                     eprintln!(
                         "error: Could not locate RPC credentials. No authentication cookie could be found, and RPC password is not set.\n\
@@ -1051,12 +1147,19 @@ async fn main() {
     let mut auth = credentials(!cli.rpcwait);
 
     let tls = tls_config::client::ClientTlsOptions {
-        enabled: cli.rpctls,
+        enabled: rpc_url.as_ref().map_or(cli.rpctls, |u| u.https),
         ca_cert: cli.rpccacert.clone(),
         client_cert: cli.rpcclientcert.clone(),
         client_key: cli.rpcclientkey.clone(),
     };
-    let url = tls.endpoint(&conn.host, conn.port);
+    let url = match &rpc_url {
+        Some(u) => u.url.clone(),
+        None => tls.endpoint(&conn.host, conn.port),
+    };
+    let (server_host, server_port) = match &rpc_url {
+        Some(u) => (u.host.clone(), u.port),
+        None => (conn.host.clone(), conn.port),
+    };
     let output = OutputFormat::parse(cli.output.as_deref());
 
     let (method, params) = match &cli.command {
@@ -1130,7 +1233,7 @@ async fn main() {
             "Could not connect to the server {}:{} ({cause})\n\n\
              Make sure the satd server is running and that you are connecting to the correct RPC port.\n\
              Use \"sat-cli -help\" for more info.",
-            conn.host, conn.port
+            server_host, server_port
         )
     };
 
@@ -1139,7 +1242,7 @@ async fn main() {
             auth = credentials(false);
         }
         // Only `-rpcwait` gets here without credentials: no cookie yet.
-        let Some((auth_user, auth_pass)) = auth.clone() else {
+        let Some(auth_header) = auth.clone() else {
             transient(format!(
                 "Could not locate RPC credentials. No authentication cookie could be found, \
                  and RPC password is not set.\nConfiguration file: {}",
@@ -1148,15 +1251,10 @@ async fn main() {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             continue;
         };
-        let auth_header = format!(
-            "Basic {}",
-            BASE64.encode(format!("{}:{}", auth_user, auth_pass))
-        );
-
         let result = client
             .post(&url)
             .header("Content-Type", "application/json")
-            .header("Authorization", &auth_header)
+            .header("Authorization", auth_header.as_str())
             .body(body.clone())
             .send()
             .await;
@@ -1164,9 +1262,14 @@ async fn main() {
         match result {
             Ok(response) => {
                 if response.status() == 401 {
-                    eprintln!("error: Authorization failed (incorrect rpcuser or rpcpassword)");
+                    if bearer.is_some() {
+                        eprintln!("error: Authorization failed (bearer token refused)");
+                    } else {
+                        eprintln!("error: Authorization failed (incorrect rpcuser or rpcpassword)");
+                    }
                     std::process::exit(1);
                 }
+                let status = response.status();
 
                 // The body is read, then parsed, in two steps: a connection
                 // that fails while the body is read (reset, `-rpcclienttimeout`)
@@ -1182,6 +1285,14 @@ async fn main() {
                 };
                 let response_body: serde_json::Value = match serde_json::from_slice(&bytes) {
                     Ok(v) => v,
+                    // A gateway answers a wrong path, a refused capability
+                    // or a rate limit with an HTTP status and a body that
+                    // is not JSON-RPC: name the status, as bitcoin-cli
+                    // does, rather than the parse error.
+                    Err(_) if remote_mode && !status.is_success() => {
+                        eprintln!("error: server returned HTTP error {}", status.as_u16());
+                        std::process::exit(1);
+                    }
                     Err(e) => {
                         eprintln!("error: Failed to parse response: {}", e);
                         std::process::exit(1);

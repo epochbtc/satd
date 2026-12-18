@@ -551,7 +551,7 @@ is restart-only, so raising `-altslots` from 0 on a reload reports
 
 With [`-crawl`](crawl.md) on, which supersedes the survey, the trials also
 draw on the crawl's book: every address the crawl reached within
-`-crawlliveness` (2 hours) whose last session matches a rule, in the same
+`-crawlreachablefor` (by default `-crawlliveness`, 2 hours) whose last session matches a rule, in the same
 order (verified before unverified, contradicted never under the default
 trust). When the survey's store and the crawl both know an address, the
 newer word decides. The crawl never writes to the address book, so these

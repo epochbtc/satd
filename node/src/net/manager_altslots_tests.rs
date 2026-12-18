@@ -1176,6 +1176,34 @@ fn enable_quiet_crawl(pm: &PeerManager) {
     .unwrap();
 }
 
+/// With `-crawlreachablefor` longer than `-crawlliveness`, an address the
+/// crawl reached past the liveness interval but within the reachable window
+/// is still a trial candidate; one past the window is not.
+#[test]
+fn the_trials_draw_on_the_reachable_window() {
+    let (pm, _dir) = mk_pm();
+    alt(&pm, 1, &[], UaTrust::Consistent);
+    pm.enable_crawl(crate::net::crawl::CrawlConfig {
+        dns_seeds: false,
+        fixed_seeds: false,
+        reachable_for_secs: Some(8 * 60 * 60),
+        ..Default::default()
+    })
+    .unwrap();
+    let config = pm.alt_slot_config();
+    let now = crate::time::now_secs();
+    let held = own_group(1);
+    let gone = own_group(2);
+    crawl_reached(&pm, held, known(Family::Btcd), BTCD, now - 3 * 60 * 60);
+    crawl_reached(&pm, gone, known(Family::Btcd), BTCD, now - 9 * 60 * 60);
+    for _ in 0..10 {
+        assert_eq!(
+            pm.pick_alt_trial(Instant::now(), &[], &config),
+            Some(PeerAddr::Socket(held))
+        );
+    }
+}
+
 /// With `-crawl`, an address the crawl reached within its liveness window
 /// whose session matches a rule is a trial candidate though it is not in
 /// the address book; one that matches none is not, nor is one reached

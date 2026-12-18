@@ -2412,6 +2412,12 @@ pub fn load_txout_set(
             "base_hash": summary.base_hash.to_string(),
             "tip_height": summary.tip_height,
         })),
+        // Core's loadtxoutset wraps an ActivateSnapshot refusal this way,
+        // under RPC_INTERNAL_ERROR (#1343).
+        Err(crate::chain::state::ChainError::SnapshotBaseRejected(msg)) => Err((
+            -32603,
+            format!("Unable to load UTXO snapshot: {msg}. ({path})"),
+        )),
         Err(e) => Err((-32, e.to_string())),
     }
 }

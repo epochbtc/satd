@@ -67,7 +67,8 @@ pub async fn follow_tip(
 }
 
 /// Judge the aggregator's set at each new tip until `shutdown`, as
-/// [`follow_tip`] does the publisher's.
+/// [`follow_tip`] does the publisher's, and then bring it in line with the
+/// store of the node's own publisher, if it has one.
 pub async fn follow_tip_aggregate(
     aggregate: std::sync::Arc<super::collect::Collector>,
     chain: std::sync::Arc<ChainState>,
@@ -76,6 +77,7 @@ pub async fn follow_tip_aggregate(
     let c = chain.clone();
     follow_tip_with(chain, shutdown, move || {
         aggregate.aggregate().on_tip(&*c);
+        aggregate.sync_own(&*c);
     })
     .await
 }

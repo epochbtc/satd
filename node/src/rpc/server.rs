@@ -312,11 +312,16 @@ struct ServerListenerStatusInner {
     esplora: Option<String>,
     electrum: Option<String>,
     electrum_tls: Option<String>,
+    /// `-esploraproxybind` / `-electrumproxybind` listeners, once bound.
+    esplora_proxy: Option<Vec<String>>,
+    electrum_proxy: Option<Vec<String>>,
     stratum: Option<String>,
     stratum_tls: Option<String>,
     stratum_v2: Option<String>,
     rpc_tls: Option<String>,
     events_grpc: Option<String>,
+    /// `--events-grpc-local-bind` listeners, once bound.
+    events_grpc_local: Option<Vec<String>>,
     streamws: Option<String>,
 }
 
@@ -332,6 +337,12 @@ impl ServerListenerStatus {
     }
     pub fn set_electrum_tls(&self, bind: String) {
         self.inner.write().electrum_tls = Some(bind);
+    }
+    pub fn set_esplora_proxy(&self, binds: Vec<String>) {
+        self.inner.write().esplora_proxy = Some(binds);
+    }
+    pub fn set_electrum_proxy(&self, binds: Vec<String>) {
+        self.inner.write().electrum_proxy = Some(binds);
     }
     pub fn set_stratum(&self, bind: String) {
         self.inner.write().stratum = Some(bind);
@@ -362,6 +373,9 @@ impl ServerListenerStatus {
     pub fn set_events_grpc(&self, bind: String) {
         self.inner.write().events_grpc = Some(bind);
     }
+    pub fn set_events_grpc_local(&self, binds: Vec<String>) {
+        self.inner.write().events_grpc_local = Some(binds);
+    }
     pub fn set_streamws(&self, bind: String) {
         self.inner.write().streamws = Some(bind);
     }
@@ -377,10 +391,11 @@ impl ServerListenerStatus {
     pub fn esplora_serving(&self) -> bool {
         self.inner.read().esplora.is_some()
     }
-    /// Whether the Electrum server is bound, on its plain or TLS listener.
+    /// Whether the Electrum server is bound, on its plain, TLS or PROXY
+    /// listeners.
     pub fn electrum_serving(&self) -> bool {
         let inner = self.inner.read();
-        inner.electrum.is_some() || inner.electrum_tls.is_some()
+        inner.electrum.is_some() || inner.electrum_tls.is_some() || inner.electrum_proxy.is_some()
     }
 }
 
@@ -4458,6 +4473,18 @@ pub async fn start(
         resp.insert("esplora".into(), listener(snap.esplora));
         resp.insert("electrum".into(), listener(snap.electrum));
         resp.insert("electrum_tls".into(), listener(snap.electrum_tls));
+        // The PROXY listeners: `null`, or `{"binds": [...]}`.
+        let proxy_listeners = |binds: Option<Vec<String>>| -> serde_json::Value {
+            match binds {
+                Some(b) => serde_json::json!({ "binds": b }),
+                None => serde_json::Value::Null,
+            }
+        };
+        resp.insert("esplora_proxy".into(), proxy_listeners(snap.esplora_proxy));
+        resp.insert(
+            "electrum_proxy".into(),
+            proxy_listeners(snap.electrum_proxy),
+        );
         resp.insert("stratum".into(), listener(snap.stratum));
         resp.insert("stratum_tls".into(), listener(snap.stratum_tls));
         resp.insert("stratum_v2".into(), listener(snap.stratum_v2));
@@ -4468,6 +4495,12 @@ pub async fn start(
         // also lets the streaming E2E harness discover the port without a
         // fixed-port TOCTOU.
         resp.insert("events_grpc".into(), listener(snap.events_grpc));
+        // The plain loopback listeners beside it: `null`, or
+        // `{"binds": [...]}` like the PROXY listeners above.
+        resp.insert(
+            "events_grpc_local".into(),
+            proxy_listeners(snap.events_grpc_local),
+        );
         resp.insert("streamws".into(), listener(snap.streamws));
         #[cfg(feature = "block-filter-index")]
         {
@@ -4999,7 +5032,13 @@ pub async fn start(
         let signature: String = args.required("signature")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::submit(nap, &ctx.chain_state, &message, &signature)
+        crate::rpc::nap::submit(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &message,
+            &signature,
+        )
     })?;
 
     module.register_method("listnapattestations", |params, ctx, _extensions| {
@@ -5082,7 +5121,13 @@ pub async fn start(
         let key: String = args.required("key")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::remove(nap, &outpoint, &key)
+        crate::rpc::nap::remove(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &outpoint,
+            &key,
+        )
     })?;
 
     module.register_method("signmessagewithprivkey", |params, ctx, _extensions| {

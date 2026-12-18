@@ -52,6 +52,15 @@ that completes no handshake is retried after 1 hour, 4 hours, 24 hours, then
 daily, and is dropped after 30 days of failures in which no node named it
 again.
 
+Sessions to addresses that have completed a handshake (liveness checks, v1
+rechecks, closed-early retries and their daily discoveries) and first
+contacts to addresses never reached share the crawl's capacity: while both
+are waiting, each gets half of each network's sessions
+(`-crawlconcurrency`, `-crawltorconcurrency`) and of `-crawlrate`, and
+either lends its half to the other when it has nothing waiting. A large
+backlog of new addresses cannot hold back the rechecks that keep reached
+nodes in the reachable set.
+
 Every session declares itself as a crawler. Its `version` carries protocol
 70016, services 0, `relay` off, the node's real tip height, a fresh random
 nonce (never the node's own), a dummy `addr_from`, and the user agent
@@ -88,8 +97,9 @@ From each `getaddr` answer: at most 1,000 entries are considered (a larger
 answer is dropped whole) and at most 500 new addresses admitted. An entry
 is ignored when its time is older than `-crawlmaxage` (5 days) or more than
 10 minutes ahead, when its address is private, reserved, multicast or
-otherwise not public, or when its port is one Bitcoin Core's automatic
-dials avoid. A new address is admitted only while the book holds fewer
+otherwise not public, or when its port is 0 (for an IP or onion address;
+I2P has no ports) or one Bitcoin Core's automatic dials avoid. A book
+written by an earlier version drops its port-0 entries when it loads. A new address is admitted only while the book holds fewer
 than one address in its IPv6 `/64`, or fewer than 8 in its IPv4 `/24`. An
 address only one node ever named is dialled after the others, so one node
 flooding its answers cannot set the crawl's agenda. The book holds at most
@@ -209,7 +219,8 @@ restart-only).
 | `-crawlconcurrency` | 32 | Clearnet sessions open at once, 1 to 256. |
 | `-crawltorconcurrency` | 8 | Onion sessions open at once, 1 to 256. |
 | `-crawlrate` | 10 | New sessions a second, all networks, 1 to 100. |
-| `-crawlliveness` | 7200 | Seconds between liveness checks of a reachable address; at least 7200. Also the window an address counts as reachable in. |
+| `-crawlliveness` | 7200 | Seconds between liveness checks of a reachable address; at least 7200. |
+| `-crawlreachablefor` | `-crawlliveness` | Seconds after its last completed handshake an address still counts as reachable (`reachable`, snapshots, exports, `getcrawlnodes`). At least `-crawlliveness`, or the node refuses to start. A longer window (14400 or 28800) keeps a node counted when its recheck runs late. |
 | `-crawlmaxage` | 432000 | Seconds past which an entry of a `getaddr` answer is ignored; at least 3600. |
 | `-crawlnet` | every network the node reaches | `ipv4`, `ipv6`, `onion` (repeatable or comma-separated). Narrows only. `i2p` and `cjdns` are refused. |
 | `-crawlbind` | none | The source address of direct crawl dials: at most one IPv4 and one IPv6 (repeatable). Not applied to dials through `-crawlproxy`. |
@@ -353,18 +364,22 @@ crawlproxy=127.0.0.1:1081
   their targets before it is seen.
 - **Proxy or target.** A failure to reach the proxy, a failed SOCKS5
   greeting, or a CONNECT the proxy cannot serve (reply 0x07 command not
-  supported, 0x08 address type not supported, or an unassigned code) is
-  the proxy's. A reply the proxy gives for the target (0x01 general
-  failure, 0x02 not allowed by ruleset, 0x03 network unreachable, 0x04
-  host unreachable, 0x05 refused, 0x06 TTL expired), no reply in time, or
+  supported, or an unassigned code) is the proxy's. A reply the proxy
+  gives for the target (0x01 general failure, 0x02 not allowed by ruleset,
+  0x03 network unreachable, 0x04 host unreachable, 0x05 refused, 0x06 TTL
+  expired, 0x08 address type not supported), no reply in time, or
   the proxy closing instead of replying, is the target's, as a failed
   direct dial is (see the SSH dynamic forward note above). A request the
   proxy does not take in time is the proxy's. The proxy's TCP accept and
   greeting reply have 15 seconds of their own; the target's 5-second
   connect budget starts only once the proxy has greeted, so a proxy host
   slow to answer under load neither shortens the target's dial nor, short
-  of 15 seconds, counts as a failed proxy. A proxy host without IPv6
-  answers IPv6 CONNECTs with 0x08 or 0x04: add `-crawlnet=ipv4`.
+  of 15 seconds, counts as a failed proxy. 0x08 is the target's because
+  a proxy can give it for one address while it serves the rest (some
+  answer it for port 0); taken as the proxy's, one such address paused
+  every clearnet dial each time it came due. A proxy host without IPv6
+  answers IPv6 CONNECTs with 0x08 or 0x04, so every IPv6 node reads as
+  unreachable: add `-crawlnet=ipv4`.
 - `-crawlbind` does not apply to proxied dials, and a proxied session's
   `version` names the dummy address as the receiver, as an onion dial's
   does. DNS seeding is unchanged: under `-proxy` the onion seeds, else a
@@ -516,7 +531,7 @@ than a country is read at all.
   "started": true,
   "peersurvey_superseded": false,
   "limits": {"concurrency": 32, "tor_concurrency": 8, "rate": 10,
-             "liveness": 7200, "max_age": 432000, "probes": true,
+             "liveness": 7200, "reachable_for": 7200, "max_age": 432000, "probes": true,
              "networks": ["ipv4", "ipv6", "onion"], "bind": false},
   "proxy": {"set": false, "failures": 0},
   "book": {"entries": 61234, "max_entries": 250000,
@@ -567,7 +582,7 @@ than a country is read at all.
 | `limits` | The limits in force: after the ceilings and the file-descriptor fitting. `networks` are those the crawl dials; `bind` whether `-crawlbind` is set (not the address). |
 | `proxy` | `set`: whether `-crawlproxy` is set (never its address). `failures`: the dials it failed since start, the proxy's failures and not the targets' (see [Crawling through a proxy](#crawling-through-a-proxy--crawlproxy)). |
 | `book` | Entries in the book and its cap; entries per network, and those ever reached. I2P and CJDNS are learned only. |
-| `reachable` | Addresses whose last completed handshake is within the liveness window, per dialled network. This is the crawl's count of the reachable network. |
+| `reachable` | Addresses whose last completed handshake is within `-crawlreachablefor` (default `-crawlliveness`), per dialled network. This is the crawl's count of the reachable network. |
 | `transport` | The reachable addresses in five classes that add up to `reachable.total`: `v2_and_v1`, `v1_only` (v1 worked and the last BIP 324 attempt failed), `v1_v2_untried` (v1 worked and BIP 324 was never tried, the node not advertising it), `v2_only` (a v1 attempt failed within the liveness window of a BIP 324 success), `v2_unconfirmed` (BIP 324 worked, v1 not checked yet). `v2_advertised` counts those whose address was last advertised with `NODE_P2P_V2` (in a `getaddr` answer or the address book), whatever their own `version` said. Shares are of `reachable.total`. |
 | `families` | The reachable addresses per implementation family their handshake matched, `high` or `low` (a mismatch counts under the family observed), and `unknown`: no row matched and the user agent names no family. A family's count never includes a claim, a fake or a closed-early address. |
 | `claimed` | The reachable addresses no row matched whose user agent names a family (confidence `claimed`), per family. Never in `families`. |
@@ -578,7 +593,7 @@ than a country is read at all.
 | `countries` | With `-countryfile`, the reachable addresses per country, each with its share of `reachable.total`: ISO codes, `other` (countries under `-crawlexportmink`), `unknown` and `onion`. See [Country totals](#country-totals--countryfile). `null` without a country file. |
 | `sessions` | Sessions since start that completed a handshake (`reached`) or did not (`unreached`), and those open now. |
 | `totals` | The crawl's own bytes, as `getnettotals` names them; not counted there. |
-| `census` | The census passes (see [Census passes](#census-passes)). `last`: the last completed pass, the nodes with a handshake completed during it, counted as the live view counts the reachable set (`reachable`, `transport`, `families`, `claimed`, `fake`, `closed_early`, `mismatches`, `countries`), with the pass's number, `started` and `finished` (Unix seconds), `duration` and `addresses` (those it started with); `null` until a pass completes in this run. `current`: the pass under way, its start, the addresses it started with and how many of them are `settled`; `null` before the first starts. |
+| `census` | The census passes (see [Census passes](#census-passes)). `last`: the last completed pass, the nodes with a handshake completed during it, counted as the live view counts the reachable set (`reachable`, `transport`, `families`, `claimed`, `fake`, `closed_early`, `mismatches`, `countries`), with the pass's number, `started` and `finished` (Unix seconds), `duration` and `addresses` (those it started with); `null` until a pass completes in this run, unless a restart kept the last one (see [Census passes](#census-passes)). `current`: the pass under way, its start, the addresses it started with and how many of them are `settled`; `null` before the first starts. |
 
 ### Census passes
 
@@ -595,10 +610,14 @@ began, it left the book, or it was in failure back-off when the pass began
 dialled in it and counted if reached, but do not hold it up. Its census is
 every node with a handshake completed during the pass. The next pass
 starts as one completes; passes are looked at once a minute, so a census
-is kept up to a minute after its last address settles. A pass leaves
-nothing on disk: after a restart, `census.last` is `null` until the first
-pass of the new run completes, and the book read from `crawlbook.dat`
-makes that pass a whole one, started at once. A crawl that starts with an
+is kept up to a minute after its last address settles. A pass under way
+does not survive a restart, but the last census does: with a data
+directory, a restart keeps the newest census file written (see [Census
+files](#census-files)) as `census.last`, and `dumpcrawlsnapshot` returns
+it, until the first pass of the new run completes, if it completed within
+the last 24 hours; that pass is numbered after it. An older census, or
+none, leaves `census.last` `null` until then. The book read from
+`crawlbook.dat` makes that first pass a whole one, started at once. A crawl that starts with an
 empty book (the first run, or no `crawlbook.dat`) starts its first pass
 after one liveness window of crawling, so its first census is not of the
 seeds alone. The scheduling, rates and liveness checks
@@ -621,7 +640,7 @@ Without `verbose`, each row is:
 |---|---|
 | `addr` | The address: `ip:port`, `[ipv6]:port`, `<host>.onion:port`, `<base32>.b32.i2p:port`. |
 | `network` | `ipv4`, `ipv6`, `onion`, `i2p` or `cjdns`. |
-| `reachable` | A handshake within the liveness window. |
+| `reachable` | A handshake within `-crawlreachablefor` (default `-crawlliveness`). |
 | `last_success` | The last completed handshake, Unix seconds; null if never. |
 | `transport` | Its transport class, as in `getcrawlinfo`; null if never reached. |
 | `family` | The implementation family its last handshake matched; null if none, a claimed, fake or closed-early one included. |
@@ -809,7 +828,8 @@ read-only listener, and a bearer token needs `rpc:write` for it.
 ## Snapshots and export
 
 A **snapshot** is the crawl's reachable set: every address with a completed
-handshake within the liveness window (`-crawlliveness`, 2 hours). It is the
+handshake within the reachable window (`-crawlreachablefor`, by default
+`-crawlliveness`, 2 hours). It is the
 same set `getcrawlinfo` counts under `reachable`. A **census** is the set of
 a completed [census pass](#census-passes): every node reached during one
 pass over the whole book, the set `getcrawlinfo` counts under
@@ -848,7 +868,9 @@ out while no pass completes. A census file is written at the next check,
 within a minute; a failed write is tried again 10 minutes later, as a
 failed hourly snapshot is. On a book
 small enough for passes to complete faster than that, up to four completed
-passes wait their turn, the oldest dropped past it.
+passes wait their turn, the oldest dropped past it. Each write also
+records that census's pass, start and address count in
+`crawl/census-last.json`, which a restart reads to keep it.
 
 **The snapshots and census files hold raw IP addresses.** `crawl/` is created with the data
 directory's permissions, and each snapshot is written as `crawlbook.dat` is
@@ -859,7 +881,8 @@ directory). Nothing reads them back over RPC.
 
 `dumpcrawlsnapshot` returns the last completed census, shaped as a Bitnodes
 snapshot, so tools that read those read this. Before a census pass
-completes in this run it returns the reachable set now instead, and
+completes in this run, and with no census kept from before a restart, it
+returns the reachable set now instead, and
 `satd.source` says which. The nodes are the census's; each is given as the
 book holds it now (its `last_seen` may be later than the census):
 
@@ -880,7 +903,7 @@ book holds it now (its `last_seen` may be later than the census):
   "satd": {"source": "census",
            "census": {"pass": 3, "started": 1790000000, "finished": 1790006400,
                       "addresses": 58000},
-           "export": "keyed", "chain": "main", "liveness": 7200,
+           "export": "keyed", "chain": "main", "liveness": 7200, "reachable_for": 7200,
            "learned_not_dialled": {"i2p": 200, "cjdns": 34},
            "node_id": "hmac-sha256-128", "asn_min_count": 10,
            "countries": {"DE": 4100, "US": 3900, "...": "...", "other": 310,

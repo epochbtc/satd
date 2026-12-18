@@ -976,6 +976,61 @@ async fn a_full_netgroup_does_not_hold_up_the_rest_of_clearnet() {
     sessions.abort_all();
 }
 
+/// A discovery backlog far longer than the tick looks at, due since long
+/// before the reached addresses' liveness checks, does not starve the
+/// rechecks: with both waiting, the rechecks take their half of the
+/// sessions and of the rate.
+/// Perturbation: one list for both classes (the old `next_due_per_network`)
+/// and every session goes to the backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rechecks_keep_their_share_behind_a_discovery_backlog() {
+    let (pm, _dir, _shutdown) = mk_pm_live(None);
+    let run = enable(
+        &pm,
+        CrawlConfig {
+            limits: Limits::new(4, 1, 4),
+            ..config()
+        },
+    );
+    let now = crate::time::now_secs();
+    let hour = 60 * 60;
+    // Silent peers, each in a network group of its own, so no session
+    // ends before the counts are read. More of the backlog than the tick's
+    // list of 4 * 4 + 16.
+    for a in 10..50 {
+        let (addr, _) = scripted(&loopback(a, 0), silent()).await;
+        assert!(run.book.lock().seed(addr, 0, now - 5 * 24 * hour));
+    }
+    let mut reached = Vec::new();
+    for a in 200..206 {
+        reached.push(scripted(&loopback(a, 0), silent()).await.0);
+    }
+    for addr in &reached {
+        let mut book = run.book.lock();
+        assert!(book.seed(addr.clone(), 0, now - 3 * hour));
+        let ok = SessionResult {
+            v1: Attempt::Ok,
+            ..Default::default()
+        };
+        assert!(book.record_result(addr, None, SessionKind::Discovery, ok, now - 3 * hour));
+    }
+    assert!(
+        run.book
+            .lock()
+            .next_due(now, 4 * 4 + 16)
+            .iter()
+            .all(|(a, _)| !reached.contains(a)),
+        "fixture: the backlog fills a shared list"
+    );
+    let mut sessions = tokio::task::JoinSet::new();
+    pm.crawl_tick(&mut sessions);
+    let sched = run.scheduler.lock();
+    assert_eq!(sched.open(), (4, 0));
+    assert_eq!(sched.rechecks_open(), (2, 0), "the rechecks' half");
+    drop(sched);
+    sessions.abort_all();
+}
+
 /// One session per target: a second tick while the first session is open
 /// dials nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1289,6 +1344,10 @@ fn getcrawlinfo_reports_the_limits_in_force() {
         (256.into(), 3.into(), 100.into())
     );
     assert_eq!(l["liveness"], crate::net::crawlbook::DEFAULT_LIVENESS_SECS);
+    assert_eq!(
+        l["reachable_for"],
+        crate::net::crawlbook::DEFAULT_LIVENESS_SECS
+    );
     assert_eq!(
         l["networks"],
         serde_json::json!(["ipv4"]),
@@ -2670,15 +2729,17 @@ async fn a_crawl_proxy_failure_is_never_held_against_the_target() {
     assert_eq!(*proxy.asked.lock(), vec![target.to_string()]);
 }
 
-/// A refusal the proxy reports for the target (SOCKS5 reply 0x05, and
-/// 0x01, general failure) is the target's: recorded as a failed dial,
-/// backed off, and not counted against the proxy. A reply the proxy gives
-/// for itself (0x08, address type not supported) is the proxy's.
+/// A refusal the proxy reports for the target (SOCKS5 reply 0x05; 0x01,
+/// general failure; 0x08, address type not supported, which a proxy gives
+/// for a port-0 target while it serves every other) is the target's:
+/// recorded as a failed dial, backed off, and not counted against the
+/// proxy. A reply the proxy gives for itself (0x07, CONNECT not supported)
+/// is the proxy's.
 /// Perturbation: treat every SOCKS reply as the proxy's and the refusal
-/// is not recorded.
+/// is not recorded; treat 0x08 as the proxy's and that target stays due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_socks_refusal_is_the_targets_failed_dial() {
-    for code in [0x05u8, 0x01] {
+    for code in [0x05u8, 0x01, 0x08] {
         let (pm, _dir) = mk_pm_with(None);
         let proxy = test_proxy(ProxyMode::Refuse(code)).await;
         let run = enable(&pm, with_crawl_proxy(proxy.addr));
@@ -2700,7 +2761,7 @@ async fn a_socks_refusal_is_the_targets_failed_dial() {
         );
     }
     let (pm, _dir) = mk_pm_with(None);
-    let proxy = test_proxy(ProxyMode::Refuse(0x08)).await;
+    let proxy = test_proxy(ProxyMode::Refuse(0x07)).await;
     let run = enable(&pm, with_crawl_proxy(proxy.addr));
     let target = PeerAddr::Socket("127.0.0.9:8333".parse().unwrap());
     crawl_once(&pm, &target).await;
@@ -4148,6 +4209,86 @@ fn the_export_and_the_census_file_are_the_last_census() {
     let lines = String::from_utf8(crawlsnapshot::gunzip(&gz).unwrap()).unwrap();
     assert_eq!(lines.lines().count(), 2, "{lines}");
     assert!(lines.contains(&b.to_string()) && !lines.contains(&late.to_string()));
+}
+
+/// The last census written survives a restart (D29): a second manager
+/// over the same files holds it as `census.last` and exports it before
+/// its own first pass completes, numbers its first pass after it, and
+/// keeps none older than `CENSUS_KEEP_SECS` or whose file is gone.
+/// Perturbation: drop the restore at crawl start and `census.last` is
+/// null after the restart; drop `number_passes_after` and the first pass
+/// after the restart is pass 1 again.
+#[test]
+fn the_last_census_survives_a_restart() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    let b = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 2], 8333)));
+    let reach = |run: &crawl_conn::CrawlRun, peer: &PeerAddr, at: u64| {
+        let token = run.book.lock().mark_dialling(peer, at).unwrap();
+        let ok = SessionResult {
+            v2: Attempt::Failed,
+            v1: Attempt::Ok,
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(peer, Some(token), SessionKind::Liveness, ok, at);
+    };
+    for peer in [&a, &b] {
+        assert!(run.book.lock().seed(peer.clone(), 0, now));
+    }
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    reach(run, &a, now);
+    reach(run, &b, now + 1);
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 10);
+    assert!(pm.crawl_census_file_tick(now + 20));
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    assert!(snaps.join(crawlsnapshot::CENSUS_LAST_FILE).is_file());
+
+    // The restart: a new manager over the same files, its book read back
+    // with both nodes in it.
+    let restarted = || {
+        let (pm2, dir2) = mk_pm_with(None);
+        let run2 = enable(&pm2, with_files(dir.path()));
+        for peer in [&a, &b] {
+            assert!(run2.book.lock().seed(peer.clone(), 0, now));
+            reach(run2, peer, now + 1);
+        }
+        (pm2, dir2)
+    };
+    let (pm2, _dir2) = restarted();
+    assert!(pm2.get_crawl_info()["census"]["last"].is_null());
+    assert!(pm2.crawl_restore_census(now + 30));
+    let info = pm2.get_crawl_info();
+    let last = &info["census"]["last"];
+    assert_eq!(last["pass"], 1, "{info}");
+    assert_eq!(last["started"], now);
+    assert_eq!(last["finished"], now + 10);
+    assert_eq!(last["addresses"], 2);
+    assert_eq!(last["reachable"]["total"], 2, "{info}");
+    let snap = pm2.dump_crawl_snapshot(true).unwrap();
+    assert_eq!(snap["satd"]["source"], "census", "{snap}");
+    assert_eq!(snap["total_nodes"], 2);
+    assert!(!pm2.crawl_restore_census(now + 31), "kept once");
+    // Its first pass follows the census kept.
+    let run2 = pm2.crawl.get().unwrap();
+    *run2.first_pass_at.lock() = Some(now + 40);
+    pm2.crawl_pass_upkeep(run2, now + 40);
+    assert_eq!(pm2.get_crawl_info()["census"]["current"]["pass"], 2);
+
+    // Too old to keep.
+    let (pm3, _dir3) = restarted();
+    assert!(!pm3.crawl_restore_census(now + 10 + crawlsnapshot::CENSUS_KEEP_SECS + 1));
+    assert!(pm3.get_crawl_info()["census"]["last"].is_null());
+    // Its file pruned: nothing kept.
+    std::fs::remove_file(snaps.join(crawlsnapshot::census_file_name(now + 10))).unwrap();
+    let (pm4, _dir4) = restarted();
+    assert!(!pm4.crawl_restore_census(now + 30));
 }
 
 /// Two passes that complete before a file check both get their census

@@ -85,6 +85,10 @@ pub struct MetricsContext {
     /// families are rendered only while a server is running, so a node with
     /// `--stratum=0` exports none of them rather than zeros.
     pub listeners: Option<Arc<crate::rpc::server::ServerListenerStatus>>,
+    /// The bearer-token store (`-authfile`), for the per-token usage
+    /// counters. `None` without an auth file, in which case those families
+    /// are absent.
+    pub tokens: Option<Arc<satd_auth::TokenStore>>,
 }
 
 impl MetricsContext {
@@ -707,6 +711,7 @@ impl MetricsContext {
 
         // Webhook delivery counters, rendered only when a hook is configured.
         render_webhook_metrics(&mut out, self.webhooks.as_deref());
+        render_token_usage(&mut out, self.tokens.as_deref());
 
         // Transaction-filtering policy metrics (design §10, PR 7c). Extracted to
         // a free function so the I8-invisibility invariant (a node with no
@@ -1215,7 +1220,7 @@ fn render_crawl(out: &mut String, m: Option<&crate::net::manager::CrawlMetrics>)
     metric_header(
         out,
         "satd_crawl_reachable",
-        "Addresses with a completed crawl handshake within the liveness window, by network.",
+        "Addresses with a completed crawl handshake within the reachable window (-crawlreachablefor), by network.",
         "gauge",
     );
     for (n, c) in DIALLED.iter().zip(a.reachable) {
@@ -1584,6 +1589,38 @@ fn render_webhook_metrics(out: &mut String, metrics: Option<&WebhookMetrics>) {
                 "satd_alertwebhook_queue_depth" => c.queue_depth.load(Ordering::Relaxed),
                 _ if last == 0 => 0,
                 _ => now.saturating_sub(last),
+            };
+            metric_sample(out, name, &labels, value);
+        }
+    }
+}
+
+/// Append the per-token usage counters: requests each bearer token from
+/// `-authfile` charged to its rate budget, and how many were shed, by surface.
+/// Absent without an auth file. A row appears with a token's first request on
+/// a surface, so a family can be present with no samples.
+fn render_token_usage(out: &mut String, tokens: Option<&satd_auth::TokenStore>) {
+    let Some(usage) = tokens.and_then(|t| t.usage()) else {
+        return;
+    };
+    let rows = usage.snapshot();
+    for (name, help) in [
+        (
+            "satd_token_requests_total",
+            "Requests a bearer token charged to its rate budget, by surface; throttled ones included.",
+        ),
+        (
+            "satd_token_throttled_total",
+            "Requests from a bearer token shed for being over its rate limit, by surface.",
+        ),
+    ] {
+        metric_header(out, name, help, "counter");
+        for r in &rows {
+            let labels = [("token", &*r.token), ("surface", r.surface.as_str())];
+            let value = if name == "satd_token_requests_total" {
+                r.requests
+            } else {
+                r.throttled
             };
             metric_sample(out, name, &labels, value);
         }
@@ -3105,6 +3142,62 @@ mod tests {
     /// the whole page on a duplicate, so one careless family takes every other
     /// satd metric down with it. Prometheus's own scrape parser is lenient,
     /// which is exactly why this is worth a test rather than a scrape check.
+    #[test]
+    fn token_usage_is_rendered_per_token_and_surface() {
+        use std::io::Write as _;
+        // No auth file: no families at all.
+        let mut out = String::new();
+        render_token_usage(&mut out, None);
+        assert!(out.is_empty(), "{out}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.toml");
+        let body = format!(
+            "version = 1\n[[token]]\nid = \"site\"\nhash = \"sha256:{}\"\ncapabilities = [\"rpc:read\"]\nrate_limit = \"1/s\"\n",
+            hex::encode(satd_auth::token_digest("site-tok"))
+        );
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let store = satd_auth::TokenStore::load(&path)
+            .unwrap()
+            .with_accounting(std::sync::Arc::new(satd_auth::LocalAccounting::new()));
+
+        // Families are present before any request, with no samples.
+        let mut out = String::new();
+        render_token_usage(&mut out, Some(&store));
+        assert!(
+            out.contains("# TYPE satd_token_requests_total counter"),
+            "{out}"
+        );
+        assert!(!out.contains("satd_token_requests_total{"), "{out}");
+
+        let p = store
+            .resolve("site-tok", 0)
+            .unwrap()
+            .on_surface(satd_auth::Surface::Esplora);
+        // A 1/s bucket starts full with one unit: the second call is shed.
+        p.check_rate();
+        p.check_rate();
+        let mut out = String::new();
+        render_token_usage(&mut out, Some(&store));
+        assert_one_header_per_family(&out);
+        assert!(
+            out.contains("satd_token_requests_total{token=\"site\",surface=\"esplora\"} 2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("satd_token_throttled_total{token=\"site\",surface=\"esplora\"} 1"),
+            "{out}"
+        );
+    }
+
     fn assert_one_header_per_family(out: &str) {
         use std::collections::HashMap;
         let mut helps: HashMap<&str, usize> = HashMap::new();

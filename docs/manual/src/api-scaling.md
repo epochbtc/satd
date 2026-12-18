@@ -102,7 +102,12 @@ An Esplora request body (`POST /tx`) is read before the request takes an
 else `408` and the connection is closed; bodies being read are capped at the
 same count as `-esploramaxconns`. An Electrum connection that sends no
 complete request for `-electrumidletimeout` (600 s) is closed. One IPv4 address or IPv6 /64 may hold at most `-electrummaxconnsperip` (12) Electrum
-connections; loopback is exempt.
+connections; loopback is exempt, unless `-electrumproxyprotocol=1`, which
+counts the client a PROXY header names. Behind an onion service or reverse
+proxy, `-electrumproxyprotocol` and `-esploraproxyprotocol` also turn on
+per-client request rates, subscription, in-flight and SSE caps, and
+`-broadcastratelimit` bounds broadcasts per client and in total (see the
+Electrum and Esplora chapters).
 
 At shutdown the listeners stop accepting and close their connections: idle
 ones at once, a request in flight once it is answered, an SSE stream with
