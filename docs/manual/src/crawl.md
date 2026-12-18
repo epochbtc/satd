@@ -593,7 +593,7 @@ than a country is read at all.
 | `countries` | With `-countryfile`, the reachable addresses per country, each with its share of `reachable.total`: ISO codes, `other` (countries under `-crawlexportmink`), `unknown` and `onion`. See [Country totals](#country-totals--countryfile). `null` without a country file. |
 | `sessions` | Sessions since start that completed a handshake (`reached`) or did not (`unreached`), and those open now. |
 | `totals` | The crawl's own bytes, as `getnettotals` names them; not counted there. |
-| `census` | The census passes (see [Census passes](#census-passes)). `last`: the last completed pass, the nodes with a handshake completed during it, counted as the live view counts the reachable set (`reachable`, `transport`, `families`, `claimed`, `fake`, `closed_early`, `mismatches`, `countries`), with the pass's number, `started` and `finished` (Unix seconds), `duration` and `addresses` (those it started with); `null` until a pass completes in this run. `current`: the pass under way, its start, the addresses it started with and how many of them are `settled`; `null` before the first starts. |
+| `census` | The census passes (see [Census passes](#census-passes)). `last`: the last completed pass, the nodes with a handshake completed during it, counted as the live view counts the reachable set (`reachable`, `transport`, `families`, `claimed`, `fake`, `closed_early`, `mismatches`, `countries`), with the pass's number, `started` and `finished` (Unix seconds), `duration` and `addresses` (those it started with); `null` until a pass completes in this run, unless a restart kept the last one (see [Census passes](#census-passes)). `current`: the pass under way, its start, the addresses it started with and how many of them are `settled`; `null` before the first starts. |
 
 ### Census passes
 
@@ -610,10 +610,14 @@ began, it left the book, or it was in failure back-off when the pass began
 dialled in it and counted if reached, but do not hold it up. Its census is
 every node with a handshake completed during the pass. The next pass
 starts as one completes; passes are looked at once a minute, so a census
-is kept up to a minute after its last address settles. A pass leaves
-nothing on disk: after a restart, `census.last` is `null` until the first
-pass of the new run completes, and the book read from `crawlbook.dat`
-makes that pass a whole one, started at once. A crawl that starts with an
+is kept up to a minute after its last address settles. A pass under way
+does not survive a restart, but the last census does: with a data
+directory, a restart keeps the newest census file written (see [Census
+files](#census-files)) as `census.last`, and `dumpcrawlsnapshot` returns
+it, until the first pass of the new run completes, if it completed within
+the last 24 hours; that pass is numbered after it. An older census, or
+none, leaves `census.last` `null` until then. The book read from
+`crawlbook.dat` makes that first pass a whole one, started at once. A crawl that starts with an
 empty book (the first run, or no `crawlbook.dat`) starts its first pass
 after one liveness window of crawling, so its first census is not of the
 seeds alone. The scheduling, rates and liveness checks
@@ -864,7 +868,9 @@ out while no pass completes. A census file is written at the next check,
 within a minute; a failed write is tried again 10 minutes later, as a
 failed hourly snapshot is. On a book
 small enough for passes to complete faster than that, up to four completed
-passes wait their turn, the oldest dropped past it.
+passes wait their turn, the oldest dropped past it. Each write also
+records that census's pass, start and address count in
+`crawl/census-last.json`, which a restart reads to keep it.
 
 **The snapshots and census files hold raw IP addresses.** `crawl/` is created with the data
 directory's permissions, and each snapshot is written as `crawlbook.dat` is
@@ -875,7 +881,8 @@ directory). Nothing reads them back over RPC.
 
 `dumpcrawlsnapshot` returns the last completed census, shaped as a Bitnodes
 snapshot, so tools that read those read this. Before a census pass
-completes in this run it returns the reachable set now instead, and
+completes in this run, and with no census kept from before a restart, it
+returns the reachable set now instead, and
 `satd.source` says which. The nodes are the census's; each is given as the
 book holds it now (its `last_seen` may be later than the census):
 

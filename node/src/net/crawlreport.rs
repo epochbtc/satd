@@ -338,7 +338,8 @@ pub fn aggregate_json(agg: &Aggregate, max_entries: usize) -> serde_json::Value 
 /// during it, aggregated as the live view is.
 #[derive(Debug, Clone)]
 pub struct Census {
-    /// The pass, numbered from 1 in each process.
+    /// The pass, numbered from 1 in each process, or after the census a
+    /// restart kept (D29).
     pub pass: u32,
     /// When it started and completed, Unix seconds.
     pub started: u64,

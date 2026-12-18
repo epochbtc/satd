@@ -485,8 +485,8 @@ pub fn gzip(data: &[u8], mtime: u32) -> Vec<u8> {
     out
 }
 
-/// Read back a member [`gzip`] wrote: for tests.
-#[cfg(test)]
+/// Read back a member [`gzip`] wrote: a census file, when a restart keeps
+/// the last census (D29), and the tests.
 pub fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.len() < 18 || bytes[..4] != [0x1f, 0x8b, 8, 0] {
         return Err("not a gzip member this module wrote".into());
@@ -517,6 +517,25 @@ pub fn census_file_name(finished: u64) -> String {
 /// The completion time a census file's name gives, if it is one.
 pub fn parse_census_name(name: &str) -> Option<u64> {
     parse_snapshot_name(name.strip_prefix(CENSUS_PREFIX)?)
+}
+
+/// The file that names the newest census file written and what its name
+/// does not give: its pass, start and address count. A restart reads it
+/// to keep that census as the last one (D29).
+pub const CENSUS_LAST_FILE: &str = "census-last.json";
+
+/// A restart keeps the last census only if it completed within this long;
+/// an older one gives way to the live view until the next completes.
+pub const CENSUS_KEEP_SECS: u64 = 24 * HOUR;
+
+/// What [`CENSUS_LAST_FILE`] holds: the census's pass, its start and end
+/// (Unix seconds) and the addresses it started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CensusMeta {
+    pub pass: u32,
+    pub started: u64,
+    pub finished: u64,
+    pub addresses: usize,
 }
 
 /// The census files in `dir`, by completion time, oldest first.
@@ -691,6 +710,55 @@ impl SnapshotStore {
             bytes: gz.len(),
             pruned,
         })
+    }
+
+    /// Record `meta` as the newest census written ([`CENSUS_LAST_FILE`]),
+    /// once its file is.
+    pub fn write_census_meta(&self, meta: &CensusMeta) -> Result<(), String> {
+        let json = serde_json::to_vec(meta).expect("a census meta serializes");
+        survey::write_private_file(&self.dir.join(CENSUS_LAST_FILE), &json)
+    }
+
+    /// The newest census written, as [`CENSUS_LAST_FILE`] names it, and
+    /// the addresses its file lists, if it completed within
+    /// [`CENSUS_KEEP_SECS`] of `now`. `None` when there is none, it is
+    /// older, or its file is gone (pruned); an error when either file does
+    /// not read.
+    pub fn read_last_census(
+        &self,
+        now: u64,
+        default_port: u16,
+    ) -> Result<Option<(CensusMeta, Vec<PeerAddr>)>, String> {
+        let meta_path = self.dir.join(CENSUS_LAST_FILE);
+        let meta: CensusMeta = match std::fs::read(&meta_path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| format!("reading {}: {e}", meta_path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("reading {}: {e}", meta_path.display())),
+        };
+        if now.saturating_sub(meta.finished) > CENSUS_KEEP_SECS {
+            return Ok(None);
+        }
+        let path = self.dir.join(census_file_name(meta.finished));
+        let gz = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        let lines = gunzip(&gz).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let mut members = Vec::new();
+        for line in lines.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let v: serde_json::Value = serde_json::from_slice(line)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let addr = v["addr"]
+                .as_str()
+                .and_then(|a| PeerAddr::parse_with_default_port(a, default_port).ok())
+                .ok_or_else(|| {
+                    format!("reading {}: a line without a valid addr", path.display())
+                })?;
+            members.push(addr);
+        }
+        Ok(Some((meta, members)))
     }
 
     /// Delete the census files [`prune_plan`] drops as of `now`; how many.

@@ -777,6 +777,9 @@ pub struct CrawlBook {
     dropped_old_observations: usize,
     /// The census pass under way, if one was started. Never written.
     pass: Option<Pass>,
+    /// The pass the first one started in this process follows: 0, or the
+    /// pass of the census a restart kept (D29). Never written.
+    passes_after: u32,
 }
 
 /// A census pass (D27): it starts with the book as it stands and completes
@@ -818,6 +821,16 @@ impl CrawlBook {
             params,
             dropped_old_observations: 0,
             pass: None,
+            passes_after: 0,
+        }
+    }
+
+    /// Number the passes after `id`: the first started from now is
+    /// `id + 1`, so a census a restart kept (D29) is not numbered again.
+    /// No effect once a pass has started.
+    pub fn number_passes_after(&mut self, id: u32) {
+        if self.pass.is_none() {
+            self.passes_after = id;
         }
     }
 
@@ -832,7 +845,11 @@ impl CrawlBook {
     /// (its result lands in this pass), is settled from the start; the rest
     /// are pending until a session to it starts or it leaves the book.
     pub fn start_pass(&mut self, now: u64, member: impl Fn(&PeerAddr) -> bool) -> Pass {
-        let id = self.pass.map_or(1, |p| p.id.wrapping_add(1).max(1));
+        let id = self
+            .pass
+            .map_or(self.passes_after, |p| p.id)
+            .wrapping_add(1)
+            .max(1);
         let (mut total, mut pending) = (0, 0);
         for (addr, e) in self.entries.iter_mut() {
             e.pass_pending = 0;
