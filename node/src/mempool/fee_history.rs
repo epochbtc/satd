@@ -85,12 +85,17 @@ const LADDER: [u32; 29] = [
 ];
 
 /// Quantiles of the selected outcomes. One block is answered at 99.9%,
-/// the rest at 95% (economical) or 99% (conservative).
+/// the rest at 95% (economical) or 97.5% (conservative).
+///
+/// Conservative was 99% until mainnet showed what that buys while some
+/// miners take sub-1 sat/vB transactions and others want 1 sat/vB: at 6
+/// blocks 96.8% coverage at a median 10× over the cheapest block, against
+/// 91.0% at 5.5× at 97.5%.
 fn quantile(target: u32, conservative: bool) -> f64 {
     match (target, conservative) {
         (1, _) => 0.999,
         (_, false) => 0.95,
-        (_, true) => 0.99,
+        (_, true) => 0.975,
     }
 }
 
@@ -134,7 +139,11 @@ pub trait HurdleSource {
     /// The block's hurdle, `Ok(None)` for a block with no transaction at or
     /// above min relay, and [`Unreadable`] when the block or its undo data is
     /// not stored (pruned, or below an AssumeUTXO snapshot).
-    fn hurdle(&self, hash: &BlockHash, min_relay_sat_per_kvb: u64) -> Result<Option<u64>, Unreadable>;
+    fn hurdle(
+        &self,
+        hash: &BlockHash,
+        min_relay_sat_per_kvb: u64,
+    ) -> Result<Option<u64>, Unreadable>;
 }
 
 /// The per-block hurdle store and the estimates read from it.
@@ -162,7 +171,12 @@ impl HurdleHistory {
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        Self { rows: VecDeque::new(), table: [None; LADDER.len()], backfill_blocked: false, capacity }
+        Self {
+            rows: VecDeque::new(),
+            table: [None; LADDER.len()],
+            backfill_blocked: false,
+            capacity,
+        }
     }
 
     /// Rows held.
@@ -187,6 +201,15 @@ impl HurdleHistory {
         self.table[idx]
     }
 
+    /// The estimate at the deepest target at or below `target` that has a
+    /// window: the lowest the store answers for any target up to `target`
+    /// (the table is monotone). `None` when no target up to it has one.
+    pub fn deepest_estimate_up_to(&self, target: u32) -> Option<HistoryEstimate> {
+        let target = target.clamp(1, MAX_TARGET);
+        let idx = LADDER.iter().rposition(|&t| t <= target)?;
+        self.table[..=idx].iter().rev().find_map(|e| *e)
+    }
+
     /// Bring the rows in line with the active chain, then read up to
     /// `backfill_budget` older blocks below the oldest row. Returns `true`
     /// when there is more backfill to do.
@@ -209,7 +232,11 @@ impl HurdleHistory {
             };
             match chain.hurdle(&parent, min_relay_sat_per_kvb) {
                 Ok(hurdle) => {
-                    self.rows.push_front(Row { height: oldest.height - 1, hash: parent, hurdle });
+                    self.rows.push_front(Row {
+                        height: oldest.height - 1,
+                        hash: parent,
+                        hurdle,
+                    });
                     changed = true;
                     read += 1;
                 }
@@ -240,7 +267,11 @@ impl HurdleHistory {
         let (mut hash, mut height) = chain.tip();
         // Rows wholly older than the history's span: start again at the
         // tip and let the backfill read downward.
-        if self.rows.back().is_some_and(|r| r.height as usize + self.capacity <= height as usize) {
+        if self
+            .rows
+            .back()
+            .is_some_and(|r| r.height as usize + self.capacity <= height as usize)
+        {
             self.rows.clear();
             self.backfill_blocked = false;
         }
@@ -251,7 +282,11 @@ impl HurdleHistory {
             }
             // A row at this height on another branch is popped by the
             // line above once the walk steps below it.
-            if self.rows.back().is_some_and(|r| r.height == height && r.hash == hash) {
+            if self
+                .rows
+                .back()
+                .is_some_and(|r| r.height == height && r.hash == hash)
+            {
                 break;
             }
             walked.push((height, hash));
@@ -281,7 +316,11 @@ impl HurdleHistory {
             // A block at the top that cannot be read (it always can, short
             // of corruption) counts as one with no hurdle.
             let hurdle = chain.hurdle(&hash, min_relay).unwrap_or(None);
-            self.rows.push_back(Row { height: h, hash, hurdle });
+            self.rows.push_back(Row {
+                height: h,
+                hash,
+                hurdle,
+            });
         }
         while self.rows.len() > self.capacity {
             self.rows.pop_front();
@@ -325,14 +364,21 @@ pub fn estimate_from_hurdles(hurdles: &[u64], target: u32) -> Option<HistoryEsti
     let (mut selected, source) = if windows >= ANALOG_READY_WINDOWS {
         let levels = window_levels(hurdles, l, windows);
         let now = median(&hurdles[hurdles.len() - l..]);
-        (select_analogs(&levels, &outcomes, now), HistorySource::Analog)
+        (
+            select_analogs(&levels, &outcomes, now),
+            HistorySource::Analog,
+        )
     } else {
         (outcomes, HistorySource::Plain)
     };
     selected.sort_unstable();
     let economical = log_quantile(&selected, quantile(target, false));
     let conservative = log_quantile(&selected, quantile(target, true));
-    Some(HistoryEstimate { economical, conservative, source })
+    Some(HistoryEstimate {
+        economical,
+        conservative,
+        source,
+    })
 }
 
 /// `clamp(N/4, 3, 144)` blocks of lookback.
@@ -399,7 +445,11 @@ fn select_analogs(levels: &[u64], outcomes: &[u64], now: u64) -> Vec<u64> {
     let band = ANALOG_BAND.ln();
     let in_band = by_distance.iter().filter(|(d, _)| *d <= band).count();
     if in_band >= ANALOG_MIN_NEIGHBORS {
-        return by_distance.into_iter().filter(|(d, _)| *d <= band).map(|(_, o)| o).collect();
+        return by_distance
+            .into_iter()
+            .filter(|(d, _)| *d <= band)
+            .map(|(_, o)| o)
+            .collect();
     }
     let k = ANALOG_MIN_NEIGHBORS.min(by_distance.len());
     by_distance.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
@@ -515,19 +565,13 @@ impl HurdleHistory {
         }
     }
 
-    /// Write the file through a temporary file, an fsync and a rename.
+    /// Write the file through [`crate::durable::write_atomic`].
     pub fn save(&self, path: &Path, network_magic: [u8; 4]) -> std::io::Result<()> {
-        use std::io::Write as _;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("dat.new");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&self.serialize(network_magic))?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)
+        crate::durable::write_atomic(path, &tmp, &self.serialize(network_magic))
     }
 }
 
@@ -562,7 +606,11 @@ fn parse(bytes: &[u8], network_magic: [u8; 4]) -> Result<Vec<Row>, String> {
         {
             return Err("non-consecutive heights".into());
         }
-        rows.push(Row { height, hash, hurdle: (raw != NO_HURDLE).then_some(raw) });
+        rows.push(Row {
+            height,
+            hash,
+            hurdle: (raw != NO_HURDLE).then_some(raw),
+        });
     }
     Ok(rows)
 }
@@ -631,10 +679,13 @@ pub fn spawn_fee_history(
             was_backfilling = more;
             if due && let Some((path, magic)) = save_to.clone() {
                 let hist = history.clone();
-                let saved = tokio::task::spawn_blocking(move || hist.read().save(&path, magic)).await;
+                let saved =
+                    tokio::task::spawn_blocking(move || hist.read().save(&path, magic)).await;
                 match saved {
                     Ok(Ok(())) => saved_at = newest,
-                    Ok(Err(e)) => tracing::warn!(target: "fees", error = %e, "cannot save fee history"),
+                    Ok(Err(e)) => {
+                        tracing::warn!(target: "fees", error = %e, "cannot save fee history")
+                    }
                     Err(_) => return,
                 }
             }

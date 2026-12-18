@@ -32,10 +32,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bitcoin::{BlockHash, Network};
+use bitcoin::BlockHash;
 use parking_lot::Mutex;
 use serde::Serialize;
 
+use crate::chain::Chain;
 use crate::metrics::{MetricsContext, NotReady};
 use crate::storage::Store as _;
 use indexes::{IndexReport, IndexState, classify};
@@ -162,6 +163,9 @@ pub struct StatusSnapshot {
     /// The operator's `statusadvertise` values.
     pub connect: Vec<Advertised>,
     pub peers: Peers,
+    /// The network crawl (`-crawl`), when it is on. Counts only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crawl: Option<CrawlStatus>,
     pub mempool: MempoolStatus,
     /// Absent while syncing, when there is no mempool to estimate from.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,6 +241,69 @@ pub struct Peers {
     pub outbound: usize,
     /// Peers per client version, most common first.
     pub clients: Vec<ClientCount>,
+    /// Connected peers per behaviour flag, for the flags some peer carries,
+    /// in code order. Counts only.
+    pub flagged: Vec<FlagCount>,
+}
+
+/// The crawl's counts: no address, no user agent.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CrawlStatus {
+    /// `running`, `held` (initial block download, `-connect`, networking
+    /// off) or `stopped` (after a panic in a crawl task).
+    pub state: &'static str,
+    /// Addresses in the crawl's book.
+    pub book_entries: usize,
+    /// Addresses with a handshake within the liveness window, per network.
+    pub reachable_ipv4: usize,
+    pub reachable_ipv6: usize,
+    pub reachable_onion: usize,
+    /// I2P and CJDNS addresses learned; the crawl never dials them.
+    pub learned_i2p: usize,
+    pub learned_cjdns: usize,
+    /// Reachable addresses per transport class.
+    pub v2_and_v1: usize,
+    pub v1_only: usize,
+    pub v1_v2_untried: usize,
+    pub v2_only: usize,
+    pub v2_unconfirmed: usize,
+}
+
+impl CrawlStatus {
+    pub fn from_metrics(m: &crate::net::manager::CrawlMetrics) -> Self {
+        use crate::net::crawlreport::Transport;
+        let a = &m.aggregate;
+        let t = |c: Transport| {
+            a.transport[Transport::ALL.iter().position(|x| *x == c).expect("in ALL")]
+        };
+        CrawlStatus {
+            state: if m.stopped {
+                "stopped"
+            } else if m.running {
+                "running"
+            } else {
+                "held"
+            },
+            book_entries: a.entries,
+            reachable_ipv4: a.reachable[0],
+            reachable_ipv6: a.reachable[1],
+            reachable_onion: a.reachable[2],
+            learned_i2p: a.learned[3],
+            learned_cjdns: a.learned[4],
+            v2_and_v1: t(Transport::Both),
+            v1_only: t(Transport::V1Only),
+            v1_v2_untried: t(Transport::V1V2Untried),
+            v2_only: t(Transport::V2Only),
+            v2_unconfirmed: t(Transport::V2Unconfirmed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlagCount {
+    pub code: char,
+    pub name: &'static str,
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -314,13 +381,14 @@ impl Rates {
 }
 
 /// The network as the status page names it.
-pub fn network_label(n: Network) -> &'static str {
-    match n {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet3",
-        Network::Testnet4 => "testnet4",
-        Network::Signet => "signet",
-        _ => "regtest",
+pub fn network_label(chain: Chain) -> &'static str {
+    match chain {
+        Chain::Main => "mainnet",
+        Chain::Testnet3 => "testnet3",
+        Chain::Testnet4 => "testnet4",
+        Chain::Testnet5 => "testnet5",
+        Chain::Signet => "signet",
+        Chain::Regtest => "regtest",
     }
 }
 
@@ -336,13 +404,16 @@ fn build_at(ctx: &MetricsContext, sources: &StatusSources, now: u64) -> StatusSn
     let cs = &ctx.chain_state;
     let (tip_hash, tip_height) = cs.tip_snapshot();
     let headers = cs.headers_tip_height().max(tip_height);
-    let tip_time = cs.get_block_index(&tip_hash).map(|e| e.header.time).unwrap_or(0);
+    let tip_time = cs
+        .get_block_index(&tip_hash)
+        .map(|e| e.header.time)
+        .unwrap_or(0);
     let header_time = cs
         .get_block_index(&cs.best_header_hash())
         .map(|e| e.header.time)
         .unwrap_or(tip_time)
         .max(tip_time);
-    let mainnet = ctx.network == Network::Bitcoin;
+    let mainnet = ctx.chain == Chain::Main;
 
     let readyz = crate::metrics::readiness(cs.warnings(), tip_height, cs.headers_tip_height());
     let headers_stale = crate::chain::state::ChainState::time_is_stale_at(header_time, now);
@@ -380,15 +451,24 @@ fn build_at(ctx: &MetricsContext, sources: &StatusSources, now: u64) -> StatusSn
     );
 
     let (blocks_per_sec, headers_per_sec) =
-        sources.rates.lock().observe(Instant::now(), tip_height, headers);
+        sources
+            .rates
+            .lock()
+            .observe(Instant::now(), tip_height, headers);
 
     let service = |enabled: bool, bound: bool| match (enabled, bound) {
         (_, true) => ServiceState::Serving,
         (true, false) => ServiceState::Starting,
         (false, false) => ServiceState::Off,
     };
-    let esplora = service(sources.esplora_enabled, sources.listener_status.esplora_serving());
-    let electrum = service(sources.electrum_enabled, sources.listener_status.electrum_serving());
+    let esplora = service(
+        sources.esplora_enabled,
+        sources.listener_status.esplora_serving(),
+    );
+    let electrum = service(
+        sources.electrum_enabled,
+        sources.listener_status.electrum_serving(),
+    );
     let address_synced = indexes
         .iter()
         .find(|i| i.name == "address")
@@ -403,13 +483,17 @@ fn build_at(ctx: &MetricsContext, sources: &StatusSources, now: u64) -> StatusSn
         .into_iter()
         .map(|(user_agent, count)| ClientCount { user_agent, count })
         .collect();
-    clients.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.user_agent.cmp(&b.user_agent)));
+    clients.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.user_agent.cmp(&b.user_agent))
+    });
 
     let info = ctx.mempool.info();
 
     StatusSnapshot {
         version: ctx.version,
-        network: network_label(ctx.network),
+        network: network_label(ctx.chain),
         uptime_secs: ctx.start_time.elapsed().as_secs(),
         phase,
         ready: readyz.is_ok(),
@@ -449,7 +533,13 @@ fn build_at(ctx: &MetricsContext, sources: &StatusSources, now: u64) -> StatusSn
             inbound: peer_summary.inbound,
             outbound: peer_summary.outbound,
             clients,
+            flagged: flag_counts(&ctx.peer_manager.peer_flag_counts()),
         },
+        crawl: ctx
+            .peer_manager
+            .crawl_metrics()
+            .as_ref()
+            .map(CrawlStatus::from_metrics),
         mempool: MempoolStatus {
             transactions: info.size,
             bytes: info.bytes,
@@ -464,11 +554,26 @@ fn build_at(ctx: &MetricsContext, sources: &StatusSources, now: u64) -> StatusSn
     }
 }
 
+/// The flags some connected peer carries, with how many carry each.
+pub fn flag_counts(counts: &crate::net::flags::FlagCounts) -> Vec<FlagCount> {
+    crate::net::flags::Flag::ALL
+        .iter()
+        .zip(counts.flagged)
+        .filter(|(_, n)| *n > 0)
+        .map(|(f, count)| FlagCount {
+            code: f.code(),
+            name: f.name(),
+            count,
+        })
+        .collect()
+}
+
 fn index_states(ctx: &MetricsContext, sources: &StatusSources) -> Vec<NamedIndex> {
     let store = ctx.chain_state.store_ref();
     let mut out = Vec::new();
 
-    let addr = crate::index::address::render_status(sources.addr_backfill.as_deref(), ctx.addr_enabled);
+    let addr =
+        crate::index::address::render_status(sources.addr_backfill.as_deref(), ctx.addr_enabled);
     out.push(NamedIndex {
         name: "address",
         state: classify(&IndexReport {
@@ -490,7 +595,7 @@ fn index_states(ctx: &MetricsContext, sources: &StatusSources) -> Vec<NamedIndex
         sources.sp_backfill.as_deref(),
         ctx.sp_enabled,
         store.silent_payment_index_complete(),
-        crate::index::silent_payments::walk_start(ctx.network),
+        crate::index::silent_payments::walk_start(ctx.chain),
     );
     if sp.enabled || matches!(sp.state.as_str(), "running" | "paused" | "failed") {
         out.push(NamedIndex {
@@ -541,8 +646,10 @@ fn fees(ctx: &MetricsContext, sources: &StatusSources) -> Fees {
     let sf = crate::mempool::estimate::smart_fees_from_estimate(
         &est,
         &sources.fee_estimator,
+        crate::mempool::estimate::near_rate(&ctx.mempool, &sources.fee_estimator, false),
         &[1, 3, 6],
         crate::mempool::estimate::EstimateMode::Blend,
+        false,
         ctx.mempool.fee_estimate_floor(),
     );
     let at = |t: u32| {
@@ -585,7 +692,7 @@ fn latest_block(
         transactions: block.txdata.len(),
         weight: block.weight().to_wu(),
         fees_sat: claimed
-            .saturating_sub(crate::chain::connect::block_subsidy(ctx.network, tip_height)),
+            .saturating_sub(crate::chain::connect::block_subsidy(ctx.chain, tip_height)),
     };
     *cached = Some(fresh.clone());
     Some(fresh)

@@ -135,20 +135,7 @@ pub fn remove(net_datadir: &Path) -> io::Result<()> {
     }
 }
 
-/// fsync a directory so a rename or unlink in it is durable. Unix only; on
-/// other platforms directories cannot be opened for syncing and the rename
-/// is as durable as the platform makes it.
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        fs::File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-    Ok(())
-}
+use crate::durable::sync_dir;
 
 #[cfg(test)]
 mod tests {
@@ -171,7 +158,11 @@ mod tests {
 
         let full = RebuildMarker::now(RebuildKind::Full, "0.6.0", 7, None);
         write(dir.path(), &full).unwrap();
-        assert_eq!(read(dir.path()), Some(Found::Marker(full)), "a rewrite replaces it");
+        assert_eq!(
+            read(dir.path()),
+            Some(Found::Marker(full)),
+            "a rewrite replaces it"
+        );
 
         remove(dir.path()).unwrap();
         assert_eq!(read(dir.path()), None);

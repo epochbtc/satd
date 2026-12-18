@@ -1,14 +1,18 @@
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+use crate::chain::Chain;
+use crate::chain::state::ChainState;
+use crate::mempool::pool::Mempool;
+use crate::rpc::amounts::{
+    annotate_units, default_unit, format_amount, format_feerate_sat_per_kvb,
+};
+use crate::rpc::script_asm::script_to_asm_str;
+use crate::storage::Store;
+use crate::storage::opreturn_strip::StoredBlock;
 use bitcoin::hashes::Hash;
 use bitcoin::key::TapTweak;
 use bitcoin::secp256k1::Secp256k1;
-use crate::chain::state::ChainState;
-use crate::mempool::pool::Mempool;
-use crate::rpc::amounts::{annotate_units, default_unit, format_amount, format_feerate_sat_per_kvb};
-use crate::storage::Store;
-use crate::storage::opreturn_strip::StoredBlock;
-use serde_json::{json, Value};
+use bitcoin::transaction::Version;
+use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+use serde_json::{Value, json};
 
 /// Parse a JSON value as f64, handling both float and integer representations.
 /// With `arbitrary_precision`, serde_json stores numbers as strings internally,
@@ -47,6 +51,9 @@ pub fn get_mempool_info(mempool: &Mempool) -> Value {
         "fullrbf": info.full_rbf,
         "maxdatacarriersize": info.max_data_carrier_size,
         "permitbaremultisig": info.permit_bare_multisig,
+        // Core v31: the cluster limits, the size in virtual bytes.
+        "limitclustercount": info.limit_cluster_count,
+        "limitclustersize": info.limit_cluster_size,
     });
     annotate_units(&mut response, unit);
     response
@@ -60,7 +67,11 @@ pub fn get_raw_mempool(mempool: &Mempool, verbose: bool) -> Value {
     // descendant rollups and counts never include a quarantined relative.
     if !verbose {
         // Core's order: by mining score, with the clusters' topology.
-        let txids: Vec<String> = mempool.acting_txids_in_mining_order().iter().map(|t| t.to_string()).collect();
+        let txids: Vec<String> = mempool
+            .acting_txids_in_mining_order()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
         return json!(txids);
     }
 
@@ -69,8 +80,9 @@ pub fn get_raw_mempool(mempool: &Mempool, verbose: bool) -> Value {
     let entries = mempool.get_acting_entries();
 
     let mut result = serde_json::Map::new();
+    let mut chunks = crate::mempool::pool::ChunkCache::default();
     for (txid, _entry) in &entries {
-        if let Some(verbose) = mempool.get_entry_verbose(txid) {
+        if let Some(verbose) = mempool.get_entry_verbose_cached(txid, &mut chunks) {
             result.insert(txid.to_string(), verbose);
         }
     }
@@ -101,21 +113,37 @@ pub fn get_raw_transaction(
     // mempool transaction no chain fields, not even `confirmations`, and at
     // verbosity 2 no fee or prevouts: those come from undo data (#978).
     if blockhash.is_none()
-        && let Some(entry) = mempool.get(&txid).filter(|e| e.scope.is_acting()) {
-            return if verbose {
-                Ok(decode_transaction_verbose_net(&entry.tx, None, None, false, true, chain_state.network))
-            } else {
-                let raw = bitcoin::consensus::serialize(&entry.tx);
-                Ok(Value::String(hex::encode(raw)))
-            };
-        }
+        && let Some(entry) = mempool.get(&txid).filter(|e| e.scope.is_acting())
+    {
+        return if verbose {
+            let mut out = decode_transaction_verbose_net(
+                &entry.tx,
+                None,
+                None,
+                false,
+                true,
+                chain_state.network(),
+            );
+            // Core's `getrawtransaction` adds the sigop-adjusted size of
+            // a mempool transaction (`info.vsize`, src/rpc/rawtransaction.cpp).
+            out["vsize_adjusted"] =
+                crate::mempool::policy::weight_to_vsize(entry.adjusted_weight()).into();
+            Ok(out)
+        } else {
+            let raw = bitcoin::consensus::serialize(&entry.tx);
+            Ok(Value::String(hex::encode(raw)))
+        };
+    }
 
     // Search in a specific block
     if let Some(hash_str) = blockhash {
         validate_blockhash_str(hash_str)?;
-        let block_hash: bitcoin::BlockHash = hash_str
-            .parse()
-            .map_err(|_| (-8, format!("parameter 3 must be hexadecimal string (not '{hash_str}')")))?;
+        let block_hash: bitcoin::BlockHash = hash_str.parse().map_err(|_| {
+            (
+                -8,
+                format!("parameter 3 must be hexadecimal string (not '{hash_str}')"),
+            )
+        })?;
 
         // Verify the block is known.
         let entry = chain_state
@@ -124,7 +152,9 @@ pub fn get_raw_transaction(
 
         let stored = chain_state
             .get_stored_block(&block_hash)
-            .ok_or((-1, "Block not available (pruned data)".to_string()))?;
+            // Core's `getrawtransaction`: `Block not available`, without the
+            // `(pruned data)` that `getblock` adds.
+            .ok_or((-1, "Block not available".to_string()))?;
 
         // Stored txids: a stripped transaction's are in its strip record.
         for (tx_idx, stored_txid) in stored.txids().into_iter().enumerate() {
@@ -177,8 +207,17 @@ pub fn get_raw_transaction(
             Some(found) if found == txid => {
                 return if verbose {
                     match TxBlockContext::new(chain_state, block_hash) {
-                        Some(ctx) => confirmed_tx_verbose(chain_state, &stored, tx_idx, &ctx, verbosity),
-                        None => Ok(stored_tx_verbose(&stored, tx_idx, None, None, false, chain_state.network)),
+                        Some(ctx) => {
+                            confirmed_tx_verbose(chain_state, &stored, tx_idx, &ctx, verbosity)
+                        }
+                        None => Ok(stored_tx_verbose(
+                            &stored,
+                            tx_idx,
+                            None,
+                            None,
+                            false,
+                            chain_state.network(),
+                        )),
                     }
                 } else {
                     stored_tx_hex(&stored, tx_idx)
@@ -201,7 +240,10 @@ pub fn get_raw_transaction(
     }
 
     let store = chain_state.store_ref();
-    Err((-5, not_found_message(store.has_txindex(), store.tx_index_complete()).to_string()))
+    Err((
+        -5,
+        not_found_message(store.has_txindex(), store.tx_index_complete()).to_string(),
+    ))
 }
 
 /// The `getrawtransaction` not-found text when no block hash was given (#1066).
@@ -213,9 +255,15 @@ pub fn get_raw_transaction(
 /// stay unindexed, and only a block hash can reach them.
 fn not_found_message(txindex: bool, complete: bool) -> &'static str {
     match (txindex, complete) {
-        (false, _) => "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.",
-        (true, false) => "No such mempool transaction. The transaction index does not cover blocks connected before -txindex was enabled; provide a block hash to query those. Use gettransaction for wallet transactions.",
-        (true, true) => "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
+        (false, _) => {
+            "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions."
+        }
+        (true, false) => {
+            "No such mempool transaction. The transaction index does not cover blocks connected before -txindex was enabled; provide a block hash to query those. Use gettransaction for wallet transactions."
+        }
+        (true, true) => {
+            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+        }
     }
 }
 
@@ -233,32 +281,29 @@ fn validate_blockhash_str(s: &str) -> Result<(), (i32, String)> {
 /// RPC that monitoring polls; it must not do block I/O to answer a question
 /// whose answer cannot change.
 fn is_genesis_coinbase(chain_state: &ChainState, txid: &bitcoin::Txid) -> bool {
-    *txid == genesis_coinbase_txid(chain_state.network)
+    *txid == genesis_coinbase_txid(chain_state.chain)
 }
 
-/// The genesis coinbase txid for a network, computed once per process.
-fn genesis_coinbase_txid(network: bitcoin::Network) -> bitcoin::Txid {
+/// The genesis coinbase txid for a chain, computed once per process.
+fn genesis_coinbase_txid(chain: Chain) -> bitcoin::Txid {
     use std::sync::OnceLock;
-    fn cell(network: bitcoin::Network) -> &'static OnceLock<bitcoin::Txid> {
+    fn cell(chain: Chain) -> &'static OnceLock<bitcoin::Txid> {
         static MAINNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static TESTNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static TESTNET4: OnceLock<bitcoin::Txid> = OnceLock::new();
+        static TESTNET5: OnceLock<bitcoin::Txid> = OnceLock::new();
         static SIGNET: OnceLock<bitcoin::Txid> = OnceLock::new();
         static REGTEST: OnceLock<bitcoin::Txid> = OnceLock::new();
-        match network {
-            bitcoin::Network::Bitcoin => &MAINNET,
-            bitcoin::Network::Testnet4 => &TESTNET4,
-            bitcoin::Network::Signet => &SIGNET,
-            bitcoin::Network::Regtest => &REGTEST,
-            // `Network` is non_exhaustive; Testnet3 and anything added later
-            // share a cell, which is correct as long as one process serves one
-            // network — which satd does.
-            _ => &TESTNET,
+        match chain {
+            Chain::Main => &MAINNET,
+            Chain::Testnet3 => &TESTNET,
+            Chain::Testnet4 => &TESTNET4,
+            Chain::Testnet5 => &TESTNET5,
+            Chain::Signet => &SIGNET,
+            Chain::Regtest => &REGTEST,
         }
     }
-    *cell(network).get_or_init(|| {
-        bitcoin::constants::genesis_block(network).txdata[0].compute_txid()
-    })
+    *cell(chain).get_or_init(|| chain.genesis_block().txdata[0].compute_txid())
 }
 
 /// `decoderawtransaction` — decode a raw transaction hex to JSON.
@@ -271,11 +316,12 @@ pub fn decode_raw_transaction(
     iswitness: Option<bool>,
     network: bitcoin::Network,
 ) -> Result<Value, (i32, String)> {
-    let tx_bytes =
-        hex::decode(hex_tx).map_err(|_| (-22, "TX decode failed".to_string()))?;
+    let tx_bytes = hex::decode(hex_tx).map_err(|_| (-22, "TX decode failed".to_string()))?;
     let tx = decode_tx(&tx_bytes, iswitness != Some(true), iswitness != Some(false))
         .ok_or((-22i32, "TX decode failed".to_string()))?;
-    Ok(decode_transaction_verbose_net(&tx, None, None, false, false, network))
+    Ok(decode_transaction_verbose_net(
+        &tx, None, None, false, false, network,
+    ))
 }
 
 /// Read a transaction the way Core's `DecodeTx` (`core_io.cpp`) does.
@@ -297,8 +343,8 @@ pub(crate) fn decode_tx(
     try_witness: bool,
 ) -> Option<bitcoin::Transaction> {
     let extended = if try_witness {
-        // rust-bitcoin's `deserialize` already requires full consumption.
-        bitcoin::consensus::deserialize::<bitcoin::Transaction>(tx_bytes).ok()
+        // Core's `TX_WITH_WITNESS` reading, which requires full consumption.
+        crate::validation::decode::deserialize_transaction(tx_bytes).ok()
     } else {
         None
     };
@@ -320,6 +366,28 @@ pub(crate) fn decode_tx(
     }
 
     extended.or(legacy)
+}
+
+/// Core's `DecodeHexTx` with its defaults (`try_no_witness=false`,
+/// `try_witness=true`, `src/core_io.h`): the extended reading only. Every RPC
+/// but `decoderawtransaction`, `converttopsbt` and the wallet's
+/// `fundrawtransaction` reads a transaction this way, so a transaction only
+/// the legacy reading makes sense of, such as `createrawtransaction`'s
+/// answer with no inputs and an output, is a decode failure there.
+pub fn decode_hex_tx(tx_bytes: &[u8]) -> Option<bitcoin::Transaction> {
+    decode_tx(tx_bytes, false, true)
+}
+
+/// What Core adds to a decode failure in `sendrawtransaction`,
+/// `testmempoolaccept`, `submitpackage`, `combinerawtransaction`,
+/// `signrawtransactionwithkey` and `generateblock` (v32.1,
+/// `src/rpc/mempool.cpp`, `rawtransaction.cpp`, `mining.cpp`).
+pub(crate) const AT_LEAST_ONE_INPUT: &str = "Make sure the tx has at least one input.";
+
+/// Core's decode-failure message for `sendrawtransaction` and
+/// `signrawtransactionwithkey`.
+pub fn send_decode_failed() -> String {
+    format!("TX decode failed. {AT_LEAST_ONE_INPUT}")
 }
 
 /// Read a transaction with the pre-segwit serialization: version, inputs,
@@ -365,7 +433,11 @@ fn check_tx_scripts_sanity(tx: &bitcoin::Transaction) -> bool {
 /// chain, and **-1** when it is not — matching Core's convention in
 /// `getrawtransaction`. The caller uses the sign to derive
 /// `in_active_chain`.
-fn confirmations_for(chain_state: &ChainState, block_hash: &bitcoin::BlockHash, block_height: u32) -> i64 {
+fn confirmations_for(
+    chain_state: &ChainState,
+    block_hash: &bitcoin::BlockHash,
+    block_height: u32,
+) -> i64 {
     if !crate::rpc::blockchain::is_on_active_chain(chain_state, block_hash, block_height) {
         return -1;
     }
@@ -441,9 +513,11 @@ pub(crate) fn decode_transaction_verbose_net(
     network: bitcoin::Network,
 ) -> Value {
     let txid = tx.compute_txid();
-    let raw = bitcoin::consensus::serialize(tx);
+    // Core's measures, which leave out the marker and flag rust-bitcoin
+    // counts for a transaction with no inputs (`validation::decode`).
+    let raw = crate::validation::decode::serialize_transaction(tx);
     let size = raw.len();
-    let weight = tx.weight().to_wu() as usize;
+    let weight = crate::validation::decode::weight(tx).to_wu() as usize;
     let vsize = weight.div_ceil(4);
     let unit = default_unit();
     // A coinbase has no undo data; an undo slice that does not match the
@@ -465,7 +539,7 @@ pub(crate) fn decode_transaction_verbose_net(
                     "txid": input.previous_output.txid.to_string(),
                     "vout": input.previous_output.vout,
                     "scriptSig": {
-                        "asm": format!("{}", input.script_sig),
+                        "asm": script_to_asm_str(input.script_sig.as_bytes(), true),
                         "hex": hex::encode(input.script_sig.as_bytes()),
                     },
                     "sequence": input.sequence.0,
@@ -478,19 +552,11 @@ pub(crate) fn decode_transaction_verbose_net(
                 v["txinwitness"] = json!(witness);
             }
             if show_prevout && let Some(coin) = undo.map(|u| &u[i]) {
-                let mut spk = json!({
-                    "asm": format!("{}", coin.script_pubkey),
-                    "hex": hex::encode(coin.script_pubkey.as_bytes()),
-                    "type": script_type(&coin.script_pubkey),
-                });
-                if let Some(addr) = script_to_address(&coin.script_pubkey, network) {
-                    spk["address"] = json!(addr);
-                }
                 v["prevout"] = json!({
                     "generated": coin.coinbase,
                     "height": coin.height,
                     "value": format_amount(coin.amount, unit),
-                    "scriptPubKey": spk,
+                    "scriptPubKey": script_pubkey_json(&coin.script_pubkey, network),
                 });
             }
             v
@@ -502,27 +568,19 @@ pub(crate) fn decode_transaction_verbose_net(
         .iter()
         .enumerate()
         .map(|(n, output)| {
-            let value = format_amount(output.value.to_sat(), unit);
-            let mut spk = json!({
-                "asm": format!("{}", output.script_pubkey),
-                "hex": hex::encode(output.script_pubkey.as_bytes()),
-                "type": script_type(&output.script_pubkey),
-            });
-            if let Some(addr) = script_to_address(&output.script_pubkey, network) {
-                spk["address"] = json!(addr);
-            }
             json!({
-                "value": value,
+                "value": format_amount(output.value.to_sat(), unit),
                 "n": n,
-                "scriptPubKey": spk,
+                "scriptPubKey": script_pubkey_json(&output.script_pubkey, network),
             })
         })
         .collect();
 
     // The wtxid (`hash` in Core's output). For non-segwit transactions
     // this equals the txid; for segwit transactions it is the hash that
-    // commits to the witness data as well (BIP 141).
-    let wtxid = tx.compute_wtxid();
+    // commits to the witness data as well (BIP 141). Core's value, which
+    // is the txid for a transaction with no inputs.
+    let wtxid = crate::validation::decode::wtxid(tx);
 
     let mut result = json!({
         "txid": txid.to_string(),
@@ -577,7 +635,9 @@ fn confirmed_tx_verbose(
     verbosity: u32,
 ) -> Result<Value, (i32, String)> {
     let undo = if verbosity >= 2 && !stored.block.txdata[tx_idx].is_coinbase() {
-        chain_state.read_undo(&ctx.blockhash).map_err(|_| (-32603, UNDO_UNREADABLE.to_string()))?
+        chain_state
+            .read_undo(&ctx.blockhash)
+            .map_err(|_| (-32603, UNDO_UNREADABLE.to_string()))?
     } else {
         None
     };
@@ -585,12 +645,22 @@ fn confirmed_tx_verbose(
         Some(u) => Some(undo_by_tx(&stored.block, u).map_err(|e| (-32603, e))?),
         None => None,
     };
-    let spent = per_tx.as_ref().and_then(|p| p.get(tx_idx).copied().flatten());
-    Ok(stored_tx_verbose(stored, tx_idx, Some(ctx), spent, true, chain_state.network))
+    let spent = per_tx
+        .as_ref()
+        .and_then(|p| p.get(tx_idx).copied().flatten());
+    Ok(stored_tx_verbose(
+        stored,
+        tx_idx,
+        Some(ctx),
+        spent,
+        true,
+        chain_state.network(),
+    ))
 }
 
 /// The error for a request that needs a stripped transaction's bytes.
-pub(crate) const TX_DATA_STRIPPED: &str = "Transaction data not available (OP_RETURN data stripped)";
+pub(crate) const TX_DATA_STRIPPED: &str =
+    "Transaction data not available (OP_RETURN data stripped)";
 
 /// Transaction `i` of `stored` as raw hex, or [`TX_DATA_STRIPPED`] (-1) when
 /// it is stripped: its filled bytes are not the transaction.
@@ -598,7 +668,9 @@ fn stored_tx_hex(stored: &StoredBlock, i: usize) -> Result<Value, (i32, String)>
     if stored.tx_is_stripped(i) {
         return Err((-1, TX_DATA_STRIPPED.to_string()));
     }
-    Ok(Value::String(hex::encode(bitcoin::consensus::serialize(&stored.block.txdata[i]))))
+    Ok(Value::String(hex::encode(bitcoin::consensus::serialize(
+        &stored.block.txdata[i],
+    ))))
 }
 
 /// [`decode_transaction_verbose_net`] for transaction `i` of a stored block.
@@ -619,8 +691,14 @@ pub(crate) fn stored_tx_verbose(
     show_prevout: bool,
     network: bitcoin::Network,
 ) -> Value {
-    let mut result =
-        decode_transaction_verbose_net(&stored.block.txdata[i], block, undo, show_prevout, true, network);
+    let mut result = decode_transaction_verbose_net(
+        &stored.block.txdata[i],
+        block,
+        undo,
+        show_prevout,
+        true,
+        network,
+    );
     if !stored.tx_is_stripped(i) {
         return result;
     }
@@ -633,23 +711,21 @@ pub(crate) fn stored_tx_verbose(
     let bare = bitcoin::ScriptBuf::from_bytes(vec![bitcoin::opcodes::all::OP_RETURN.to_u8()]);
     for (vout, script_len) in stored.stripped_outputs(i) {
         if let Some(out) = result["vout"].get_mut(vout as usize) {
-            out["scriptPubKey"] = json!({
-                "asm": format!("{}", bare),
-                "hex": hex::encode(bare.as_bytes()),
-                "type": script_type(&bare),
-                "stripped_size": script_len,
-            });
+            let mut spk = script_pubkey_json(&bare, network);
+            spk["stripped_size"] = json!(script_len);
+            out["scriptPubKey"] = spk;
         }
     }
     result
 }
 
 /// A scriptPubKey as Core's `ScriptToUniv(include_hex, include_address)`
-/// writes it for `gettxout`: `asm`, `desc`, `hex`, `address` (when the script
-/// has one) and `type`.
+/// writes it for every transaction output and prevout (`TxToUniv`) and for
+/// `gettxout`: `asm`, `desc`, `hex`, `address` (when the script has one)
+/// and `type`.
 pub(crate) fn script_pubkey_json(script: &bitcoin::Script, network: bitcoin::Network) -> Value {
     let mut spk = json!({
-        "asm": format!("{}", script),
+        "asm": script_to_asm_str(script.as_bytes(), false),
         "desc": crate::rpc::descriptor::infer_descriptor(script, network),
         "hex": hex::encode(script.as_bytes()),
         "type": script_type(script),
@@ -716,9 +792,10 @@ pub fn create_raw_transaction(
     let mut tx_inputs = Vec::new();
     for input in inputs {
         // Parse txid — validate length and hex-ness with Core messages.
-        let txid_str = input["txid"]
-            .as_str()
-            .ok_or((-3, "JSON value of type null is not of expected type string".to_string()))?;
+        let txid_str = input["txid"].as_str().ok_or((
+            -3,
+            "JSON value of type null is not of expected type string".to_string(),
+        ))?;
         let txid: bitcoin::Txid = crate::rpc::util::parse_hash_v(txid_str, "txid")?;
 
         // Parse vout — Core says "Invalid parameter, missing vout key" for both
@@ -741,16 +818,25 @@ pub fn create_raw_transaction(
                 default_sequence
             } else if let Some(n) = seq_val.as_i64() {
                 if !(0..=0xffff_ffff_i64).contains(&n) {
-                    return Err((-8, "Invalid parameter, sequence number is out of range".to_string()));
+                    return Err((
+                        -8,
+                        "Invalid parameter, sequence number is out of range".to_string(),
+                    ));
                 }
                 n as u32
             } else if let Some(n) = seq_val.as_u64() {
                 if n > 0xffff_ffff_u64 {
-                    return Err((-8, "Invalid parameter, sequence number is out of range".to_string()));
+                    return Err((
+                        -8,
+                        "Invalid parameter, sequence number is out of range".to_string(),
+                    ));
                 }
                 n as u32
             } else {
-                return Err((-8, "Invalid parameter, sequence number is out of range".to_string()));
+                return Err((
+                    -8,
+                    "Invalid parameter, sequence number is out of range".to_string(),
+                ));
             }
         } else {
             default_sequence
@@ -799,7 +885,8 @@ pub fn create_raw_transaction(
         output: tx_outputs,
     };
 
-    let raw = bitcoin::consensus::serialize(&tx);
+    // Core's bytes: no marker and flag for a transaction with no inputs.
+    let raw = crate::validation::decode::serialize_transaction(&tx);
     Ok(Value::String(hex::encode(raw)))
 }
 
@@ -841,13 +928,20 @@ pub(crate) fn normalize_output_pairs(
         for item in arr {
             if let Some(map) = item.as_object() {
                 if map.len() != 1 {
-                    return Err((-8, "Invalid parameter, key-value pair must contain exactly one key".to_string()));
+                    return Err((
+                        -8,
+                        "Invalid parameter, key-value pair must contain exactly one key"
+                            .to_string(),
+                    ));
                 }
                 for (key, val) in map {
                     pairs.push((key.clone(), val.clone()));
                 }
             } else {
-                return Err((-8, "Invalid parameter, key-value pair not an object as expected".to_string()));
+                return Err((
+                    -8,
+                    "Invalid parameter, key-value pair not an object as expected".to_string(),
+                ));
             }
         }
     }
@@ -954,7 +1048,12 @@ pub(crate) fn parse_output_entry(
                 ));
             }
         };
-        let bad_hex = || (-8, format!("Data must be hexadecimal string (not '{hex_data}')"));
+        let bad_hex = || {
+            (
+                -8,
+                format!("Data must be hexadecimal string (not '{hex_data}')"),
+            )
+        };
         if hex_data.is_empty() || hex_data.len() % 2 != 0 {
             return Err(bad_hex());
         }
@@ -1164,8 +1263,7 @@ fn parse_btc_amount(val: &Value) -> Result<Amount, (i32, String)> {
         Value::String(s) => s.clone(),
         _ => return Err((-3, "Amount is not a number or string".to_string())),
     };
-    let sat = parse_fixed_point(&amount_str, 8)
-        .ok_or((-3, "Invalid amount".to_string()))?;
+    let sat = parse_fixed_point(&amount_str, 8).ok_or((-3, "Invalid amount".to_string()))?;
     // Core's `MoneyRange`: `0 <= n <= MAX_MONEY`. Negative amounts fail here,
     // not in the parser.
     const MAX_MONEY: i64 = 21_000_000 * 100_000_000;
@@ -1181,17 +1279,26 @@ pub fn combine_raw_transaction(hex_txs: &[String]) -> Result<Value, (i32, String
         return Err((-8, "Missing transactions".to_string()));
     }
 
-    // Deserialize the first tx as the base
-    let first_bytes = hex::decode(&hex_txs[0]).map_err(|_| (-22, "TX decode failed".to_string()))?;
-    let mut combined: Transaction = bitcoin::consensus::deserialize(&first_bytes)
-        .map_err(|_| (-22, "TX decode failed".to_string()))?;
+    // Core reads every one with `DecodeHexTx`'s defaults before merging, and
+    // names the one that fails by its index (src/rpc/rawtransaction.cpp).
+    let mut txs = Vec::with_capacity(hex_txs.len());
+    for (idx, hex_tx) in hex_txs.iter().enumerate() {
+        let tx = hex::decode(hex_tx)
+            .ok()
+            .and_then(|bytes| decode_hex_tx(&bytes))
+            .ok_or_else(|| {
+                (
+                    -22,
+                    format!("TX decode failed for tx {idx}. {AT_LEAST_ONE_INPUT}"),
+                )
+            })?;
+        txs.push(tx);
+    }
+    let mut txs = txs.into_iter();
+    let mut combined: Transaction = txs.next().expect("not empty");
 
     // Merge scriptSig and witness from subsequent txs
-    for hex_tx in &hex_txs[1..] {
-        let tx_bytes = hex::decode(hex_tx).map_err(|_| (-22, "TX decode failed".to_string()))?;
-        let tx: Transaction = bitcoin::consensus::deserialize(&tx_bytes)
-            .map_err(|_| (-22, "TX decode failed".to_string()))?;
-
+    for tx in txs {
         if tx.input.len() != combined.input.len() {
             return Err((-22, "Transaction input count mismatch".to_string()));
         }
@@ -1206,29 +1313,28 @@ pub fn combine_raw_transaction(hex_txs: &[String]) -> Result<Value, (i32, String
         }
     }
 
-    let raw = bitcoin::consensus::serialize(&combined);
+    let raw = crate::validation::decode::serialize_transaction(&combined);
     Ok(Value::String(hex::encode(raw)))
 }
 
-/// `decodescript` — decode a hex-encoded script.
-pub fn decode_script(
-    hex_script: &str,
-    network: bitcoin::Network,
-) -> Result<Value, (i32, String)> {
-    let script_bytes = hex::decode(hex_script).map_err(|_| (-22, "Script decode failed".to_string()))?;
+/// `decodescript` — decode a hex-encoded script, as Core's `decodescript`
+/// (`src/rpc/rawtransaction.cpp`) does: `ScriptToUniv` without `hex`
+/// (`asm`, `desc`, `address` when the script has one, `type`), then `p2sh`
+/// and `segwit` for a script that can be wrapped.
+pub fn decode_script(hex_script: &str, network: bitcoin::Network) -> Result<Value, (i32, String)> {
+    let script_bytes =
+        hex::decode(hex_script).map_err(|_| (-22, "Script decode failed".to_string()))?;
     let script = bitcoin::ScriptBuf::from_bytes(script_bytes);
 
-    let script_type = script_type(&script);
-
+    let mut out = script_pubkey_json(&script, network);
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("hex");
+    }
     // Core emits `p2sh` as the P2SH address that would wrap this script
     // (`GetScriptForDestination(ScriptHash(script))`), omitting it only for a
     // script that cannot be wrapped. An empty string was indistinguishable
     // from "not a valid script", on the field whose whole use is telling you
     // the address to pay.
-    let mut out = json!({
-        "asm": format!("{}", script),
-        "type": script_type,
-    });
     if can_wrap_in_p2sh(&script) {
         // `p2sh_from_hash`, not `Address::p2sh`: the latter refuses a script
         // over 520 bytes (the redeemScript push limit), and Core applies no
@@ -1236,11 +1342,64 @@ pub fn decode_script(
         // through the hash directly keeps a 600-byte script's address, which
         // Core returns and satd used to swallow into an empty string and then
         // drop, leaving the caller no address and no error.
-        let hash = bitcoin::hashes::Hash::hash(script.as_bytes());
-        let p2sh = bitcoin::Address::p2sh_from_hash(bitcoin::ScriptHash::from_raw_hash(hash), network);
-        out["p2sh"] = json!(p2sh.to_string());
+        out["p2sh"] = json!(p2sh_address(&script, network));
+        if let Some(segwit) = segwit_wrapping(&script) {
+            let mut sr = script_pubkey_json(&segwit, network);
+            if segwit.is_p2wsh() {
+                // Core hands `InferDescriptor` a provider holding the
+                // witness script, so a P2WSH wrapping names what it wraps.
+                sr["desc"] = json!(crate::rpc::descriptor::infer_p2wsh_descriptor(
+                    &script, network
+                ));
+            }
+            sr["p2sh-segwit"] = json!(p2sh_address(&segwit, network));
+            out["segwit"] = sr;
+        }
     }
     Ok(out)
+}
+
+/// The P2SH address paying to `script`, whatever its size.
+fn p2sh_address(script: &bitcoin::Script, network: bitcoin::Network) -> String {
+    let hash = bitcoin::hashes::Hash::hash(script.as_bytes());
+    bitcoin::Address::p2sh_from_hash(bitcoin::ScriptHash::from_raw_hash(hash), network).to_string()
+}
+
+/// The witness output `decodescript` reports under `segwit`, for a script
+/// [`can_wrap_in_p2sh`] already passed: Core's `can_wrap_P2WSH` and the
+/// `segwitScr` it builds. A P2PK or P2PKH script becomes the P2WPKH output
+/// of its key, any other bare multisig or nonstandard script the P2WSH
+/// output of the script itself. `None` for a script holding an uncompressed
+/// key, which segwit's checksig refuses, and for one that is already a
+/// witness program.
+fn segwit_wrapping(script: &bitcoin::Script) -> Option<bitcoin::ScriptBuf> {
+    // `CPubKey(solution).IsCompressed()`: 33 bytes behind 0x02 or 0x03.
+    let compressed = |k: &[u8]| k.len() == 33 && matches!(k[0], 0x02 | 0x03);
+    match script_type(script) {
+        "pubkey" => {
+            let key = crate::rpc::descriptor::p2pk_key(script)?;
+            compressed(key).then(|| {
+                let hash = bitcoin::hashes::hash160::Hash::hash(key);
+                bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_raw_hash(hash))
+            })
+        }
+        "pubkeyhash" => {
+            let hash =
+                <bitcoin::hashes::hash160::Hash as Hash>::from_slice(&script.as_bytes()[3..23])
+                    .ok()?;
+            Some(bitcoin::ScriptBuf::new_p2wpkh(
+                &bitcoin::WPubkeyHash::from_raw_hash(hash),
+            ))
+        }
+        "multisig" => {
+            let (_, keys) = crate::rpc::descriptor::bare_multisig(script)?;
+            keys.iter()
+                .all(|k| compressed(k))
+                .then(|| bitcoin::ScriptBuf::new_p2wsh(&script.wscript_hash()))
+        }
+        "nonstandard" => Some(bitcoin::ScriptBuf::new_p2wsh(&script.wscript_hash())),
+        _ => None,
+    }
 }
 
 /// Bitcoin Core's `can_wrap` from `decodescript`
@@ -1253,19 +1412,19 @@ pub fn decode_script(
 /// anchor, an unknown witness program, a truncated push), and it withheld one
 /// for a 521-to-10,000-byte redeemScript that Core happily reports.
 fn can_wrap_in_p2sh(script: &bitcoin::Script) -> bool {
-    // The five `TxoutType`s Core returns false for outright.
-    if script.is_op_return()          // NULL_DATA
-        || script.is_p2sh()           // SCRIPTHASH
-        || script.is_p2tr()           // WITNESS_V1_TAPROOT
-        // WITNESS_UNKNOWN and ANCHOR: any witness program that is not v0.
-        // (v0 keyhash / scripthash are wrappable; Core lists them above the
-        // early return.)
-        || (script.is_witness_program() && !script.is_p2wpkh() && !script.is_p2wsh())
-    {
+    // The five `TxoutType`s Core returns false for outright. A v0 witness
+    // program of the wrong length is `nonstandard` to Core's `Solver`, not
+    // `witness_unknown`, so it can be wrapped.
+    if matches!(
+        script_type(script),
+        "nulldata" | "scripthash" | "witness_unknown" | "witness_v1_taproot" | "anchor"
+    ) {
         return false;
     }
-    // `!script.HasValidOps() || script.IsUnspendable()`.
-    if !has_valid_ops(script) || script.len() > MAX_SCRIPT_SIZE {
+    // `!script.HasValidOps() || script.IsUnspendable()`. `IsUnspendable` is
+    // a leading `OP_RETURN` whatever follows it, so it also covers the
+    // `OP_RETURN` scripts `Solver` calls nonstandard.
+    if !has_valid_ops(script) || script.is_op_return() || script.len() > MAX_SCRIPT_SIZE {
         return false;
     }
     // `if (op == OP_CHECKSIGADD || IsOpSuccess(op)) return false;`
@@ -1309,7 +1468,9 @@ fn is_op_success(op: u8) -> bool {
 }
 
 /// Parse a sighash type string into EcdsaSighashType.
-fn parse_sighash_type(s: Option<&str>) -> Result<bitcoin::sighash::EcdsaSighashType, (i32, String)> {
+fn parse_sighash_type(
+    s: Option<&str>,
+) -> Result<bitcoin::sighash::EcdsaSighashType, (i32, String)> {
     use bitcoin::sighash::EcdsaSighashType;
     match s.unwrap_or("ALL") {
         "ALL" => Ok(EcdsaSighashType::All),
@@ -1330,9 +1491,12 @@ pub fn sign_raw_transaction_with_key(
     prevtxs: Option<&[Value]>,
     sighash_type: Option<&str>,
 ) -> Result<Value, (i32, String)> {
-    let tx_bytes = hex::decode(hex_tx).map_err(|_| (-22, "TX decode failed".to_string()))?;
-    let mut tx: Transaction = bitcoin::consensus::deserialize(&tx_bytes)
-        .map_err(|_| (-22, "TX decode failed".to_string()))?;
+    // Core's `DecodeHexTx` with its defaults, and its message
+    // (src/rpc/rawtransaction.cpp).
+    let mut tx: Transaction = hex::decode(hex_tx)
+        .ok()
+        .and_then(|bytes| decode_hex_tx(&bytes))
+        .ok_or_else(|| (-22, send_decode_failed()))?;
 
     let secp = Secp256k1::new();
     let ecdsa_sighash_type = parse_sighash_type(sighash_type)?;
@@ -1341,8 +1505,10 @@ pub fn sign_raw_transaction_with_key(
     let mut key_map: std::collections::HashMap<bitcoin::PublicKey, bitcoin::secp256k1::SecretKey> =
         std::collections::HashMap::new();
     // Also track x-only pubkeys for taproot
-    let mut xonly_key_map: std::collections::HashMap<bitcoin::key::XOnlyPublicKey, bitcoin::secp256k1::SecretKey> =
-        std::collections::HashMap::new();
+    let mut xonly_key_map: std::collections::HashMap<
+        bitcoin::key::XOnlyPublicKey,
+        bitcoin::secp256k1::SecretKey,
+    > = std::collections::HashMap::new();
 
     for wif in privkeys {
         let privkey = bitcoin::PrivateKey::from_wif(wif)
@@ -1461,7 +1627,13 @@ pub fn sign_raw_transaction_with_key(
                     // Override sighash type if not ALL
                     if ecdsa_sighash_type != bitcoin::sighash::EcdsaSighashType::All {
                         script_sig = bitcoin::script::Builder::new()
-                            .push_slice(bitcoin::ecdsa::Signature { signature: sig, sighash_type: ecdsa_sighash_type }.serialize())
+                            .push_slice(
+                                bitcoin::ecdsa::Signature {
+                                    signature: sig,
+                                    sighash_type: ecdsa_sighash_type,
+                                }
+                                .serialize(),
+                            )
                             .push_key(pubkey)
                             .into_script();
                     }
@@ -1482,7 +1654,9 @@ pub fn sign_raw_transaction_with_key(
             let mut cache = bitcoin::sighash::SighashCache::new(&tx);
             let mut signed = false;
             for (pubkey, secret) in &key_map {
-                let Ok(wpkh) = pubkey.wpubkey_hash() else { continue };
+                let Ok(wpkh) = pubkey.wpubkey_hash() else {
+                    continue;
+                };
                 let expected = bitcoin::ScriptBuf::new_p2wpkh(&wpkh);
                 if expected.as_bytes() == script.as_bytes() {
                     let sighash = cache
@@ -1490,7 +1664,10 @@ pub fn sign_raw_transaction_with_key(
                         .map_err(|e| (-1, format!("Sighash error: {}", e)))?;
                     let msg = bitcoin::secp256k1::Message::from_digest(sighash.to_byte_array());
                     let sig = secp.sign_ecdsa(&msg, secret);
-                    let ecdsa_sig = bitcoin::ecdsa::Signature { signature: sig, sighash_type: ecdsa_sighash_type };
+                    let ecdsa_sig = bitcoin::ecdsa::Signature {
+                        signature: sig,
+                        sighash_type: ecdsa_sighash_type,
+                    };
                     let mut witness = Witness::new();
                     witness.push(ecdsa_sig.serialize());
                     witness.push(pubkey.to_bytes());
@@ -1516,15 +1693,24 @@ pub fn sign_raw_transaction_with_key(
                     if expected_p2sh.as_bytes() == script.as_bytes() {
                         let mut cache = bitcoin::sighash::SighashCache::new(&tx);
                         let sighash = cache
-                            .p2wpkh_signature_hash(i, &redeem_script, prevout.value, ecdsa_sighash_type)
+                            .p2wpkh_signature_hash(
+                                i,
+                                &redeem_script,
+                                prevout.value,
+                                ecdsa_sighash_type,
+                            )
                             .map_err(|e| (-1, format!("Sighash error: {}", e)))?;
                         let msg = bitcoin::secp256k1::Message::from_digest(sighash.to_byte_array());
                         let sig = secp.sign_ecdsa(&msg, secret);
-                        let ecdsa_sig = bitcoin::ecdsa::Signature { signature: sig, sighash_type: ecdsa_sighash_type };
+                        let ecdsa_sig = bitcoin::ecdsa::Signature {
+                            signature: sig,
+                            sighash_type: ecdsa_sighash_type,
+                        };
 
                         // P2SH scriptSig pushes the redeem script
-                        let redeem_bytes = bitcoin::script::PushBytesBuf::try_from(redeem_script.to_bytes())
-                            .map_err(|_| (-1, "Redeem script too large".to_string()))?;
+                        let redeem_bytes =
+                            bitcoin::script::PushBytesBuf::try_from(redeem_script.to_bytes())
+                                .map_err(|_| (-1, "Redeem script too large".to_string()))?;
                         tx.input[i].script_sig = bitcoin::script::Builder::new()
                             .push_slice(&redeem_bytes)
                             .into_script();
@@ -1620,8 +1806,11 @@ pub fn sign_raw_transaction_with_key(
     }
 
     let complete = errors.is_empty()
-        && tx.input.iter().all(|inp| !inp.script_sig.is_empty() || !inp.witness.is_empty());
-    let raw = bitcoin::consensus::serialize(&tx);
+        && tx
+            .input
+            .iter()
+            .all(|inp| !inp.script_sig.is_empty() || !inp.witness.is_empty());
+    let raw = crate::validation::decode::serialize_transaction(&tx);
 
     let mut result = json!({
         "hex": hex::encode(raw),
@@ -1635,7 +1824,7 @@ pub fn sign_raw_transaction_with_key(
 
 /// Classify a script's type: the `TxoutType` name Core's `Solver`
 /// (`script/solver.cpp`) gives it, in Core's order.
-fn script_type(script: &bitcoin::Script) -> &'static str {
+pub(crate) fn script_type(script: &bitcoin::Script) -> &'static str {
     use bitcoin::opcodes::all::{OP_PUSHNUM_1, OP_PUSHNUM_16, OP_RETURN};
     let b = script.as_bytes();
     if script.is_p2sh() {
@@ -1667,11 +1856,13 @@ fn script_type(script: &bitcoin::Script) -> &'static str {
     // Data carrier: OP_RETURN followed only by pushes (`IsPushOnly`, which
     // counts OP_RESERVED and OP_1NEGATE..OP_16 as pushes).
     if b.first() == Some(&OP_RETURN.to_u8())
-        && bitcoin::Script::from_bytes(&b[1..]).instructions().all(|insn| match insn {
-            Ok(bitcoin::script::Instruction::PushBytes(_)) => true,
-            Ok(bitcoin::script::Instruction::Op(op)) => op.to_u8() <= OP_PUSHNUM_16.to_u8(),
-            Err(_) => false,
-        })
+        && bitcoin::Script::from_bytes(&b[1..])
+            .instructions()
+            .all(|insn| match insn {
+                Ok(bitcoin::script::Instruction::PushBytes(_)) => true,
+                Ok(bitcoin::script::Instruction::Op(op)) => op.to_u8() <= OP_PUSHNUM_16.to_u8(),
+                Err(_) => false,
+            })
     {
         return "nulldata";
     }
@@ -1681,7 +1872,9 @@ fn script_type(script: &bitcoin::Script) -> &'static str {
     if script.is_p2pkh() {
         return "pubkeyhash";
     }
-    if crate::rpc::descriptor::bare_multisig(script).is_some_and(|(_, keys)| keys.into_iter().all(pubkey_valid_size)) {
+    if crate::rpc::descriptor::bare_multisig(script)
+        .is_some_and(|(_, keys)| keys.into_iter().all(pubkey_valid_size))
+    {
         return "multisig";
     }
     "nonstandard"
@@ -1765,8 +1958,12 @@ pub fn send_raw_transaction_preflight(
         Ok((_txid, vsize, fee)) => Some((fee, vsize as u64)),
         // Already in the pool: the submission re-announces the resident one.
         Err(MempoolError::AlreadyExists | MempoolError::SameNonWitnessData) => None,
-        Err(_) if mempool.has_policy() => fee_from_inputs(chain_state, mempool, tx)
-            .map(|fee| (fee, crate::mempool::policy::weight_to_vsize(tx.weight().to_wu()))),
+        Err(_) if mempool.has_policy() => fee_from_inputs(chain_state, mempool, tx).map(|fee| {
+            (
+                fee,
+                crate::mempool::policy::weight_to_vsize(tx.weight().to_wu()),
+            )
+        }),
         Err(_) => None,
     };
     if let Some((fee, vsize)) = priced {
@@ -1779,6 +1976,50 @@ pub fn send_raw_transaction_preflight(
         }
     }
     Ok(())
+}
+
+/// Core's `DEFAULT_MAX_RAW_TX_FEE_RATE` (src/node/transaction.h): 0.10
+/// BTC/kvB, `sendrawtransaction`'s and `submitpackage`'s default
+/// `maxfeerate`, in sat/kvB.
+pub const DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB: u64 = 10_000_000;
+
+/// Core's reason for an unspendable output above `maxburnamount`
+/// (`sendrawtransaction` and `submitpackage`, src/rpc/mempool.cpp).
+pub const MAX_BURN_EXCEEDED: &str =
+    "Unspendable output exceeds maximum configured by user (maxburnamount)";
+
+/// The `maxburnamount` check of `sendrawtransaction` and `submitpackage`:
+/// any one unspendable output (see [`is_burn_output`]) worth more than
+/// `max_burn_sat` refuses the transaction, `-25`.
+pub fn check_max_burn_amount(tx: &Transaction, max_burn_sat: u64) -> Result<(), (i32, String)> {
+    if tx
+        .output
+        .iter()
+        .any(|out| is_burn_output(out) && out.value.to_sat() > max_burn_sat)
+    {
+        return Err((-25, MAX_BURN_EXCEEDED.to_string()));
+    }
+    Ok(())
+}
+
+/// `sendrawtransaction`'s checks with its default arguments, for a surface
+/// that has no way to pass them: Electrum `blockchain.transaction.broadcast`
+/// and Esplora `POST /tx`. A wallet pointed at a server that forwards to
+/// Core's `sendrawtransaction` with its defaults gets these refusals, and
+/// gets them from satd too: `maxburnamount` 0, then the confirmed check and
+/// `maxfeerate` 0.10 BTC/kvB of [`send_raw_transaction_preflight`].
+pub fn broadcast_default_checks(
+    chain_state: &ChainState,
+    mempool: &Mempool,
+    tx: &Transaction,
+) -> Result<(), (i32, String)> {
+    check_max_burn_amount(tx, 0)?;
+    send_raw_transaction_preflight(
+        chain_state,
+        mempool,
+        tx,
+        DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB,
+    )
 }
 
 /// True when an output should be counted toward the burn amount for the
@@ -1860,8 +2101,8 @@ pub fn get_tx_out_proof(
     txids: &[String],
     blockhash_str: Option<&str>,
 ) -> Result<Value, (i32, String)> {
-    use bitcoin::consensus::serialize;
     use crate::storage::blockindex::BlockStatus;
+    use bitcoin::consensus::serialize;
     use std::collections::HashSet;
 
     if txids.is_empty() {
@@ -1941,9 +2182,10 @@ pub fn get_tx_out_proof(
 
     // Load the block. A stripped one still proves: the proof needs only the
     // header and the txids, which its strip record holds.
-    let stored = chain_state
-        .get_stored_block(&block_hash)
-        .ok_or((-1i32, "Block not available (not fully downloaded)".to_string()))?;
+    let stored = chain_state.get_stored_block(&block_hash).ok_or((
+        -1i32,
+        "Block not available (not fully downloaded)".to_string(),
+    ))?;
 
     // Build a set of the block's txids for the predicate.
     let block_txids: Vec<bitcoin::Txid> = stored.txids();
@@ -1977,8 +2219,7 @@ pub fn verify_tx_out_proof(
 ) -> Result<Value, (i32, String)> {
     use bitcoin::consensus::deserialize;
 
-    let proof_bytes =
-        hex::decode(proof_hex).map_err(|_| (-22i32, "Invalid hex".to_string()))?;
+    let proof_bytes = hex::decode(proof_hex).map_err(|_| (-22i32, "Invalid hex".to_string()))?;
     let merkle_block: bitcoin::MerkleBlock =
         deserialize(&proof_bytes).map_err(|_| (-22i32, "Invalid proof".to_string()))?;
 
@@ -2002,10 +2243,7 @@ pub fn verify_tx_out_proof(
         .get_block_index(&block_hash)
         .filter(|e| e.num_tx > 0)
         .filter(|e| chain_state.active_chain_contains(&block_hash, e.height))
-        .ok_or((
-            -5i32,
-            "Block not found in chain".to_string(),
-        ))?;
+        .ok_or((-5i32, "Block not found in chain".to_string()))?;
 
     // Core also requires the proof to cover the whole block:
     // `pindex->nTx == merkleBlock.txn.GetNumTransactions()`. A proof built
@@ -2057,7 +2295,10 @@ mod tests {
 
         // Wrappable: Core's MULTISIG / NONSTANDARD / PUBKEY / PUBKEYHASH /
         // WITNESS_V0_* arm.
-        assert!(p2sh_of("51").is_some(), "OP_TRUE is nonstandard and wrappable");
+        assert!(
+            p2sh_of("51").is_some(),
+            "OP_TRUE is nonstandard and wrappable"
+        );
         // P2WPKH output script: OP_0 <20 bytes>.
         assert!(p2sh_of("0014000102030405060708090a0b0c0d0e0f10111213").is_some());
 
@@ -2139,10 +2380,8 @@ mod tests {
                 TxOut {
                     value: Amount::from_sat(50_000),
                     script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![
-                        0x76, 0xa9, 0x14,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0x88, 0xac,
+                        0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0x88, 0xac,
                     ]),
                 },
                 TxOut {
@@ -2200,8 +2439,12 @@ mod tests {
         cs.accept_block(&a2).expect("accept A2");
 
         let a1_txid = a1.txdata[0].compute_txid().to_string();
-        let proof = get_tx_out_proof(&cs, std::slice::from_ref(&a1_txid), Some(&a1_hash.to_string()))
-            .expect("proof for an active block");
+        let proof = get_tx_out_proof(
+            &cs,
+            std::slice::from_ref(&a1_txid),
+            Some(&a1_hash.to_string()),
+        )
+        .expect("proof for an active block");
         let proof_hex = proof.as_str().expect("proof is a hex string").to_string();
 
         let verified = verify_tx_out_proof(&cs, &proof_hex).expect("verifies on the active chain");
@@ -2225,8 +2468,8 @@ mod tests {
             "premise: A1 is still indexed, just no longer on the chain"
         );
 
-        let err = verify_tx_out_proof(&cs, &proof_hex)
-            .expect_err("A1 is no longer on the active chain");
+        let err =
+            verify_tx_out_proof(&cs, &proof_hex).expect_err("A1 is no longer on the active chain");
         assert_eq!(err.0, -5);
         assert_eq!(err.1, "Block not found in chain");
 
@@ -2240,11 +2483,14 @@ mod tests {
         let mut key_bytes = [0u8; 32];
         key_bytes[31] = 1;
         let sk = bitcoin::secp256k1::SecretKey::from_slice(&key_bytes).unwrap();
-        let pk = bitcoin::PublicKey::from_private_key(&secp, &bitcoin::PrivateKey {
-            compressed: true,
-            network: bitcoin::NetworkKind::Test,
-            inner: sk,
-        });
+        let pk = bitcoin::PublicKey::from_private_key(
+            &secp,
+            &bitcoin::PrivateKey {
+                compressed: true,
+                network: bitcoin::NetworkKind::Test,
+                inner: sk,
+            },
+        );
         let wif = bitcoin::PrivateKey {
             compressed: true,
             network: bitcoin::NetworkKind::Test,
@@ -2267,11 +2513,112 @@ mod tests {
             }],
             output: vec![TxOut {
                 value: Amount::from_sat(49_9900_0000),
-                script_pubkey: bitcoin::ScriptBuf::new_p2wpkh(
-                    &bitcoin::WPubkeyHash::all_zeros(),
-                ),
+                script_pubkey: bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros()),
             }],
         }
+    }
+
+    /// `combinerawtransaction` and `signrawtransactionwithkey` read their hex
+    /// with Core's `DecodeHexTx`, which takes `version | 00 00 | lock_time`
+    /// as a transaction with no inputs (#1242); rust-bitcoin refuses it.
+    ///
+    /// Both write it back as Core does, without the marker and flag. Both
+    /// read only the extended form, as `DecodeHexTx`'s defaults do, so
+    /// `createrawtransaction`'s answer with no inputs and an output, which
+    /// only the legacy reading makes sense of, is a decode failure, with
+    /// Core's message. Every answer is a Core v31.1 regtest node's.
+    #[test]
+    fn hex_rpcs_read_a_transaction_with_no_inputs_as_core_does() {
+        const EMPTY: &str = "02000000000000000000";
+        let combined = combine_raw_transaction(&[EMPTY.to_string(), EMPTY.to_string()]);
+        assert_eq!(combined, Ok(json!(EMPTY)));
+        let (cs, _dir) = make_chain_state();
+        let signed = sign_raw_transaction_with_key(&cs, EMPTY, &[], None, None).unwrap();
+        assert_eq!(signed["hex"], json!(EMPTY), "{signed}");
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+
+        let data = create_raw_transaction(
+            &[],
+            &json!([{"data": "00"}]),
+            None,
+            None,
+            None,
+            bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        let data = data.as_str().unwrap().to_string();
+        assert_eq!(data, "0200000000010000000000000000036a010000000000");
+        assert_eq!(
+            combine_raw_transaction(std::slice::from_ref(&data)),
+            Err((
+                -22,
+                "TX decode failed for tx 0. Make sure the tx has at least one input.".to_string()
+            ))
+        );
+        assert_eq!(
+            combine_raw_transaction(&[EMPTY.to_string(), data.clone()]),
+            Err((
+                -22,
+                "TX decode failed for tx 1. Make sure the tx has at least one input.".to_string()
+            ))
+        );
+        assert_eq!(
+            sign_raw_transaction_with_key(&cs, &data, &[], None, None),
+            Err((
+                -22,
+                "TX decode failed. Make sure the tx has at least one input.".to_string()
+            ))
+        );
+        assert_eq!(
+            sign_raw_transaction_with_key(&cs, "zz", &[], None, None),
+            Err((
+                -22,
+                "TX decode failed. Make sure the tx has at least one input.".to_string()
+            ))
+        );
+    }
+
+    /// `createrawtransaction` with no inputs writes Core's bytes, and
+    /// `decoderawtransaction` reads them back (by the legacy reading) and
+    /// measures them as Core does: no marker and flag, hash = txid.
+    #[test]
+    fn a_transaction_with_no_inputs_round_trips_and_is_measured_as_core_does() {
+        let net = bitcoin::Network::Regtest;
+        let empty = create_raw_transaction(&[], &json!([]), None, None, None, net).unwrap();
+        assert_eq!(empty, json!("02000000000000000000"));
+        let d = decode_raw_transaction(empty.as_str().unwrap(), None, net).unwrap();
+        let txid = "4ebd325a4b394cff8c57e8317ccf5a8d0e2bdf1b8526f8aad6c8e43d8240621a";
+        assert_eq!(
+            (&d["txid"], &d["hash"]),
+            (&json!(txid), &json!(txid)),
+            "{d}"
+        );
+        assert_eq!(
+            (&d["size"], &d["vsize"], &d["weight"]),
+            (&json!(10), &json!(10), &json!(40)),
+            "{d}"
+        );
+
+        let data =
+            create_raw_transaction(&[], &json!([{"data": "00"}]), None, None, None, net).unwrap();
+        let d = decode_raw_transaction(data.as_str().unwrap(), None, net).unwrap();
+        let txid = "a3d7f8ae2affadf33258cb830bcccd1451cfc122d766ec5e8e9922c5e4ad60a9";
+        assert_eq!(
+            (&d["txid"], &d["hash"]),
+            (&json!(txid), &json!(txid)),
+            "{d}"
+        );
+        assert_eq!(
+            (&d["size"], &d["vsize"], &d["weight"]),
+            (&json!(22), &json!(22), &json!(88)),
+            "{d}"
+        );
+        assert_eq!(d["vout"][0]["scriptPubKey"]["hex"], json!("6a0100"), "{d}");
+        // Core: forcing the extended reading fails.
+        assert_eq!(
+            decode_raw_transaction(data.as_str().unwrap(), Some(true), net),
+            Err((-22, "TX decode failed".to_string()))
+        );
     }
 
     #[test]
@@ -2294,14 +2641,8 @@ mod tests {
             "amount": 50.0,
         })];
 
-        let result = sign_raw_transaction_with_key(
-            &cs,
-            &hex_tx,
-            &[wif],
-            Some(&prevtxs),
-            None,
-        )
-        .unwrap();
+        let result =
+            sign_raw_transaction_with_key(&cs, &hex_tx, &[wif], Some(&prevtxs), None).unwrap();
 
         assert_eq!(result["complete"], true);
         // The signed tx should be longer than the unsigned tx
@@ -2334,14 +2675,8 @@ mod tests {
             "amount": 50.0,
         })];
 
-        let result = sign_raw_transaction_with_key(
-            &cs,
-            &hex_tx,
-            &[wif],
-            Some(&prevtxs),
-            None,
-        )
-        .unwrap();
+        let result =
+            sign_raw_transaction_with_key(&cs, &hex_tx, &[wif], Some(&prevtxs), None).unwrap();
 
         assert_eq!(result["complete"], true);
 
@@ -2373,14 +2708,8 @@ mod tests {
             "amount": 50.0,
         })];
 
-        let result = sign_raw_transaction_with_key(
-            &cs,
-            &hex_tx,
-            &[wif],
-            Some(&prevtxs),
-            None,
-        )
-        .unwrap();
+        let result =
+            sign_raw_transaction_with_key(&cs, &hex_tx, &[wif], Some(&prevtxs), None).unwrap();
 
         assert_eq!(result["complete"], true);
 
@@ -2410,10 +2739,9 @@ mod tests {
             )
             .unwrap();
         let msg = bitcoin::secp256k1::Message::from_digest(sighash.to_byte_array());
-        let sig = bitcoin::secp256k1::schnorr::Signature::from_slice(
-            &signed_tx.input[0].witness[0],
-        )
-        .unwrap();
+        let sig =
+            bitcoin::secp256k1::schnorr::Signature::from_slice(&signed_tx.input[0].witness[0])
+                .unwrap();
         secp.verify_schnorr(&sig, &msg, expect_key)
             .expect("signature must verify under the output key");
     }
@@ -2444,14 +2772,8 @@ mod tests {
             "amount": 50.0,
         })];
 
-        let result = sign_raw_transaction_with_key(
-            &cs,
-            &hex_tx,
-            &[wif],
-            Some(&prevtxs),
-            None,
-        )
-        .unwrap();
+        let result =
+            sign_raw_transaction_with_key(&cs, &hex_tx, &[wif], Some(&prevtxs), None).unwrap();
 
         assert_eq!(
             result["complete"], true,
@@ -2519,11 +2841,13 @@ mod tests {
         );
         let errors = result["errors"].as_array().unwrap();
         assert_eq!(errors.len(), 2, "one error per input: {errors:?}");
-        assert!(errors.iter().any(|e| e["vout"] == 0
-            && e["error"]
-                .as_str()
-                .unwrap()
-                .contains("missing spent-output data")));
+        assert!(errors.iter().any(|e| {
+            e["vout"] == 0
+                && e["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing spent-output data")
+        }));
         assert!(
             errors
                 .iter()
@@ -2571,14 +2895,9 @@ mod tests {
             "amount": 50.0,
         })];
 
-        let result = sign_raw_transaction_with_key(
-            &cs,
-            &hex_tx,
-            &[wif, wif_tweaked],
-            Some(&prevtxs),
-            None,
-        )
-        .unwrap();
+        let result =
+            sign_raw_transaction_with_key(&cs, &hex_tx, &[wif, wif_tweaked], Some(&prevtxs), None)
+                .unwrap();
 
         assert_eq!(
             result["complete"], true,
@@ -2602,11 +2921,14 @@ mod tests {
         let mut key2_bytes = [0u8; 32];
         key2_bytes[31] = 2;
         let sk2 = bitcoin::secp256k1::SecretKey::from_slice(&key2_bytes).unwrap();
-        let pk2 = bitcoin::PublicKey::from_private_key(&secp, &bitcoin::PrivateKey {
-            compressed: true,
-            network: bitcoin::NetworkKind::Test,
-            inner: sk2,
-        });
+        let pk2 = bitcoin::PublicKey::from_private_key(
+            &secp,
+            &bitcoin::PrivateKey {
+                compressed: true,
+                network: bitcoin::NetworkKind::Test,
+                inner: sk2,
+            },
+        );
         let script_pubkey = bitcoin::ScriptBuf::new_p2wpkh(&pk2.wpubkey_hash().unwrap());
 
         let outpoint = OutPoint {
@@ -2623,14 +2945,8 @@ mod tests {
             "amount": 50.0,
         })];
 
-        let result = sign_raw_transaction_with_key(
-            &cs,
-            &hex_tx,
-            &[wif],
-            Some(&prevtxs),
-            None,
-        )
-        .unwrap();
+        let result =
+            sign_raw_transaction_with_key(&cs, &hex_tx, &[wif], Some(&prevtxs), None).unwrap();
 
         assert_eq!(result["complete"], false);
         assert!(!result["errors"].as_array().unwrap().is_empty());
@@ -2665,9 +2981,18 @@ mod tests {
     fn test_parse_sighash_types() {
         use bitcoin::sighash::EcdsaSighashType;
         assert_eq!(parse_sighash_type(None).unwrap(), EcdsaSighashType::All);
-        assert_eq!(parse_sighash_type(Some("ALL")).unwrap(), EcdsaSighashType::All);
-        assert_eq!(parse_sighash_type(Some("NONE")).unwrap(), EcdsaSighashType::None);
-        assert_eq!(parse_sighash_type(Some("SINGLE")).unwrap(), EcdsaSighashType::Single);
+        assert_eq!(
+            parse_sighash_type(Some("ALL")).unwrap(),
+            EcdsaSighashType::All
+        );
+        assert_eq!(
+            parse_sighash_type(Some("NONE")).unwrap(),
+            EcdsaSighashType::None
+        );
+        assert_eq!(
+            parse_sighash_type(Some("SINGLE")).unwrap(),
+            EcdsaSighashType::Single
+        );
         assert_eq!(
             parse_sighash_type(Some("ALL|ANYONECANPAY")).unwrap(),
             EcdsaSighashType::AllPlusAnyoneCanPay
@@ -2719,8 +3044,7 @@ mod tests {
         // iteration order is not stable across the two pools).
         let mut a: Vec<String> =
             serde_json::from_value(get_raw_mempool(&reference, false)).unwrap();
-        let mut b: Vec<String> =
-            serde_json::from_value(get_raw_mempool(&occupied, false)).unwrap();
+        let mut b: Vec<String> = serde_json::from_value(get_raw_mempool(&occupied, false)).unwrap();
         a.sort();
         b.sort();
         assert_eq!(a, b, "getrawmempool must list the acting class only");
@@ -2796,8 +3120,14 @@ mod tests {
         // (address, the network it belongs to)
         let cases = [
             ("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", Network::Bitcoin),
-            ("bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9e75rs", Network::Bitcoin),
-            ("bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202", Network::Regtest),
+            (
+                "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9e75rs",
+                Network::Bitcoin,
+            ),
+            (
+                "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202",
+                Network::Regtest,
+            ),
         ];
         for (addr, home) in cases {
             for network in [Network::Bitcoin, Network::Regtest] {
@@ -2808,7 +3138,11 @@ mod tests {
                 } else {
                     let (code, msg) = got.expect_err("{addr} is not a {network} address");
                     assert_eq!(code, -5, "{addr} on {network}");
-                    assert_eq!(msg, format!("Invalid Bitcoin address: {addr}"), "{addr} on {network}");
+                    assert_eq!(
+                        msg,
+                        format!("Invalid Bitcoin address: {addr}"),
+                        "{addr} on {network}"
+                    );
                 }
             }
         }
@@ -2834,7 +3168,10 @@ mod tests {
         )
         .expect_err("a mainnet address is not a regtest destination");
         assert_eq!(code, -5);
-        assert_eq!(msg, "Invalid Bitcoin address: 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy");
+        assert_eq!(
+            msg,
+            "Invalid Bitcoin address: 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"
+        );
 
         // ...and the shared parser is what gives `createpsbt` the array form
         // and string amounts it did not have when it had its own loop.
@@ -2842,8 +3179,15 @@ mod tests {
             { "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202": "0.01" },
             { "data": "deadbeef" },
         ]);
-        let v = crate::rpc::psbt::create_psbt(&inputs, &outputs, None, bitcoin::Network::Regtest, None, None)
-            .expect("array-form outputs");
+        let v = crate::rpc::psbt::create_psbt(
+            &inputs,
+            &outputs,
+            None,
+            bitcoin::Network::Regtest,
+            None,
+            None,
+        )
+        .expect("array-form outputs");
         assert!(v.as_str().expect("base64").starts_with("cHNidP8"));
     }
 
@@ -2873,13 +3217,29 @@ mod tests {
             );
         }
         for (num, sat) in [(json!(0.29), 29_000_000u64), (json!(1), 100_000_000)] {
-            assert_eq!(parse_btc_amount(&num).unwrap(), Amount::from_sat(sat), "{num}");
+            assert_eq!(
+                parse_btc_amount(&num).unwrap(),
+                Amount::from_sat(sat),
+                "{num}"
+            );
         }
 
         // The domain bug. `NaN` is the sharp one: it is neither `< 0.0` nor
         // `> 21_000_000.0`, so both range guards fell through and the
         // saturating cast produced a zero-value output with no error at all.
-        for bad in ["NaN", "inf", "-inf", "1.000000009", ".5", "1.", "01.0", "+1.0", "", " 1", "1 "] {
+        for bad in [
+            "NaN",
+            "inf",
+            "-inf",
+            "1.000000009",
+            ".5",
+            "1.",
+            "01.0",
+            "+1.0",
+            "",
+            " 1",
+            "1 ",
+        ] {
             assert!(
                 parse_btc_amount(&json!(bad)).is_err(),
                 "{bad:?} must not parse as an amount"
@@ -2938,10 +3298,17 @@ mod tests {
         let outs = parse_outputs(&json!({"data": 1234}), network).expect("numeric data");
         assert_eq!(outs.len(), 1);
         // An empty string is not hex; it used to build `OP_RETURN OP_0`.
-        for bad in [json!({"data": ""}), json!({"data": "abc"}), json!({"data": "zz"})] {
+        for bad in [
+            json!({"data": ""}),
+            json!({"data": "abc"}),
+            json!({"data": "zz"}),
+        ] {
             let (code, msg) = parse_outputs(&bad, network).expect_err("{bad}");
             assert_eq!(code, -8, "{bad}");
-            assert!(msg.starts_with("Data must be hexadecimal string (not '"), "{msg}");
+            assert!(
+                msg.starts_with("Data must be hexadecimal string (not '"),
+                "{msg}"
+            );
         }
     }
 
@@ -2958,7 +3325,10 @@ mod tests {
         )
         .expect_err("one destination, written twice");
         assert_eq!(code, -8);
-        assert_eq!(msg, format!("Invalid parameter, duplicated address: {LOWER}"));
+        assert_eq!(
+            msg,
+            format!("Invalid parameter, duplicated address: {LOWER}")
+        );
     }
 
     /// Core's `ParseOutputs` decodes, parses the amount, *then* throws on an
@@ -2989,7 +3359,10 @@ mod tests {
         let (code, msg) = parse_outputs(&json!([{ ADDR: 0.01 }, { ADDR: 0.02 }]), network)
             .expect_err("the same destination twice");
         assert_eq!(code, -8);
-        assert_eq!(msg, format!("Invalid parameter, duplicated address: {ADDR}"));
+        assert_eq!(
+            msg,
+            format!("Invalid parameter, duplicated address: {ADDR}")
+        );
     }
 
     /// Core reads a repeated key's value as `outputs[name_]`, which is the
@@ -3008,7 +3381,10 @@ mod tests {
         let (code, msg) = parse_outputs(&json!([{ ADDR: 0.01 }, { ADDR: "wat" }]), network)
             .expect_err("the same destination twice");
         assert_eq!(code, -8, "the unparseable second value is never reached");
-        assert_eq!(msg, format!("Invalid parameter, duplicated address: {ADDR}"));
+        assert_eq!(
+            msg,
+            format!("Invalid parameter, duplicated address: {ADDR}")
+        );
 
         // And the first value is the one a bad *first* entry is judged on.
         let (code, _) = parse_outputs(&json!([{ ADDR: "wat" }, { ADDR: 0.01 }]), network)
@@ -3047,11 +3423,10 @@ mod tests {
                 None,
                 bitcoin::Network::Regtest,
             )
-                .expect("well-formed request");
+            .expect("well-formed request");
             let hex = v.as_str().expect("hex string");
             let raw = hex::decode(hex).expect("valid hex");
-            let tx: bitcoin::Transaction =
-                bitcoin::consensus::deserialize(&raw).expect("valid tx");
+            let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&raw).expect("valid tx");
             u64::from(tx.input[0].sequence.0)
         };
 
@@ -3080,19 +3455,15 @@ mod tests {
     #[test]
     fn genesis_coinbase_txid_matches_the_known_constants() {
         assert_eq!(
-            genesis_coinbase_txid(bitcoin::Network::Bitcoin).to_string(),
+            genesis_coinbase_txid(Chain::Main).to_string(),
             "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
         );
         // Testnet3, signet and regtest reuse Satoshi's coinbase verbatim, so
         // they share mainnet's txid even though their block hashes differ.
-        for n in [
-            bitcoin::Network::Testnet,
-            bitcoin::Network::Signet,
-            bitcoin::Network::Regtest,
-        ] {
+        for n in [Chain::Testnet3, Chain::Signet, Chain::Regtest] {
             assert_eq!(
                 genesis_coinbase_txid(n),
-                genesis_coinbase_txid(bitcoin::Network::Bitcoin),
+                genesis_coinbase_txid(Chain::Main),
                 "{n:?} reuses the mainnet genesis coinbase"
             );
         }
@@ -3100,7 +3471,7 @@ mod tests {
         // Testnet4 does not: it carries its own coinbase message, which is
         // why the cache is keyed per network rather than computed once.
         assert_eq!(
-            genesis_coinbase_txid(bitcoin::Network::Testnet4).to_string(),
+            genesis_coinbase_txid(Chain::Testnet4).to_string(),
             "7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e"
         );
     }
@@ -3208,7 +3579,10 @@ mod tests {
             }],
         };
         let mut bytes = bitcoin::consensus::serialize(&tx);
-        assert!(decode_tx(&bytes, true, true).is_some(), "the fixture must decode");
+        assert!(
+            decode_tx(&bytes, true, true).is_some(),
+            "the fixture must decode"
+        );
         bytes.push(0xff);
         assert!(
             decode_tx(&bytes, true, true).is_none(),

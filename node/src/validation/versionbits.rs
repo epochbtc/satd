@@ -18,7 +18,9 @@
 //! caller may name any block, including one on a stale fork, and the height
 //! index describes the active chain alone.
 
-use bitcoin::{BlockHash, Network};
+use bitcoin::BlockHash;
+
+use crate::chain::Chain;
 
 /// `nStartTime` meaning "active from genesis" (Core's
 /// `BIP9Deployment::ALWAYS_ACTIVE`).
@@ -49,9 +51,9 @@ pub struct Bip9Deployment {
 /// Regtest is the only network where it runs: `nStartTime = 0`, a 144-block
 /// period and a threshold of 108. Everywhere else it is [`NEVER_ACTIVE`],
 /// which is why this is cheap to answer on a real chain.
-pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
-    match network {
-        Network::Regtest => Bip9Deployment {
+pub fn testdummy_deployment(chain: Chain) -> Bip9Deployment {
+    match chain {
+        Chain::Regtest => Bip9Deployment {
             bit: 28,
             start_time: 0,
             timeout: NO_TIMEOUT,
@@ -59,7 +61,7 @@ pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
             threshold: 108,
             period: 144,
         },
-        Network::Bitcoin | Network::Signet => Bip9Deployment {
+        Chain::Main | Chain::Signet => Bip9Deployment {
             bit: 28,
             start_time: NEVER_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -67,8 +69,9 @@ pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
             threshold: 1815,
             period: 2016,
         },
-        // Testnet3 and testnet4 use the 75% threshold.
-        _ => Bip9Deployment {
+        // Testnet3, testnet4 and testnet5 (Core #35861) use the 75%
+        // threshold.
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 => Bip9Deployment {
             bit: 28,
             start_time: NEVER_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -88,9 +91,9 @@ pub fn testdummy_deployment(network: Network) -> Bip9Deployment {
 /// parameters are still Core's, because a client reading them is asking what
 /// the deployment *is*, and on every network satd supports the outcome is
 /// already settled: taproot is active from a fixed height.
-pub fn taproot_deployment(network: Network) -> Bip9Deployment {
-    match network {
-        Network::Bitcoin => Bip9Deployment {
+pub fn taproot_deployment(chain: Chain) -> Bip9Deployment {
+    match chain {
+        Chain::Main => Bip9Deployment {
             bit: 2,
             start_time: 1_619_222_400,
             timeout: 1_628_640_000,
@@ -98,7 +101,7 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 1815,
             period: 2016,
         },
-        Network::Testnet => Bip9Deployment {
+        Chain::Testnet3 => Bip9Deployment {
             bit: 2,
             start_time: 1_619_222_400,
             timeout: 1_628_640_000,
@@ -106,7 +109,7 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 1512,
             period: 2016,
         },
-        Network::Regtest => Bip9Deployment {
+        Chain::Regtest => Bip9Deployment {
             bit: 2,
             start_time: ALWAYS_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -114,7 +117,7 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 108,
             period: 144,
         },
-        Network::Signet => Bip9Deployment {
+        Chain::Signet => Bip9Deployment {
             bit: 2,
             start_time: ALWAYS_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -122,8 +125,10 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             threshold: 1815,
             period: 2016,
         },
-        // Testnet4.
-        _ => Bip9Deployment {
+        // Testnet5 is newer than Core's taproot deployment, which Core
+        // #35861 does not define for it; reported as testnet4's, active
+        // from genesis.
+        Chain::Testnet4 | Chain::Testnet5 => Bip9Deployment {
             bit: 2,
             start_time: ALWAYS_ACTIVE,
             timeout: NO_TIMEOUT,
@@ -132,6 +137,32 @@ pub fn taproot_deployment(network: Network) -> Bip9Deployment {
             period: 2016,
         },
     }
+}
+
+/// `consensuscleanup` (BIP 54), where satd enforces it: Core #35793's
+/// regtest row and Core #35861's testnet5 row, both always active, bit 3.
+///
+/// `None` on every chain where [`crate::validation::pow::enforces_bip54`]
+/// is false. Core gives those chains a [`NEVER_ACTIVE`] row, and
+/// `getdeploymentinfo` skips a never-active deployment
+/// (`DeploymentEnabled`), so absent here and absent there agree. Like
+/// `taproot`, this is reported, not run: satd enforces BIP 54 by chain.
+pub fn consensuscleanup_deployment(chain: Chain) -> Option<Bip9Deployment> {
+    if !crate::validation::pow::enforces_bip54(chain) {
+        return None;
+    }
+    let (threshold, period) = match chain {
+        Chain::Regtest => (108, 144),
+        _ => (1512, 2016),
+    };
+    Some(Bip9Deployment {
+        bit: 3,
+        start_time: ALWAYS_ACTIVE,
+        timeout: NO_TIMEOUT,
+        min_activation_height: 0,
+        threshold,
+        period,
+    })
 }
 
 /// Core's `ThresholdState`.
@@ -200,7 +231,11 @@ pub trait BlockView {
 
 /// The ancestor of `hash` at `height`, or `None` if that is below genesis or
 /// the chain of parents is broken.
-fn ancestor<V: BlockView>(view: &V, hash: &BlockHash, height: u32) -> Option<(BlockHash, HeaderInfo)> {
+fn ancestor<V: BlockView>(
+    view: &V,
+    hash: &BlockHash,
+    height: u32,
+) -> Option<(BlockHash, HeaderInfo)> {
     let mut cur_hash = *hash;
     let mut cur = view.header(&cur_hash)?;
     if height > cur.height {
@@ -498,13 +533,13 @@ pub fn set_testdummy_override(dep: Bip9Deployment) -> Result<(), &'static str> {
 }
 
 /// [`testdummy_deployment`] with any regtest `-vbparams` override applied.
-pub fn testdummy_deployment_configured(network: Network) -> Bip9Deployment {
-    if network == Network::Regtest
+pub fn testdummy_deployment_configured(chain: Chain) -> Bip9Deployment {
+    if chain == Chain::Regtest
         && let Some(o) = TESTDUMMY_OVERRIDE.get()
     {
         return *o;
     }
-    testdummy_deployment(network)
+    testdummy_deployment(chain)
 }
 
 /// The block index, for the state machines here: any block, on any branch,
@@ -545,7 +580,9 @@ pub const VERSIONBITS_NUM_BITS: u8 = 29;
 /// stays in a period.
 #[derive(Default)]
 pub struct UnknownBitsMonitor {
-    cache: std::sync::Mutex<std::collections::HashMap<BlockHash, [ThresholdState; VERSIONBITS_NUM_BITS as usize]>>,
+    cache: std::sync::Mutex<
+        std::collections::HashMap<BlockHash, [ThresholdState; VERSIONBITS_NUM_BITS as usize]>,
+    >,
 }
 
 /// One network's parameters for [`UnknownBitsMonitor`].
@@ -558,14 +595,31 @@ pub struct UnknownBitsParams {
 }
 
 impl UnknownBitsParams {
-    pub fn for_network(network: Network) -> Self {
-        match network {
+    pub fn for_network(chain: Chain) -> Self {
+        match chain {
             // Taproot's activation height plus a confirmation window.
-            Network::Bitcoin => Self { period: 2016, threshold: 1815, min_height: 711_648 },
-            Network::Testnet => Self { period: 2016, threshold: 1512, min_height: 2_013_984 },
+            Chain::Main => Self {
+                period: 2016,
+                threshold: 1815,
+                min_height: 711_648,
+            },
+            Chain::Testnet3 => Self {
+                period: 2016,
+                threshold: 1512,
+                min_height: 2_013_984,
+            },
             // Regtest retargets daily (`nPowTargetTimespan` of a day).
-            Network::Regtest => Self { period: 144, threshold: 108, min_height: 0 },
-            _ => Self { period: 2016, threshold: 1512, min_height: 0 },
+            Chain::Regtest => Self {
+                period: 144,
+                threshold: 108,
+                min_height: 0,
+            },
+            // Testnet5: Core #35861's `MinBIP9WarningHeight = 0`.
+            Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => Self {
+                period: 2016,
+                threshold: 1512,
+                min_height: 0,
+            },
         }
     }
 }
@@ -617,7 +671,12 @@ impl UnknownBitsMonitor {
                 break *s;
             }
             to_compute.push(cursor);
-            match cursor.1.height.checked_sub(period).and_then(|h| ancestor(view, &cursor.0, h)) {
+            match cursor
+                .1
+                .height
+                .checked_sub(period)
+                .and_then(|h| ancestor(view, &cursor.0, h))
+            {
                 Some(older) => cursor = older,
                 None => break defined,
             }
@@ -628,7 +687,9 @@ impl UnknownBitsMonitor {
                 states[bit] = match states[bit] {
                     // Start time 0: started at the first period boundary.
                     ThresholdState::Defined => ThresholdState::Started,
-                    ThresholdState::Started if counts[bit] >= params.threshold => ThresholdState::LockedIn,
+                    ThresholdState::Started if counts[bit] >= params.threshold => {
+                        ThresholdState::LockedIn
+                    }
                     ThresholdState::LockedIn => ThresholdState::Active,
                     other => other,
                 };
@@ -653,7 +714,9 @@ impl UnknownBitsMonitor {
         let mut expected: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
         let mut cur = end;
         for _ in 0..period {
-            if cur.height >= min_height && (cur.version & VERSIONBITS_TOP_MASK) == VERSIONBITS_TOP_BITS {
+            if cur.height >= min_height
+                && (cur.version & VERSIONBITS_TOP_MASK) == VERSIONBITS_TOP_BITS
+            {
                 let window = cur.height / known.period.max(1);
                 let mask = *expected.entry(window).or_insert_with(|| {
                     let prev = (cur.height > 0).then_some(cur.prev);
@@ -753,7 +816,11 @@ mod tests {
         }
     }
 
-    const P: UnknownBitsParams = UnknownBitsParams { period: 2016, threshold: 1512, min_height: 0 };
+    const P: UnknownBitsParams = UnknownBitsParams {
+        period: 2016,
+        threshold: 1512,
+        min_height: 0,
+    };
 
     /// #976: a bit this node does not know that 75% of a period signals is
     /// locked in for the next period, and active for the one after: Core's
@@ -763,11 +830,26 @@ mod tests {
         // Period 1 (heights 2016..=4031) signals bit 5 in 1512 blocks.
         let chain = FakeChain::new(6100, 5, |h| (2016..2016 + 1512).contains(&h));
         let mon = UnknownBitsMonitor::default();
-        let td = testdummy_deployment(Network::Testnet4);
-        assert_eq!(mon.check(&chain, &chain.by_height[4030], P, &td), vec![], "still counting");
-        assert_eq!(mon.check(&chain, &chain.by_height[4031], P, &td), vec![(5, false)], "locked in");
-        assert_eq!(mon.check(&chain, &chain.by_height[6046], P, &td), vec![(5, false)]);
-        assert_eq!(mon.check(&chain, &chain.by_height[6047], P, &td), vec![(5, true)], "active");
+        let td = testdummy_deployment(Chain::Testnet4);
+        assert_eq!(
+            mon.check(&chain, &chain.by_height[4030], P, &td),
+            vec![],
+            "still counting"
+        );
+        assert_eq!(
+            mon.check(&chain, &chain.by_height[4031], P, &td),
+            vec![(5, false)],
+            "locked in"
+        );
+        assert_eq!(
+            mon.check(&chain, &chain.by_height[6046], P, &td),
+            vec![(5, false)]
+        );
+        assert_eq!(
+            mon.check(&chain, &chain.by_height[6047], P, &td),
+            vec![(5, true)],
+            "active"
+        );
 
         // One block short of the threshold: nothing.
         let chain = FakeChain::new(6100, 5, |h| (2016..2016 + 1511).contains(&h));
@@ -784,13 +866,27 @@ mod tests {
         // Signalled by every block but one per 144-block window, so a known
         // deployment needing all 144 stays started throughout.
         let chain = FakeChain::new(6100, 28, |h| h >= 2016 && h % 144 != 0);
-        let running = Bip9Deployment { threshold: 144, ..regtest_testdummy() };
-        let mon = UnknownBitsMonitor::default();
-        assert_eq!(state_for(&chain, Some(chain.by_height[6047]), &running), ThresholdState::Started);
-        assert_eq!(mon.check(&chain, &chain.by_height[6047], P, &running), vec![]);
+        let running = Bip9Deployment {
+            threshold: 144,
+            ..regtest_testdummy()
+        };
         let mon = UnknownBitsMonitor::default();
         assert_eq!(
-            mon.check(&chain, &chain.by_height[6047], P, &testdummy_deployment(Network::Testnet4)),
+            state_for(&chain, Some(chain.by_height[6047]), &running),
+            ThresholdState::Started
+        );
+        assert_eq!(
+            mon.check(&chain, &chain.by_height[6047], P, &running),
+            vec![]
+        );
+        let mon = UnknownBitsMonitor::default();
+        assert_eq!(
+            mon.check(
+                &chain,
+                &chain.by_height[6047],
+                P,
+                &testdummy_deployment(Chain::Testnet4)
+            ),
             vec![(28, true)]
         );
     }
@@ -800,10 +896,19 @@ mod tests {
     #[test]
     fn blocks_below_the_warning_height_do_not_count() {
         let chain = FakeChain::new(6100, 2, |h| (2016..4032).contains(&h));
-        let td = testdummy_deployment(Network::Testnet4);
-        let params = UnknownBitsParams { min_height: 4032, ..P };
-        assert_eq!(UnknownBitsMonitor::default().check(&chain, &chain.by_height[6047], params, &td), vec![]);
-        assert_eq!(UnknownBitsMonitor::default().check(&chain, &chain.by_height[6047], P, &td), vec![(2, true)]);
+        let td = testdummy_deployment(Chain::Testnet4);
+        let params = UnknownBitsParams {
+            min_height: 4032,
+            ..P
+        };
+        assert_eq!(
+            UnknownBitsMonitor::default().check(&chain, &chain.by_height[6047], params, &td),
+            vec![]
+        );
+        assert_eq!(
+            UnknownBitsMonitor::default().check(&chain, &chain.by_height[6047], P, &td),
+            vec![(2, true)]
+        );
     }
 
     /// A second check in the same period reads only the tip's ancestry down
@@ -811,18 +916,55 @@ mod tests {
     #[test]
     fn a_second_check_reuses_the_cached_periods() {
         let chain = FakeChain::new(6100, 5, |_| false);
-        let td = testdummy_deployment(Network::Testnet4);
+        let td = testdummy_deployment(Chain::Testnet4);
         let mon = UnknownBitsMonitor::default();
         let first = Counting(&chain, std::cell::Cell::new(0));
         mon.check(&first, &chain.by_height[6050], P, &td);
         assert!(first.1.get() > 6000, "the first check counts every period");
         let again = Counting(&chain, std::cell::Cell::new(0));
         mon.check(&again, &chain.by_height[6060], P, &td);
-        assert!(again.1.get() < 50, "the second read {} headers", again.1.get());
+        assert!(
+            again.1.get() < 50,
+            "the second read {} headers",
+            again.1.get()
+        );
     }
 
     fn regtest_testdummy() -> Bip9Deployment {
-        testdummy_deployment(Network::Regtest)
+        testdummy_deployment(Chain::Regtest)
+    }
+
+    /// Median-time-past is the median of the block and its ten ancestors,
+    /// or of all of them nearer genesis (times are `1000 + height`).
+    #[test]
+    fn median_time_past_is_the_median_of_eleven_ancestors() {
+        let chain = FakeChain::new(30, 0, |_| false);
+        assert_eq!(median_time_past(&chain, &hash_at(20)), Some(1_015));
+        assert_eq!(median_time_past(&chain, &hash_at(2)), Some(1_001));
+        assert_eq!(median_time_past(&chain, &hash_at(0)), Some(1_000));
+        assert_eq!(median_time_past(&chain, &hash_at(99)), None);
+    }
+
+    /// The known deployment's bit is excused per window of its own period.
+    /// Regtest's testdummy (period 144) is started through 2159, locked in
+    /// for 2160..=2303 and active from 2304, so in the 2016-block period
+    /// 2016..=4031, where every block sets bit 28, only the 1728 blocks from
+    /// 2304 count as signalling an unknown bit.
+    #[test]
+    fn the_known_bit_is_excused_window_by_window() {
+        let chain = FakeChain::new(4100, 28, |h| h >= 2016);
+        let td = regtest_testdummy();
+        assert_eq!(
+            state_for(&chain, Some(chain.by_height[2303]), &td),
+            ThresholdState::Active,
+            "premise: active from 2304"
+        );
+        let at = |threshold| {
+            let params = UnknownBitsParams { threshold, ..P };
+            UnknownBitsMonitor::default().check(&chain, &chain.by_height[4031], params, &td)
+        };
+        assert_eq!(at(1_728), vec![(28, false)]);
+        assert_eq!(at(1_729), vec![]);
     }
 
     /// A deployment nobody signals for stays `started` forever once the
@@ -1000,30 +1142,83 @@ mod tests {
     /// report a window the network does not have.
     #[test]
     fn deployment_parameters_match_core_v31_1() {
-        let rt = testdummy_deployment(Network::Regtest);
+        let rt = testdummy_deployment(Chain::Regtest);
         assert_eq!((rt.bit, rt.start_time, rt.timeout), (28, 0, NO_TIMEOUT));
         assert_eq!((rt.threshold, rt.period), (108, 144));
 
-        for net in [Network::Bitcoin, Network::Testnet, Network::Signet] {
+        for net in [Chain::Main, Chain::Testnet3, Chain::Signet] {
             let d = testdummy_deployment(net);
-            assert_eq!(d.start_time, NEVER_ACTIVE, "{net}: testdummy never runs");
+            assert_eq!(d.start_time, NEVER_ACTIVE, "{net:?}: testdummy never runs");
         }
-        assert_eq!(testdummy_deployment(Network::Bitcoin).threshold, 1815);
-        assert_eq!(testdummy_deployment(Network::Testnet).threshold, 1512);
+        assert_eq!(testdummy_deployment(Chain::Main).threshold, 1815);
+        assert_eq!(testdummy_deployment(Chain::Testnet3).threshold, 1512);
 
-        let main = taproot_deployment(Network::Bitcoin);
+        let main = taproot_deployment(Chain::Main);
         assert_eq!(main.bit, 2);
         assert_eq!(main.start_time, 1_619_222_400);
         assert_eq!(main.timeout, 1_628_640_000);
         assert_eq!(main.min_activation_height, 709_632);
         assert_eq!((main.threshold, main.period), (1815, 2016));
 
-        let t3 = taproot_deployment(Network::Testnet);
-        assert_eq!(t3.min_activation_height, 0, "no activation delay on testnet3");
+        let t3 = taproot_deployment(Chain::Testnet3);
+        assert_eq!(
+            t3.min_activation_height, 0,
+            "no activation delay on testnet3"
+        );
         assert_eq!(t3.threshold, 1512);
 
-        for net in [Network::Regtest, Network::Signet] {
-            assert_eq!(taproot_deployment(net).start_time, ALWAYS_ACTIVE, "{net}");
+        for net in [Chain::Regtest, Chain::Signet] {
+            assert_eq!(taproot_deployment(net).start_time, ALWAYS_ACTIVE, "{net:?}");
+        }
+
+        // Every field, on every network, so no network can borrow another's
+        // row: testnet3 ran a real signalling window, and regtest's period is
+        // its own 144.
+        let field = |d: Bip9Deployment| {
+            (
+                d.bit,
+                d.start_time,
+                d.timeout,
+                d.min_activation_height,
+                d.threshold,
+                d.period,
+            )
+        };
+        for (net, want) in [
+            (
+                Chain::Testnet3,
+                (2, 1_619_222_400, 1_628_640_000, 0, 1512, 2016),
+            ),
+            (
+                Chain::Testnet4,
+                (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 1512, 2016),
+            ),
+            (Chain::Signet, (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 1815, 2016)),
+            (Chain::Regtest, (2, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 108, 144)),
+        ] {
+            assert_eq!(field(taproot_deployment(net)), want, "{net:?}");
+        }
+    }
+
+    /// `consensuscleanup` exists only where BIP 54 is enforced: testnet5,
+    /// always active from genesis (Core #35861). Regtest gets it only under
+    /// `-test=bip54`, a process-wide switch this unit test leaves alone.
+    #[test]
+    fn consensuscleanup_only_where_bip54_is_enforced() {
+        let t5 = consensuscleanup_deployment(Chain::Testnet5).expect("testnet5 row");
+        assert_eq!(
+            (
+                t5.bit,
+                t5.start_time,
+                t5.timeout,
+                t5.min_activation_height,
+                t5.threshold,
+                t5.period
+            ),
+            (3, ALWAYS_ACTIVE, NO_TIMEOUT, 0, 1512, 2016)
+        );
+        for net in [Chain::Main, Chain::Testnet3, Chain::Testnet4, Chain::Signet] {
+            assert_eq!(consensuscleanup_deployment(net), None, "{net:?}");
         }
     }
 }

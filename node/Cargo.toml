@@ -10,6 +10,8 @@ repository.workspace = true
 bitcoin = { workspace = true, features = ["secp-recovery"] }
 jsonrpsee = { workspace = true }
 tokio = { workspace = true }
+# `IPV6_V6ONLY` on the P2P listener (`PeerManager::bind_listener`).
+socket2 = "0.6"
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,7 +34,6 @@ lru = { workspace = true }
 # Fast, non-DoS-resistant hasher for the mempool's Txid/OutPoint-keyed maps.
 # Keys are already uniformly-distributed double-SHA256 hashes, so SipHash's
 # hash-flooding resistance buys nothing here while costing measurable CPU.
-rustc-hash = "2"
 crossbeam-channel = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
@@ -46,7 +47,14 @@ sha2 = "0.10"
 # Tor v3 .onion address derivation (checksum is SHA3-256; address is base32).
 sha3 = "0.10"
 data-encoding = "2"
-bip324 = "0.10"
+# DEFLATE for the crawl's gzip snapshots (`net/crawlsnapshot.rs` writes the
+# gzip framing). Already in the graph, through `backtrace`.
+miniz_oxide = "0.8"
+# MaxMind DB (`.mmdb`) reader for `-countryfile` (`net/country.rs`): DB-IP
+# IP to Country Lite or MaxMind GeoLite2 Country. Only `country.iso_code` is
+# read. ISC. No default features (no mmap): the file is read into memory.
+maxminddb = { version = "0.33", default-features = false }
+bip324 = "0.11.1"
 tls-config = { path = "../tls-config" }
 # Names the server-side TLS stream type for the Stratum listener. Already in
 # the graph through `tls-config`, with the same features.
@@ -103,3 +111,6 @@ satd-psbt = { path = "../satd-psbt", features = ["test-vectors"] }
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Decompresses the vendored BIP 54 test vectors (validation/testdata/bip54).
+# Pure Rust, no dependencies with the defaults off.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }

@@ -26,7 +26,9 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 mod conf;
+mod convert;
 mod policylint;
+mod remote;
 mod sign;
 mod sign_v2;
 mod signer;
@@ -34,7 +36,7 @@ mod signer;
 #[derive(Parser, Debug)]
 #[command(
     name = "sat-cli",
-    version,
+    version = env!("SATD_VERSION"),
     about = "Bitcoin-Core-compatible RPC client"
 )]
 struct Cli {
@@ -47,10 +49,24 @@ struct Cli {
     #[arg(long, help = "Use testnet4 network", global = true)]
     testnet4: bool,
 
+    #[arg(long, help = "Use testnet5 network", global = true)]
+    testnet5: bool,
+
     #[arg(long, help = "Use signet network", global = true)]
     signet: bool,
 
-    /// Bitcoin Core's `-chain=<name>`: main, test, testnet4, signet, regtest.
+    /// Bitcoin Core's `-signetchallenge=<hex>`: a custom signet keeps its
+    /// data, and so its cookie, in `signet_<message start>`.
+    #[arg(
+        long,
+        value_name = "HEX",
+        help = "Custom signet challenge (locates its cookie)",
+        global = true
+    )]
+    signetchallenge: Option<String>,
+
+    /// Bitcoin Core's `-chain=<name>`: main, test, testnet4, testnet5, signet,
+    /// regtest.
     #[arg(long, value_name = "NAME", help = "Chain to use", global = true)]
     chain: Option<String>,
 
@@ -64,6 +80,33 @@ struct Cli {
 
     #[arg(long, help = "RPC port", global = true)]
     rpcport: Option<u16>,
+
+    /// The full JSON-RPC endpoint, for a server that is not a node's own
+    /// listener: `https://node.example/rpc`. Sets the scheme, host, port
+    /// (default 80 / 443) and path, so it cannot be combined with
+    /// `-rpcconnect`, `-rpcport` or `-rpctls`; config-file `rpcconnect` and
+    /// `rpcport` are ignored.
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Full RPC endpoint URL (http:// or https://, with a path); replaces -rpcconnect/-rpcport/-rpctls",
+        global = true
+    )]
+    rpcurl: Option<String>,
+
+    /// Send `Authorization: Bearer <token>` instead of the cookie or
+    /// user/password, for satd's `-rpcauthbearer` layer or a gateway that
+    /// speaks it. The file holds the token alone (a trailing newline is
+    /// fine). Without this option the token may come from the
+    /// `SATD_RPCBEARER` environment variable; never from a command-line
+    /// value, which `ps` would show.
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Authenticate with the bearer token in FILE (else $SATD_RPCBEARER)",
+        global = true
+    )]
+    rpcbearerfile: Option<PathBuf>,
 
     #[arg(long, help = "RPC username", global = true)]
     rpcuser: Option<String>,
@@ -116,8 +159,21 @@ struct Cli {
     )]
     datadir: Option<PathBuf>,
 
+    /// Bitcoin Core's `-rpcwait`: retry until the server answers, while it
+    /// cannot be reached and while it answers -28 (warming up).
     #[arg(long, help = "Wait for server to start", global = true)]
     rpcwait: bool,
+
+    /// Bitcoin Core's `-rpcwaittimeout=<n>`: under `-rpcwait`, give up after
+    /// n seconds; 0 (the default) or less waits forever.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Timeout in seconds to wait for the RPC server to start, or 0 for no timeout (default: 0)",
+        global = true,
+        allow_hyphen_values = true
+    )]
+    rpcwaittimeout: Option<i64>,
 
     /// Bitcoin Core's `-generate` mines to a wallet address. satd has no
     /// wallet, so this is refused with a pointer to the keyless RPCs.
@@ -133,7 +189,9 @@ struct Cli {
     output: Option<String>,
 
     /// Bitcoin Core compat: send arguments as named JSON-RPC params.
-    /// `key=value` pairs on the command line become `{"key": value}`.
+    /// `key=value` pairs on the command line become `{"key": value}`, the
+    /// value converted by the same table as a positional argument; arguments
+    /// without `=` go, in order, into `args`.
     #[arg(long, global = true)]
     named: bool,
 
@@ -143,15 +201,27 @@ struct Cli {
     #[arg(long, global = true)]
     nonamed: bool,
 
-    /// Bitcoin Core compat: read RPC arguments from stdin, one per line.
+    /// Bitcoin Core compat: read extra RPC arguments from stdin, one per
+    /// line until EOF. With -stdinrpcpass, the first line is the password.
     /// Handled pre-parse; this flag is consumed before clap sees it.
-    #[arg(long, global = true, hide = true)]
+    #[arg(long, global = true)]
     stdin: bool,
 
-    /// Bitcoin Core compat: RPC client timeout in seconds (accepted and
-    /// ignored; sat-cli uses a fixed internal timeout).
+    /// Bitcoin Core compat: read the RPC password from the first line of
+    /// stdin (prompted for without echo on a terminal). Handled pre-parse.
     #[arg(long, global = true)]
-    rpcclienttimeout: Option<u64>,
+    stdinrpcpass: bool,
+
+    /// Bitcoin Core's `-rpcclienttimeout=<n>`: the timeout of each HTTP
+    /// request in seconds; 0 or less means none.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Timeout in seconds during HTTP requests, or 0 for no timeout (default: 900)",
+        global = true,
+        allow_hyphen_values = true
+    )]
+    rpcclienttimeout: Option<i64>,
 
     #[command(subcommand)]
     command: Cmd,
@@ -249,7 +319,11 @@ enum Cmd {
         allow_dangerous_filters: bool,
     },
     /// Bitcoin-Core-compatible raw RPC passthrough. Captures unknown
-    /// subcommands so `sat-cli getblockchaininfo` still works.
+    /// subcommands so `sat-cli getblockchaininfo` still works. Arguments are
+    /// converted as `bitcoin-cli` converts them: only those Core's table (or
+    /// satd's, for its own RPCs) lists as JSON are parsed; every other one is
+    /// sent as the string typed. For a method neither table knows, each
+    /// argument is parsed as JSON if it can be, else sent as a string.
     #[command(external_subcommand)]
     Raw(Vec<String>),
 }
@@ -337,12 +411,16 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         "regtest",
         "testnet",
         "testnet4",
+        "testnet5",
         "signet",
+        "signetchallenge",
         "chain",
         "conf",
         "generate",
         "rpcconnect",
         "rpcport",
+        "rpcurl",
+        "rpcbearerfile",
         "rpcuser",
         "rpcpassword",
         "rpccookiefile",
@@ -352,10 +430,12 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         "rpcclientkey",
         "datadir",
         "rpcwait",
+        "rpcwaittimeout",
         "output",
         "named",
         "nonamed",
         "stdin",
+        "stdinrpcpass",
         "rpcclienttimeout",
     ];
 
@@ -373,6 +453,65 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Stands in for the RPC method while clap parses a command line whose method
+/// comes from `-stdin`. Not a valid RPC name, so it can never be a real one.
+const STDIN_METHOD_PLACEHOLDER: &str = "\u{0}stdin-method";
+
+/// Remove every `--<name>` from the (normalized) arguments; true if any was
+/// there.
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    let flag = format!("--{name}");
+    let before = args.len();
+    args.retain(|a| *a != flag);
+    args.len() != before
+}
+
+/// Read what `-stdinrpcpass` and `-stdin` take from standard input: the
+/// password (first line) and the extra arguments (every other line).
+fn read_stdin_args(rpcpass: bool, args: bool) -> Result<(Option<String>, Vec<String>), String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let pass = if !rpcpass {
+        None
+    } else if stdin.is_terminal() {
+        Some(
+            rpassword::prompt_password("RPC password> ")
+                .map_err(|_| "-stdinrpcpass specified but failed to read from standard input")?,
+        )
+    } else {
+        match lines.next() {
+            Some(Ok(line)) => Some(line),
+            _ => {
+                return Err(
+                    "-stdinrpcpass specified but failed to read from standard input".into(),
+                );
+            }
+        }
+    };
+    let mut extra = Vec::new();
+    if args {
+        for line in lines {
+            extra.push(line.map_err(|e| format!("failed to read stdin: {e}"))?);
+        }
+    }
+    Ok((pass, extra))
+}
+
+/// Turn a raw passthrough call (`<method> [args...]`) into the method name and
+/// its serialized JSON-RPC `params`, converting arguments the way
+/// `bitcoin-cli` does: see `convert.rs`.
+fn convert_raw(args: &[String], named: bool) -> Result<(String, String), String> {
+    let method = args.first().cloned().unwrap_or_default();
+    let rest = args.get(1..).unwrap_or_default();
+    let params = if named {
+        convert::convert_named_values(&method, rest)?
+    } else {
+        convert::convert_values(&method, rest)?.to_string()
+    };
+    Ok((method, params))
 }
 
 /// Translate a structured `Cmd` into a raw `(method, params)` RPC call.
@@ -422,15 +561,8 @@ fn resolve_cmd(cmd: &Cmd) -> (String, Vec<serde_json::Value>) {
         Cmd::Policylint { .. } => {
             unreachable!("policylint is handled locally before RPC dispatch")
         }
-        Cmd::Raw(args) => {
-            let mut it = args.iter();
-            let method = it.next().cloned().unwrap_or_default();
-            let params: Vec<serde_json::Value> = it
-                .map(|p| {
-                    serde_json::from_str(p).unwrap_or_else(|_| serde_json::Value::String(p.clone()))
-                })
-                .collect();
-            (method, params)
+        Cmd::Raw(_) => {
+            unreachable!("raw RPC arguments are converted by convert_raw")
         }
     }
 }
@@ -557,7 +689,9 @@ fn render_storage_footprint(result: &serde_json::Value) -> String {
             (
                 c.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
                 c.get("sst_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
-                c.get("estimated_keys").and_then(|v| v.as_u64()).unwrap_or(0),
+                c.get("estimated_keys")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
                 c.get("pending_compaction_bytes")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0),
@@ -588,7 +722,10 @@ fn render_storage_footprint(result: &serde_json::Value) -> String {
             *pending as f64 / 1_048_576.0,
         ));
     }
-    let total = result.get("total_sst_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total = result
+        .get("total_sst_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let total_pending = result
         .get("total_pending_compaction_bytes")
         .and_then(|v| v.as_u64())
@@ -608,7 +745,10 @@ fn render_blockfile_audit(result: &serde_json::Value) -> String {
     let Some(files) = result.get("files").and_then(|v| v.as_array()) else {
         return format!("{}\n", serde_json::to_string_pretty(result).unwrap());
     };
-    let totals = result.get("totals").cloned().unwrap_or(serde_json::Value::Null);
+    let totals = result
+        .get("totals")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     let blocks_dir = result
         .get("blocks_dir")
         .and_then(|v| v.as_str())
@@ -654,7 +794,10 @@ fn render_blockfile_audit(result: &serde_json::Value) -> String {
     for f in files {
         let file_no = f.get("file_no").and_then(|v| v.as_u64()).unwrap_or(0);
         let size = f.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
-        let referenced = f.get("referenced_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let referenced = f
+            .get("referenced_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let slack = f.get("slack_bytes").and_then(|v| v.as_i64()).unwrap_or(0);
         let blocks = f
             .get("indexed_block_count")
@@ -677,12 +820,18 @@ fn render_blockfile_audit(result: &serde_json::Value) -> String {
     }
 
     if let Some(t) = totals.as_object() {
-        let size = t.get("file_bytes_total").and_then(|v| v.as_u64()).unwrap_or(0);
+        let size = t
+            .get("file_bytes_total")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let referenced = t
             .get("referenced_bytes_total")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let slack = t.get("slack_bytes_total").and_then(|v| v.as_i64()).unwrap_or(0);
+        let slack = t
+            .get("slack_bytes_total")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         let file_count = t.get("file_count").and_then(|v| v.as_u64()).unwrap_or(0);
         let pct = if size > 0 {
             (slack as f64 / size as f64) * 100.0
@@ -701,7 +850,10 @@ fn render_blockfile_audit(result: &serde_json::Value) -> String {
             .get("trailing_slack_total")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let gap = t.get("gap_slack_total").and_then(|v| v.as_u64()).unwrap_or(0);
+        let gap = t
+            .get("gap_slack_total")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         out.push_str(&format!(
             "  trailing slack: {:.2} GB  |  gap slack: {:.2} GB\n",
             trailing as f64 / 1_073_741_824.0,
@@ -732,22 +884,77 @@ async fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let mut normalized = normalize_args(raw_args);
 
-    // `-stdin`: read method + args from stdin before clap parsing.
-    if normalized.iter().any(|a| a == "--stdin" || a == "-stdin") {
-        use std::io::BufRead;
-        let stdin = std::io::stdin();
-        let mut stdin_args: Vec<String> = Vec::new();
-        for line in stdin.lock().lines() {
-            let line = line.unwrap_or_default();
-            if !line.is_empty() {
-                stdin_args.push(line);
+    // `-stdinrpcpass` and `-stdin`, as Core's `CommandLineRPC`
+    // (src/bitcoin-cli.cpp) reads them: the RPC password is the first line of
+    // standard input (prompted for without echo on a terminal), and `-stdin`
+    // then appends every remaining line as one argument, empty lines
+    // included. Read before clap parses, so the method itself may come from
+    // stdin.
+    let stdin_rpcpass = take_flag(&mut normalized, "stdinrpcpass");
+    let stdin_args = take_flag(&mut normalized, "stdin");
+    // Refused later in any case (`remote::resolve_bearer`); refused here too,
+    // so the password is not prompted for or read off a pipe first.
+    if stdin_rpcpass
+        && normalized
+            .iter()
+            .any(|a| a == "--rpcbearerfile" || a.starts_with("--rpcbearerfile="))
+    {
+        eprintln!(
+            "error: -rpcbearerfile cannot be combined with -stdinrpcpass: choose one credential"
+        );
+        std::process::exit(1);
+    }
+    let (rpcpass_from_stdin, stdin_lines) = if stdin_rpcpass || stdin_args {
+        match read_stdin_args(stdin_rpcpass, stdin_args) {
+            Ok(read) => read,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
             }
         }
-        normalized.retain(|a| a != "--stdin" && a != "-stdin");
-        normalized.extend(stdin_args);
-    }
+    } else {
+        (None, Vec::new())
+    };
 
-    let cli = match Cli::try_parse_from(normalized) {
+    // Stdin lines are RPC arguments, never options: they are added to the
+    // raw call after clap has parsed the command line, so a line such as
+    // `--named` or `--rpcuser=x` is sent as typed, as in Core.
+    let parsed = Cli::try_parse_from(&normalized).or_else(|e| {
+        use clap::error::ErrorKind;
+        // The method itself comes from stdin: parse the command line with a
+        // placeholder raw method, replaced below.
+        if !stdin_lines.is_empty()
+            && matches!(
+                e.kind(),
+                ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            )
+        {
+            let mut with_method = normalized.clone();
+            with_method.push(STDIN_METHOD_PLACEHOLDER.to_string());
+            Cli::try_parse_from(with_method)
+        } else {
+            Err(e)
+        }
+    });
+    let parsed = parsed.map(|mut cli| {
+        if !stdin_lines.is_empty() {
+            match &mut cli.command {
+                Cmd::Raw(args) => {
+                    if args.first().map(String::as_str) == Some(STDIN_METHOD_PLACEHOLDER) {
+                        args.clear();
+                    }
+                    args.extend(stdin_lines);
+                }
+                _ => {
+                    eprintln!("error: -stdin supplies arguments to a raw RPC call only");
+                    std::process::exit(1);
+                }
+            }
+        }
+        cli
+    });
+
+    let cli = match parsed {
         Ok(c) => c,
         Err(e) => {
             // `--version` and `--help` come back as `Err` from
@@ -756,10 +963,7 @@ async fn main() {
             // Without this branch the help/version output would be
             // emitted as a parse-error and sat-cli would exit 1.
             use clap::error::ErrorKind;
-            if matches!(
-                e.kind(),
-                ErrorKind::DisplayVersion | ErrorKind::DisplayHelp
-            ) {
+            if matches!(e.kind(), ErrorKind::DisplayVersion | ErrorKind::DisplayHelp) {
                 e.print().ok();
                 std::process::exit(0);
             }
@@ -827,12 +1031,16 @@ async fn main() {
         regtest: cli.regtest,
         testnet: cli.testnet,
         testnet4: cli.testnet4,
+        testnet5: cli.testnet5,
         signet: cli.signet,
         rpcconnect: cli.rpcconnect.clone(),
         rpcport: cli.rpcport,
+        rpcurl: cli.rpcurl.is_some(),
         rpcuser: cli.rpcuser.clone(),
-        rpcpassword: cli.rpcpassword.clone(),
+        // Core's `ForceSetArg("-rpcpassword", ...)`: stdin wins.
+        rpcpassword: rpcpass_from_stdin.or_else(|| cli.rpcpassword.clone()),
         rpccookiefile: cli.rpccookiefile.clone(),
+        signetchallenge: cli.signetchallenge.clone(),
     };
     let conn = match conf::resolve(&cli_conn, conf_file.as_ref(), &base_datadir, conf_path) {
         Ok(c) => c,
@@ -860,13 +1068,66 @@ async fn main() {
         ));
     }
 
+    // `-rpcurl` replaces `-rpcconnect` / `-rpcport` / `-rpctls`; a bearer
+    // token (`-rpcbearerfile`, else `SATD_RPCBEARER`) replaces the cookie
+    // and user/password. Neither changes anything when unused.
+    let rpc_url = match cli.rpcurl.as_deref().map(remote::parse_rpc_url).transpose() {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(u) = &rpc_url {
+        let flags = remote::EndpointFlags {
+            rpcconnect: cli.rpcconnect.is_some(),
+            rpcport: cli.rpcport.is_some(),
+            rpctls: cli.rpctls,
+        };
+        let tls_material = cli.rpccacert.is_some() || cli.rpcclientcert.is_some();
+        if let Err(e) = remote::check_url_conflicts(u, flags, tls_material) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+    let bearer = match remote::resolve_bearer(
+        cli.rpcbearerfile.as_deref(),
+        std::env::var_os(remote::BEARER_ENV),
+        remote::CredentialFlags {
+            rpcuser: cli.rpcuser.is_some(),
+            rpcpassword: cli.rpcpassword.is_some(),
+            rpccookiefile: cli.rpccookiefile.is_some(),
+            stdinrpcpass: stdin_rpcpass,
+        },
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let remote_mode = rpc_url.is_some() || bearer.is_some();
+
     // A missing cookie is fatal now unless `-rpcwait` is set, in which case
     // it is read again on every attempt: the node writes it as it starts.
-    let credentials = |fatal: bool| -> Option<(String, String)> {
+    // The value is the whole `Authorization` header.
+    let credentials = |fatal: bool| -> Option<zeroize::Zeroizing<String>> {
+        if let Some((token, _)) = &bearer {
+            return Some(zeroize::Zeroizing::new(format!(
+                "Bearer {}",
+                token.as_str()
+            )));
+        }
+        let basic = |user: &str, pass: &str| {
+            zeroize::Zeroizing::new(format!(
+                "Basic {}",
+                BASE64.encode(format!("{}:{}", user, pass))
+            ))
+        };
         match &conn.creds {
-            conf::Creds::UserPass(u, p) => Some((u.clone(), p.clone())),
+            conf::Creds::UserPass(u, p) => Some(basic(u, p)),
             conf::Creds::Cookie(path) => match read_cookie_file(path) {
-                Ok(creds) => Some(creds),
+                Ok((u, p)) => Some(basic(&u, &p)),
                 Err(e) if fatal => {
                     eprintln!(
                         "error: Could not locate RPC credentials. No authentication cookie could be found, and RPC password is not set.\n\
@@ -886,68 +1147,54 @@ async fn main() {
     let mut auth = credentials(!cli.rpcwait);
 
     let tls = tls_config::client::ClientTlsOptions {
-        enabled: cli.rpctls,
+        enabled: rpc_url.as_ref().map_or(cli.rpctls, |u| u.https),
         ca_cert: cli.rpccacert.clone(),
         client_cert: cli.rpcclientcert.clone(),
         client_key: cli.rpcclientkey.clone(),
     };
-    let url = tls.endpoint(&conn.host, conn.port);
+    let url = match &rpc_url {
+        Some(u) => u.url.clone(),
+        None => tls.endpoint(&conn.host, conn.port),
+    };
+    let (server_host, server_port) = match &rpc_url {
+        Some(u) => (u.host.clone(), u.port),
+        None => (conn.host.clone(), conn.port),
+    };
     let output = OutputFormat::parse(cli.output.as_deref());
 
-    let (method, params) = resolve_cmd(&cli.command);
-
-    let json_params: serde_json::Value = if cli.named {
-        if let Cmd::Raw(_) = &cli.command {
-            // Core's `RPCConvertNamedValues` (src/rpc/client.cpp): an argument
-            // with no `=` is a *positional* one. They are collected in order
-            // into the reserved `args` key, which the server expands into the
-            // leading argument slots. Dropping them instead -- which is what
-            // this did -- silently sent a different call than the operator
-            // typed (#672).
-            let mut obj = serde_json::Map::new();
-            let mut positional: Vec<serde_json::Value> = Vec::new();
-            for p in &params {
-                let Some(s) = p.as_str() else {
-                    positional.push(p.clone());
-                    continue;
-                };
-                match s.split_once('=') {
-                    Some((k, v)) => {
-                        let val: serde_json::Value = serde_json::from_str(v)
-                            .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
-                        obj.insert(k.to_string(), val);
-                    }
-                    None => {
-                        let val: serde_json::Value = serde_json::from_str(s)
-                            .unwrap_or_else(|_| serde_json::Value::String(s.to_string()));
-                        positional.push(val);
-                    }
-                }
+    let (method, params) = match &cli.command {
+        Cmd::Raw(args) => match convert_raw(args, cli.named) {
+            Ok(call) => call,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
             }
-            if !positional.is_empty() {
-                // `pushKVEnd` in Core: never overwrite an explicit `args=`.
-                obj.entry("args".to_string())
-                    .or_insert(serde_json::Value::Array(positional));
-            }
-            serde_json::Value::Object(obj)
-        } else {
-            serde_json::Value::Array(params)
+        },
+        cmd => {
+            let (method, params) = resolve_cmd(cmd);
+            (method, serde_json::Value::Array(params).to_string())
         }
-    } else {
-        serde_json::Value::Array(params)
     };
 
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "sat-cli",
-        "method": method,
-        "params": json_params,
-    });
+    // Assembled as text: `params` may carry a key twice (see
+    // `convert::convert_named_values`), which a JSON map cannot hold.
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":"sat-cli","method":{},"params":{}}}"#,
+        serde_json::Value::String(method),
+        params
+    );
 
     // A bad flag combination or unreadable PEM is fatal here rather than
     // per-request: every retry would fail identically, and `-rpcwait` would
     // spin forever on a typo in a path.
-    let client = match tls.build(reqwest::Client::builder()) {
+    let mut builder = reqwest::Client::builder();
+    let client_timeout = cli
+        .rpcclienttimeout
+        .unwrap_or(DEFAULT_HTTP_CLIENT_TIMEOUT_SECS);
+    if client_timeout > 0 {
+        builder = builder.timeout(std::time::Duration::from_secs(client_timeout as u64));
+    }
+    let client = match tls.build(builder) {
         Ok(client) => client,
         Err(e) => {
             eprintln!("error: {e}");
@@ -955,37 +1202,97 @@ async fn main() {
         }
     };
 
+    // Core's `ConnectAndCallRPC` (src/bitcoin-cli.cpp): under `-rpcwait`, a
+    // server that cannot be reached or answers -28 (RPC_IN_WARMUP) is retried
+    // once a second until `-rpcwaittimeout` runs out (never, at 0 or less);
+    // then, or at once without `-rpcwait`, the last transient error is
+    // reported as Core reports it.
+    let wait_timeout = cli.rpcwaittimeout.unwrap_or(0);
+    // A timeout too large to represent waits forever rather than panicking.
+    let deadline = (wait_timeout > 0)
+        .then(|| {
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(wait_timeout as u64))
+        })
+        .flatten();
+    let transient = |what: String| {
+        if cli.rpcwait && deadline.is_none_or(|d| std::time::Instant::now() < d) {
+            return;
+        }
+        eprintln!("error: timeout on transient error: {what}");
+        std::process::exit(1);
+    };
+    let cannot_connect = |e: &reqwest::Error| {
+        // Core puts libevent's reason in parentheses; the innermost source
+        // is the useful one here (`Connection refused`, a TLS failure).
+        let mut cause: &dyn std::error::Error = e;
+        while let Some(next) = cause.source() {
+            cause = next;
+        }
+        format!(
+            "Could not connect to the server {}:{} ({cause})\n\n\
+             Make sure the satd server is running and that you are connecting to the correct RPC port.\n\
+             Use \"sat-cli -help\" for more info.",
+            server_host, server_port
+        )
+    };
+
     loop {
         if auth.is_none() {
             auth = credentials(false);
         }
         // Only `-rpcwait` gets here without credentials: no cookie yet.
-        let Some((auth_user, auth_pass)) = auth.clone() else {
+        let Some(auth_header) = auth.clone() else {
+            transient(format!(
+                "Could not locate RPC credentials. No authentication cookie could be found, \
+                 and RPC password is not set.\nConfiguration file: {}",
+                conn.conf_path.display()
+            ));
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             continue;
         };
-        let auth_header = format!(
-            "Basic {}",
-            BASE64.encode(format!("{}:{}", auth_user, auth_pass))
-        );
-
         let result = client
             .post(&url)
             .header("Content-Type", "application/json")
-            .header("Authorization", &auth_header)
-            .json(&body)
+            .header("Authorization", auth_header.as_str())
+            .body(body.clone())
             .send()
             .await;
 
         match result {
             Ok(response) => {
                 if response.status() == 401 {
-                    eprintln!("error: Authorization failed (incorrect rpcuser or rpcpassword)");
+                    if bearer.is_some() {
+                        eprintln!("error: Authorization failed (bearer token refused)");
+                    } else {
+                        eprintln!("error: Authorization failed (incorrect rpcuser or rpcpassword)");
+                    }
                     std::process::exit(1);
                 }
+                let status = response.status();
 
-                let response_body: serde_json::Value = match response.json().await {
+                // The body is read, then parsed, in two steps: a connection
+                // that fails while the body is read (reset, `-rpcclienttimeout`)
+                // is Core's `CConnectionFailed`, which `-rpcwait` retries; a
+                // body that is not JSON is not.
+                let bytes = match response.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        transient(cannot_connect(&e));
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                let response_body: serde_json::Value = match serde_json::from_slice(&bytes) {
                     Ok(v) => v,
+                    // A gateway answers a wrong path, a refused capability
+                    // or a rate limit with an HTTP status and a body that
+                    // is not JSON-RPC: name the status, as bitcoin-cli
+                    // does, rather than the parse error.
+                    Err(_) if remote_mode && !status.is_success() => {
+                        eprintln!("error: server returned HTTP error {}", status.as_u16());
+                        std::process::exit(1);
+                    }
                     Err(e) => {
                         eprintln!("error: Failed to parse response: {}", e);
                         std::process::exit(1);
@@ -1000,6 +1307,11 @@ async fn main() {
                         .and_then(|m| m.as_str())
                         .unwrap_or("Unknown error");
                     let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+                    if cli.rpcwait && code == RPC_IN_WARMUP {
+                        transient("server in warmup".to_string());
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        continue;
+                    }
                     eprintln!("error code: {}\nerror message:\n{}", code, msg);
                     std::process::exit(1);
                 }
@@ -1010,7 +1322,8 @@ async fn main() {
                 break;
             }
             Err(e) => {
-                if cli.rpcwait && is_connection_error(&e) {
+                if is_connection_error(&e) {
+                    transient(cannot_connect(&e));
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     continue;
                 }
@@ -1021,8 +1334,14 @@ async fn main() {
     }
 }
 
+/// Core's `RPC_IN_WARMUP`: the server is up but still loading.
+const RPC_IN_WARMUP: i64 = -28;
+
+/// Core's `DEFAULT_HTTP_CLIENT_TIMEOUT` (src/bitcoin-cli.cpp), seconds.
+const DEFAULT_HTTP_CLIENT_TIMEOUT_SECS: i64 = 900;
+
 fn is_connection_error(e: &reqwest::Error) -> bool {
-    e.is_connect() || e.is_request()
+    e.is_connect() || e.is_request() || e.is_timeout()
 }
 
 /// Read one or more private keys. When stdin is a terminal, prompt without echo
@@ -1335,9 +1654,7 @@ fn run_sign_with_signer_v2(
     // to, or a signature over a transaction whose outputs are still
     // undetermined. Both are checked here, with the same code the node runs,
     // because the device is exactly the party a host cannot take on trust.
-    if has_silent_payments
-        && let Err(why) = verify_signer_reply(&original, &psbt)
-    {
+    if has_silent_payments && let Err(why) = verify_signer_reply(&original, &psbt) {
         eprintln!("error: {why}");
         return 1;
     }
@@ -1420,8 +1737,10 @@ fn verify_signer_reply(
     let signed = view.inputs().any(|i| {
         i.map().contains_type(satd_psbt::keys::input::PARTIAL_SIG)
             || i.map().contains_type(satd_psbt::keys::input::TAP_KEY_SIG)
-            || i.map().contains_type(satd_psbt::keys::input::FINAL_SCRIPTWITNESS)
-            || i.map().contains_type(satd_psbt::keys::input::FINAL_SCRIPTSIG)
+            || i.map()
+                .contains_type(satd_psbt::keys::input::FINAL_SCRIPTWITNESS)
+            || i.map()
+                .contains_type(satd_psbt::keys::input::FINAL_SCRIPTSIG)
     });
 
     for output in &report.outputs {
@@ -1642,7 +1961,9 @@ mod tests {
             "protocolversion": 70016,
             "localservices": "0000000000000409",
         });
-        let cmd = Cmd::Node { sub: NodeCmd::Version };
+        let cmd = Cmd::Node {
+            sub: NodeCmd::Version,
+        };
         let rendered = render_to_string(&cmd, &body, &OutputFormat::Pretty);
         assert!(rendered.contains("version:         270000"));
         assert!(rendered.contains("subversion:      /satd:0.1.0/"));

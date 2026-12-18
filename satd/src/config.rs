@@ -1,6 +1,6 @@
-use bitcoin::Network;
 use clap::CommandFactory;
 use clap::Parser;
+use node::chain::Chain;
 use node::events::core_zmq::{CoreZmqNotifier, CoreZmqTopic, DEFAULT_ZMQ_SNDHWM};
 use node::mempool::pool::PrevoutMetaLevel;
 use node::rpc::allowip::IpAllowEntry;
@@ -67,7 +67,8 @@ impl DbCacheSize {
 
     /// Parse Bitcoin-Core-compatible string: either a number (MB) or "auto".
     /// When "auto" is given without an explicit max, the cap is chosen based
-    /// on total system memory: 50% of MemTotal, min 450 MB, max 8192 MB.
+    /// on total memory: 50% of MemTotal, or of the process's memory cgroup
+    /// limit when that is lower, min 450 MB, max 8192 MB.
     fn parse(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("auto") {
@@ -82,7 +83,9 @@ impl DbCacheSize {
 }
 
 fn default_auto_max_mb() -> usize {
-    // Read MemTotal once at config-load time. When unavailable (non-Linux:
+    // Read MemTotal once at config-load time, clamped to the memory cgroup
+    // limit (systemd MemoryMax=, a container's --memory) so a confined node
+    // does not size its cache for the whole host. When unavailable (non-Linux:
     // /proc/meminfo doesn't exist), fall back to Core's default static
     // budget — NOT a larger value. The adaptive controller will separately
     // detect the missing meminfo and stay inactive. Together this keeps
@@ -235,7 +238,7 @@ impl Profile {
                 txindex: None,
                 prune: Some(0),
                 dbcache: Some(2048),
-                maxconnections: Some(125),
+                maxconnections: Some(node::net::manager::DEFAULT_MAX_PEER_CONNECTIONS),
                 minrelaytxfee: None,
                 network_regtest: false,
                 network_signet: false,
@@ -425,7 +428,7 @@ pub struct ProfileDefaults {
 /// Esplora and webhook secrets.
 #[derive(Clone)]
 pub struct Config {
-    pub network: Network,
+    pub chain: Chain,
     pub datadir: PathBuf,
     /// Alternative location for `blocks/`. `None` means use the
     /// default `<datadir>/blocks` (or network-suffixed equivalent
@@ -645,6 +648,10 @@ pub struct Config {
     /// Path to a Bitcoin Core `-asmap` file. When set, the addrman
     /// buckets by ASN instead of `/16` for eclipse resistance.
     pub asmap: Option<PathBuf>,
+    /// `-countryfile`: a MaxMind DB (`.mmdb`) country file for the crawl's
+    /// per-country totals; resolved against the datadir like `-asmap`.
+    /// `None` (the default) gives no country anywhere. satd-only.
+    pub countryfile: Option<PathBuf>,
     pub assumevalid: Option<String>,
     pub assumevalidage: u64,
     /// Stop running once the active-chain tip reaches this height
@@ -672,6 +679,15 @@ pub struct Config {
     /// on regtest, as testnet4 does. `main` installs it into the validation
     /// layer before any block is validated.
     pub regtest_bip94: bool,
+    /// satd's `-test=bip54` (regtest only): enforce BIP 54, the consensus
+    /// cleanup, on regtest, as testnet5 does. Core #35793 makes it always
+    /// active on regtest; satd keeps it behind this switch until Core
+    /// releases it. `main` installs it as it does `regtest_bip94`.
+    pub regtest_bip54: bool,
+    /// Core's `-test=addrman` (regtest only): a deterministic address book,
+    /// with a fixed slot key and seeded randomness. `main` sets it on the
+    /// peer manager before `peers.dat` is read.
+    pub test_addrman: bool,
     /// `-mocktime=N`: set the mock clock at startup (regtest only).
     pub mocktime: Option<u64>,
     // Mempool policy
@@ -758,6 +774,84 @@ pub struct Config {
     /// collected set holds; past it new `(outpoint, key)` pairs are refused
     /// and counted. Default 1,000,000. satd-only.
     pub napaggregatormax: usize,
+    /// `-peersurvey`: open one short survey connection at a time, every
+    /// `-peersurveyinterval`, to an address drawn uniformly from the address
+    /// book, and keep what each peer showed in `peersurvey.dat`. Default
+    /// false. satd-only.
+    /// `-altslots` above 0 turns it on unless it was set off (D26).
+    pub peersurvey: bool,
+    /// The survey is on only because `-altslots` turned it on.
+    pub peersurvey_implied: bool,
+    /// `-peersurveyinterval`: seconds between survey connections. Default
+    /// 60, or 120 when `-altslots` turned the survey on. satd-only.
+    pub peersurveyinterval: u64,
+    /// `-peersurveyprobes`: with `-peersurvey`, send the vetted probes on
+    /// each survey connection before it closes. Default true. satd-only.
+    pub peersurveyprobes: bool,
+    /// `-crawl`: walk the reachable network with short crawl sessions,
+    /// keeping what each address showed in `crawlbook.dat`. Default false.
+    /// satd-only. The other `crawl*` fields are its options, checked when
+    /// the config was read; [`Config::crawl_config`] hands them over.
+    pub crawl: bool,
+    /// `-crawlconcurrency`: clearnet crawl sessions open at once.
+    pub crawlconcurrency: usize,
+    /// `-crawltorconcurrency`: onion crawl sessions open at once.
+    pub crawltorconcurrency: usize,
+    /// `-crawlrate`: new crawl sessions a second, all networks.
+    pub crawlrate: u32,
+    /// `-crawlliveness`: seconds between liveness checks of a reachable
+    /// address.
+    pub crawlliveness: u64,
+    /// `-crawlreachablefor`: seconds after its last completed handshake an
+    /// address still counts as reachable; at least `crawlliveness`, which
+    /// is the default.
+    pub crawlreachablefor: u64,
+    /// `-crawlmaxage`: seconds past which an answer's entry is ignored.
+    pub crawlmaxage: u64,
+    /// `-crawlnet`: the networks the crawl may dial, in canonical names;
+    /// empty is every one the node reaches.
+    pub crawlnet: Vec<String>,
+    /// `-crawlbind`: the crawl's source addresses, at most one per family.
+    pub crawlbind: Vec<std::net::IpAddr>,
+    /// `-crawlproxy`: the SOCKS5 proxy the crawl's IPv4 and IPv6 dials go
+    /// through, an IP address and port.
+    pub crawlproxy: Option<std::net::SocketAddr>,
+    /// `-crawlseed`: addresses the crawl starts from.
+    pub crawlseed: Vec<String>,
+    /// `-crawluacomment`: a comment for the crawl's user agent.
+    pub crawluacomment: Option<String>,
+    /// `-crawlprobes`: send the vetted probes on discovery sessions.
+    pub crawlprobes: bool,
+    /// `-crawlexportkeyfile`: the keyed export's key, as given; relative
+    /// to the network's data directory. `None` is `crawlexport.key` there.
+    pub crawlexportkeyfile: Option<std::path::PathBuf>,
+    /// `-crawlexportmink`: an ASN with fewer nodes in a keyed export is
+    /// `"other"`.
+    pub crawlexportmink: u32,
+    /// `-peerflagpolicy`: `observe` (default), flags are information only,
+    /// or `evict`, inbound peers flagged `C`, `S` or `F` are evicted first
+    /// when an inbound slot is needed. satd-only.
+    pub peerflagpolicy: String,
+    /// `-maxoutboundfullrelay`: the full-relay outbound target out of IBD.
+    /// Default 8 (Core's `MAX_OUTBOUND_FULL_RELAY_CONNECTIONS`); above 16
+    /// only with `-enable-dangerously-large-outbound-peer-limit`, never
+    /// above 64. satd-only.
+    pub maxoutboundfullrelay: usize,
+    /// `-enable-dangerously-large-outbound-peer-limit`. satd-only.
+    pub dangerous_outbound_limit: bool,
+    /// `-altslots`: full-relay outbound slots filled by `-altprefer`'s
+    /// rules. Default 0. satd-only.
+    pub altslots: usize,
+    /// `-altprefer`, each rule in its canonical text, in priority order.
+    pub altprefer: Vec<String>,
+    /// `-altuatrust`: `strict`, `consistent` (default) or `any`.
+    pub altuatrust: String,
+    /// `-altfillwait`: seconds an alt-slot waits for a match before an
+    /// ordinary fallback peer takes it. Default 600.
+    pub altfillwait: u64,
+    /// `-altrotate`: hours a matched alt-slot peer holds its slot before
+    /// another matching candidate replaces it. Default 0 (never).
+    pub altrotate: u64,
     /// Bitcoin Core's `-networkactive`: start with P2P networking enabled.
     /// Default true; `-networkactive=0` boots with networking paused (no
     /// inbound accepts, no outbound dials) until `setnetworkactive true`.
@@ -780,6 +874,15 @@ pub struct Config {
     /// surfaces will serve; a busier script is refused. `0` means no
     /// cap. Default 200000 (`node_index::DEFAULT_MAX_HISTORY_ENTRIES`).
     pub addrindexmaxhistory: usize,
+    /// Most distinct subscribed scripthashes every connected block
+    /// recomputes in full; above it, only those the block touched. `0` is
+    /// always the touched ones. Default
+    /// [`node_index::config::DEFAULT_MAX_FULL_RECOMPUTE`].
+    pub addrindexmaxfullrecompute: usize,
+    /// Milliseconds a full recompute spends on the scripthashes the block
+    /// did not touch; the rest continue on the next block. `0` is no limit.
+    /// Default [`node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS`].
+    pub addrindexfullrecomputebudget: u64,
     /// Native Esplora REST server (see `docs/manual/src/native-protocol-surfaces.md`). On by
     /// default; `--esplora=0` disables. Requires `--addressindex=1`.
     pub esplora: bool,
@@ -825,6 +928,42 @@ pub struct Config {
     /// requests in flight and never sees a socket that sends nothing;
     /// this one does. `0` disables the cap.
     pub esplora_max_sockets: usize,
+    /// `-esploraproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Esplora connection and key the per-client limits on it.
+    pub esplora_proxy_protocol: bool,
+    /// `-esploraratelimit`: requests a second per client key (`0` off;
+    /// default 50 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_rate_limit: u32,
+    /// `-esploramaxinflightperclient`: requests in flight per client key
+    /// (`0` off; default 16 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient`: SSE streams per client key (`0` off;
+    /// default 8 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_sse_per_client: usize,
+    /// `-esploraproxybind` (repeatable): extra Esplora listeners that
+    /// require a PROXY protocol header, on loopback addresses only. The
+    /// other listeners are unchanged by them.
+    pub esplora_proxy_binds: Vec<String>,
+    /// `-esploraproxyauth`: `inherit` (the default, the server's auth) or
+    /// `none`, for the `-esploraproxybind` listeners.
+    pub esplora_proxy_auth: esplora_handlers::ProxyBindAuth,
+    /// `-esploraratelimit` on the `-esploraproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (50).
+    pub esplora_proxy_bind_rate_limit: u32,
+    /// `-esploramaxinflightperclient` on the `-esploraproxybind` listeners:
+    /// the explicit value, else the PROXY-on default (16).
+    pub esplora_proxy_bind_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient` on the `-esploraproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (8).
+    pub esplora_proxy_bind_max_sse_per_client: usize,
+    /// `-broadcastratelimit`: transactions a minute one client key may
+    /// broadcast through Electrum and Esplora together. Local clients
+    /// (loopback, not through a PROXY listener) are exempt. `0` disables.
+    pub broadcast_rate_limit: u32,
+    /// `-broadcastratelimittotal`: transactions a minute all non-local
+    /// clients together may broadcast through Electrum and Esplora. `0`
+    /// disables.
+    pub broadcast_rate_limit_total: u32,
     /// Hard cap on simultaneously-open SSE streams. Separate from
     /// `esplora_max_conns` because the request concurrency layer
     /// does not bound long-lived streaming bodies (review M2). `0`
@@ -854,7 +993,9 @@ pub struct Config {
     /// loopback on port 50001 (Electrum's standard plain-TCP port);
     /// expose via Tor / .onion rather than directly on the LAN per
     /// the operator advice in `docs/manual/src/configuration.md`.
-    pub electrum_bind: String,
+    /// `None` when `-electrumproxybind` is given without `-electrumbind`:
+    /// then no plain listener opens.
+    pub electrum_bind: Option<String>,
     /// Optional TLS bind. When set, `electrum_tls_cert` and
     /// `electrum_tls_key` MUST also be set. Standard Electrum TLS
     /// port is 50002.
@@ -881,6 +1022,28 @@ pub struct Config {
     pub electrum_mtls_client_allow: Vec<String>,
     /// Hard cap on simultaneously-open connections.
     pub electrum_max_conns: usize,
+    /// `-electrummaxconnsperip`: connections one IPv4 address or IPv6 /64
+    /// may hold at once (loopback exempt). `0` disables.
+    pub electrum_max_conns_per_ip: usize,
+    /// `-electrumproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Electrum connection and key the per-client limits on it.
+    pub electrum_proxy_protocol: bool,
+    /// `-electrumratelimit`: requests a second per client key (`0` off;
+    /// default 100 with `-electrumproxyprotocol=1`, else 0).
+    pub electrum_rate_limit: u32,
+    /// `-electrummaxsubsperclient`: scripthash subscriptions per client key
+    /// across its connections (`0` off; default 10000 with
+    /// `-electrumproxyprotocol=1`, else 0).
+    pub electrum_max_subs_per_client: usize,
+    /// `-electrumproxybind` (repeatable): extra Electrum listeners that
+    /// require a PROXY protocol header, on loopback addresses only.
+    pub electrum_proxy_binds: Vec<String>,
+    /// `-electrumratelimit` on the `-electrumproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (100).
+    pub electrum_proxy_bind_rate_limit: u32,
+    /// `-electrummaxsubsperclient` on the `-electrumproxybind` listeners:
+    /// the explicit value, else the PROXY-on default (10000).
+    pub electrum_proxy_bind_max_subs_per_client: usize,
     /// Per-connection scripthash subscription cap.
     pub electrum_max_subs_per_conn: usize,
     /// Per-request timeout (seconds). Wraps the dispatch path
@@ -889,9 +1052,15 @@ pub struct Config {
     /// connection slot indefinitely. A timed-out dispatch returns
     /// `bad_request("request timed out after Ns")` on the wire.
     pub electrum_request_timeout: u64,
+    /// `-electrumidletimeout` (seconds): close a connection that completes
+    /// no request line for this long. `0` leaves idle connections open.
+    pub electrum_idle_timeout: u64,
     /// Max requests in a single JSON-RPC batch line. Excess batches
     /// are rejected with `bad_request`.
     pub electrum_max_batch_requests: usize,
+    /// Most bytes one JSON-RPC batch reply may hold. A batch whose
+    /// answers pass it is answered with one `response too large` error.
+    pub electrum_max_reply_bytes: usize,
     /// Max txs in a single `blockchain.transaction.broadcast_package`
     /// call. Excess packages are rejected with `bad_request`.
     pub electrum_max_broadcast_package_txs: usize,
@@ -1029,6 +1198,9 @@ pub struct Config {
     /// Maximum simultaneous inbound peers from the same source IP
     /// (Core-style flood guard; default 3).
     pub maxinboundperip: usize,
+    /// Bitcoin Core's `-inboundrelaypercent` (v32): the share of inbound
+    /// slots, 0 to 100, that transaction-relaying peers may hold. Default 50.
+    pub inboundrelaypercent: usize,
     /// Bitcoin Core's `-blockreconstructionextratxn`: how many recently seen
     /// transactions that are not in the mempool (replaced, or refused by
     /// policy) are kept for compact block reconstruction. 0 keeps none.
@@ -1093,6 +1265,10 @@ pub struct Config {
     /// per outbound connection so Tor isolates each peer on its own circuit.
     /// Default true; only has effect when `-proxy`/`-onion` is set.
     pub proxyrandomize: bool,
+    /// Bitcoin Core's `-privatebroadcast`: a locally submitted transaction
+    /// is checked, kept out of the mempool and sent only over short-lived
+    /// connections through Tor, each to one random peer. Default false.
+    pub privatebroadcast: bool,
     pub onion: Option<String>,
     pub torcontrol: Option<String>,
     pub torpassword: Option<String>,
@@ -1218,7 +1394,7 @@ pub struct Config {
     /// DNS-SAN, case-insensitive). Empty means "any CA-signed cert"; non-empty
     /// narrows further.
     pub mcp_mtls_client_allow: Vec<String>,
-    /// Require bearer tokens (`mcp:*`) on the MCP HTTP server. Requires
+    /// Require bearer tokens (`mcp:*` or `mcp:read`) on the MCP HTTP server. Requires
     /// `authfile`. Default false (loopback-trust). Also the precondition for a
     /// non-loopback MCP bind.
     pub mcp_auth: bool,
@@ -1389,6 +1565,13 @@ pub struct Config {
     /// **unauthenticated and unencrypted**; non-loopback bindings are
     /// rejected unless `events_grpc_allow_remote` is also set.
     pub events_grpc_bind: Option<String>,
+    /// `--events-grpc-local-bind` (repeatable): extra events gRPC listeners
+    /// beside `events_grpc_bind`, serving the same service with the same
+    /// auth and the same server-wide caps, but always plain h2c (never TLS,
+    /// even when `events_grpc_tls_cert` is set) and on loopback addresses
+    /// only. For a gateway or reverse proxy on the same host. Requires
+    /// `events_grpc_bind`.
+    pub events_grpc_local_binds: Vec<String>,
     /// Permit `events_grpc_bind` to point at a non-loopback address.
     /// Default `false`. Operators must enable this explicitly *and*
     /// place the server behind a firewall, mTLS terminator, or auth
@@ -1530,6 +1713,11 @@ pub struct Config {
     /// up, so logging from inside the resolver would silently disappear
     /// (round-3 M2). Consumed once by `take_pending_notes`.
     pub pending_notes: Vec<ConfigNote>,
+    /// The connection and file caps the descriptor budget may shrink:
+    /// those the operator left at their defaults, by option name
+    /// (`crate::fd_budget`). A cap set on the command line or in the file
+    /// is not here and is budgeted at its value.
+    pub caps_at_default: Vec<&'static str>,
 }
 
 /// `Config` holds `rpcpassword`, `rpcauth`, `torpassword`, `esplorauserpass`
@@ -1539,10 +1727,100 @@ pub struct Config {
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("network", &self.network)
+            .field("network", &self.chain.network())
             .field("datadir", &self.datadir)
             .finish_non_exhaustive()
     }
+}
+
+/// A typed setting's value from the config file, through `get` (the
+/// `file_get` lookup in [`Config::load`]): `Ok(None)` when the file does not
+/// set it, an error naming the key and the value when the value does not
+/// parse. Every typed setting reads the file through here; the old
+/// `.and_then(|v| v.parse().ok())` turned `maxmempool=300MB` into the
+/// default without a word.
+fn file_value<T: std::str::FromStr>(
+    key: &str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<T>, String> {
+    match get(key) {
+        None => Ok(None),
+        Some(v) => v.parse().map(Some).map_err(|_| {
+            format!("Error reading configuration file: invalid value {v:?} for {key}")
+        }),
+    }
+}
+
+/// `-maxahead`: a block count, `N%` (stored as the sentinel
+/// `1_000_000_000 + N`, N capped at 100, resolved when the scheduler is
+/// built) or `all` (`u32::MAX`). Anything else is refused rather than read as
+/// the default.
+fn parse_maxahead(raw: &str) -> Result<u32, String> {
+    let invalid = || {
+        format!(
+            "invalid value {raw:?} for maxahead: expected a block count, \
+             a percentage (`N%`) or `all`"
+        )
+    };
+    if raw == "all" {
+        Ok(u32::MAX)
+    } else if let Some(pct) = raw.strip_suffix('%') {
+        let pct: u32 = pct.parse().map_err(|_| invalid())?;
+        Ok(1_000_000_000 + pct.min(100))
+    } else {
+        raw.parse().map_err(|_| invalid())
+    }
+}
+
+/// An integer option read the way Core's `GetArg<int>` reads an oversized
+/// one: a value past `int`'s range saturates to `i32::MAX` / `i32::MIN`
+/// (`LocaleIndependentAtoi`, `src/util/strencodings.h`) instead of failing
+/// the parse and silently falling back to the default. A value that is not
+/// a number at all is `None`, as before.
+fn saturating_int_arg(raw: &str) -> Option<i64> {
+    use std::num::IntErrorKind;
+    match raw.trim().parse::<i64>() {
+        Ok(n) => Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX))),
+        Err(e) => match e.kind() {
+            IntErrorKind::PosOverflow => Some(i64::from(i32::MAX)),
+            IntErrorKind::NegOverflow => Some(i64::from(i32::MIN)),
+            _ => None,
+        },
+    }
+}
+
+/// `--maxconnections` on the command line, saturated as
+/// [`saturating_int_arg`] does for the file, so an oversized value reaches
+/// the cap (and its warning) instead of a parse error.
+fn parse_maxconnections_arg(raw: &str) -> Result<usize, String> {
+    match saturating_int_arg(raw) {
+        Some(n) => usize::try_from(n)
+            .map_err(|_| "-maxconnections must be greater or equal than zero".to_string()),
+        None => Err(format!("invalid value '{raw}' for -maxconnections")),
+    }
+}
+
+/// `-blockversion` on the command line: Core's `GetIntArg<int>`, so a value
+/// past `int`'s range saturates instead of failing the parse.
+fn parse_blockversion_arg(raw: &str) -> Result<i64, String> {
+    saturating_int_arg(raw).ok_or_else(|| format!("invalid value {raw:?} for blockversion"))
+}
+
+/// Core v32.1's `-maxconnections` cap (bitcoin/bitcoin#35919,
+/// `AppInitParameterInteraction` in `src/init.cpp`): a value above
+/// [`node::net::manager::MAX_PEER_CONNECTIONS`] is lowered to it, with
+/// Core's warning text.
+fn clamp_maxconnections(maxconnections: &mut usize) -> Option<ConfigNote> {
+    let cap = node::net::manager::MAX_PEER_CONNECTIONS;
+    if *maxconnections <= cap {
+        return None;
+    }
+    let note = ConfigNote {
+        level: NoteLevel::Warn,
+        message: format!("Reducing -maxconnections from {maxconnections} to {cap}."),
+    };
+    *maxconnections = cap;
+    Some(note)
 }
 
 /// A deferred operator-facing note emitted during config load. Its
@@ -1563,7 +1841,11 @@ impl Config {
     /// `-addrindexmaxhistory` as the history cap the index surfaces
     /// enforce: `0` (no cap) is `usize::MAX`.
     pub fn address_history_cap(&self) -> usize {
-        if self.addrindexmaxhistory == 0 { usize::MAX } else { self.addrindexmaxhistory }
+        if self.addrindexmaxhistory == 0 {
+            usize::MAX
+        } else {
+            self.addrindexmaxhistory
+        }
     }
 
     /// Load configuration by merging CLI args → config file → defaults.
@@ -1607,19 +1889,28 @@ impl Config {
         {
             let mut past_separator = false;
             for (i, arg) in normalized.iter().enumerate() {
-                if i == 0 { continue; } // binary name
-                if arg == "--" { past_separator = true; continue; }
-                if past_separator { continue; } // after `--`, everything is positional
-                if arg.starts_with("--") || !arg.starts_with('-') { continue; }
+                if i == 0 {
+                    continue;
+                } // binary name
+                if arg == "--" {
+                    past_separator = true;
+                    continue;
+                }
+                if past_separator {
+                    continue;
+                } // after `--`, everything is positional
+                if arg.starts_with("--") || !arg.starts_with('-') {
+                    continue;
+                }
                 // The flag part is everything after the dash, up to `=`.
                 let flag = &arg[1..];
                 let flag_name = flag.split('=').next().unwrap_or(flag);
                 // Single-character flags pass through to clap (e.g. `-h`, `-V`).
-                if flag_name.len() <= 1 { continue; }
+                if flag_name.len() <= 1 {
+                    continue;
+                }
                 // Multi-character, single-dashed arg that nothing recognised.
-                eprintln!(
-                    "Error: Error parsing command line arguments: Invalid parameter {arg}"
-                );
+                eprintln!("Error: Error parsing command line arguments: Invalid parameter {arg}");
                 node::shutdown::exit_now(1);
             }
         }
@@ -1637,7 +1928,7 @@ impl Config {
                     // (including its own functional tests) greps for the word
                     // "version". clap's default is `satd <v>`, which does not
                     // contain it.
-                    println!("satd version {}", env!("CARGO_PKG_VERSION"));
+                    println!("satd version {}", node::VERSION);
                     node::shutdown::exit_now(0);
                 }
                 if e.kind() == ErrorKind::DisplayHelp {
@@ -1681,9 +1972,8 @@ impl Config {
     ///   key can never crash the daemon),
     /// - never panics on operator input.
     ///
-    /// The only side effect is a pair of benign `eprintln!` warnings on a
-    /// malformed `storageprofile`/`consensus` value (it falls back to the
-    /// default). These are idempotent and acceptable; do not add others.
+    /// The only side effects are idempotent `eprintln!` warnings; do not add
+    /// others.
     pub fn from_cli(cli: CliArgs) -> Result<Self, String> {
         // Resolve named profile (if any). Fields from the profile flow
         // through as a lower-priority default: CLI flags always override,
@@ -1713,9 +2003,11 @@ impl Config {
         };
 
         // Network resolution. Precedence (highest first):
-        //   1. CLI:  --chain=<name>, or --regtest/--testnet/--testnet4/--signet
+        //   1. CLI:  --chain=<name>, or --regtest/--testnet/--testnet4/
+        //      --testnet5/--signet
         //   2. config file (global scope): chain=<name>, or the bare
-        //      selectors regtest=1 / testnet=1 / testnet4=1 / signet=1
+        //      selectors regtest=1 / testnet=1 / testnet4=1 / testnet5=1 /
+        //      signet=1
         //   3. profile defaults
         //   4. mainnet
         //
@@ -1732,10 +2024,12 @@ impl Config {
             && (cli.regtest == Some(true)
                 || cli.testnet == Some(true)
                 || cli.testnet4 == Some(true)
+                || cli.testnet5 == Some(true)
                 || cli.signet == Some(true))
         {
             return Err(
-                "--chain conflicts with --regtest/--testnet/--testnet4/--signet — pass only one"
+                "--chain conflicts with --regtest/--testnet/--testnet4/--testnet5/--signet — \
+                 pass only one"
                     .to_string(),
             );
         }
@@ -1743,36 +2037,37 @@ impl Config {
         // `chain=` in the config-file global scope. The section-keyed
         // lookup is intentionally skipped because sections are themselves
         // chain-keyed — a `chain=` line inside `[main]` would be circular.
-        let chain_from_file_net: Option<Network> = config_file
+        let chain_from_file_net: Option<Chain> = config_file
             .as_ref()
             .and_then(|cf| cf.global.get("chain"))
             .and_then(|v: &Vec<String>| v.last())
             .map(|name| parse_chain_name(name))
             .transpose()?;
         // Bare network selectors in the config-file global scope, matching
-        // Bitcoin Core. Only a true value (`1`/`true`/`yes`) selects; a
-        // false value (e.g. `regtest=0`) is treated as "not selected".
+        // Bitcoin Core. A true value ([`conf_bool`]: `regtest=`, `regtest=1`,
+        // `regtest=2`) selects; a false one (`regtest=0`) does not.
         let file_select = |key: &str| -> bool {
             config_file
                 .as_ref()
                 .and_then(|cf| cf.global.get(key))
                 .and_then(|v| v.last())
-                .and_then(|v| parse_bool(v))
+                .map(|v| conf_bool(v))
                 .unwrap_or(false)
         };
-        let mut file_bool_net: Option<Network> = None;
+        let mut file_bool_net: Option<Chain> = None;
         for (selected, net) in [
-            (file_select("regtest"), Network::Regtest),
-            (file_select("testnet"), Network::Testnet),
-            (file_select("testnet4"), Network::Testnet4),
-            (file_select("signet"), Network::Signet),
+            (file_select("regtest"), Chain::Regtest),
+            (file_select("testnet"), Chain::Testnet3),
+            (file_select("testnet4"), Chain::Testnet4),
+            (file_select("testnet5"), Chain::Testnet5),
+            (file_select("signet"), Chain::Signet),
         ] {
             if selected {
                 match file_bool_net {
                     Some(prev) if prev != net => {
                         return Err(
                             "config file selects more than one network — set only one of \
-                             regtest/testnet/testnet4/signet (or use chain=)"
+                             regtest/testnet/testnet4/testnet5/signet (or use chain=)"
                                 .to_string(),
                         );
                     }
@@ -1796,24 +2091,26 @@ impl Config {
         // `chain=`/`signet=1` in the file overrides a network-setting profile
         // (matching "explicit settings override the profile"); they sit BELOW
         // the CLI flags so the command line still wins over the file.
-        let network = if let Some(name) = chain_from_cli {
+        let chain = if let Some(name) = chain_from_cli {
             parse_chain_name(name)?
         } else if cli.regtest == Some(true) {
-            Network::Regtest
+            Chain::Regtest
         } else if cli.testnet == Some(true) {
-            Network::Testnet
+            Chain::Testnet3
         } else if cli.testnet4 == Some(true) {
-            Network::Testnet4
+            Chain::Testnet4
+        } else if cli.testnet5 == Some(true) {
+            Chain::Testnet5
         } else if cli.signet == Some(true) {
-            Network::Signet
+            Chain::Signet
         } else if let Some(net) = chain_from_file_net.or(file_bool_net) {
             net
         } else if profile_defaults.network_regtest {
-            Network::Regtest
+            Chain::Regtest
         } else if profile_defaults.network_signet {
-            Network::Signet
+            Chain::Signet
         } else {
-            Network::Bitcoin
+            Chain::Main
         };
 
         // Section name for the active network. Matches Bitcoin Core's
@@ -1822,13 +2119,7 @@ impl Config {
         // picked up correctly. Before this PR, Signet fell through
         // to `[main]` — that silently merged mainnet operator
         // settings into a signet node, a real misconfiguration risk.
-        let section = match network {
-            Network::Regtest => "regtest",
-            Network::Testnet => "test",
-            Network::Testnet4 => "testnet4",
-            Network::Signet => "signet",
-            Network::Bitcoin => "main",
-        };
+        let section = chain.chain_name();
 
         // Resolve `includeconf` directives now that the active network
         // section is known. Core processes includes from the global
@@ -1848,14 +2139,11 @@ impl Config {
             config_file
                 .as_ref()
                 .and_then(|cf| cf.global.get("allowignoredconf").and_then(|v| v.first()))
-                .and_then(|v| parse_bool(v))
+                .map(|v| conf_bool(v))
                 .unwrap_or(false)
         });
         let mut include_notes: Vec<ConfigNote> = Vec::new();
-        let skip_includes = cli
-            .includeconf
-            .iter()
-            .any(|v| v == INCLUDECONF_NEGATED);
+        let skip_includes = cli.includeconf.iter().any(|v| v == INCLUDECONF_NEGATED);
         if let Some(cf) = config_file.as_mut()
             && !skip_includes
         {
@@ -1886,11 +2174,12 @@ impl Config {
             // Format the value exactly as Bitcoin Core does: boolean-like
             // values (`true`/`false`) are bare, file paths are quoted.
             let val = cli_includeconf[0];
-            let display_val = if val == "true" || val == "false" || val == "1" || val == "0" || val.is_empty() {
-                format!("-includeconf={val}")
-            } else {
-                format!("-includeconf=\"{val}\"")
-            };
+            let display_val =
+                if val == "true" || val == "false" || val == "1" || val == "0" || val.is_empty() {
+                    format!("-includeconf={val}")
+                } else {
+                    format!("-includeconf=\"{val}\"")
+                };
             return Err(format!(
                 "Error parsing command line arguments: \
                  -includeconf cannot be used from commandline; {display_val}",
@@ -1935,18 +2224,61 @@ impl Config {
                 .unwrap_or_default()
         };
 
+        // Which descriptor-budgeted caps were left at their defaults: set
+        // neither on the command line nor by a value in the file that
+        // parses, as each one's resolution below reads it.
+        let caps_at_default: Vec<&'static str> = {
+            let in_file = |key: &str, signed: bool| {
+                file_get(key).is_some_and(|v| {
+                    if signed {
+                        v.parse::<i32>().is_ok()
+                    } else {
+                        v.parse::<usize>().is_ok()
+                    }
+                })
+            };
+            [
+                ("maxopenfiles", cli.maxopenfiles.is_some(), true),
+                ("esploramaxsockets", cli.esploramaxsockets.is_some(), false),
+                ("esploramaxconns", cli.esploramaxconns.is_some(), false),
+                ("esplorasseconns", cli.esplorasseconns.is_some(), false),
+                ("electrummaxconns", cli.electrummaxconns.is_some(), false),
+                (
+                    "stratummaxconns",
+                    cli.stratum_args.stratummaxconns.is_some(),
+                    false,
+                ),
+                (
+                    "eventsgrpcmaxconns",
+                    cli.events_grpc_max_conns.is_some(),
+                    false,
+                ),
+                (
+                    "streamwsmaxsockets",
+                    cli.streamws_max_sockets.is_some(),
+                    false,
+                ),
+                ("streamwsmaxconns", cli.streamws_max_conns.is_some(), false),
+            ]
+            .into_iter()
+            .filter(|(key, on_cli, signed)| !on_cli && !in_file(key, *signed))
+            .map(|(key, _, _)| key)
+            .collect()
+        };
+
         // Merge: CLI > config file > defaults
         let rpcport = cli
             .rpcport
-            .or_else(|| file_get("rpcport").and_then(|v| v.parse().ok()))
-            .unwrap_or_else(|| default_rpc_port(network));
+            .or(file_value("rpcport", &file_get)?)
+            .unwrap_or_else(|| default_rpc_port(chain));
 
         // --rpcbind resolution: command line, then config file
         // (`merge_list`); if neither, single default loopback. Each entry
         // is `addr[:port]` per Bitcoin Core; bare addresses inherit
         // `rpcport`. Resolved to concrete `SocketAddr`s here so the
         // server-side binding code doesn't have to re-parse.
-        let rpcbind_raw: Vec<String> = merge_list(cli.rpcbind.clone(), file_get_all("rpcbind"), None);
+        let rpcbind_raw: Vec<String> =
+            merge_list(cli.rpcbind.clone(), file_get_all("rpcbind"), None);
         let mut rpcbind: Vec<SocketAddr> = Vec::new();
         let rpcbind_is_default = rpcbind_raw.is_empty();
         if rpcbind_is_default {
@@ -1962,9 +2294,8 @@ impl Config {
                 if rpcbind_port_is_invalid(entry) {
                     return Err(format!("Invalid port specified in -rpcbind: '{entry}'"));
                 }
-                let parsed = parse_rpcbind_entry(entry, rpcport).map_err(|e| {
-                    format!("invalid --rpcbind value {entry:?}: {e}")
-                })?;
+                let parsed = parse_rpcbind_entry(entry, rpcport)
+                    .map_err(|e| format!("invalid --rpcbind value {entry:?}: {e}"))?;
                 rpcbind.push(parsed);
             }
         }
@@ -1973,7 +2304,8 @@ impl Config {
         // Defer the "non-loopback bind requires non-empty allowlist"
         // check until both are parsed so the operator gets one clear
         // error message instead of two.
-        let rpcallowip_raw: Vec<String> = merge_list(cli.rpcallowip.clone(), file_get_all("rpcallowip"), None);
+        let rpcallowip_raw: Vec<String> =
+            merge_list(cli.rpcallowip.clone(), file_get_all("rpcallowip"), None);
         let mut rpcallowip: Vec<IpAllowEntry> = Vec::new();
         // satd has no CJDNS transport, so `-cjdnsreachable` does one thing
         // here, the thing Core does to the RPC allowlist: with it set, an
@@ -1981,7 +2313,7 @@ impl Config {
         // Core refuses an RFC4193 subnet (L bit clear) in `-rpcallowip`.
         let cjdnsreachable_setting = cli
             .cjdnsreachable
-            .or_else(|| file_get("cjdnsreachable").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("cjdnsreachable").map(|v| conf_bool(&v)));
         // Core's `IsArgSet("-cjdnsreachable")`, for `-onlynet=cjdns` below.
         let cjdnsreachable_set = cjdnsreachable_setting.is_some();
         let cjdnsreachable = cjdnsreachable_setting.unwrap_or(false);
@@ -2005,8 +2337,11 @@ impl Config {
         // satd is more explicit about the why.
         let any_non_loopback = rpcbind.iter().any(|a| !a.ip().is_loopback());
         if any_non_loopback && rpcallowip.is_empty() {
-            let exposed: Vec<String> =
-                rpcbind.iter().filter(|a| !a.ip().is_loopback()).map(|a| a.to_string()).collect();
+            let exposed: Vec<String> = rpcbind
+                .iter()
+                .filter(|a| !a.ip().is_loopback())
+                .map(|a| a.to_string())
+                .collect();
             return Err(format!(
                 "--rpcbind on non-loopback address(es) {exposed:?} requires at least one \
                 --rpcallowip entry. Add `--rpcallowip=<ip-or-cidr>` (or the matching \
@@ -2019,8 +2354,11 @@ impl Config {
         // --rpcauth resolution: command line, then config file (see
         // `merge_list`). A `-norpcauth` discards the entries before it, and
         // the config file's unless an entry follows it.
-        let rpcauth_raw: Vec<String> =
-            merge_list(cli.rpcauth.clone(), file_get_all("rpcauth"), Some(RPCAUTH_NEGATED));
+        let rpcauth_raw: Vec<String> = merge_list(
+            cli.rpcauth.clone(),
+            file_get_all("rpcauth"),
+            Some(RPCAUTH_NEGATED),
+        );
         let mut rpcauth: Vec<RpcAuthEntry> = Vec::new();
         for entry in &rpcauth_raw {
             // Core refuses to start on an empty or malformed `-rpcauth`, with
@@ -2085,7 +2423,7 @@ impl Config {
         // bearer tokens requires a token table to honor them against.
         let rpc_auth_bearer = cli
             .rpcauthbearer
-            .or_else(|| file_get("rpcauthbearer").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcauthbearer").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if rpc_auth_bearer && authfile.is_none() {
             return Err(
@@ -2104,11 +2442,11 @@ impl Config {
         // Defaults match Bitcoin Core (16 / 64).
         let rpc_threads = cli
             .rpcthreads
-            .or_else(|| file_get("rpcthreads").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcthreads", &file_get)?)
             .unwrap_or(16);
         let rpc_workqueue = cli
             .rpcworkqueue
-            .or_else(|| file_get("rpcworkqueue").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcworkqueue", &file_get)?)
             .unwrap_or(64);
 
         // Per-connection request timeout.  Bitcoin Core's libevent surface
@@ -2117,7 +2455,7 @@ impl Config {
         // default).  A value of 0 disables the timeout.
         let rpc_server_timeout_secs: u64 = cli
             .rpcservertimeout
-            .or_else(|| file_get("rpcservertimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcservertimeout", &file_get)?)
             .unwrap_or(30);
         let rpc_server_timeout = if rpc_server_timeout_secs > 0 {
             Some(std::time::Duration::from_secs(rpc_server_timeout_secs))
@@ -2134,7 +2472,7 @@ impl Config {
         // host benefits from more than this many API worker threads.
         let api_threads = cli
             .apithreads
-            .or_else(|| file_get("apithreads").and_then(|v| v.parse().ok()))
+            .or(file_value("apithreads", &file_get)?)
             .unwrap_or_else(default_api_threads)
             .clamp(1, 1024);
 
@@ -2146,7 +2484,7 @@ impl Config {
         // any, replaces the config file's.
         let rpc_readonly_port = cli
             .rpcreadonlyport
-            .or_else(|| file_get("rpcreadonlyport").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlyport", &file_get)?)
             .unwrap_or(8330);
         let rpc_readonly_bind_raw: Vec<String> = if !cli.rpcreadonlybind.is_empty() {
             cli.rpcreadonlybind.clone()
@@ -2190,20 +2528,21 @@ impl Config {
         // Read-only admission budget defaults to the main listener's values.
         let rpc_readonly_threads = cli
             .rpcreadonlythreads
-            .or_else(|| file_get("rpcreadonlythreads").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlythreads", &file_get)?)
             .unwrap_or(rpc_threads)
             .max(1);
         let rpc_readonly_workqueue = cli
             .rpcreadonlyworkqueue
-            .or_else(|| file_get("rpcreadonlyworkqueue").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlyworkqueue", &file_get)?)
             .unwrap_or(rpc_workqueue);
 
         // Read-only listener TLS + optional mTLS. Independent of the main
         // listener's `rpctls*`, mirroring the per-surface TLS shape used by
         // Esplora/Electrum. The handshake timeout is shared with the main RPC
         // TLS surface (`rpc_tls_handshake_timeout`), not a separate knob.
-        let rpc_readonly_tls_bind =
-            cli.rpcreadonlytlsbind.or_else(|| file_get("rpcreadonlytlsbind"));
+        let rpc_readonly_tls_bind = cli
+            .rpcreadonlytlsbind
+            .or_else(|| file_get("rpcreadonlytlsbind"));
         let rpc_readonly_tls_cert = cli
             .rpcreadonlytlscert
             .or_else(|| file_get("rpcreadonlytlscert").map(std::path::PathBuf::from));
@@ -2220,7 +2559,7 @@ impl Config {
         }
         let rpc_readonly_mtls = cli
             .rpcreadonlymtls
-            .or_else(|| file_get("rpcreadonlymtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcreadonlymtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let rpc_readonly_mtls_client_ca = cli
             .rpcreadonlymtlsclientca
@@ -2273,7 +2612,11 @@ impl Config {
         // value is parsed and stored but unused. Logging a warning
         // when set off-signet would be noisy for operators with a
         // single config used across networks via `[signet]` sections.
-        let signet_seed_nodes: Vec<String> = merge_list(cli.signetseednode.clone(), file_get_all("signetseednode"), None);
+        let signet_seed_nodes: Vec<String> = merge_list(
+            cli.signetseednode.clone(),
+            file_get_all("signetseednode"),
+            None,
+        );
 
         // -signetchallenge selects a custom signet (BIP 325). Parsed
         // from hex; rejected on non-signet networks (it has no meaning
@@ -2284,23 +2627,28 @@ impl Config {
             // (`ReadSigNetArgs`), where other scalar options take the last:
             // two challenges name two different signets, and picking one
             // would join the node to a network the operator may not mean.
-            let raw = merge_list(cli.signetchallenge.clone(), file_get_all("signetchallenge"), None);
+            let raw = merge_list(
+                cli.signetchallenge.clone(),
+                file_get_all("signetchallenge"),
+                None,
+            );
             if raw.len() > 1 {
                 return Err("-signetchallenge cannot be multiple values.".to_string());
             }
             match raw.into_iter().next() {
                 Some(hex) => {
-                    if network != Network::Signet {
+                    if chain != Chain::Signet {
                         return Err(format!(
-                            "signetchallenge is only valid on signet (network is {network:?}); \
-                             remove it or select signet with --signet / --chain=signet"
+                            "signetchallenge is only valid on signet (network is {:?}); \
+                             remove it or select signet with --signet / --chain=signet",
+                            chain.network()
                         ));
                     }
+                    // An empty challenge is a custom signet in Core
+                    // (`ReadSigNetArgs` accepts any hex, the empty string
+                    // included), with a datadir of its own.
                     let bytes = <Vec<u8> as bitcoin::hashes::hex::FromHex>::from_hex(hex.trim())
                         .map_err(|_| format!("-signetchallenge must be hex, not '{hex}'."))?;
-                    if bytes.is_empty() {
-                        return Err("signetchallenge must not be empty".to_string());
-                    }
                     Some(bytes)
                 }
                 None => None,
@@ -2322,7 +2670,7 @@ impl Config {
         // defaults to Core's 127.0.0.1:9051 at use time (see main.rs).
         let listenonion_setting = cli
             .listenonion
-            .or_else(|| file_get("listenonion").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("listenonion").map(|v| conf_bool(&v)));
         // Whether the operator named it, so the `-listen=0` interaction below
         // can soft-set it the way Core's `SoftSetBoolArg` does -- lowering the
         // default, never overriding a stated value.
@@ -2343,7 +2691,7 @@ impl Config {
         let onion = onion_raw.filter(|o| !o.is_empty() && o != "0");
         let dnsseed_setting = cli
             .dnsseed
-            .or_else(|| file_get("dnsseed").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("dnsseed").map(|v| conf_bool(&v)));
 
         let rpc_tls_bind = cli.rpctlsbind.or_else(|| file_get("rpctlsbind"));
         let rpc_tls_cert = cli
@@ -2363,7 +2711,7 @@ impl Config {
 
         let rpc_mtls = cli
             .rpcmtls
-            .or_else(|| file_get("rpcmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let rpc_mtls_client_ca = cli
             .rpcmtlsclientca
@@ -2385,13 +2733,11 @@ impl Config {
         };
         let rpc_disable_auth = cli
             .rpcdisableauth
-            .or_else(|| file_get("rpcdisableauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("rpcdisableauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let rpc_tls_handshake_timeout = cli
             .rpctlshandshaketimeout
-            .or_else(|| {
-                file_get("rpctlshandshaketimeout").and_then(|v| v.parse().ok())
-            })
+            .or(file_value("rpctlshandshaketimeout", &file_get)?)
             .unwrap_or(10);
 
         // mTLS validation, mirroring the other surfaces.
@@ -2441,29 +2787,30 @@ impl Config {
         // node reachable on the strength of a setting nothing could read.
         let listen_setting = cli
             .listen
-            .or_else(|| file_get("listen").and_then(|v| parse_bool(&v)));
+            .or_else(|| file_get("listen").map(|v| conf_bool(&v)));
         let listen_explicit = listen_setting.is_some();
         let mut listen = listen_setting.unwrap_or(true);
 
         let blocksonly = cli
             .blocksonly
-            .or_else(|| file_get("blocksonly").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("blocksonly").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // -v2transport defaults on, matching Bitcoin Core since v26.
         let v2transport = cli
             .v2transport
-            .or_else(|| file_get("v2transport").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("v2transport").map(|v| conf_bool(&v)))
             .unwrap_or(true);
         // -v2only is satd-specific and off by default; it implies v2transport.
         let v2only = cli
             .v2only
-            .or_else(|| file_get("v2only").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("v2only").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // -externalip: command line, then config file. Each entry is
         // `IP` or `IP:port`; a bare IP inherits the network P2P port.
-        let externalip_raw: Vec<String> = merge_list(cli.externalip.clone(), file_get_all("externalip"), None);
+        let externalip_raw: Vec<String> =
+            merge_list(cli.externalip.clone(), file_get_all("externalip"), None);
         let mut externalip: Vec<SocketAddr> = Vec::with_capacity(externalip_raw.len());
         let mut externalip_onion: Vec<(String, u16)> = Vec::new();
         for raw in &externalip_raw {
@@ -2471,8 +2818,8 @@ impl Config {
             if let Ok(sa) = s.parse::<SocketAddr>() {
                 externalip.push(sa);
             } else if let Ok(ip) = s.parse::<std::net::IpAddr>() {
-                externalip.push(SocketAddr::new(ip, default_p2p_port(network)));
-            } else if let Some(onion) = parse_onion_externalip(s, default_p2p_port(network)) {
+                externalip.push(SocketAddr::new(ip, default_p2p_port(chain)));
+            } else if let Some(onion) = parse_onion_externalip(s, default_p2p_port(chain)) {
                 // Core's manual hidden-service setup: the service is in
                 // `torrc`, and `-externalip` tells the node its address
                 // (#973). satd refused it at startup.
@@ -2486,7 +2833,8 @@ impl Config {
         }
 
         // -whitelist: per-subnet net permissions.
-        let whitelist_raw: Vec<String> = merge_list(cli.whitelist.clone(), file_get_all("whitelist"), None);
+        let whitelist_raw: Vec<String> =
+            merge_list(cli.whitelist.clone(), file_get_all("whitelist"), None);
         let mut whitelist: Vec<node::net::permissions::WhitelistEntry> =
             Vec::with_capacity(whitelist_raw.len());
         for raw in &whitelist_raw {
@@ -2501,11 +2849,11 @@ impl Config {
         // `perms@` prefix), matching Bitcoin Core.
         let whitelist_relay = cli
             .whitelistrelay
-            .or_else(|| file_get("whitelistrelay").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("whitelistrelay").map(|v| conf_bool(&v)))
             .unwrap_or(true);
         let whitelist_force_relay = cli
             .whitelistforcerelay
-            .or_else(|| file_get("whitelistforcerelay").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("whitelistforcerelay").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         for entry in &mut whitelist {
             entry.apply_global_relay_defaults(whitelist_relay, whitelist_force_relay);
@@ -2513,7 +2861,8 @@ impl Config {
 
         // -whitebind: extra permissioned listeners. `[perms@]addr`, addr
         // is a literal `IP:port` (a bare IP inherits the network port).
-        let whitebind_raw: Vec<String> = merge_list(cli.whitebind.clone(), file_get_all("whitebind"), None);
+        let whitebind_raw: Vec<String> =
+            merge_list(cli.whitebind.clone(), file_get_all("whitebind"), None);
         let mut whitebind: Vec<(SocketAddr, node::net::permissions::NetPermissions)> =
             Vec::with_capacity(whitebind_raw.len());
         for raw in &whitebind_raw {
@@ -2536,11 +2885,9 @@ impl Config {
             let sa = if let Ok(sa) = addr_str.parse::<SocketAddr>() {
                 sa
             } else if let Ok(ip) = addr_str.parse::<std::net::IpAddr>() {
-                SocketAddr::new(ip, default_p2p_port(network))
+                SocketAddr::new(ip, default_p2p_port(chain))
             } else {
-                return Err(format!(
-                    "whitebind: {addr_str:?} is not an IP or IP:port"
-                ));
+                return Err(format!("whitebind: {addr_str:?} is not an IP or IP:port"));
             };
             whitebind.push((sa, perms));
         }
@@ -2564,10 +2911,33 @@ impl Config {
             }
         };
 
+        // -countryfile: the country file, resolved against datadir as
+        // -asmap is; read and parsed at startup.
+        let countryfile: Option<PathBuf> = {
+            let raw = cli.countryfile.clone().or_else(|| file_get("countryfile"));
+            match raw {
+                Some(p) if p.trim().is_empty() => {
+                    return Err("-countryfile: an empty path".to_string());
+                }
+                Some(p) => {
+                    let path = if Path::new(&p).is_absolute() {
+                        PathBuf::from(&p)
+                    } else {
+                        base_datadir.join(&p)
+                    };
+                    if !path.exists() {
+                        return Err(format!("country file not found: {}", path.display()));
+                    }
+                    Some(path)
+                }
+                None => None,
+            }
+        };
+
         let port = cli
             .port
-            .or_else(|| file_get("port").and_then(|v| v.parse().ok()))
-            .unwrap_or_else(|| default_p2p_port(network));
+            .or(file_value("port", &file_get)?)
+            .unwrap_or_else(|| default_p2p_port(chain));
 
         // -bind: every listener the operator asked for. An explicit -bind
         // replaces the default listener entirely, as in Core -- it does not
@@ -2580,9 +2950,7 @@ impl Config {
             // node that binds nothing while its config plainly names listeners
             // -- discovered only when no peer ever connects in.
             if !listen && (!raw.is_empty() || !whitebind_raw.is_empty()) {
-                return Err(
-                    "Cannot set -bind or -whitebind together with -listen=0".to_string()
-                );
+                return Err("Cannot set -bind or -whitebind together with -listen=0".to_string());
             }
             if raw.is_empty() {
                 vec![BindSpec {
@@ -2742,20 +3110,27 @@ impl Config {
         // and Core's own condition is `-connect OR maxconnections <= 0`.
         // Parsed through `i64` so a negative value lands on Core's `<= 0`
         // branch instead of failing `usize::from_str` and silently falling
-        // through to the 125 default -- which left the node listening and
-        // accepting 125 peers where Core would have taken none.
-        let maxconnections: usize = cli
+        // through to the default -- which left the node listening and
+        // accepting peers where Core would have taken none.
+        let mut maxconnections: usize = cli
             .maxconnections
-            .or_else(|| {
-                file_get("maxconnections")
-                    .and_then(|v| v.trim().parse::<i64>().ok())
-                    .map(|n| usize::try_from(n).unwrap_or(0))
+            .or(match file_get("maxconnections") {
+                Some(v) => Some(
+                    saturating_int_arg(&v)
+                        .map(|n| usize::try_from(n).unwrap_or(0))
+                        .ok_or_else(|| {
+                            format!(
+                                "Error reading configuration file: invalid value {v:?} \
+                                 for maxconnections"
+                            )
+                        })?,
+                ),
+                None => None,
             })
             .or(profile_defaults.maxconnections)
-            .unwrap_or(125);
+            .unwrap_or(node::net::manager::DEFAULT_MAX_PEER_CONNECTIONS);
         let binds_requested = !bind_raw.is_empty() || !whitebind_raw.is_empty();
-        if !listen_explicit && !binds_requested && (!automatic_outbound || maxconnections == 0)
-        {
+        if !listen_explicit && !binds_requested && (!automatic_outbound || maxconnections == 0) {
             listen = false;
         }
         // `-proxy` soft-sets `-listen=0`, "to protect privacy, do not listen
@@ -2765,6 +3140,15 @@ impl Config {
         // set, so a bind still wins, as in Core.
         // Logging is not up yet; these join `pending_notes` below.
         let mut net_notes: Vec<ConfigNote> = Vec::new();
+        // Core v32.1 caps `-maxconnections` at `MAX_PEER_CONNECTIONS` (2000)
+        // in `AppInitParameterInteraction` (`src/init.cpp`, bitcoin/bitcoin
+        // #35919), after the listen soft-sets above have read the value and
+        // before the descriptor budget sees it. Every limit derived from it
+        // (the inbound slots, the transaction-relay inbound share) follows the
+        // capped value.
+        if let Some(note) = clamp_maxconnections(&mut maxconnections) {
+            net_notes.push(note);
+        }
         if !listen_explicit && !binds_requested && proxy.is_some() && listen {
             net_notes.push(ConfigNote {
                 level: NoteLevel::Info,
@@ -2793,9 +3177,7 @@ impl Config {
 
         // `-onlynet`, as Core's `AppInitMain` resolves it into
         // `g_reachable_nets`, with its startup refusals.
-        let onlynet_raw = {
-            merge_list(cli.onlynet.clone(), file_get_all("onlynet"), None)
-        };
+        let onlynet_raw = { merge_list(cli.onlynet.clone(), file_get_all("onlynet"), None) };
         let reachable = resolve_reachable(&ReachableInputs {
             onlynet: &onlynet_raw,
             cjdnsreachable_set,
@@ -2805,14 +3187,28 @@ impl Config {
             noonion,
             listenonion,
         })?;
+        let privatebroadcast = cli
+            .privatebroadcast
+            .or_else(|| file_get("privatebroadcast").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        check_private_broadcast(&PrivateBroadcastInputs {
+            privatebroadcast,
+            reachable: &reachable,
+            proxy: proxy.is_some(),
+            onion: onion.is_some(),
+            noonion,
+            automatic_outbound,
+        })?;
         // DNS seeds answer with IPv4/IPv6 only. Core soft-sets `-dnsseed=0`
         // when `-onlynet` excludes both, and refuses an explicit
         // `-dnsseed=1` (`InitParameterInteraction`, `AppInitMain`).
         let dnsseed = match dnsseed_setting {
             Some(true) if !reachable.clearnet() => {
-                return Err("Incompatible options: -dnsseed=1 was explicitly specified, but -onlynet \
+                return Err(
+                    "Incompatible options: -dnsseed=1 was explicitly specified, but -onlynet \
                      forbids connections to IPv4/IPv6"
-                    .to_string());
+                        .to_string(),
+                );
             }
             Some(v) => v,
             None if !reachable.clearnet() => {
@@ -2831,15 +3227,15 @@ impl Config {
         // by the time it reaches the `alert_peer_floor` field.
         let alert_peer_floor = cli
             .alert_peer_floor
-            .or_else(|| file_get("alertpeerfloor").and_then(|v| v.parse().ok()))
+            .or(file_value("alertpeerfloor", &file_get)?)
             .unwrap_or_else(|| {
                 if automatic_outbound {
-                    node::health::defaults::peer_floor_for(network, 0)
+                    node::health::defaults::peer_floor_for(chain, 0)
                 } else {
                     // A node told to dial N specific peers should alert below
                     // N, and one told to dial none should never alert for
                     // having none.
-                    node::health::defaults::peer_floor_for(network, named_connect_peers)
+                    node::health::defaults::peer_floor_for(chain, named_connect_peers)
                         .min(named_connect_peers as u64)
                 }
             });
@@ -2848,14 +3244,14 @@ impl Config {
 
         let assumevalidage = cli
             .assumevalidage
-            .or_else(|| file_get("assumevalidage").and_then(|v| v.parse().ok()))
+            .or(file_value("assumevalidage", &file_get)?)
             .unwrap_or(86400); // default: 24 hours
 
         // `0`, Core's default, is off (`m_stop_at_height && ...`). Taken as
         // a target, it stopped the node at the first block it connected.
         let stopatheight = cli
             .stopatheight
-            .or_else(|| file_get("stopatheight").and_then(|v| v.parse().ok()))
+            .or(file_value("stopatheight", &file_get)?)
             .filter(|&height| height != 0);
 
         // `-testactivationheight=name@height` (Core-compatible, regtest
@@ -2871,10 +3267,8 @@ impl Config {
             values.extend(file_get_all("testactivationheight"));
             if values.is_empty() {
                 None
-            } else if network != Network::Regtest {
-                eprintln!(
-                    "Warning: ignoring -testactivationheight, which applies only to regtest"
-                );
+            } else if chain != Chain::Regtest {
+                eprintln!("Warning: ignoring -testactivationheight, which applies only to regtest");
                 None
             } else {
                 let mut o = node::validation::script::TestActivationOverrides::default();
@@ -2888,9 +3282,7 @@ impl Config {
                     // negatives and anything >= INT_MAX; its from_chars-based
                     // parse also rejects a leading '+'.
                     let height = match height.parse::<i64>() {
-                        Ok(h) if (0..i32::MAX as i64).contains(&h)
-                            && !height.starts_with('+') =>
-                        {
+                        Ok(h) if (0..i32::MAX as i64).contains(&h) && !height.starts_with('+') => {
                             h as u32
                         }
                         _ => {
@@ -2918,23 +3310,28 @@ impl Config {
 
         // `-test=<option>` (Core-compatible, regtest only). Core refuses to
         // start when it is given on another chain, and warns about a name
-        // it does not know. satd has `bip94` only: Core's other options
-        // (`addrman`, `reindex_after_failure_noninteractive_yes`) are refused
-        // by name, since accepting and ignoring them would run the node
-        // differently from what the caller asked for.
-        let regtest_bip94 = {
+        // it does not know. satd has `bip94`, `addrman`, and `bip54` of its
+        // own (Core #35793 has BIP 54 always on for regtest instead): Core's
+        // other option (`reindex_after_failure_noninteractive_yes`) is
+        // refused by name, since accepting and ignoring it would run the
+        // node differently from what the caller asked for.
+        let (regtest_bip94, regtest_bip54, test_addrman) = {
             let mut values: Vec<String> = cli.test.clone();
             values.extend(file_get_all("test"));
-            if !values.is_empty() && network != Network::Regtest {
+            if !values.is_empty() && chain != Chain::Regtest {
                 return Err("-test=<option> can only be used with regtest".to_string());
             }
             let mut bip94 = false;
+            let mut bip54 = false;
+            let mut addrman = false;
             for v in &values {
                 match v.as_str() {
                     "bip94" => bip94 = true,
-                    "addrman" | "reindex_after_failure_noninteractive_yes" => {
+                    "bip54" => bip54 = true,
+                    "addrman" => addrman = true,
+                    "reindex_after_failure_noninteractive_yes" => {
                         return Err(format!(
-                            "satd does not support -test={v}; it supports -test=bip94 only."
+                            "satd does not support -test={v}; it supports -test=addrman, -test=bip94 and -test=bip54 only."
                         ));
                     }
                     _ => eprintln!(
@@ -2942,7 +3339,7 @@ impl Config {
                     ),
                 }
             }
-            bip94
+            (bip94, bip54, addrman)
         };
 
         // `-vbparams=deployment:start:end[:min_activation_height]`
@@ -2955,7 +3352,7 @@ impl Config {
             values.extend(file_get_all("vbparams"));
             if values.is_empty() {
                 None
-            } else if network != Network::Regtest {
+            } else if chain != Chain::Regtest {
                 eprintln!("Warning: ignoring -vbparams, which applies only to regtest");
                 None
             } else {
@@ -2963,7 +3360,9 @@ impl Config {
                 for v in &values {
                     let parts: Vec<&str> = v.split(':').collect();
                     if parts.len() < 3 || parts.len() > 4 {
-                        return Err(format!("Invalid vbparams (expecting deployment:start:end[:min_activation_height]): {v}"));
+                        return Err(format!(
+                            "Invalid vbparams (expecting deployment:start:end[:min_activation_height]): {v}"
+                        ));
                     }
                     // satd has no version-bits enforcement: every consensus
                     // rule it has is gated on a height. `testdummy` exists
@@ -2993,7 +3392,7 @@ impl Config {
                             format!("Invalid min_activation_height ({h}) for -vbparams")
                         })?,
                     };
-                    let base = node::validation::versionbits::testdummy_deployment(network);
+                    let base = node::validation::versionbits::testdummy_deployment(chain);
                     out = Some(node::validation::versionbits::Bip9Deployment {
                         start_time: start,
                         timeout,
@@ -3005,21 +3404,19 @@ impl Config {
             }
         };
 
-        let mocktime = cli
-            .mocktime
-            .or_else(|| file_get("mocktime").and_then(|v| v.parse().ok()));
+        let mocktime = cli.mocktime.or(file_value("mocktime", &file_get)?);
 
         // Mempool policy: CLI > config file > defaults
         let mempoolfullrbf = cli
             .mempoolfullrbf
-            .or_else(|| file_get("mempoolfullrbf").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mempoolfullrbf").map(|v| conf_bool(&v)))
             .unwrap_or(true); // full RBF on by default (matches Bitcoin Core v28+)
 
         let limitclustersize = resolve_limit_cluster_size(&cli.policy_size_args, &file_get)?;
 
         let maxmempool = cli
             .maxmempool
-            .or_else(|| file_get("maxmempool").and_then(|v| v.parse().ok()))
+            .or(file_value("maxmempool", &file_get)?)
             .unwrap_or(300); // MB
         // Core's floor (`CTxMemPool` `Flatten`): room for 40 of the largest
         // cluster (`-limitclustersize`, 101 kvB by default), rounded up to
@@ -3035,7 +3432,7 @@ impl Config {
 
         let quarantinemempool = cli
             .quarantinemempool
-            .or_else(|| file_get("quarantinemempool").and_then(|v| v.parse().ok()))
+            .or(file_value("quarantinemempool", &file_get)?)
             .unwrap_or(50); // MB (matches DEFAULT_QUARANTINE_MEMPOOL_SIZE)
 
         // Transaction-filtering policy file. CLI > file > unset. Absolute paths
@@ -3151,24 +3548,24 @@ impl Config {
         // and the `mempool_datacarrier` functional test passes.
         let datacarriersize = cli
             .datacarriersize
-            .or_else(|| file_get("datacarriersize").and_then(|v| v.parse().ok()))
+            .or(file_value("datacarriersize", &file_get)?)
             .unwrap_or(100_000);
 
         let datacarrier = cli
             .datacarrier
-            .or_else(|| file_get("datacarrier").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("datacarrier").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         let limitancestorcount = cli
             .policy_size_args
             .limitancestorcount
-            .or_else(|| file_get("limitancestorcount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitancestorcount", &file_get)?)
             .unwrap_or(25);
 
         let limitdescendantcount = cli
             .policy_size_args
             .limitdescendantcount
-            .or_else(|| file_get("limitdescendantcount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitdescendantcount", &file_get)?)
             .unwrap_or(25);
 
         // Core clamps rather than defaults: `mempool_args.cpp` errors when the
@@ -3177,7 +3574,7 @@ impl Config {
         let limitclustercount = cli
             .policy_size_args
             .limitclustercount
-            .or_else(|| file_get("limitclustercount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitclustercount", &file_get)?)
             .unwrap_or(node::mempool::policy::MAX_CLUSTER_COUNT);
         if limitclustercount > node::mempool::policy::MAX_CLUSTER_COUNT {
             return Err(format!(
@@ -3188,7 +3585,7 @@ impl Config {
 
         let mempoolexpiry = cli
             .mempoolexpiry
-            .or_else(|| file_get("mempoolexpiry").and_then(|v| v.parse().ok()))
+            .or(file_value("mempoolexpiry", &file_get)?)
             .unwrap_or(336); // hours
 
         let maxtipage = match cli.maxtipage {
@@ -3227,22 +3624,22 @@ impl Config {
 
         let permitbaremultisig = cli
             .permitbaremultisig
-            .or_else(|| file_get("permitbaremultisig").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("permitbaremultisig").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         let acceptnonstdtxn = cli
             .acceptnonstdtxn
-            .or_else(|| file_get("acceptnonstdtxn").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("acceptnonstdtxn").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         let allowdangerousfilters = cli
             .allowdangerousfilters
-            .or_else(|| file_get("allowdangerousfilters").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("allowdangerousfilters").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         let networkactive = cli
             .networkactive
-            .or_else(|| file_get("networkactive").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("networkactive").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         // Track whether txindex was explicitly disabled via the
@@ -3255,7 +3652,7 @@ impl Config {
         // an old `txindex=0` line is sitting in the config file.
         // Without this, the Esplora hard-fail below would refuse to
         // start despite the operator's clear intent.
-        let txindex_file = file_get("txindex").and_then(|v| parse_bool(&v));
+        let txindex_file = file_get("txindex").map(|v| conf_bool(&v));
         let txindex_explicitly_disabled = cli.txindex == Some(false)
             || (cli.txindex.is_none() && matches!(txindex_file, Some(false)));
         let mut txindex = cli.txindex.unwrap_or_else(|| {
@@ -3268,7 +3665,7 @@ impl Config {
         // pre-clap; see normalize_args) all disable it.
         let addressindex = cli
             .addressindex
-            .or_else(|| file_get("addressindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("addressindex").map(|v| conf_bool(&v)))
             .unwrap_or(true);
 
         // BIP 352 silent-payment tweak index. Off by default (runtime
@@ -3276,7 +3673,7 @@ impl Config {
         // (PR-3). Defaults byte-identical to a node that never sets it.
         let silentpaymentindex = cli
             .silentpaymentindex
-            .or_else(|| file_get("silentpaymentindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("silentpaymentindex").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // Per-scripthash subscription cap, server-wide. The default (50000)
@@ -3285,7 +3682,12 @@ impl Config {
         // raise this.
         // Resolved in a helper, to keep `from_cli`'s debug-build stack frame
         // from growing.
-        let (addrindexsubscriptions, addrindexmaxhistory) = resolve_addrindex_limits(cli.addrindex_args, &file_get);
+        let AddrIndexLimits {
+            subscriptions: addrindexsubscriptions,
+            max_history: addrindexmaxhistory,
+            max_full_recompute: addrindexmaxfullrecompute,
+            full_recompute_budget: addrindexfullrecomputebudget,
+        } = resolve_addrindex_limits(cli.addrindex_args, &file_get)?;
 
         // BIP 158 compact-block-filter index + peerblockfilters: see
         // the resolution block below near line 833 (it includes the
@@ -3298,7 +3700,7 @@ impl Config {
         // start the listener when addressindex=0 and logs the reason.
         let esplora = cli
             .esplora
-            .or_else(|| file_get("esplora").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("esplora").map(|v| conf_bool(&v)))
             .unwrap_or(true);
         let esplora_bind = cli
             .esplorabind
@@ -3317,20 +3719,101 @@ impl Config {
         };
         let esplora_request_timeout = cli
             .esplorarequesttimeout
-            .or_else(|| file_get("esplorarequesttimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("esplorarequesttimeout", &file_get)?)
             .unwrap_or(30);
         let esplora_max_conns = cli
             .esploramaxconns
-            .or_else(|| file_get("esploramaxconns").and_then(|v| v.parse().ok()))
+            .or(file_value("esploramaxconns", &file_get)?)
             .unwrap_or(256);
         let esplora_max_sockets = cli
             .esploramaxsockets
-            .or_else(|| file_get("esploramaxsockets").and_then(|v| v.parse().ok()))
+            .or(file_value("esploramaxsockets", &file_get)?)
             .unwrap_or(1024);
         let esplora_sse_max_conns = cli
             .esplorasseconns
-            .or_else(|| file_get("esplorasseconns").and_then(|v| v.parse().ok()))
+            .or(file_value("esplorasseconns", &file_get)?)
             .unwrap_or(esplora_max_conns);
+        // The per-client limits default on behind a PROXY listener, where
+        // every client arrives from the proxy, and off otherwise, so a
+        // listener without one serves as before.
+        let esplora_proxy_protocol = cli
+            .esploraproxyprotocol
+            .or_else(|| file_get("esploraproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        // A `-esploraproxybind` listener is always a PROXY listener, so
+        // its limits take the PROXY-on defaults whatever
+        // `-esploraproxyprotocol` says; the other listeners keep theirs.
+        let esplora_rate_limit_set = cli
+            .esploraratelimit
+            .or(file_value("esploraratelimit", &file_get)?);
+        let esplora_rate_limit = esplora_rate_limit_set.unwrap_or(if esplora_proxy_protocol {
+            esplora_handlers::config::DEFAULT_PROXY_RATE_LIMIT
+        } else {
+            0
+        });
+        let esplora_proxy_bind_rate_limit =
+            esplora_rate_limit_set.unwrap_or(esplora_handlers::config::DEFAULT_PROXY_RATE_LIMIT);
+        let esplora_max_inflight_per_client_set = cli
+            .esploramaxinflightperclient
+            .or(file_value("esploramaxinflightperclient", &file_get)?);
+        let esplora_max_inflight_per_client =
+            esplora_max_inflight_per_client_set.unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT
+            } else {
+                0
+            });
+        let esplora_proxy_bind_max_inflight_per_client = esplora_max_inflight_per_client_set
+            .unwrap_or(esplora_handlers::config::DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT);
+        let esplora_max_sse_per_client_set = cli
+            .esploramaxsseperclient
+            .or(file_value("esploramaxsseperclient", &file_get)?);
+        let esplora_max_sse_per_client =
+            esplora_max_sse_per_client_set.unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT
+            } else {
+                0
+            });
+        let esplora_proxy_bind_max_sse_per_client = esplora_max_sse_per_client_set
+            .unwrap_or(esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT);
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let esplora_proxy_binds = merge_list(
+            cli.esploraproxybind.clone(),
+            file_get_all("esploraproxybind"),
+            None,
+        );
+        validate_proxy_binds(
+            "esploraproxybind",
+            &esplora_proxy_binds,
+            &[("esplorabind", Some(&esplora_bind))],
+        )?;
+        let esplora_proxy_auth = cli
+            .esploraproxyauth
+            .clone()
+            .or_else(|| file_get("esploraproxyauth"))
+            .map(|s| {
+                s.parse::<esplora_handlers::ProxyBindAuth>()
+                    .map_err(|e| format!("--esploraproxyauth: {e}"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if esplora_proxy_auth == esplora_handlers::ProxyBindAuth::None
+            && esplora_proxy_binds.is_empty()
+        {
+            return Err(
+                "--esploraproxyauth=none requires --esploraproxybind (it sets the auth of \
+                 those listeners only)"
+                    .to_string(),
+            );
+        }
+        let broadcast_rate_limit = cli
+            .broadcastratelimit
+            .or(file_value("broadcastratelimit", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_PER_CLIENT_PER_MIN);
+        let broadcast_rate_limit_total = cli
+            .broadcastratelimittotal
+            .or(file_value("broadcastratelimittotal", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_TOTAL_PER_MIN);
         let esplora_auth = cli
             .esploraauth
             .or_else(|| file_get("esploraauth"))
@@ -3354,7 +3837,7 @@ impl Config {
         }
         let esplora_auth_bearer = cli
             .esploraauthbearer
-            .or_else(|| file_get("esploraauthbearer").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("esploraauthbearer").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if esplora_auth_bearer && authfile.is_none() {
             return Err(
@@ -3365,7 +3848,7 @@ impl Config {
         }
         let events_grpc_auth = cli
             .events_grpc_auth
-            .or_else(|| file_get("eventsgrpcauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("eventsgrpcauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if events_grpc_auth && authfile.is_none() {
             return Err(
@@ -3393,7 +3876,7 @@ impl Config {
         }
         let events_grpc_mtls = cli
             .events_grpc_mtls
-            .or_else(|| file_get("eventsgrpcmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("eventsgrpcmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let events_grpc_mtls_client_ca = cli
             .events_grpc_mtls_client_ca
@@ -3416,7 +3899,7 @@ impl Config {
         };
         let events_grpc_tls_handshake_timeout = cli
             .events_grpc_tls_handshake_timeout
-            .or_else(|| file_get("eventsgrpctlshandshaketimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("eventsgrpctlshandshaketimeout", &file_get)?)
             .unwrap_or(30);
         // mTLS requires the TLS cert/key and a client CA bundle; a non-empty
         // allowlist is meaningless without an mTLS handshake (no peer cert to
@@ -3432,10 +3915,14 @@ impl Config {
             return Err("--events-grpc-mtls=1 requires --events-grpc-mtls-client-ca".to_string());
         }
         if !events_grpc_mtls && !events_grpc_mtls_client_allow.is_empty() {
-            return Err("--events-grpc-mtls-client-allow requires --events-grpc-mtls=1".to_string());
+            return Err(
+                "--events-grpc-mtls-client-allow requires --events-grpc-mtls=1".to_string(),
+            );
         }
         let events_grpc_allow_remote = cli.events_grpc_allow_remote.unwrap_or_else(|| {
-            file_get("eventsgrpcallowremote").and_then(|v| parse_bool(&v)).unwrap_or(false)
+            file_get("eventsgrpcallowremote")
+                .map(|v| conf_bool(&v))
+                .unwrap_or(false)
         });
         // A routable events-gRPC bind must be authenticated — without bearer
         // auth or mTLS a public bind is an unauthenticated firehose of
@@ -3471,9 +3958,21 @@ impl Config {
                     .to_string(),
             );
         }
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind`; an address
+        // given twice is refused below.
+        let events_grpc_local_binds = merge_list(
+            cli.events_grpc_local_bind.clone(),
+            file_get_all("eventsgrpclocalbind"),
+            None,
+        );
+        let events_grpc_bind = cli
+            .events_grpc_bind
+            .clone()
+            .or_else(|| file_get("eventsgrpcbind"));
+        validate_events_grpc_local_binds(&events_grpc_local_binds, events_grpc_bind.as_ref())?;
         let streamws_auth = cli
             .streamws_auth
-            .or_else(|| file_get("streamwsauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("streamwsauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if streamws_auth && authfile.is_none() {
             return Err(
@@ -3483,7 +3982,9 @@ impl Config {
             );
         }
         let streamws_allow_remote = cli.streamws_allow_remote.unwrap_or_else(|| {
-            file_get("streamwsallowremote").and_then(|v| parse_bool(&v)).unwrap_or(false)
+            file_get("streamwsallowremote")
+                .map(|v| conf_bool(&v))
+                .unwrap_or(false)
         });
         // A routable streamws bind must be authenticated — same rule as the
         // events-gRPC sink. The transport has no TLS of its own, so a public
@@ -3498,7 +3999,7 @@ impl Config {
         }
         let mcp_auth = cli
             .mcpauth
-            .or_else(|| file_get("mcpauth").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mcpauth").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if mcp_auth && authfile.is_none() {
             return Err(
@@ -3509,7 +4010,7 @@ impl Config {
         }
         let mcp_allow_remote = cli
             .mcpallowremote
-            .or_else(|| file_get("mcpallowremote").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mcpallowremote").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if mcp_allow_remote && !mcp_auth {
             return Err(
@@ -3530,7 +4031,7 @@ impl Config {
             .or_else(|| file_get("mcpkey").map(std::path::PathBuf::from));
         let mcp_mtls = cli
             .mcpmtls
-            .or_else(|| file_get("mcpmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("mcpmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let mcp_mtls_client_ca = cli
             .mcpmtlsclientca
@@ -3612,7 +4113,7 @@ impl Config {
             .or_else(|| file_get("esploratlskey").map(std::path::PathBuf::from));
         let esplora_mtls = cli
             .esploramtls
-            .or_else(|| file_get("esploramtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("esploramtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let esplora_mtls_client_ca = cli
             .esploramtlsclientca
@@ -3650,13 +4151,16 @@ impl Config {
         if !esplora_mtls && !esplora_mtls_client_allow.is_empty() {
             return Err("--esploramtlsclientallow requires --esploramtls=1".to_string());
         }
-        if esplora_tls_bind.is_some()
-            && (esplora_tls_cert.is_none() || esplora_tls_key.is_none())
-        {
+        if esplora_tls_bind.is_some() && (esplora_tls_cert.is_none() || esplora_tls_key.is_none()) {
             return Err(
                 "--esploratlsbind requires --esploratlscert AND --esploratlskey".to_string(),
             );
         }
+        validate_proxy_binds(
+            "esploraproxybind",
+            &esplora_proxy_binds,
+            &[("esploratlsbind", esplora_tls_bind.as_ref())],
+        )?;
 
         // ── Metrics TLS ──────────────────────────────────────────
         // Same shape and the same partial-config refusals as the Esplora
@@ -3670,7 +4174,7 @@ impl Config {
             .or_else(|| file_get("metricstlskey").map(std::path::PathBuf::from));
         let metrics_mtls = cli
             .metricsmtls
-            .or_else(|| file_get("metricsmtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("metricsmtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let metrics_mtls_client_ca = cli
             .metricsmtlsclientca
@@ -3690,8 +4194,8 @@ impl Config {
                 })
                 .collect()
         };
-        let metrics_port_set = cli.metricsport.is_some()
-            || file_get("metricsport").and_then(|v| v.parse::<u16>().ok()).is_some();
+        let metrics_port_set =
+            cli.metricsport.is_some() || file_value::<u16>("metricsport", &file_get)?.is_some();
         if metrics_tls_bind.is_some() && !metrics_port_set {
             // The TLS listener is an addition to the plain one, never a
             // replacement: without the plain listener the image's
@@ -3707,9 +4211,7 @@ impl Config {
         if !metrics_mtls && !metrics_mtls_client_allow.is_empty() {
             return Err("--metricsmtlsclientallow requires --metricsmtls=1".to_string());
         }
-        if metrics_tls_bind.is_some()
-            && (metrics_tls_cert.is_none() || metrics_tls_key.is_none())
-        {
+        if metrics_tls_bind.is_some() && (metrics_tls_cert.is_none() || metrics_tls_key.is_none()) {
             return Err(
                 "--metricstlsbind requires --metricstlscert AND --metricstlskey".to_string(),
             );
@@ -3723,12 +4225,27 @@ impl Config {
         // ── Electrum ─────────────────────────────────────────────
         let electrum = cli
             .electrum
-            .or_else(|| file_get("electrum").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("electrum").map(|v| conf_bool(&v)))
             .unwrap_or(false);
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let electrum_proxy_binds = merge_list(
+            cli.electrumproxybind.clone(),
+            file_get_all("electrumproxybind"),
+            None,
+        );
+        // With `-electrumproxybind` and no `-electrumbind`, no plain
+        // listener opens: an Electrum server reachable only through its
+        // PROXY listeners (and a TLS one, if set). Otherwise the plain
+        // listener is as before, on its default address unless set.
         let electrum_bind = cli
             .electrumbind
             .or_else(|| file_get("electrumbind"))
-            .unwrap_or_else(|| "127.0.0.1:50001".to_string());
+            .or_else(|| {
+                electrum_proxy_binds
+                    .is_empty()
+                    .then(|| "127.0.0.1:50001".to_string())
+            });
         let electrum_tls_bind = cli.electrumtlsbind.or_else(|| file_get("electrumtlsbind"));
         let electrum_tls_cert = cli
             .electrumtlscert
@@ -3738,7 +4255,7 @@ impl Config {
             .or_else(|| file_get("electrumtlskey").map(std::path::PathBuf::from));
         let electrum_mtls = cli
             .electrummtls
-            .or_else(|| file_get("electrummtls").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("electrummtls").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let electrum_mtls_client_ca = cli
             .electrummtlsclientca
@@ -3768,27 +4285,74 @@ impl Config {
         // ElectrumConfig::default().
         let electrum_max_conns = cli
             .electrummaxconns
-            .or_else(|| file_get("electrummaxconns").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxconns", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS);
+        let electrum_max_conns_per_ip = cli
+            .electrummaxconnsperip
+            .or(file_value("electrummaxconnsperip", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS_PER_IP);
         let electrum_max_subs_per_conn = cli
             .electrummaxsubsperconn
-            .or_else(|| file_get("electrummaxsubsperconn").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxsubsperconn", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_SUBS_PER_CONN);
+        let electrum_proxy_protocol = cli
+            .electrumproxyprotocol
+            .or_else(|| file_get("electrumproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        // As for Esplora: a `-electrumproxybind` listener's limits take
+        // their PROXY-on defaults; the other listeners keep theirs.
+        let electrum_rate_limit_set = cli
+            .electrumratelimit
+            .or(file_value("electrumratelimit", &file_get)?);
+        let electrum_rate_limit = electrum_rate_limit_set.unwrap_or(if electrum_proxy_protocol {
+            electrum_proto::config::DEFAULT_PROXY_RATE_LIMIT
+        } else {
+            0
+        });
+        let electrum_proxy_bind_rate_limit =
+            electrum_rate_limit_set.unwrap_or(electrum_proto::config::DEFAULT_PROXY_RATE_LIMIT);
+        let electrum_max_subs_per_client_set = cli
+            .electrummaxsubsperclient
+            .or(file_value("electrummaxsubsperclient", &file_get)?);
+        let electrum_max_subs_per_client =
+            electrum_max_subs_per_client_set.unwrap_or(if electrum_proxy_protocol {
+                electrum_proto::config::DEFAULT_PROXY_MAX_SUBS_PER_CLIENT
+            } else {
+                0
+            });
+        let electrum_proxy_bind_max_subs_per_client = electrum_max_subs_per_client_set
+            .unwrap_or(electrum_proto::config::DEFAULT_PROXY_MAX_SUBS_PER_CLIENT);
+        validate_proxy_binds(
+            "electrumproxybind",
+            &electrum_proxy_binds,
+            &[
+                ("electrumbind", electrum_bind.as_ref()),
+                ("electrumtlsbind", electrum_tls_bind.as_ref()),
+            ],
+        )?;
         let electrum_request_timeout = cli
             .electrumrequesttimeout
-            .or_else(|| file_get("electrumrequesttimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("electrumrequesttimeout", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_REQUEST_TIMEOUT_SECS);
+        let electrum_idle_timeout = cli
+            .electrumidletimeout
+            .or(file_value("electrumidletimeout", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_IDLE_TIMEOUT_SECS);
         let electrum_max_batch_requests = cli
             .electrummaxbatchrequests
-            .or_else(|| file_get("electrummaxbatchrequests").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxbatchrequests", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_BATCH_REQUESTS);
+        let electrum_max_reply_bytes = cli
+            .electrummaxreplybytes
+            .or(file_value("electrummaxreplybytes", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_MAX_REPLY_BYTES);
         let electrum_max_broadcast_package_txs = cli
             .electrummaxbroadcastpackagetxs
-            .or_else(|| file_get("electrummaxbroadcastpackagetxs").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxbroadcastpackagetxs", &file_get)?)
             .unwrap_or(25);
         let electrum_fee_histogram_ttl = cli
             .electrumfeehistogramttl
-            .or_else(|| file_get("electrumfeehistogramttl").and_then(|v| v.parse().ok()))
+            .or(file_value("electrumfeehistogramttl", &file_get)?)
             .unwrap_or(10);
         let electrum_banner = cli.electrumbanner.or_else(|| file_get("electrumbanner"));
         // A blank override (`electrumservername=` with nothing after it, the
@@ -3836,12 +4400,7 @@ impl Config {
             stratum_v2_key,
             stratum_v2_max_channels,
             stratum_v2_jd,
-        } = resolve_stratum(
-            cli.stratum_args,
-            network,
-            &file_get,
-            &file_get_all,
-        )?;
+        } = resolve_stratum(cli.stratum_args, chain, &file_get, &file_get_all)?;
 
         // BIP 158 filter index. CLI `--blockfilterindex=<0|1|basic>`,
         // config `blockfilterindex=<0|1|basic>`, or
@@ -3857,9 +4416,10 @@ impl Config {
                 // instead would start the node with filters off and say
                 // nothing, discovered only when a light client gets no
                 // NODE_COMPACT_FILTERS.
-                Some(v) => Some(parse_blockfilterindex_value(v.clone()).ok_or_else(|| {
-                    format!("Unknown -blockfilterindex value {v}.")
-                })?),
+                Some(v) => Some(
+                    parse_blockfilterindex_value(v.clone())
+                        .ok_or_else(|| format!("Unknown -blockfilterindex value {v}."))?,
+                ),
                 None => None,
             })
             .unwrap_or(false);
@@ -3868,17 +4428,17 @@ impl Config {
         // config compat. `txospenderindex` is served by the address index.
         let coinstatsindex = cli
             .coinstatsindex
-            .or_else(|| file_get("coinstatsindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("coinstatsindex").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         let txospenderindex = cli
             .txospenderindex
-            .or_else(|| file_get("txospenderindex").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("txospenderindex").map(|v| conf_bool(&v)))
             .unwrap_or(false);
 
         // BIP 157 P2P advertisement and serving.
         let peerblockfilters = cli
             .peerblockfilters
-            .or_else(|| file_get("peerblockfilters").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("peerblockfilters").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         // TLS partial-config validation. The server-side `bind` also
         // catches this, but checking here lets us surface a friendlier
@@ -3917,7 +4477,7 @@ impl Config {
 
         let prune = cli
             .prune
-            .or_else(|| file_get("prune").and_then(|v| v.parse().ok()))
+            .or(file_value("prune", &file_get)?)
             .or(profile_defaults.prune)
             .unwrap_or(0); // 0 = no pruning
         // Core reserves `-prune=1` for *manual* pruning (`blockmanager_args.cpp`
@@ -3932,7 +4492,11 @@ impl Config {
         // the surfaces that need txindex -- applies to both. The budget is 0
         // in manual mode, so `prune > 0` is not that question; this is.
         let pruning = prune > 0 || prune_manual;
-        let prune_display = if prune_manual { "1".to_string() } else { prune.to_string() };
+        let prune_display = if prune_manual {
+            "1".to_string()
+        } else {
+            prune.to_string()
+        };
 
         // AssumeUTXO --fast-start source resolution + validation.
         //   - Remote sources MUST be https:// (TLS, validated certs).
@@ -4015,13 +4579,18 @@ impl Config {
         // Resolved in a helper, to keep this function's debug-build stack
         // frame from growing.
         let zmq = resolve_zmq_pub(cli.zmq_pub_args, config_file.as_ref(), section, &file_get)?;
-        pending_notes.extend(
-            zmq.notes.into_iter().map(|message| ConfigNote { level: NoteLevel::Warn, message }),
-        );
+        pending_notes.extend(zmq.notes.into_iter().map(|message| ConfigNote {
+            level: NoteLevel::Warn,
+            message,
+        }));
         // `-deprecatedrpc`. Core takes any name without checking it; satd
         // warns about a name it has no deprecated form for, so a migrated
         // `deprecatedrpc=` line is not silently a no-op.
-        let deprecatedrpc = merge_list(cli.deprecatedrpc.clone(), file_get_all("deprecatedrpc"), None);
+        let deprecatedrpc = merge_list(
+            cli.deprecatedrpc.clone(),
+            file_get_all("deprecatedrpc"),
+            None,
+        );
         for name in &deprecatedrpc {
             if !node::rpc::deprecated::KNOWN.contains(&name.as_str()) {
                 pending_notes.push(ConfigNote {
@@ -4119,8 +4688,7 @@ impl Config {
                 .and_then(parse_blockfilterindex_value)
                 .map(|v| !v)
                 .unwrap_or(false);
-        if peerblockfilters && !blockfilterindex_resolved && !blockfilterindex_explicitly_disabled
-        {
+        if peerblockfilters && !blockfilterindex_resolved && !blockfilterindex_explicitly_disabled {
             pending_notes.push(ConfigNote {
                 level: NoteLevel::Info,
                 message: "peerblockfilters is enabled; auto-enabling --blockfilterindex=basic \
@@ -4151,12 +4719,10 @@ impl Config {
             return Err("Prune mode is incompatible with -txospenderindex.".to_string());
         }
         if txospenderindex && !addressindex {
-            return Err(
-                "txospenderindex=1 with addressindex=0: refusing to start. \
+            return Err("txospenderindex=1 with addressindex=0: refusing to start. \
                  satd's spender index is kept by the address index — enable it with \
                  --addressindex=1, or set --txospenderindex=0."
-                    .into(),
-            );
+                .into());
         }
 
         // Validate auth consistency
@@ -4166,12 +4732,10 @@ impl Config {
 
         // Parsed here rather than inline below: `statuspage` is validated
         // against it.
-        let metricsport: Option<u16> = cli
-            .metricsport
-            .or_else(|| file_get("metricsport").and_then(|v| v.parse().ok()));
+        let metricsport: Option<u16> = cli.metricsport.or(file_value("metricsport", &file_get)?);
         let statuspage = cli
             .statuspage
-            .or_else(|| file_get("statuspage").and_then(|v| parse_bool(&v)))
+            .or_else(|| file_get("statuspage").map(|v| conf_bool(&v)))
             .unwrap_or(false);
         if statuspage && metricsport.is_none() {
             return Err(
@@ -4200,8 +4764,109 @@ impl Config {
             parsed
         };
 
+        let alt_slots =
+            resolve_alt_slots(&cli.alt_slot_args, &file_get, &file_get_all, maxconnections)?;
+        let crawl = resolve_crawl(&cli.crawl_args, &file_get, &file_get_all, chain)?;
+        let survey = resolve_survey(&cli.peer_survey_args, &file_get, alt_slots.altslots)?;
+        // Literal addresses only here: this runs on every SIGHUP reload
+        // too, where a name lookup could stall. Names are compared once, at
+        // startup (`Config::check_crawlproxy_tor_names`).
+        check_crawlproxy_not_tor(crawl.proxy, proxy.as_deref(), onion.as_deref(), false)?;
+
+        // `-dbcache`: MiB or `auto`. Resolved ahead of the struct below so an
+        // unparsable value, on the command line or in the file, is refused
+        // instead of read as the 450 MiB default.
+        // `-dbcache` (MiB or `auto`) and `-maxahead` (blocks, `N%` or `all`):
+        // resolved ahead of the struct below so an unparsable value is refused
+        // instead of read as the default. The file's value is checked even when
+        // the command line sets the key, as for every other typed setting
+        // ([`file_value`]).
+        // `-storageprofile` and `-consensus` (#1500): a value that names no
+        // profile or engine is refused, on the command line or in the file,
+        // rather than warned about and read as the default.
+        // `-blockversion`: Core reads it as an `int` (`GetIntArg`), so a value
+        // past its range saturates rather than wrapping. The file's value is
+        // checked even when the command line sets the key.
+        let blockversion = {
+            let from_file = file_get("blockversion")
+                .map(|v| {
+                    saturating_int_arg(&v).ok_or_else(|| {
+                        format!(
+                            "Error reading configuration file: invalid value {v:?} \
+                             for blockversion"
+                        )
+                    })
+                })
+                .transpose()?;
+            cli.blockversion.or(from_file)
+        };
+        let storage_profile = {
+            let parse = |raw: &str| {
+                raw.parse::<node::storage::profile::StorageProfile>()
+                    .map_err(|_| {
+                        format!(
+                            "invalid value {raw:?} for storageprofile: expected `ssd` \
+                             (or `nvme`, `fast`) or `hdd` (or `rotational`, `slow`)"
+                        )
+                    })
+            };
+            let from_file = file_get("storageprofile")
+                .map(|v| parse(&v).map_err(|e| format!("Error reading configuration file: {e}")))
+                .transpose()?;
+            match cli.storageprofile.as_deref() {
+                Some(v) => parse(v)?,
+                None => from_file.unwrap_or_default(),
+            }
+        };
+        let consensus = {
+            let parse = |raw: &str| {
+                ConsensusEngine::from_str(raw).ok_or_else(|| {
+                    format!(
+                        "invalid value {raw:?} for consensus: expected `cpp-shadow`, \
+                         `rust-shadow`, `cpp` or `rust`"
+                    )
+                })
+            };
+            let from_file = file_get("consensus")
+                .map(|v| parse(&v).map_err(|e| format!("Error reading configuration file: {e}")))
+                .transpose()?;
+            match cli.consensus.as_deref() {
+                Some(v) => parse(v)?,
+                None => from_file.unwrap_or(ConsensusEngine::CppShadow),
+            }
+        };
+
+        let dbcache_size = {
+            let parse = |raw: &str| {
+                DbCacheSize::parse(raw).ok_or_else(|| {
+                    format!("invalid value {raw:?} for dbcache: expected a size in MiB or `auto`")
+                })
+            };
+            let from_file = file_get("dbcache").map(|v| parse(&v)).transpose()?;
+            match cli.dbcache.as_deref() {
+                Some(v) => parse(v)?,
+                None => match from_file {
+                    Some(size) => size,
+                    None => parse(
+                        &profile_defaults
+                            .dbcache
+                            .map_or_else(|| "450".to_string(), |v| v.to_string()),
+                    )?,
+                },
+            }
+        };
+        let max_ahead = {
+            let from_file = file_get("maxahead")
+                .map(|v| parse_maxahead(&v))
+                .transpose()?;
+            match cli.maxahead.as_deref() {
+                Some(v) => parse_maxahead(v)?,
+                None => from_file.unwrap_or(50_000),
+            }
+        };
+
         Ok(Config {
-            network,
+            chain,
             datadir: base_datadir,
             blocksdir,
             signet_seed_nodes,
@@ -4253,6 +4918,7 @@ impl Config {
             whitelist_force_relay,
             whitebind,
             asmap,
+            countryfile,
             port,
             connect,
             automatic_outbound,
@@ -4262,6 +4928,8 @@ impl Config {
             test_activation_overrides,
             vbparams_testdummy,
             regtest_bip94,
+            test_addrman,
+            regtest_bip54,
             mocktime,
             mempoolfullrbf,
             maxmempool,
@@ -4283,14 +4951,23 @@ impl Config {
             peertimeout,
             persistmempool: cli
                 .persistmempool
-                .or_else(|| file_get("persistmempool").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("persistmempool").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             permitbaremultisig,
             acceptnonstdtxn,
             allowdangerousfilters,
             nap: resolve_nap(&cli.nap_args.nap, "nap", &file_get),
-            napstorerecover: resolve_nap(&cli.nap_args.napstorerecover, "napstorerecover", &file_get),
-            napmaxattestations: resolve_nap_count(&cli.nap_args.napmaxattestations, "napmaxattestations", 0, &file_get)?,
+            napstorerecover: resolve_nap(
+                &cli.nap_args.napstorerecover,
+                "napstorerecover",
+                &file_get,
+            ),
+            napmaxattestations: resolve_nap_count(
+                &cli.nap_args.napmaxattestations,
+                "napmaxattestations",
+                0,
+                &file_get,
+            )?,
             napaggregator: resolve_nap(&cli.nap_args.napaggregator, "napaggregator", &file_get),
             napaggregatormax: resolve_nap_count(
                 &cli.nap_args.napaggregatormax,
@@ -4298,12 +4975,45 @@ impl Config {
                 node::nap::aggregate::DEFAULT_MAX_ATTESTATIONS,
                 &file_get,
             )?,
+            peersurvey: survey.on,
+            peersurvey_implied: survey.implied,
+            peersurveyinterval: survey.interval,
+            peersurveyprobes: cli
+                .peer_survey_args
+                .peersurveyprobes
+                .or_else(|| file_get("peersurveyprobes").map(|v| conf_bool(&v)))
+                .unwrap_or(true),
+            peerflagpolicy: resolve_flag_policy(&cli.peer_survey_args.peerflagpolicy, &file_get)?,
+            crawl: crawl.crawl,
+            crawlconcurrency: crawl.concurrency,
+            crawltorconcurrency: crawl.tor_concurrency,
+            crawlrate: crawl.rate,
+            crawlliveness: crawl.liveness,
+            crawlreachablefor: crawl.reachable_for,
+            crawlmaxage: crawl.max_age,
+            crawlnet: crawl.nets,
+            crawlbind: crawl.binds,
+            crawlproxy: crawl.proxy,
+            crawlseed: crawl.seeds,
+            crawluacomment: crawl.ua_comment,
+            crawlprobes: crawl.probes,
+            crawlexportkeyfile: crawl.export_key_file,
+            crawlexportmink: crawl.export_min_k,
+            maxoutboundfullrelay: alt_slots.maxoutboundfullrelay,
+            dangerous_outbound_limit: alt_slots.dangerous_outbound_limit,
+            altslots: alt_slots.altslots,
+            altprefer: alt_slots.altprefer,
+            altuatrust: alt_slots.altuatrust,
+            altfillwait: alt_slots.altfillwait,
+            altrotate: alt_slots.altrotate,
             networkactive,
             txindex,
             addressindex,
             silentpaymentindex,
             addrindexsubscriptions,
             addrindexmaxhistory,
+            addrindexmaxfullrecompute,
+            addrindexfullrecomputebudget,
             esplora,
             esplora_bind,
             esplora_tls_bind,
@@ -4317,6 +5027,17 @@ impl Config {
             esplora_request_timeout,
             esplora_max_conns,
             esplora_max_sockets,
+            esplora_proxy_protocol,
+            esplora_rate_limit,
+            esplora_max_inflight_per_client,
+            esplora_max_sse_per_client,
+            esplora_proxy_binds,
+            esplora_proxy_auth,
+            esplora_proxy_bind_rate_limit,
+            esplora_proxy_bind_max_inflight_per_client,
+            esplora_proxy_bind_max_sse_per_client,
+            broadcast_rate_limit,
+            broadcast_rate_limit_total,
             esplora_sse_max_conns,
             esplora_auth,
             esplora_cookie_file,
@@ -4331,9 +5052,18 @@ impl Config {
             electrum_mtls_client_ca,
             electrum_mtls_client_allow,
             electrum_max_conns,
+            electrum_max_conns_per_ip,
+            electrum_proxy_protocol,
+            electrum_rate_limit,
+            electrum_max_subs_per_client,
+            electrum_proxy_binds,
+            electrum_proxy_bind_rate_limit,
+            electrum_proxy_bind_max_subs_per_client,
             electrum_max_subs_per_conn,
             electrum_request_timeout,
+            electrum_idle_timeout,
             electrum_max_batch_requests,
+            electrum_max_reply_bytes,
             electrum_max_broadcast_package_txs,
             electrum_fee_histogram_ttl,
             electrum_banner,
@@ -4365,24 +5095,22 @@ impl Config {
             // (#840), so an operator who asked for a rebuild there got a
             // normal start instead. As in Core, a file value applies on
             // every start until it is removed.
-            // An empty value is true, as Core's `InterpretBool("")` reads it:
+            // An empty value is true ([`conf_bool`], Core's `InterpretBool`):
             // `reindex=` asks for a rebuild there too.
             reindex: cli
                 .reindex
-                .or_else(|| file_get("reindex").and_then(|v| if v.is_empty() { Some(true) } else { parse_bool(&v) }))
+                .or_else(|| file_get("reindex").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             reindex_chainstate: cli
                 .reindex_chainstate
-                .or_else(|| {
-                    file_get("reindexchainstate").and_then(|v| if v.is_empty() { Some(true) } else { parse_bool(&v) })
-                })
+                .or_else(|| file_get("reindexchainstate").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             // Read from the config file as well as the command line: the
             // app-store packages turn it on in the `bitcoin.conf` they
             // generate.
             upgradechainstate: cli
                 .upgradechainstate
-                .or_else(|| file_get("upgradechainstate").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("upgradechainstate").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             // Three-state on purpose: unset ≠ 0. Unset honors an existing
             // xor.dat (the Core v28+ blocks-dir reuse path needs no config);
@@ -4390,10 +5118,10 @@ impl Config {
             // a keyed dir rather than being accepted-and-ignored.
             blocksxor: cli
                 .blocksxor
-                .or_else(|| file_get("blocksxor").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("blocksxor").map(|v| conf_bool(&v))),
             fastprune: cli
                 .fastprune
-                .or_else(|| file_get("fastprune").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("fastprune").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             // Command line only: a test tool has no business in a config file.
             allow_test_strip: cli.opreturn_prune_args.allowteststrip.unwrap_or(false),
@@ -4405,21 +5133,32 @@ impl Config {
             // elsewhere — on a mainnet index the walk is ~1M point lookups.
             check_block_index: cli
                 .checkblockindex
-                .unwrap_or(network == Network::Regtest),
+                .or_else(|| file_get("checkblockindex").map(|v| conf_bool(&v)))
+                .unwrap_or(chain == Chain::Regtest),
             maxconnections,
             maxinboundperip: cli
                 .maxinboundperip
-                .or_else(|| file_get("maxinboundperip").and_then(|v| v.parse().ok()))
+                .or(file_value("maxinboundperip", &file_get)?)
                 .unwrap_or(3),
+            // Core: `std::clamp(GetIntArg("-inboundrelaypercent", 50), 0, 100)`
+            // (v32.1 `init.cpp`).
+            inboundrelaypercent: cli
+                .inboundrelaypercent
+                .or(file_value::<i64>("inboundrelaypercent", &file_get)?)
+                .map_or(node::net::manager::DEFAULT_INBOUND_RELAY_PERCENT, |n| {
+                    n.clamp(0, 100) as usize
+                }),
             blockreconstructionextratxn: match cli
                 .blockreconstructionextratxn
                 .map(|n| n.to_string())
                 .or_else(|| file_get("blockreconstructionextratxn"))
             {
                 None => node::net::compact::DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN,
-                Some(v) => v.trim().parse::<i64>().map(|n| n.max(0) as usize).map_err(|_| {
-                    format!("blockreconstructionextratxn: invalid number {v:?}")
-                })?,
+                Some(v) => v
+                    .trim()
+                    .parse::<i64>()
+                    .map(|n| n.max(0) as usize)
+                    .map_err(|_| format!("blockreconstructionextratxn: invalid number {v:?}"))?,
             },
             cmpctblockprefill,
             cmpctblockprefillbytes,
@@ -4448,9 +5187,7 @@ impl Config {
                     None => 5000,
                 }
             },
-            addnode: {
-                merge_list(cli.addnode, file_get_all("addnode"), None)
-            },
+            addnode: { merge_list(cli.addnode, file_get_all("addnode"), None) },
             user_agent: {
                 // Repeatable, and both sources accumulate: Core's
                 // `GetSettingsList` walks command line then config file and
@@ -4464,44 +5201,43 @@ impl Config {
                 // Core's own wording, not a silently-dropped option.
                 node::format_user_agent(&comments)?
             },
-            seednode: {
-                merge_list(cli.seednode, file_get_all("seednode"), None)
-            },
+            seednode: { merge_list(cli.seednode, file_get_all("seednode"), None) },
             dns: cli
                 .dns
-                .or_else(|| file_get("dns").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("dns").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             dnsseed,
             discover: cli
                 .discover
-                .or_else(|| file_get("discover").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("discover").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             forcednsseed: cli
                 .forcednsseed
-                .or_else(|| file_get("forcednsseed").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("forcednsseed").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             fixedseeds: cli
                 .fixedseeds
-                .or_else(|| file_get("fixedseeds").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("fixedseeds").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             bantime: cli
                 .bantime
-                .or_else(|| file_get("bantime").and_then(|v| v.parse().ok()))
+                .or(file_value("bantime", &file_get)?)
                 .unwrap_or(86400),
             rebroadcastinterval: cli
                 .rebroadcastinterval
-                .or_else(|| file_get("rebroadcastinterval").and_then(|v| v.parse().ok()))
+                .or(file_value("rebroadcastinterval", &file_get)?)
                 .unwrap_or(0),
             broadcastconfirmpeers: cli
                 .broadcastconfirmpeers
-                .or_else(|| file_get("broadcastconfirmpeers").and_then(|v| v.parse().ok()))
+                .or(file_value("broadcastconfirmpeers", &file_get)?)
                 .unwrap_or(1),
             txannouncedelay: resolve_tx_announce_delay(&cli.tx_announce_args, &file_get),
             proxy,
             proxyrandomize: cli
                 .proxyrandomize
-                .or_else(|| file_get("proxyrandomize").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("proxyrandomize").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
+            privatebroadcast,
             onion,
             torcontrol,
             torpassword: cli.torpassword.or_else(|| file_get("torpassword")),
@@ -4512,16 +5248,12 @@ impl Config {
             noonion,
             blockmaxweight,
             blockmintxfee,
-            blockversion: cli
-                .blockversion
-                .or_else(|| file_get("blockversion").and_then(|v| v.parse().ok())),
+            blockversion,
             pid: cli.pid.or_else(|| file_get("pid")),
-            mcp: cli.mcp.unwrap_or_else(|| {
-                file_get("mcp").and_then(|v| parse_bool(&v)).unwrap_or(false)
-            }),
-            mcp_port: cli
-                .mcpport
-                .or_else(|| file_get("mcpport").and_then(|v| v.parse().ok())),
+            mcp: cli
+                .mcp
+                .unwrap_or_else(|| file_get("mcp").map(|v| conf_bool(&v)).unwrap_or(false)),
+            mcp_port: cli.mcpport.or(file_value("mcpport", &file_get)?),
             mcp_bind: cli
                 .mcpbind
                 .or_else(|| file_get("mcpbind"))
@@ -4534,137 +5266,74 @@ impl Config {
             mcp_mtls_client_ca,
             mcp_mtls_client_allow,
             mcp_allowed_hosts,
-            dbcache: {
-                // Pre-compute static-partition size: the initial budget that
-                // the coin/rocksdb partition is built from. For Auto we use
-                // the max cap, and the adaptive controller shrinks from there.
-                let raw = cli
-                    .dbcache
-                    .clone()
-                    .or_else(|| file_get("dbcache"))
-                    .or_else(|| profile_defaults.dbcache.map(|v| v.to_string()))
-                    .unwrap_or_else(|| "450".to_string());
-                DbCacheSize::parse(&raw)
-                    .unwrap_or(DbCacheSize::Fixed(450))
-                    .initial_mb()
-            },
-            dbcache_mode: {
-                let raw = cli
-                    .dbcache
-                    .or_else(|| file_get("dbcache"))
-                    .or_else(|| profile_defaults.dbcache.map(|v| v.to_string()))
-                    .unwrap_or_else(|| "450".to_string());
-                DbCacheSize::parse(&raw).unwrap_or(DbCacheSize::Fixed(450))
-            },
+            dbcache: dbcache_size.initial_mb(),
+            dbcache_mode: dbcache_size,
             prefetch_workers: cli
                 .prefetchworkers
-                .or_else(|| file_get("prefetchworkers").and_then(|v| v.parse().ok()))
+                .or(file_value("prefetchworkers", &file_get)?)
                 .unwrap_or_else(|| {
                     std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(4)
                 }),
-            max_ahead: {
-                let raw = cli
-                    .maxahead
-                    .or_else(|| file_get("maxahead"))
-                    .unwrap_or_else(|| "50000".to_string());
-                if raw == "all" {
-                    u32::MAX
-                } else if raw.ends_with('%') {
-                    // Store as a sentinel — will be computed at scheduler creation time
-                    // Values > 1_000_000_000 are percentages encoded as 1_000_000_000 + pct
-                    let pct: u32 = raw.trim_end_matches('%').parse().unwrap_or(100);
-                    1_000_000_000 + pct.min(100)
-                } else {
-                    raw.parse().unwrap_or(50_000)
-                }
-            },
+            max_ahead,
             max_open_files: cli
                 .maxopenfiles
-                .or_else(|| file_get("maxopenfiles").and_then(|v| v.parse().ok()))
+                .or(file_value("maxopenfiles", &file_get)?)
                 .unwrap_or(2048),
-            storage_profile: {
-                let raw = cli
-                    .storageprofile
-                    .clone()
-                    .or_else(|| file_get("storageprofile"))
-                    .unwrap_or_else(|| "ssd".to_string());
-                raw.parse().unwrap_or_else(|e| {
-                    eprintln!("warning: {}, falling back to 'ssd'", e);
-                    node::storage::profile::StorageProfile::default()
-                })
-            },
+            storage_profile,
             rocksdb_background_jobs: cli
                 .rocksdbbackgroundjobs
-                .or_else(|| file_get("rocksdbbackgroundjobs").and_then(|v| v.parse().ok())),
+                .or(file_value("rocksdbbackgroundjobs", &file_get)?),
             rocksdb_subcompactions: cli
                 .rocksdbsubcompactions
-                .or_else(|| file_get("rocksdbsubcompactions").and_then(|v| v.parse().ok())),
-            rocksdb_wal_mb: cli
-                .rocksdbwalmb
-                .or_else(|| file_get("rocksdbwalmb").and_then(|v| v.parse().ok())),
+                .or(file_value("rocksdbsubcompactions", &file_get)?),
+            rocksdb_wal_mb: cli.rocksdbwalmb.or(file_value("rocksdbwalmb", &file_get)?),
             compaction_diag_interval_secs: cli
                 .compactiondiagintervalsecs
-                .or_else(|| file_get("compactiondiagintervalsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("compactiondiagintervalsecs", &file_get)?)
                 .unwrap_or(60),
             ibd_l0_pause_at: cli
                 .ibdl0pauseat
-                .or_else(|| file_get("ibdl0pauseat").and_then(|v| v.parse().ok()))
+                .or(file_value("ibdl0pauseat", &file_get)?)
                 .unwrap_or(64),
             compaction_interval_secs: cli
                 .compactionintervalsecs
-                .or_else(|| file_get("compactionintervalsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("compactionintervalsecs", &file_get)?)
                 .unwrap_or(1800),
             compaction_l0_at: cli
                 .compactionl0at
-                .or_else(|| file_get("compactionl0at").and_then(|v| v.parse().ok()))
+                .or(file_value("compactionl0at", &file_get)?)
                 .unwrap_or(16),
             stall_watchdog_secs: cli
                 .stallwatchdogsecs
-                .or_else(|| file_get("stallwatchdogsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("stallwatchdogsecs", &file_get)?)
                 .unwrap_or(300),
             stall_abort_secs: cli
                 .stallabortsecs
-                .or_else(|| file_get("stallabortsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("stallabortsecs", &file_get)?)
                 .unwrap_or(300),
-            consensus: {
-                let raw = cli
-                    .consensus
-                    .or_else(|| file_get("consensus"))
-                    .unwrap_or_else(|| "cpp-shadow".to_string());
-                ConsensusEngine::from_str(&raw).unwrap_or_else(|| {
-                    eprintln!(
-                        "Warning: unknown consensus engine '{}', using default 'cpp-shadow'",
-                        raw
-                    );
-                    ConsensusEngine::CppShadow
-                })
-            },
+            consensus,
             shadow_queue_size: cli
                 .shadowqueuesize
-                .or_else(|| file_get("shadowqueuesize").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowqueuesize", &file_get)?)
                 .unwrap_or(4_194_304),
             shadow_queue_mb: cli
                 .shadowqueuemb
-                .or_else(|| file_get("shadowqueuemb").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowqueuemb", &file_get)?)
                 .unwrap_or(node::validation::script::DEFAULT_SHADOW_QUEUE_MB),
             shadow_workers: cli
                 .shadowworkers
-                .or_else(|| file_get("shadowworkers").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowworkers", &file_get)?)
                 // --par as fallback for shadow workers (was previously a no-op)
-                .or_else(|| {
-                    cli.par
-                        .or_else(|| file_get("par").and_then(|v| v.parse().ok()))
-                        .filter(|&n| n > 0)
-                })
+                .or(cli.par.or(file_value("par", &file_get)?).filter(|&n| n > 0))
                 .unwrap_or(4),
-            server: cli.server.unwrap_or_else(|| {
-                file_get("server").and_then(|v| parse_bool(&v)).unwrap_or(false)
-            }),
-            daemon: cli.daemon.unwrap_or_else(|| {
-                file_get("daemon").and_then(|v| parse_bool(&v)).unwrap_or(false)
-            }),
+            server: cli
+                .server
+                .unwrap_or_else(|| file_get("server").map(|v| conf_bool(&v)).unwrap_or(false)),
+            daemon: cli
+                .daemon
+                .unwrap_or_else(|| file_get("daemon").map(|v| conf_bool(&v)).unwrap_or(false)),
             metricsport,
             statuspage,
             statusadvertise,
@@ -4679,11 +5348,13 @@ impl Config {
             metrics_mtls_client_ca,
             metrics_mtls_client_allow,
             rpc_extended_errors: cli.rpcextendederrors.unwrap_or_else(|| {
-                file_get("rpcextendederrors").and_then(|v| parse_bool(&v)).unwrap_or(false)
+                file_get("rpcextendederrors")
+                    .map(|v| conf_bool(&v))
+                    .unwrap_or(false)
             }),
             max_shutdown_secs: cli
                 .maxshutdownsecs
-                .or_else(|| file_get("maxshutdownsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("maxshutdownsecs", &file_get)?)
                 .unwrap_or(30),
             rpc_default_units: {
                 let raw = cli
@@ -4702,28 +5373,22 @@ impl Config {
             },
             log_timestamps: cli
                 .logtimestamps
-                .or_else(|| file_get("logtimestamps").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("logtimestamps").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             log_thread_names: cli
                 .logthreadnames
-                .or_else(|| file_get("logthreadnames").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("logthreadnames").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
             log_source_locations: cli
                 .logsourcelocations
-                .or_else(|| file_get("logsourcelocations").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("logsourcelocations").map(|v| conf_bool(&v)))
                 .unwrap_or(false),
-            debug: {
-                merge_list(cli.debug, file_get_all("debug"), None)
-            },
-            debugexclude: {
-                merge_list(cli.debugexclude, file_get_all("debugexclude"), None)
-            },
-            log_level: {
-                merge_list(cli.loglevel.clone(), file_get_all("loglevel"), None)
-            },
+            debug: { merge_list(cli.debug, file_get_all("debug"), None) },
+            debugexclude: { merge_list(cli.debugexclude, file_get_all("debugexclude"), None) },
+            log_level: { merge_list(cli.loglevel.clone(), file_get_all("loglevel"), None) },
             enforce_checkpoints: cli
                 .checkpoints
-                .or_else(|| file_get("checkpoints").and_then(|v| parse_bool(&v)))
+                .or_else(|| file_get("checkpoints").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
             allow_ignored_conf,
             profile,
@@ -4739,22 +5404,25 @@ impl Config {
                 .or_else(|| file_get("alertfile").map(PathBuf::from)),
             alert_tip_stall_seconds: cli
                 .alert_tip_stall_seconds
-                .or_else(|| file_get("alerttipstallseconds").and_then(|v| v.parse().ok()))
-                .unwrap_or_else(|| node::health::defaults::tip_stall_for(network)),
+                .or(file_value("alerttipstallseconds", &file_get)?)
+                .unwrap_or_else(|| node::health::defaults::tip_stall_for(chain)),
             alert_disk_free_mb: cli
                 .alert_disk_free_mb
-                .or_else(|| file_get("alertdiskfreemb").and_then(|v| v.parse().ok()))
+                .or(file_value("alertdiskfreemb", &file_get)?)
                 .unwrap_or(node::health::defaults::DISK_FREE_MB),
             alert_mempool_full_pct: cli
                 .alert_mempool_full_pct
-                .or_else(|| file_get("alertmempoolfullpct").and_then(|v| v.parse().ok()))
+                .or(file_value("alertmempoolfullpct", &file_get)?)
                 .unwrap_or(node::health::defaults::MEMPOOL_FULL_PCT),
             alert_peer_floor,
             alert_reorg_depth: cli
                 .alert_reorg_depth
-                .or_else(|| file_get("alertreorgdepth").and_then(|v| v.parse().ok()))
-                .unwrap_or(node::health::defaults::reorg_depth_for(network)),
-            startup_notify: cli.startupnotify.clone().or_else(|| file_get("startupnotify")),
+                .or(file_value("alertreorgdepth", &file_get)?)
+                .unwrap_or(node::health::defaults::reorg_depth_for(chain)),
+            startup_notify: cli
+                .startupnotify
+                .clone()
+                .or_else(|| file_get("startupnotify")),
             shutdown_notify: cli
                 .shutdownnotify
                 .clone()
@@ -4763,16 +5431,17 @@ impl Config {
             fast_start_sha256,
             events_node_id: cli.events_node_id.or_else(|| file_get("eventsnodeid")),
             events_region: cli.events_region.or_else(|| file_get("eventsregion")),
-            events_grpc_bind: cli.events_grpc_bind.or_else(|| file_get("eventsgrpcbind")),
+            events_grpc_bind,
+            events_grpc_local_binds,
             events_grpc_allow_remote,
             events_grpc_max_conns: cli
                 .events_grpc_max_conns
-                .or_else(|| file_get("eventsgrpcmaxconns").and_then(|v| v.parse().ok()))
+                .or(file_value("eventsgrpcmaxconns", &file_get)?)
                 .unwrap_or(64),
             events_grpc_auth,
             events_grpc_max_subscriptions: cli
                 .events_grpc_max_subscriptions
-                .or_else(|| file_get("eventsgrpcmaxsubscriptions").and_then(|v| v.parse().ok()))
+                .or(file_value("eventsgrpcmaxsubscriptions", &file_get)?)
                 .unwrap_or(256),
             events_grpc_tls_cert,
             events_grpc_tls_key,
@@ -4785,31 +5454,31 @@ impl Config {
             streamws_auth,
             streamws_max_conns: cli
                 .streamws_max_conns
-                .or_else(|| file_get("streamwsmaxconns").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxconns", &file_get)?)
                 .unwrap_or(256),
             streamws_max_sockets: cli
                 .streamws_max_sockets
-                .or_else(|| file_get("streamwsmaxsockets").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxsockets", &file_get)?)
                 .unwrap_or(1024),
             streamws_max_subscriptions: cli
                 .streamws_max_subscriptions
-                .or_else(|| file_get("streamwsmaxsubscriptions").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxsubscriptions", &file_get)?)
                 .unwrap_or(256),
             streamws_max_message_bytes: cli
                 .streamws_max_message_bytes
-                .or_else(|| file_get("streamwsmaxmessagebytes").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxmessagebytes", &file_get)?)
                 .unwrap_or(262_144),
             stream_max_resync_blocks: cli
                 .stream_max_resync_blocks
-                .or_else(|| file_get("streammaxresyncblocks").and_then(|v| v.parse().ok()))
+                .or(file_value("streammaxresyncblocks", &file_get)?)
                 .unwrap_or(10_000),
             stream_prefix_min_bits: cli
                 .stream_prefix_min_bits
-                .or_else(|| file_get("streamprefixminbits").and_then(|v| v.parse().ok()))
+                .or(file_value("streamprefixminbits", &file_get)?)
                 .unwrap_or(8),
             stream_prefix_max_bits: cli
                 .stream_prefix_max_bits
-                .or_else(|| file_get("streamprefixmaxbits").and_then(|v| v.parse().ok()))
+                .or(file_value("streamprefixmaxbits", &file_get)?)
                 .unwrap_or(32),
             stream_prevout_meta: {
                 let raw = cli
@@ -4830,25 +5499,26 @@ impl Config {
             events_zmq_bind: cli.events_zmq_bind.or_else(|| file_get("eventszmqbind")),
             events_zmq_hashtx: cli
                 .events_zmq_hashtx
-                .or_else(|| file_get("eventszmqhashtx").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqhashtx").map(|v| conf_bool(&v))),
             events_zmq_hashblock: cli
                 .events_zmq_hashblock
-                .or_else(|| file_get("eventszmqhashblock").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqhashblock").map(|v| conf_bool(&v))),
             events_zmq_mpevict: cli
                 .events_zmq_mpevict
-                .or_else(|| file_get("eventszmqmpevict").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqmpevict").map(|v| conf_bool(&v))),
             events_zmq_mpreplace: cli
                 .events_zmq_mpreplace
-                .or_else(|| file_get("eventszmqmpreplace").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqmpreplace").map(|v| conf_bool(&v))),
             events_zmq_mpconfirm: cli
                 .events_zmq_mpconfirm
-                .or_else(|| file_get("eventszmqmpconfirm").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqmpconfirm").map(|v| conf_bool(&v))),
             events_zmq_nodeevent: cli
                 .events_zmq_nodeevent
-                .or_else(|| file_get("eventszmqnodeevent").and_then(|v| parse_bool(&v))),
+                .or_else(|| file_get("eventszmqnodeevent").map(|v| conf_bool(&v))),
             zmq_pub: zmq.zmq_pub,
             zmq_hwm: zmq.zmq_hwm,
             pending_notes,
+            caps_at_default,
         })
     }
 
@@ -4907,8 +5577,8 @@ impl Config {
             "v2_max_channels": if self.stratum { Some(self.stratum_v2_max_channels) } else { None },
             "v2_jd": if self.stratum { Some(self.stratum_v2_jd) } else { None },
         });
-        serde_json::json!({
-            "network": self.network.to_string(),
+        let mut out = serde_json::json!({
+            "network": self.chain.network().to_string(),
             "datadir": self.datadir.display().to_string(),
             "prune": self.prune,
             "prune_manual": self.prune_manual,
@@ -4952,6 +5622,7 @@ impl Config {
                 "port": self.port,
                 "max_connections": self.maxconnections,
                 "max_inbound_per_ip": self.maxinboundperip,
+                "inbound_relay_percent": self.inboundrelaypercent,
                 "block_reconstruction_extra_txn": self.blockreconstructionextratxn,
                 "cmpct_block_prefill": self.cmpctblockprefill,
                 "cmpct_block_prefill_bytes": self.cmpctblockprefillbytes,
@@ -4994,6 +5665,12 @@ impl Config {
                 "aggregator": self.napaggregator,
                 "aggregator_max": self.napaggregatormax,
             },
+            "peer_survey": {
+                "enabled": self.peersurvey,
+                "implied_by_altslots": self.peersurvey_implied,
+                "interval_secs": self.peersurveyinterval,
+                "probes": self.peersurveyprobes,
+            },
             "storage": {
                 "txindex": self.txindex,
                 "prune_mb": self.prune,
@@ -5032,6 +5709,7 @@ impl Config {
             "tor": {
                 "proxy": self.proxy,
                 "proxyrandomize": self.proxyrandomize,
+                "privatebroadcast": self.privatebroadcast,
                 "onion": self.onion,
                 "control": self.torcontrol,
                 "password": if self.torpassword.is_some() { "(set)" } else { "(none)" },
@@ -5050,7 +5728,7 @@ impl Config {
             },
             "electrum": {
                 "enabled": self.electrum,
-                "bind": if self.electrum { Some(self.electrum_bind.clone()) } else { None },
+                "bind": if self.electrum { self.electrum_bind.clone() } else { None },
                 "tls_bind": if self.electrum { self.electrum_tls_bind.clone() } else { None },
                 "mtls": if self.electrum { Some(self.electrum_mtls) } else { None },
                 "mtls_client_allow_count": if self.electrum {
@@ -5064,12 +5742,50 @@ impl Config {
                 "enabled": self.blockfilterindex,
                 "peer_serve": self.peerblockfilters,
             },
-        })
+        });
+        // Set apart: more keys inside the macro above pass its recursion
+        // limit.
+        if self.esplora {
+            out["esplora"]["proxy_binds"] = serde_json::json!(self.esplora_proxy_binds);
+        }
+        if self.electrum {
+            out["electrum"]["proxy_binds"] = serde_json::json!(self.electrum_proxy_binds);
+        }
+        out["crawl"] = serde_json::json!({
+            "enabled": self.crawl,
+            "concurrency": self.crawlconcurrency,
+            "tor_concurrency": self.crawltorconcurrency,
+            "rate": self.crawlrate,
+            "liveness_secs": self.crawlliveness,
+            "reachable_for_secs": self.crawlreachablefor,
+            "max_age_secs": self.crawlmaxage,
+            "networks": self.crawlnet,
+            "bind": self.crawlbind.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+            "proxy": self.crawlproxy.map(|p| p.to_string()),
+            "seeds": self.crawlseed.len(),
+            "uacomment": self.crawluacomment,
+            "probes": self.crawlprobes,
+            "export_key_file": self.crawlexportkeyfile.is_some(),
+            "export_min_k": self.crawlexportmink,
+        });
+        out["p2p"]["countryfile"] =
+            serde_json::json!(self.countryfile.as_ref().map(|p| p.display().to_string()));
+        out["p2p"]["max_outbound_full_relay"] = serde_json::json!(self.maxoutboundfullrelay);
+        out["p2p"]["peer_flag_policy"] = serde_json::json!(self.peerflagpolicy);
+        out["p2p"]["alt_slots"] = serde_json::json!({
+            "slots": self.altslots,
+            "prefer": self.altprefer,
+            "ua_trust": self.altuatrust,
+            "fill_wait_secs": self.altfillwait,
+            "rotate_hours": self.altrotate,
+        });
+        out
     }
 
     /// Returns the network-specific data directory (e.g. ~/.bitcoin/regtest/).
+    /// A custom signet has one of its own, `signet_<message start>` (#1271).
     pub fn network_datadir(&self) -> PathBuf {
-        match chain_subdir(self.network) {
+        match chain_subdir(self.chain, self.signet_challenge.as_deref()) {
             Some(sub) => self.datadir.join(sub),
             None => self.datadir.clone(),
         }
@@ -5079,21 +5795,28 @@ impl Config {
     /// matching Bitcoin Core's `-blocksdir` semantics. See
     /// [`resolve_blocks_dir`] for the path rules.
     pub fn blocks_dir(&self) -> PathBuf {
-        resolve_blocks_dir(self.blocksdir.as_deref(), &self.datadir, self.network)
+        resolve_blocks_dir(
+            self.blocksdir.as_deref(),
+            &self.datadir,
+            self.chain,
+            self.signet_challenge.as_deref(),
+        )
     }
 }
 
 /// The chain-specific subdirectory name Bitcoin Core uses under the
 /// data/blocks roots: `None` for mainnet (no subdir), else the Core
 /// directory name. Centralised so `network_datadir` and `blocks_dir`
-/// can't drift apart.
-fn chain_subdir(network: Network) -> Option<&'static str> {
-    match network {
-        Network::Bitcoin => None,
-        Network::Regtest => Some("regtest"),
-        Network::Testnet => Some("testnet3"),
-        Network::Testnet4 => Some("testnet4"),
-        Network::Signet => Some("signet"),
+/// can't drift apart. A signet's name depends on its challenge, as in
+/// Core's `GetSignetDataDir` (#1271).
+pub fn chain_subdir(chain: Chain, signet_challenge: Option<&[u8]>) -> Option<String> {
+    match chain {
+        Chain::Main => None,
+        Chain::Regtest => Some("regtest".to_string()),
+        Chain::Testnet3 => Some("testnet3".to_string()),
+        Chain::Testnet4 => Some("testnet4".to_string()),
+        Chain::Testnet5 => Some("testnet5".to_string()),
+        Chain::Signet => Some(node::validation::signet::signet_data_dir(signet_challenge)),
     }
 }
 
@@ -5113,13 +5836,14 @@ fn chain_subdir(network: Network) -> Option<&'static str> {
 pub fn resolve_blocks_dir(
     blocksdir: Option<&std::path::Path>,
     datadir: &std::path::Path,
-    network: Network,
+    chain: Chain,
+    signet_challenge: Option<&[u8]>,
 ) -> PathBuf {
     let mut p = match blocksdir {
         Some(root) => root.to_path_buf(),
         None => datadir.to_path_buf(),
     };
-    if let Some(sub) = chain_subdir(network) {
+    if let Some(sub) = chain_subdir(chain, signet_challenge) {
         p.push(sub);
     }
     p.push("blocks");
@@ -5187,17 +5911,26 @@ pub struct CliArgs {
     )]
     pub testnet4: Option<bool>,
 
+    /// Use the testnet5 network (BIP 95; Bitcoin Core's `-testnet5`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Use testnet5 network"
+    )]
+    pub testnet5: Option<bool>,
+
     /// Bitcoin Core's unified network selector. Accepted values:
-    /// `main`, `test`, `signet`, `regtest`. `testnet4` is recognised
-    /// but currently rejected with a clear error — the underlying
-    /// chain params are not yet wired through satd (tracked
-    /// separately; see SATD_CLI_COMPAT_AUDIT.md). Conflicts with the
-    /// older `--regtest`/`--testnet`/`--signet` flags; the operator
-    /// must pick one form.
+    /// `main`, `test`, `testnet4`, `testnet5`, `signet`, `regtest`.
+    /// Conflicts with the single-network flags (`--regtest`, `--testnet`,
+    /// `--testnet4`, `--testnet5`, `--signet`); the operator must pick one
+    /// form.
     #[arg(
         long,
         value_name = "NAME",
-        help = "Network selector: main|test|signet|regtest. Alternative to --regtest/--testnet/--signet."
+        help = "Network selector: main|test|testnet4|testnet5|signet|regtest. Alternative to --regtest/--testnet/--testnet4/--testnet5/--signet."
     )]
     pub chain: Option<String>,
 
@@ -5224,7 +5957,11 @@ pub struct CliArgs {
     /// Repeatable. Recognised on the command line for compatibility
     /// but, like Core, only honoured inside a config file — a
     /// command-line value is ignored with a warning.
-    #[arg(long, value_name = "FILE", help = "Additional config file (config-file only)")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Additional config file (config-file only)"
+    )]
     pub includeconf: Vec<String>,
 
     /// Additional signet seed nodes. Mirrors Bitcoin Core's
@@ -5581,27 +6318,53 @@ pub struct CliArgs {
     /// Declare an external address to advertise to peers. Mirrors Bitcoin
     /// Core's `-externalip=<ip[:port]>`. Repeatable. `IP` or `IP:port`
     /// (bare IP inherits the network's default P2P port).
-    #[arg(long, value_name = "IP[:PORT]", help = "External address to advertise (repeatable)")]
+    #[arg(
+        long,
+        value_name = "IP[:PORT]",
+        help = "External address to advertise (repeatable)"
+    )]
     pub externalip: Vec<String>,
 
     /// Grant net permissions to peers from a subnet. Mirrors Bitcoin
     /// Core's `-whitelist=[perms@]IP/subnet`. Repeatable. `perms` is a
     /// comma list (noban,relay,forcerelay,mempool,download,addr,all);
     /// omitted = the implicit default set.
-    #[arg(long, value_name = "[PERMS@]NET", help = "Whitelist peers by subnet (repeatable)")]
+    #[arg(
+        long,
+        value_name = "[PERMS@]NET",
+        help = "Whitelist peers by subnet (repeatable)"
+    )]
     pub whitelist: Vec<String>,
 
     /// Bind an extra P2P listener whose inbound peers get net
     /// permissions. Mirrors Bitcoin Core's `-whitebind=[perms@]addr`.
     /// Repeatable.
-    #[arg(long, value_name = "[PERMS@]ADDR", help = "Permissioned bind address (repeatable)")]
+    #[arg(
+        long,
+        value_name = "[PERMS@]ADDR",
+        help = "Permissioned bind address (repeatable)"
+    )]
     pub whitebind: Vec<String>,
 
     /// Path to a Bitcoin Core `-asmap` file for ASN-based addrman
     /// bucketing (eclipse resistance). Relative paths resolve against
     /// `--datadir`.
-    #[arg(long, value_name = "FILE", help = "asmap file for ASN-based peer bucketing")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "asmap file for ASN-based peer bucketing"
+    )]
     pub asmap: Option<String>,
+
+    /// A MaxMind DB (`.mmdb`) country file (DB-IP IP to Country Lite or
+    /// MaxMind GeoLite2 Country) for the crawl's per-country totals.
+    /// Relative paths resolve against `--datadir`.
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "MaxMind DB (.mmdb) country file for the crawl's per-country node totals (getcrawlinfo, dumpcrawlsnapshot); relative paths are under the data directory (default: none, no country totals)"
+    )]
+    pub countryfile: Option<String>,
 
     #[arg(
         long,
@@ -5635,7 +6398,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "OPTION",
-        help = "Regtest only: pass a test-only option (repeatable). satd supports bip94 (enforce BIP94 consensus rules); matches Core's -test"
+        help = "Regtest only: pass a test-only option (repeatable). satd supports addrman (use deterministic addrman), bip94 (enforce BIP94 consensus rules) and bip54 (enforce BIP54 consensus rules); matches Core's -test"
     )]
     pub test: Vec<String>,
 
@@ -5711,7 +6474,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "BYTES",
-        help = "Maximum OP_RETURN size in bytes (default: 83, 0 = reject all)"
+        help = "Maximum total size in bytes of a transaction's OP_RETURN output scripts, all of them together (default: 100000, 0 = reject all)"
     )]
     pub datacarriersize: Option<usize>,
 
@@ -5944,6 +6707,65 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Esplora connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Esplora."
+    )]
+    pub esploraproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests a second per client, with 20 seconds' worth at once; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 50 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploraratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests in flight per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 16 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxinflightperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora SSE streams per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 8 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxsseperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "ADDR:PORT",
+        help = "Open an extra Esplora listener that requires a PROXY protocol (v1/v2) header on every connection, on a loopback address only, with the per-client limits at their PROXY-on defaults; the other listeners are unchanged (repeat for several)"
+    )]
+    pub esploraproxybind: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "MODE",
+        help = "Auth on the --esploraproxybind listeners: inherit (the server's --esploraauth / --esploraauthbearer) or none (default: inherit)"
+    )]
+    pub esploraproxyauth: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute one client may broadcast through Electrum and Esplora together (a package counts each); loopback exempt without PROXY protocol; 0 disables (default: 30)"
+    )]
+    pub broadcastratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute all non-loopback clients together may broadcast through Electrum and Esplora; 0 disables (default: 300)"
+    )]
+    pub broadcastratelimittotal: Option<u32>,
+
+    #[arg(
+        long,
         value_name = "MODE",
         help = "Esplora authentication: none|cookie|userpass (default: none)"
     )]
@@ -5987,7 +6809,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "ADDR:PORT",
-        help = "Bind the Electrum plain-TCP listener (default: 127.0.0.1:50001)"
+        help = "Bind the Electrum plain-TCP listener (default: 127.0.0.1:50001, or none when --electrumproxybind is given)"
     )]
     pub electrumbind: Option<String>,
 
@@ -6046,6 +6868,44 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
+        help = "Most Electrum connections per IPv4 address or IPv6 /64, loopback exempt; 0 disables (default: 12)"
+    )]
+    pub electrummaxconnsperip: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Electrum connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Electrum."
+    )]
+    pub electrumproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Electrum requests a second per client, each request in a batch counted, with 20 seconds' worth at once; loopback exempt without PROXY protocol; 0 disables (default: 100 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrumratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Scripthash subscriptions per client across its Electrum connections; loopback exempt without PROXY protocol; 0 disables (default: 10000 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrummaxsubsperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "ADDR:PORT",
+        help = "Open an extra Electrum listener that requires a PROXY protocol (v1/v2) header on every connection, on a loopback address only, with the per-client limits at their PROXY-on defaults (repeat for several). Without --electrumbind no plain listener opens."
+    )]
+    pub electrumproxybind: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "N",
         help = "Per-connection scripthash subscription cap (default: 10000)"
     )]
     pub electrummaxsubsperconn: Option<usize>,
@@ -6059,10 +6919,24 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        value_name = "SECS",
+        help = "Close an Electrum connection that sends no request for this long; 0 never closes one (default: 600)"
+    )]
+    pub electrumidletimeout: Option<u64>,
+
+    #[arg(
+        long,
         value_name = "N",
-        help = "Max requests per JSON-RPC batch line (default: 16)"
+        help = "Max requests per JSON-RPC batch line (default: 345)"
     )]
     pub electrummaxbatchrequests: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "BYTES",
+        help = "Max bytes in one JSON-RPC batch reply; a batch over it is answered with one error (default: 16777216)"
+    )]
+    pub electrummaxreplybytes: Option<usize>,
 
     #[arg(
         long,
@@ -6118,8 +6992,8 @@ pub struct CliArgs {
     #[command(flatten)]
     pub policy_size_args: PolicySizeArgs,
 
-    /// `-addrindexsubscriptions` and `-addrindexmaxhistory`, hand-built for
-    /// the same stack-frame reason as [`StratumArgs`].
+    /// `-addrindexsubscriptions`, `-addrindexmaxhistory`,
+    /// `-addrindexmaxfullrecompute` and `-addrindexfullrecomputebudget`, hand-built for the same stack-frame reason as [`StratumArgs`].
     #[command(flatten)]
     pub addrindex_args: AddrIndexArgs,
 
@@ -6132,6 +7006,22 @@ pub struct CliArgs {
     /// [`StratumArgs`].
     #[command(flatten)]
     pub nap_args: NapArgs,
+
+    /// `-peersurvey`, `-peersurveyinterval`, `-peersurveyprobes` and
+    /// `-peerflagpolicy`, hand-built for the same stack-frame reason as
+    /// [`StratumArgs`].
+    #[command(flatten)]
+    pub peer_survey_args: PeerSurveyArgs,
+
+    /// `-crawl` and its options, hand-built for the same stack-frame reason
+    /// as [`StratumArgs`].
+    #[command(flatten)]
+    pub crawl_args: CrawlArgs,
+
+    /// `-maxoutboundfullrelay` and the alt-slot options, hand-built for the
+    /// same stack-frame reason as [`StratumArgs`].
+    #[command(flatten)]
+    pub alt_slot_args: AltSlotArgs,
 
     /// Bitcoin Core's `-zmqpub<topic>` and `-zmqpub<topic>hwm` flags,
     /// hand-built for the same stack-frame reason as [`StratumArgs`].
@@ -6262,9 +7152,18 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Maximum total connections (default: 125)"
+        value_parser = parse_maxconnections_arg,
+        help = "Maximum total connections (default: 200, maximum: 2000)"
     )]
     pub maxconnections: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        help = "Percent of inbound connections that may relay transactions, 0 to 100 (default: 50)"
+    )]
+    pub inboundrelaypercent: Option<i64>,
 
     #[arg(
         long,
@@ -6283,7 +7182,11 @@ pub struct CliArgs {
     /// Bitcoin Core's `-maxuploadtarget`: cap historical block upload per
     /// 24h. Plain number = MiB; suffix `B/K/M/G/T` (or `KiB`/`MiB`/…)
     /// overrides. 0 = unlimited.
-    #[arg(long, value_name = "SIZE", help = "Max historical upload per 24h (e.g. 500M; 0=off)")]
+    #[arg(
+        long,
+        value_name = "SIZE",
+        help = "Max historical upload per 24h (e.g. 500M; 0=off)"
+    )]
     pub maxuploadtarget: Option<String>,
 
     /// Bitcoin Core's `-bind=addr[:port][=onion]`. Repeatable: a node may
@@ -6388,7 +7291,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "SECS",
-        help = "Ban duration in seconds (default: 86400)"
+        help = "Default duration (in seconds) of manually configured bans (default: 86400)"
     )]
     pub bantime: Option<u64>,
 
@@ -6423,6 +7326,16 @@ pub struct CliArgs {
         help = "Randomize SOCKS5 credentials per connection so Tor isolates each peer on its own circuit (default: true)"
     )]
     pub proxyrandomize: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Broadcast transactions submitted locally (sendrawtransaction, Esplora POST /tx, Electrum broadcast, MCP send_transaction) only over short-lived connections through Tor, without putting them in the mempool first (default: false)"
+    )]
+    pub privatebroadcast: Option<bool>,
 
     #[arg(
         long,
@@ -6488,7 +7401,8 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Override block version to test forking scenarios (regtest only)"
+        help = "Override block version to test forking scenarios (regtest only)",
+        value_parser = parse_blockversion_arg
     )]
     pub blockversion: Option<i64>,
 
@@ -6691,14 +7605,14 @@ pub struct CliArgs {
     )]
     pub mcpmtlsclientallow: Vec<String>,
 
-    /// Require bearer tokens (mcp:*) on the MCP HTTP server.
+    /// Require bearer tokens (mcp:* or mcp:read) on the MCP HTTP server.
     #[arg(
         long,
         value_name = "BOOL",
         value_parser = parse_bool_arg,
         num_args = 0..=1,
         default_missing_value = "1",
-        help = "Require Authorization: Bearer tokens (mcp:*) on the MCP HTTP server (default: false). Requires --authfile."
+        help = "Require Authorization: Bearer tokens (mcp:* or mcp:read) on the MCP HTTP server (default: false). Requires --authfile."
     )]
     pub mcpauth: Option<bool>,
 
@@ -7077,6 +7991,13 @@ pub struct CliArgs {
     pub events_grpc_bind: Option<String>,
 
     #[arg(
+        long = "events-grpc-local-bind",
+        value_name = "ADDR",
+        help = "Open an extra events gRPC listener beside --events-grpc-bind, on a loopback address only, always plain h2c (never TLS), with the same auth and server-wide caps; for a gateway or reverse proxy on the same host. Requires --events-grpc-bind (repeat for several)"
+    )]
+    pub events_grpc_local_bind: Vec<String>,
+
+    #[arg(
         long = "events-grpc-allow-remote",
         value_name = "BOOL",
         value_parser = parse_bool_arg,
@@ -7409,22 +8330,102 @@ enum StratumArgKind {
 
 /// `(name, value name, kind, help)` for every Stratum flag.
 const STRATUM_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
-    ("stratum", "BOOL", StratumArgKind::Bool, "Run the Stratum V1 solo-mining server (default: false). Not available on signet."),
-    ("stratumbind", "ADDR:PORT", StratumArgKind::Text, "Bind the plaintext Stratum listener (default: 127.0.0.1:3333)"),
-    ("stratumtlsbind", "ADDR:PORT", StratumArgKind::Text, "Bind the Stratum TLS listener (requires --stratumtlscert and --stratumtlskey)"),
-    ("stratumtlscert", "PATH", StratumArgKind::Path, "Path to PEM-encoded TLS certificate for the Stratum server"),
-    ("stratumtlskey", "PATH", StratumArgKind::Path, "Path to PEM-encoded TLS private key for the Stratum server"),
-    ("stratummtls", "BOOL", StratumArgKind::Bool, "Require mutual TLS on the Stratum TLS listener (default: false). Requires --stratumtlsbind and --stratummtlsclientca."),
-    ("stratummtlsclientca", "PATH", StratumArgKind::Path, "Path to PEM CA bundle used to verify client certificates when --stratummtls=1"),
-    ("stratummtlsclientallow", "NAME", StratumArgKind::TextList, "Allowlist of accepted Stratum client-cert CN / DNS-SAN values (repeatable, comma-separated). Empty = any cert validly signed by the CA."),
-    ("stratumaddress", "ADDRESS", StratumArgKind::Text, "Payout address for a miner whose username is not a valid address for this network"),
-    ("stratumdifficulty", "N", StratumArgKind::U64, "Initial Stratum share difficulty (default: 10000 mainnet, 1000 testnet, 1 regtest)"),
-    ("stratummaxconns", "N", StratumArgKind::Usize, "Hard cap on simultaneously-open Stratum connections (default: 64)"),
-    ("stratumallowplaintextremote", "BOOL", StratumArgKind::Bool, "Accept a non-loopback --stratumbind with no --stratumtlsbind (default: false)"),
-    ("stratumv2bind", "ADDR:PORT", StratumArgKind::Text, "Bind the Stratum V2 listener (Noise-encrypted; requires --stratum=1)"),
-    ("stratumv2key", "PATH", StratumArgKind::Path, "Stratum V2 authority key file (default: <datadir>/stratum_v2.key; created if absent)"),
-    ("stratumv2maxchannels", "N", StratumArgKind::Usize, "Channels one Stratum V2 connection may open (default: 16)"),
-    ("stratumv2jd", "BOOL", StratumArgKind::Bool, "Serve Stratum V2 Job Declaration on the V2 listener (default: false). Requires --stratumv2bind."),
+    (
+        "stratum",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Run the Stratum V1 solo-mining server (default: false). Not available on signet.",
+    ),
+    (
+        "stratumbind",
+        "ADDR:PORT",
+        StratumArgKind::Text,
+        "Bind the plaintext Stratum listener (default: 127.0.0.1:3333)",
+    ),
+    (
+        "stratumtlsbind",
+        "ADDR:PORT",
+        StratumArgKind::Text,
+        "Bind the Stratum TLS listener (requires --stratumtlscert and --stratumtlskey)",
+    ),
+    (
+        "stratumtlscert",
+        "PATH",
+        StratumArgKind::Path,
+        "Path to PEM-encoded TLS certificate for the Stratum server",
+    ),
+    (
+        "stratumtlskey",
+        "PATH",
+        StratumArgKind::Path,
+        "Path to PEM-encoded TLS private key for the Stratum server",
+    ),
+    (
+        "stratummtls",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Require mutual TLS on the Stratum TLS listener (default: false). Requires --stratumtlsbind and --stratummtlsclientca.",
+    ),
+    (
+        "stratummtlsclientca",
+        "PATH",
+        StratumArgKind::Path,
+        "Path to PEM CA bundle used to verify client certificates when --stratummtls=1",
+    ),
+    (
+        "stratummtlsclientallow",
+        "NAME",
+        StratumArgKind::TextList,
+        "Allowlist of accepted Stratum client-cert CN / DNS-SAN values (repeatable, comma-separated). Empty = any cert validly signed by the CA.",
+    ),
+    (
+        "stratumaddress",
+        "ADDRESS",
+        StratumArgKind::Text,
+        "Payout address for a miner whose username is not a valid address for this network",
+    ),
+    (
+        "stratumdifficulty",
+        "N",
+        StratumArgKind::U64,
+        "Initial Stratum share difficulty (default: 10000 mainnet, 1000 testnet, 1 regtest)",
+    ),
+    (
+        "stratummaxconns",
+        "N",
+        StratumArgKind::Usize,
+        "Hard cap on simultaneously-open Stratum connections (default: 64)",
+    ),
+    (
+        "stratumallowplaintextremote",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Accept a non-loopback --stratumbind with no --stratumtlsbind (default: false)",
+    ),
+    (
+        "stratumv2bind",
+        "ADDR:PORT",
+        StratumArgKind::Text,
+        "Bind the Stratum V2 listener (Noise-encrypted; requires --stratum=1)",
+    ),
+    (
+        "stratumv2key",
+        "PATH",
+        StratumArgKind::Path,
+        "Stratum V2 authority key file (default: <datadir>/stratum_v2.key; created if absent)",
+    ),
+    (
+        "stratumv2maxchannels",
+        "N",
+        StratumArgKind::Usize,
+        "Channels one Stratum V2 connection may open (default: 16)",
+    ),
+    (
+        "stratumv2jd",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Serve Stratum V2 Job Declaration on the V2 listener (default: false). Requires --stratumv2bind.",
+    ),
 ];
 
 #[inline(never)]
@@ -7438,15 +8439,19 @@ fn stratum_arg(spec: &(&'static str, &'static str, StratumArgKind, &'static str)
             .value_parser(parse_bool_arg)
             .num_args(0..=1)
             .default_missing_value("1"),
-        StratumArgKind::Text => arg.action(ArgAction::Set).value_parser(value_parser!(String)),
-        StratumArgKind::Path => {
-            arg.action(ArgAction::Set).value_parser(value_parser!(std::path::PathBuf))
-        }
-        StratumArgKind::TextList => {
-            arg.action(ArgAction::Append).value_parser(value_parser!(String))
-        }
+        StratumArgKind::Text => arg
+            .action(ArgAction::Set)
+            .value_parser(value_parser!(String)),
+        StratumArgKind::Path => arg
+            .action(ArgAction::Set)
+            .value_parser(value_parser!(std::path::PathBuf)),
+        StratumArgKind::TextList => arg
+            .action(ArgAction::Append)
+            .value_parser(value_parser!(String)),
         StratumArgKind::U64 => arg.action(ArgAction::Set).value_parser(value_parser!(u64)),
-        StratumArgKind::Usize => arg.action(ArgAction::Set).value_parser(value_parser!(usize)),
+        StratumArgKind::Usize => arg
+            .action(ArgAction::Set)
+            .value_parser(value_parser!(usize)),
     }
 }
 
@@ -7510,8 +8515,18 @@ pub struct CompactPrefillArgs {
 }
 
 const COMPACT_PREFILL_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
-    ("cmpctblockprefill", "BOOL", StratumArgKind::Bool, "Prefill the transactions this node lacked when announcing a block as a cmpctblock (default: false)"),
-    ("cmpctblockprefillbytes", "BYTES", StratumArgKind::Usize, "Transaction bytes a cmpctblock prefill may carry beyond the coinbase (default: 8192)"),
+    (
+        "cmpctblockprefill",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Prefill the transactions this node lacked when announcing a block as a cmpctblock (default: false)",
+    ),
+    (
+        "cmpctblockprefillbytes",
+        "BYTES",
+        StratumArgKind::Usize,
+        "Transaction bytes a cmpctblock prefill may carry beyond the coinbase (default: 8192)",
+    ),
 ];
 
 impl clap::Args for CompactPrefillArgs {
@@ -7559,8 +8574,18 @@ pub struct RpcWhitelistArgs {
 
 /// Help text is Core's own (v31.1 `src/init.cpp:717-718`).
 const RPC_WHITELIST_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
-    ("rpcwhitelist", "WHITELIST", StratumArgKind::TextList, "Set a whitelist to filter incoming RPC calls for a specific user. The field <whitelist> comes in the format: <USERNAME>:<rpc 1>,<rpc 2>,...,<rpc n>. If multiple whitelists are set for a given user, they are set-intersected. See -rpcwhitelistdefault documentation for information on default whitelist behavior."),
-    ("rpcwhitelistdefault", "BOOL", StratumArgKind::Bool, "Sets default behavior for rpc whitelisting. Unless rpcwhitelistdefault is set to 0, if any -rpcwhitelist is set, the rpc server acts as if all rpc users are subject to empty-unless-otherwise-specified whitelists. If rpcwhitelistdefault is set to 1 and no -rpcwhitelist is set, rpc server acts as if all rpc users are subject to empty whitelists."),
+    (
+        "rpcwhitelist",
+        "WHITELIST",
+        StratumArgKind::TextList,
+        "Set a whitelist to filter incoming RPC calls for a specific user. The field <whitelist> comes in the format: <USERNAME>:<rpc 1>,<rpc 2>,...,<rpc n>. If multiple whitelists are set for a given user, they are set-intersected. See -rpcwhitelistdefault documentation for information on default whitelist behavior.",
+    ),
+    (
+        "rpcwhitelistdefault",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Sets default behavior for rpc whitelisting. Unless rpcwhitelistdefault is set to 0, if any -rpcwhitelist is set, the rpc server acts as if all rpc users are subject to empty-unless-otherwise-specified whitelists. If rpcwhitelistdefault is set to 1 and no -rpcwhitelist is set, rpc server acts as if all rpc users are subject to empty whitelists.",
+    ),
 ];
 
 impl clap::Args for RpcWhitelistArgs {
@@ -7605,8 +8630,15 @@ impl clap::FromArgMatches for RpcWhitelistArgs {
 /// Out of line, as the other `resolve_*`, to keep `Config::from_cli`'s
 /// frame from growing (the test threads' stack is tight).
 #[inline(never)]
-fn resolve_bytes_per_sigop(cli: &PolicySizeArgs, file_get: &dyn Fn(&str) -> Option<String>) -> Result<u32, String> {
-    match cli.bytespersigop.clone().or_else(|| file_get("bytespersigop")) {
+fn resolve_bytes_per_sigop(
+    cli: &PolicySizeArgs,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<u32, String> {
+    match cli
+        .bytespersigop
+        .clone()
+        .or_else(|| file_get("bytespersigop"))
+    {
         Some(v) => v
             .trim()
             .parse::<u32>()
@@ -7618,12 +8650,18 @@ fn resolve_bytes_per_sigop(cli: &PolicySizeArgs, file_get: &dyn Fn(&str) -> Opti
 /// Core v31's `-limitclustersize`, kvB, out of `CliArgs` for the same
 /// reason as [`resolve_bytes_per_sigop`].
 #[inline(never)]
-fn resolve_limit_cluster_size(cli: &PolicySizeArgs, file_get: &dyn Fn(&str) -> Option<String>) -> Result<u64, String> {
-    match cli.limitclustersize.clone().or_else(|| file_get("limitclustersize")) {
-        Some(v) => v
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| format!("invalid limitclustersize {v:?}: expected a non-negative integer")),
+fn resolve_limit_cluster_size(
+    cli: &PolicySizeArgs,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<u64, String> {
+    match cli
+        .limitclustersize
+        .clone()
+        .or_else(|| file_get("limitclustersize"))
+    {
+        Some(v) => v.trim().parse::<u64>().map_err(|_| {
+            format!("invalid limitclustersize {v:?}: expected a non-negative integer")
+        }),
         None => Ok(node::mempool::policy::DEFAULT_CLUSTER_SIZE_LIMIT_KVB),
     }
 }
@@ -7653,8 +8691,18 @@ const POLICY_SIZE_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         StratumArgKind::Text,
         "Do not accept transactions whose virtual size with all in-mempool connected transactions exceeds <n> kilobytes (default: 101)",
     ),
-    ("limitancestorcount", "N", StratumArgKind::Usize, "Maximum unconfirmed ancestor count (default: 25)"),
-    ("limitdescendantcount", "N", StratumArgKind::Usize, "Maximum unconfirmed descendant count (default: 25)"),
+    (
+        "limitancestorcount",
+        "N",
+        StratumArgKind::Usize,
+        "Maximum unconfirmed ancestor count (default: 25)",
+    ),
+    (
+        "limitdescendantcount",
+        "N",
+        StratumArgKind::Usize,
+        "Maximum unconfirmed descendant count (default: 25)",
+    ),
     (
         "limitclustercount",
         "N",
@@ -7704,8 +8752,13 @@ impl clap::FromArgMatches for PolicySizeArgs {
 /// `-txannouncedelay`, a satd extension, out of `CliArgs` for the same
 /// reason as [`resolve_bytes_per_sigop`]. Default true: Core's timers.
 #[inline(never)]
-fn resolve_tx_announce_delay(cli: &TxAnnounceArgs, file_get: &dyn Fn(&str) -> Option<String>) -> bool {
-    cli.txannouncedelay.or_else(|| file_get("txannouncedelay").and_then(|v| parse_bool(&v))).unwrap_or(true)
+fn resolve_tx_announce_delay(
+    cli: &TxAnnounceArgs,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    cli.txannouncedelay
+        .or_else(|| file_get("txannouncedelay").map(|v| conf_bool(&v)))
+        .unwrap_or(true)
 }
 
 /// `-txannouncedelay` (see [`CliArgs::tx_announce_args`]).
@@ -7740,7 +8793,9 @@ impl clap::FromArgMatches for TxAnnounceArgs {
     }
 
     fn from_arg_matches_mut(m: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { txannouncedelay: m.remove_one("txannouncedelay") })
+        Ok(Self {
+            txannouncedelay: m.remove_one("txannouncedelay"),
+        })
     }
 
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
@@ -7812,10 +8867,20 @@ impl clap::Args for OpReturnPruneArgs {
         for spec in OPRETURN_PRUNE_ARG_SPECS {
             cmd = cmd.arg(stratum_arg(spec));
         }
-        cmd.arg(stratum_arg(&("restoreopreturns", "BOOL", StratumArgKind::Bool, RESTORE_OPRETURNS_HELP)))
-            .arg(
-            stratum_arg(&("allowteststrip", "BOOL", StratumArgKind::Bool, "Register the test-only stripopreturns RPC (regtest only)"))
-                .hide(true),
+        cmd.arg(stratum_arg(&(
+            "restoreopreturns",
+            "BOOL",
+            StratumArgKind::Bool,
+            RESTORE_OPRETURNS_HELP,
+        )))
+        .arg(
+            stratum_arg(&(
+                "allowteststrip",
+                "BOOL",
+                StratumArgKind::Bool,
+                "Register the test-only stripopreturns RPC (regtest only)",
+            ))
+            .hide(true),
         )
     }
 
@@ -7894,16 +8959,23 @@ fn parse_opreturn_prune_size(v: &str) -> Result<u64, String> {
         "MiB" => 1_048_576,
         _ => return Err(refuse("unknown unit")),
     };
-    let bytes = n.checked_mul(multiplier).filter(|b| *b <= MAX).ok_or_else(|| refuse("too large"))?;
+    let bytes = n
+        .checked_mul(multiplier)
+        .filter(|b| *b <= MAX)
+        .ok_or_else(|| refuse("too large"))?;
     Ok(bytes)
 }
 
-fn parse_opreturn_prune_peers(v: &str) -> Result<node::storage::opreturn_strip::PrunePeers, String> {
+fn parse_opreturn_prune_peers(
+    v: &str,
+) -> Result<node::storage::opreturn_strip::PrunePeers, String> {
     use node::storage::opreturn_strip::PrunePeers;
     match v {
         "limited" => Ok(PrunePeers::Limited),
         "intact" => Ok(PrunePeers::Intact),
-        _ => Err(format!("-pruneopreturnpeers={v}: must be limited or intact")),
+        _ => Err(format!(
+            "-pruneopreturnpeers={v}: must be limited or intact"
+        )),
     }
 }
 
@@ -7942,9 +9014,8 @@ fn resolve_opreturn_restore(
 ) -> Result<bool, String> {
     let restore = match (cli.restoreopreturns, file_get("restoreopreturns")) {
         (Some(on), _) => on,
-        (None, Some(v)) => {
-            parse_bool(&v).ok_or_else(|| format!("-restoreopreturns must be 0 or 1, not \"{v}\""))?
-        }
+        (None, Some(v)) => conf_bool_strict(&v)
+            .ok_or_else(|| format!("-restoreopreturns: expected empty, an integer, or one of true/false/yes/no, not \"{v}\""))?,
         (None, None) => false,
     };
     if !restore {
@@ -7974,7 +9045,8 @@ fn resolve_opreturn_restore(
 /// false.
 #[inline(never)]
 fn resolve_nap(cli: &Option<bool>, key: &str, file_get: &dyn Fn(&str) -> Option<String>) -> bool {
-    cli.or_else(|| file_get(key).and_then(|v| parse_bool(&v))).unwrap_or(false)
+    cli.or_else(|| file_get(key).map(|v| conf_bool(&v)))
+        .unwrap_or(false)
 }
 
 /// `-napmaxattestations` and `-napaggregatormax`, out of `CliArgs` for the
@@ -8079,20 +9151,912 @@ impl clap::FromArgMatches for NapArgs {
     }
 }
 
+/// `-peersurvey` and `-peersurveyinterval` as they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurveyResolved {
+    on: bool,
+    /// On only because `-altslots` is above 0.
+    implied: bool,
+    interval: u64,
+}
+
+/// `-peersurvey` and `-peersurveyinterval`, out of `CliArgs` for the same
+/// reason as [`resolve_nap`]. `-altslots` above 0 turns the survey on unless
+/// `-peersurvey` was set (D26), at [`IMPLIED_SURVEY_INTERVAL_SECS`] unless
+/// `-peersurveyinterval` was set: the alt-slots draw their candidates from
+/// it. The interval is whole seconds, at least one; a config-file value that
+/// is not one is refused, as the command line refuses one.
+#[inline(never)]
+fn resolve_survey(
+    cli: &PeerSurveyArgs,
+    file_get: &dyn Fn(&str) -> Option<String>,
+    altslots: usize,
+) -> Result<SurveyResolved, String> {
+    let set = cli
+        .peersurvey
+        .or_else(|| file_get("peersurvey").map(|v| conf_bool(&v)));
+    let implied = set.is_none() && altslots > 0;
+    let on = set.unwrap_or(implied);
+    let interval = match (cli.peersurveyinterval, file_get("peersurveyinterval")) {
+        (Some(n), _) => n,
+        (None, Some(v)) => v.trim().parse().map_err(|_| {
+            format!("-peersurveyinterval must be a whole number of seconds, not \"{v}\"")
+        })?,
+        (None, None) if implied => IMPLIED_SURVEY_INTERVAL_SECS,
+        (None, None) => node::net::survey::DEFAULT_INTERVAL_SECS,
+    };
+    if interval == 0 {
+        return Err("-peersurveyinterval must be at least 1 second".to_string());
+    }
+    Ok(SurveyResolved {
+        on,
+        implied,
+        interval,
+    })
+}
+
+/// `-peersurveyinterval`'s default when `-altslots` turned the survey on: a
+/// feeler's pace, one survey connection every two minutes.
+const IMPLIED_SURVEY_INTERVAL_SECS: u64 = 120;
+
+/// `-peerflagpolicy`, the command line over the file. A value other than
+/// `observe` or `evict` is a startup error, as the command line refuses one.
+#[inline(never)]
+fn resolve_flag_policy(
+    cli: &Option<String>,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let policy = match cli.clone().or_else(|| file_get("peerflagpolicy")) {
+        Some(v) => node::net::flags::FlagPolicy::parse(&v)?,
+        None => node::net::flags::FlagPolicy::default(),
+    };
+    Ok(policy.name().to_string())
+}
+
+/// `-peersurvey`, `-peersurveyinterval`, `-peersurveyprobes` and
+/// `-peerflagpolicy` (see [`CliArgs::peer_survey_args`]).
+#[derive(Debug, Clone, Default)]
+pub struct PeerSurveyArgs {
+    pub peersurvey: Option<bool>,
+    pub peersurveyinterval: Option<u64>,
+    pub peersurveyprobes: Option<bool>,
+    pub peerflagpolicy: Option<String>,
+}
+
+const PEER_SURVEY_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
+    (
+        "peersurvey",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Survey the network: one short outbound connection at a time to an address drawn uniformly from the address book, recording which implementation each peer runs in peersurvey.dat, which holds peer addresses. See getpeersurvey (default: 0, or 1 with -altslots above 0)",
+    ),
+    (
+        "peersurveyinterval",
+        "SECS",
+        StratumArgKind::U64,
+        "With -peersurvey, seconds between survey connections (default: 60, or 120 when -altslots turned the survey on)",
+    ),
+    (
+        "peersurveyprobes",
+        "BOOL",
+        StratumArgKind::Bool,
+        "With -peersurvey, send a few harmless probes (ping, getheaders, getdata for an unknown transaction, an unknown message type) on each survey connection before it closes. They make survey connections recognisable (default: 1)",
+    ),
+    (
+        "peerflagpolicy",
+        "POLICY",
+        StratumArgKind::Text,
+        "What peer behaviour flags change: observe (nothing) or evict (inbound peers flagged crawler, spy or fingerprint mismatch lose eviction protection and are evicted first when an inbound slot is needed; never while slots are free, never a ban, never an outbound peer or one with noban or relay permission) (default: observe)",
+    ),
+];
+
+impl clap::Args for PeerSurveyArgs {
+    fn augment_args(mut cmd: clap::Command) -> clap::Command {
+        for spec in PEER_SURVEY_ARG_SPECS {
+            cmd = cmd.arg(stratum_arg(spec));
+        }
+        cmd
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for PeerSurveyArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        Self::from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn from_arg_matches_mut(m: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self {
+            peersurvey: m.remove_one("peersurvey"),
+            peersurveyinterval: m.remove_one("peersurveyinterval"),
+            peersurveyprobes: m.remove_one("peersurveyprobes"),
+            peerflagpolicy: m.remove_one("peerflagpolicy"),
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        self.update_from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn update_from_arg_matches_mut(&mut self, m: &mut clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches_mut(m)?;
+        Ok(())
+    }
+}
+
+/// `-crawl` and its options (see [`CliArgs::crawl_args`]).
+#[derive(Debug, Clone, Default)]
+pub struct CrawlArgs {
+    pub crawl: Option<bool>,
+    pub crawlconcurrency: Option<usize>,
+    pub crawltorconcurrency: Option<usize>,
+    pub crawlrate: Option<u64>,
+    pub crawlliveness: Option<u64>,
+    pub crawlreachablefor: Option<u64>,
+    pub crawlmaxage: Option<u64>,
+    pub crawlnet: Vec<String>,
+    pub crawlbind: Vec<String>,
+    pub crawlproxy: Option<String>,
+    pub crawlseed: Vec<String>,
+    pub crawluacomment: Option<String>,
+    pub crawlprobes: Option<bool>,
+    pub crawlexportkeyfile: Option<String>,
+    pub crawlexportmink: Option<u64>,
+}
+
+const CRAWL_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
+    (
+        "crawl",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Crawl the reachable network: short sessions, as a declared crawler, to every address nodes name, recording which complete a handshake in crawlbook.dat, which holds peer addresses. It dials tens of thousands of addresses from this host's IP; other operators' monitors record that IP as a crawler. Supersedes -peersurvey (default: 0)",
+    ),
+    (
+        "crawlconcurrency",
+        "N",
+        StratumArgKind::Usize,
+        "With -crawl, clearnet crawl sessions open at once, 1 to 256 (default: 32)",
+    ),
+    (
+        "crawltorconcurrency",
+        "N",
+        StratumArgKind::Usize,
+        "With -crawl, onion crawl sessions open at once, 1 to 256 (default: 8)",
+    ),
+    (
+        "crawlrate",
+        "N",
+        StratumArgKind::U64,
+        "With -crawl, new crawl sessions a second, all networks, 1 to 100 (default: 10)",
+    ),
+    (
+        "crawlliveness",
+        "SECS",
+        StratumArgKind::U64,
+        "With -crawl, seconds between handshake-only checks of a reachable address, at least 7200 (default: 7200)",
+    ),
+    (
+        "crawlreachablefor",
+        "SECS",
+        StratumArgKind::U64,
+        "With -crawl, seconds after its last completed handshake an address still counts as reachable, at least -crawlliveness (default: -crawlliveness)",
+    ),
+    (
+        "crawlmaxage",
+        "SECS",
+        StratumArgKind::U64,
+        "With -crawl, ignore an address in an answer whose time is older than this, at least 3600 (default: 432000)",
+    ),
+    (
+        "crawlnet",
+        "NET",
+        StratumArgKind::TextList,
+        "With -crawl, dial only these networks (ipv4, ipv6, onion; repeatable), within those the node reaches (default: every one the node reaches)",
+    ),
+    (
+        "crawlbind",
+        "IP",
+        StratumArgKind::TextList,
+        "With -crawl, the source address of direct crawl dials, at most one IPv4 and one IPv6 (repeatable) (default: the system's choice)",
+    ),
+    (
+        "crawlproxy",
+        "IP:PORT",
+        StratumArgKind::Text,
+        "With -crawl, a SOCKS5 proxy (no authentication) every IPv4 and IPv6 crawl dial goes through, so they leave from the proxy's host; even under -proxy, with no direct fallback and -crawlbind not applying. Onion dials and the node's own connections do not use it (default: none)",
+    ),
+    (
+        "crawlseed",
+        "ADDR",
+        StratumArgKind::TextList,
+        "With -crawl, an IP address or onion to start the crawl from (repeatable)",
+    ),
+    (
+        "crawluacomment",
+        "TEXT",
+        StratumArgKind::Text,
+        "With -crawl, a comment for the crawler's user agent, /satd:<version>(crawler; TEXT)/",
+    ),
+    (
+        "crawlprobes",
+        "BOOL",
+        StratumArgKind::Bool,
+        "With -crawl, send the survey's harmless probes on each discovery session (default: 1)",
+    ),
+    (
+        "crawlexportkeyfile",
+        "PATH",
+        StratumArgKind::Text,
+        "With -crawl, the 32-byte key dumpcrawlsnapshot's node IDs are computed under; never created or rotated by satd. Relative paths are under the network's data directory (default: crawlexport.key, created by the first keyed export)",
+    ),
+    (
+        "crawlexportmink",
+        "N",
+        StratumArgKind::U64,
+        "With -crawl, an autonomous system with fewer nodes than this in a keyed dumpcrawlsnapshot is listed as \"other\", 1 to 100000 (default: 10)",
+    ),
+];
+
+impl clap::Args for CrawlArgs {
+    fn augment_args(mut cmd: clap::Command) -> clap::Command {
+        for spec in CRAWL_ARG_SPECS {
+            cmd = cmd.arg(stratum_arg(spec));
+        }
+        cmd
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for CrawlArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        Self::from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn from_arg_matches_mut(m: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        let list = |m: &mut clap::ArgMatches, key: &str| -> Vec<String> {
+            m.remove_many::<String>(key)
+                .map(Iterator::collect)
+                .unwrap_or_default()
+        };
+        Ok(Self {
+            crawl: m.remove_one("crawl"),
+            crawlconcurrency: m.remove_one("crawlconcurrency"),
+            crawltorconcurrency: m.remove_one("crawltorconcurrency"),
+            crawlrate: m.remove_one("crawlrate"),
+            crawlliveness: m.remove_one("crawlliveness"),
+            crawlreachablefor: m.remove_one("crawlreachablefor"),
+            crawlmaxage: m.remove_one("crawlmaxage"),
+            crawlnet: list(m, "crawlnet"),
+            crawlbind: list(m, "crawlbind"),
+            crawlproxy: m.remove_one("crawlproxy"),
+            crawlseed: list(m, "crawlseed"),
+            crawluacomment: m.remove_one("crawluacomment"),
+            crawlprobes: m.remove_one("crawlprobes"),
+            crawlexportkeyfile: m.remove_one("crawlexportkeyfile"),
+            crawlexportmink: m.remove_one("crawlexportmink"),
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        self.update_from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn update_from_arg_matches_mut(&mut self, m: &mut clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches_mut(m)?;
+        Ok(())
+    }
+}
+
+/// The crawl options as read, each checked.
+struct CrawlSettings {
+    crawl: bool,
+    concurrency: usize,
+    tor_concurrency: usize,
+    rate: u32,
+    liveness: u64,
+    reachable_for: u64,
+    max_age: u64,
+    nets: Vec<String>,
+    binds: Vec<std::net::IpAddr>,
+    proxy: Option<std::net::SocketAddr>,
+    seeds: Vec<String>,
+    ua_comment: Option<String>,
+    probes: bool,
+    export_key_file: Option<std::path::PathBuf>,
+    export_min_k: u32,
+}
+
+/// `-crawl` and its options. Each limit is refused past its ceiling
+/// (concurrency 256, rate 100 a second), which no option lifts; the
+/// liveness interval below two hours (more than 14 sessions a target a
+/// day), a reachable window shorter than the liveness interval (a node
+/// would leave the reachable set before its recheck is due), a `-crawlnet` that names a network the crawl never dials, two
+/// `-crawlbind` addresses of one family, a `-crawlproxy` that is not an IP
+/// address and port, a `-crawlseed` that is not an IP address or onion, and
+/// a `-crawluacomment` that cannot go in a user agent are refused too. Command-line lists replace the config file's.
+#[inline(never)]
+fn resolve_crawl(
+    cli: &CrawlArgs,
+    file_get: &dyn Fn(&str) -> Option<String>,
+    file_get_all: &dyn Fn(&str) -> Vec<String>,
+    chain: Chain,
+) -> Result<CrawlSettings, String> {
+    use node::net::crawl;
+    let number =
+        |cli: Option<u64>, key: &str, default: u64, lo: u64, hi: u64| -> Result<u64, String> {
+            let n = match (cli, file_get(key)) {
+                (Some(n), _) => n,
+                (None, Some(v)) => v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("-{key} must be a whole number, not \"{v}\""))?,
+                (None, None) => default,
+            };
+            if n < lo || n > hi {
+                return Err(format!("-{key}={n} is out of range: {lo} to {hi}"));
+            }
+            Ok(n)
+        };
+    let max = crawl::MAX_CONCURRENCY as u64;
+    let concurrency = number(
+        cli.crawlconcurrency.map(|n| n as u64),
+        "crawlconcurrency",
+        crawl::DEFAULT_CONCURRENCY as u64,
+        1,
+        max,
+    )? as usize;
+    let tor_concurrency = number(
+        cli.crawltorconcurrency.map(|n| n as u64),
+        "crawltorconcurrency",
+        crawl::DEFAULT_TOR_CONCURRENCY as u64,
+        1,
+        max,
+    )? as usize;
+    let rate = number(
+        cli.crawlrate,
+        "crawlrate",
+        u64::from(crawl::DEFAULT_RATE),
+        1,
+        u64::from(crawl::MAX_RATE),
+    )? as u32;
+    let liveness = number(
+        cli.crawlliveness,
+        "crawlliveness",
+        node::net::crawlbook::DEFAULT_LIVENESS_SECS,
+        crawl::MIN_LIVENESS_SECS,
+        u64::from(u32::MAX),
+    )?;
+    let reachable_for = number(
+        cli.crawlreachablefor,
+        "crawlreachablefor",
+        liveness,
+        0,
+        u64::from(u32::MAX),
+    )?;
+    if reachable_for < liveness {
+        return Err(format!(
+            "-crawlreachablefor={reachable_for} is shorter than -crawlliveness={liveness}: \
+             a reachable node would leave the reachable set before its recheck is due"
+        ));
+    }
+    let max_age = number(
+        cli.crawlmaxage,
+        "crawlmaxage",
+        node::net::crawlbook::DEFAULT_MAX_AGE_SECS,
+        crawl::MIN_MAX_AGE_SECS,
+        u64::from(u32::MAX),
+    )?;
+    let list = |cli: &Vec<String>, key: &str| {
+        if cli.is_empty() {
+            file_get_all(key)
+        } else {
+            cli.clone()
+        }
+    };
+    let mut nets = Vec::new();
+    for v in list(&cli.crawlnet, "crawlnet") {
+        for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let name = crawl::parse_network(part)?.name().to_string();
+            if !nets.contains(&name) {
+                nets.push(name);
+            }
+        }
+    }
+    let mut binds: Vec<std::net::IpAddr> = Vec::new();
+    for v in list(&cli.crawlbind, "crawlbind") {
+        let ip: std::net::IpAddr = v
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse()
+            .map_err(|_| format!("-crawlbind={v}: not an IP address"))?;
+        if binds.iter().any(|b| b.is_ipv4() == ip.is_ipv4()) {
+            return Err(format!(
+                "-crawlbind={v}: a second {} address",
+                if ip.is_ipv4() { "IPv4" } else { "IPv6" }
+            ));
+        }
+        binds.push(ip);
+    }
+    // An IP address and port, never a name: a name would need a lookup of
+    // its own, outside the proxy.
+    let proxy = match cli.crawlproxy.clone().or_else(|| file_get("crawlproxy")) {
+        None => None,
+        Some(v) if v.trim().is_empty() => None,
+        Some(v) => {
+            let sa: std::net::SocketAddr = v.trim().parse().map_err(|_| {
+                format!("-crawlproxy={v}: an IP address and port (127.0.0.1:1080, [::1]:1080)")
+            })?;
+            if sa.port() == 0 {
+                return Err(format!("-crawlproxy={v}: port 0"));
+            }
+            // 0.0.0.0 and [::] name no proxy, and a connect to one reaches
+            // this host's loopback, where the Tor proxy may listen. Checked
+            // canonical, so [::ffff:0.0.0.0] is 0.0.0.0.
+            if sa.ip().to_canonical().is_unspecified() {
+                return Err(format!(
+                    "-crawlproxy={v}: an unspecified address (0.0.0.0, [::]) names no proxy"
+                ));
+            }
+            Some(sa)
+        }
+    };
+    let port = node::net::peer::default_p2p_port(chain);
+    let mut seeds = Vec::new();
+    for v in list(&cli.crawlseed, "crawlseed") {
+        let mut v = v.trim().to_string();
+        if node::net::dns::is_name_target(&v) {
+            return Err(format!(
+                "-crawlseed={v}: an IP address or onion, not a name"
+            ));
+        }
+        // An onion with no port takes the network's, as a bare IP does: the
+        // shared parser (also -connect's) asks for a port on an onion.
+        if v.ends_with(".onion") {
+            v = format!("{v}:{port}");
+        }
+        node::net::peer::PeerAddr::parse_with_default_port(&v, port)
+            .map_err(|e| format!("-crawlseed={v}: {e}"))?;
+        seeds.push(v);
+    }
+    let ua_comment = cli
+        .crawluacomment
+        .clone()
+        .or_else(|| file_get("crawluacomment"));
+    if let Some(c) = &ua_comment {
+        crawl::user_agent(Some(c))?;
+    }
+    let export_key_file = cli
+        .crawlexportkeyfile
+        .clone()
+        .or_else(|| file_get("crawlexportkeyfile"));
+    if export_key_file
+        .as_deref()
+        .is_some_and(|f| f.trim().is_empty())
+    {
+        return Err("-crawlexportkeyfile: an empty path".to_string());
+    }
+    let export_min_k = number(
+        cli.crawlexportmink,
+        "crawlexportmink",
+        u64::from(node::net::crawlsnapshot::DEFAULT_EXPORT_MIN_K),
+        1,
+        u64::from(node::net::crawlsnapshot::MAX_EXPORT_MIN_K),
+    )? as u32;
+    Ok(CrawlSettings {
+        crawl: resolve_nap(&cli.crawl, "crawl", file_get),
+        concurrency,
+        tor_concurrency,
+        rate,
+        liveness,
+        reachable_for,
+        max_age,
+        nets,
+        binds,
+        proxy,
+        seeds,
+        ua_comment,
+        probes: cli
+            .crawlprobes
+            .or_else(|| file_get("crawlprobes").map(|v| conf_bool(&v)))
+            .unwrap_or(true),
+        export_key_file: export_key_file.map(|f| std::path::PathBuf::from(f.trim())),
+        export_min_k,
+    })
+}
+
+/// `-crawlproxy` must not be the node's Tor proxy (`-proxy` or `-onion`):
+/// the clearnet crawl would leave through Tor exits, which the crawl never
+/// does. Each of `-proxy` and `-onion` is taken as an IP address and port
+/// or, with `resolve_names`, failing that resolved as a host name and port
+/// (`ToSocketAddrs`); a value that resolves to nothing (no port, an
+/// unknown name, no resolver) is not refused on that basis. Nothing is
+/// resolved without `-crawlproxy`, nor without `resolve_names`: config
+/// parsing passes false (it runs on every reload), startup true, once.
+fn check_crawlproxy_not_tor(
+    crawlproxy: Option<std::net::SocketAddr>,
+    proxy: Option<&str>,
+    onion: Option<&str>,
+    resolve_names: bool,
+) -> Result<(), String> {
+    let Some(crawl) = crawlproxy else {
+        return Ok(());
+    };
+    let resolve = |value: Option<&str>| -> Vec<std::net::SocketAddr> {
+        use std::net::ToSocketAddrs as _;
+        let Some(v) = value.map(str::trim) else {
+            return Vec::new();
+        };
+        if let Ok(sa) = v.parse::<std::net::SocketAddr>() {
+            return vec![sa];
+        }
+        if !resolve_names {
+            return Vec::new();
+        }
+        v.to_socket_addrs()
+            .map(Iterator::collect)
+            .unwrap_or_default()
+    };
+    crawlproxy_clashes(
+        crawl,
+        &[("-proxy", resolve(proxy)), ("-onion", resolve(onion))],
+    )
+}
+
+/// Whether `crawl` is any of the addresses each Tor proxy option resolved
+/// to, compared as socket addresses with the IP canonical (`[::ffff:a.b.c.d]`
+/// is `a.b.c.d`), so another spelling of one address is caught. Every
+/// loopback address is one host: `127.0.0.1:9050` and `[::1]:9050` clash,
+/// since one Tor daemon may listen on both.
+fn crawlproxy_clashes(
+    crawl: std::net::SocketAddr,
+    tor: &[(&str, Vec<std::net::SocketAddr>)],
+) -> Result<(), String> {
+    let same = |a: &std::net::SocketAddr, b: &std::net::SocketAddr| {
+        let (ia, ib) = (a.ip().to_canonical(), b.ip().to_canonical());
+        a.port() == b.port() && (ia == ib || (ia.is_loopback() && ib.is_loopback()))
+    };
+    for (flag, addrs) in tor {
+        if addrs.iter().any(|sa| same(sa, &crawl)) {
+            return Err(format!(
+                "-crawlproxy must not be the Tor proxy ({flag}): the clearnet crawl would go through Tor exits"
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Config {
+    /// [`check_crawlproxy_not_tor`] with `-proxy` and `-onion` host names
+    /// resolved: called once at startup, never on a reload (a lookup there
+    /// could stall it). Literal addresses were already compared when the
+    /// config was read.
+    pub fn check_crawlproxy_tor_names(&self) -> Result<(), String> {
+        check_crawlproxy_not_tor(
+            self.crawlproxy,
+            self.proxy.as_deref(),
+            self.onion.as_deref(),
+            true,
+        )
+    }
+
+    /// The crawl's settings as the peer manager takes them. Every value was
+    /// checked when the config was read. `datadir`, the network's data
+    /// directory, holds the book, the snapshots and the default export key,
+    /// and is where a relative `-crawlexportkeyfile` is read; without it the
+    /// crawl keeps no file.
+    pub fn crawl_config(&self, datadir: Option<&std::path::Path>) -> node::net::crawl::CrawlConfig {
+        use node::net::{crawl, crawlsnapshot};
+        let networks = (!self.crawlnet.is_empty()).then(|| {
+            self.crawlnet
+                .iter()
+                .filter_map(|n| crawl::parse_network(n).ok())
+                .collect()
+        });
+        let port = node::net::peer::default_p2p_port(self.chain);
+        crawl::CrawlConfig {
+            limits: crawl::Limits::new(
+                self.crawlconcurrency,
+                self.crawltorconcurrency,
+                self.crawlrate,
+            ),
+            liveness_secs: self.crawlliveness,
+            reachable_for_secs: Some(self.crawlreachablefor),
+            max_age_secs: self.crawlmaxage,
+            networks,
+            bind_v4: self.crawlbind.iter().find_map(|ip| match ip {
+                std::net::IpAddr::V4(v4) => Some(*v4),
+                _ => None,
+            }),
+            bind_v6: self.crawlbind.iter().find_map(|ip| match ip {
+                std::net::IpAddr::V6(v6) => Some(*v6),
+                _ => None,
+            }),
+            proxy: self.crawlproxy,
+            seeds: self
+                .crawlseed
+                .iter()
+                .filter_map(|s| node::net::peer::PeerAddr::parse_with_default_port(s, port).ok())
+                .collect(),
+            ua_comment: self.crawluacomment.clone(),
+            probes: self.crawlprobes,
+            dns_seeds: self.dns && self.dnsseed,
+            fixed_seeds: self.fixedseeds,
+            signet_seeds: self.signet_seed_nodes.clone(),
+            path: datadir.map(|d| d.join(node::net::crawlbook::CRAWL_FILE)),
+            snapshot_dir: datadir.map(|d| d.join(crawlsnapshot::SNAPSHOT_DIR)),
+            export_key: datadir.map(|d| match &self.crawlexportkeyfile {
+                Some(f) => crawlsnapshot::KeySource::Supplied(d.join(f)),
+                None => crawlsnapshot::KeySource::Default(d.join(crawlsnapshot::EXPORT_KEY_FILE)),
+            }),
+            export_min_k: self.crawlexportmink,
+            timings: crawl::Timings::DEFAULT,
+        }
+    }
+}
+
+/// `-maxoutboundfullrelay`, `-enable-dangerously-large-outbound-peer-limit`,
+/// `-altslots`, `-altprefer`, `-altuatrust`, `-altfillwait` and
+/// `-altrotate` (see [`CliArgs::alt_slot_args`]).
+#[derive(Debug, Clone, Default)]
+pub struct AltSlotArgs {
+    pub maxoutboundfullrelay: Option<usize>,
+    pub dangerous_outbound_limit: Option<bool>,
+    pub altslots: Option<usize>,
+    pub altprefer: Vec<String>,
+    pub altuatrust: Option<String>,
+    pub altfillwait: Option<u64>,
+    pub altrotate: Option<u64>,
+}
+
+const ALT_SLOT_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
+    (
+        "maxoutboundfullrelay",
+        "N",
+        StratumArgKind::Usize,
+        "Full-relay outbound connections to keep once synced (default: 8). Above 8 a warning; above 16 needs -enable-dangerously-large-outbound-peer-limit; never above 64",
+    ),
+    (
+        "enable-dangerously-large-outbound-peer-limit",
+        "BOOL",
+        StratumArgKind::Bool,
+        "Allow -maxoutboundfullrelay above 16 (up to 64). Each outbound connection takes an inbound slot on another node (default: 0)",
+    ),
+    (
+        "altslots",
+        "N",
+        StratumArgKind::Usize,
+        "Fill N of the full-relay outbound slots with peers matching -altprefer instead of plain address-book selection, at most -maxoutboundfullrelay. The matching peers are a far smaller pool than the address book, which eases an eclipse attack on transaction and address relay (default: 0)",
+    ),
+    (
+        "altprefer",
+        "RULE",
+        StratumArgKind::TextList,
+        "An alt-slot preference rule, repeatable, earlier first: terms family:<name> (or family:non-core), ua:<glob>, svc:<service> joined by +, with an optional @k cap (default with -altslots: family:non-core)",
+    ),
+    (
+        "altuatrust",
+        "MODE",
+        StratumArgKind::Text,
+        "How far a ua: term trusts the user agent: strict (the fingerprint confirms it), consistent (confirmed or unknown) or any (default: consistent)",
+    ),
+    (
+        "altfillwait",
+        "SECS",
+        StratumArgKind::U64,
+        "Seconds an alt-slot waits for a matching peer before an ordinary peer fills it, until a match turns up (default: 600)",
+    ),
+    (
+        "altrotate",
+        "HOURS",
+        StratumArgKind::U64,
+        "Hours a matched alt-slot peer keeps its slot before another matching peer replaces it, connected before the old one is dropped; with no other match the peer keeps it. 0 never rotates (default: 0)",
+    ),
+];
+
+impl clap::Args for AltSlotArgs {
+    fn augment_args(mut cmd: clap::Command) -> clap::Command {
+        for spec in ALT_SLOT_ARG_SPECS {
+            cmd = cmd.arg(stratum_arg(spec));
+        }
+        cmd
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for AltSlotArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        Self::from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn from_arg_matches_mut(m: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self {
+            maxoutboundfullrelay: m.remove_one("maxoutboundfullrelay"),
+            dangerous_outbound_limit: m.remove_one("enable-dangerously-large-outbound-peer-limit"),
+            altslots: m.remove_one("altslots"),
+            altprefer: m
+                .remove_many("altprefer")
+                .map(|v| v.collect())
+                .unwrap_or_default(),
+            altuatrust: m.remove_one("altuatrust"),
+            altfillwait: m.remove_one("altfillwait"),
+            altrotate: m.remove_one("altrotate"),
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        self.update_from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn update_from_arg_matches_mut(&mut self, m: &mut clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches_mut(m)?;
+        Ok(())
+    }
+}
+
+/// The resolved alt-slot settings, before they go into [`Config`].
+struct AltSlotSettings {
+    maxoutboundfullrelay: usize,
+    dangerous_outbound_limit: bool,
+    altslots: usize,
+    altprefer: Vec<String>,
+    altuatrust: String,
+    altfillwait: u64,
+    altrotate: u64,
+}
+
+/// `-maxoutboundfullrelay` and the alt-slot options, the command line over
+/// the file, checked against their limits and `-maxconnections`
+/// ([`node::net::altslots::check_outbound_limits`]). A bad value is a
+/// startup error, and a reload carrying one is refused whole.
+#[inline(never)]
+fn resolve_alt_slots(
+    cli: &AltSlotArgs,
+    file_get: &dyn Fn(&str) -> Option<String>,
+    file_get_all: &dyn Fn(&str) -> Vec<String>,
+    maxconnections: usize,
+) -> Result<AltSlotSettings, String> {
+    use node::net::altslots;
+    let count = |cli: Option<usize>, key: &str, default: usize| -> Result<usize, String> {
+        match (cli, file_get(key)) {
+            (Some(n), _) => Ok(n),
+            (None, Some(v)) => v
+                .trim()
+                .parse()
+                .map_err(|_| format!("-{key} must be a whole number, not \"{v}\"")),
+            (None, None) => Ok(default),
+        }
+    };
+    let maxoutboundfullrelay = count(
+        cli.maxoutboundfullrelay,
+        "maxoutboundfullrelay",
+        altslots::DEFAULT_MAX_OUTBOUND_FULL_RELAY,
+    )?;
+    let dangerous_outbound_limit = resolve_nap(
+        &cli.dangerous_outbound_limit,
+        "enable-dangerously-large-outbound-peer-limit",
+        file_get,
+    );
+    let slots = count(cli.altslots, "altslots", 0)?;
+    altslots::check_outbound_limits(
+        maxoutboundfullrelay,
+        dangerous_outbound_limit,
+        slots,
+        maxconnections,
+    )?;
+    let raw = if cli.altprefer.is_empty() {
+        file_get_all("altprefer")
+    } else {
+        cli.altprefer.clone()
+    };
+    let mut altprefer = Vec::with_capacity(raw.len());
+    for v in &raw {
+        altprefer.push(altslots::Rule::parse(v)?.to_string());
+    }
+    let altuatrust = match cli.altuatrust.clone().or_else(|| file_get("altuatrust")) {
+        Some(v) => altslots::UaTrust::parse(&v)?,
+        None => altslots::UaTrust::default(),
+    }
+    .name()
+    .to_string();
+    let altfillwait = match (cli.altfillwait, file_get("altfillwait")) {
+        (Some(n), _) => n,
+        (None, Some(v)) => v
+            .trim()
+            .parse()
+            .map_err(|_| format!("-altfillwait must be a whole number of seconds, not \"{v}\""))?,
+        (None, None) => altslots::DEFAULT_ALT_FILL_WAIT_SECS,
+    };
+    let altrotate = match (cli.altrotate, file_get("altrotate")) {
+        (Some(n), _) => n,
+        (None, Some(v)) => v
+            .trim()
+            .parse()
+            .map_err(|_| format!("-altrotate must be a whole number of hours, not \"{v}\""))?,
+        (None, None) => 0,
+    };
+    if altrotate > altslots::MAX_ALT_ROTATE_HOURS {
+        return Err(format!(
+            "-altrotate={altrotate} is above {} hours",
+            altslots::MAX_ALT_ROTATE_HOURS
+        ));
+    }
+    Ok(AltSlotSettings {
+        maxoutboundfullrelay,
+        dangerous_outbound_limit,
+        altslots: slots,
+        altprefer,
+        altuatrust,
+        altfillwait,
+        altrotate,
+    })
+}
+
+impl Config {
+    /// `-peerflagpolicy`, checked when the config was read.
+    pub fn flag_policy(&self) -> node::net::flags::FlagPolicy {
+        node::net::flags::FlagPolicy::parse(&self.peerflagpolicy).unwrap_or_default()
+    }
+
+    /// The alt-slot settings as the peer manager takes them. Every value was
+    /// checked when the config was read.
+    pub fn alt_slot_config(&self) -> node::net::altslots::AltConfig {
+        use node::net::altslots;
+        altslots::AltConfig::new(
+            self.altslots,
+            self.altprefer
+                .iter()
+                .filter_map(|r| altslots::Rule::parse(r).ok())
+                .collect(),
+            altslots::UaTrust::parse(&self.altuatrust).unwrap_or_default(),
+            std::time::Duration::from_secs(self.altfillwait),
+        )
+        .with_rotate(std::time::Duration::from_secs(self.altrotate * 3600))
+    }
+}
+
 /// The address-index limits (see [`CliArgs::addrindex_args`]).
 #[derive(Debug, Clone, Default)]
 pub struct AddrIndexArgs {
     pub addrindexsubscriptions: Option<usize>,
     pub addrindexmaxhistory: Option<usize>,
+    pub addrindexmaxfullrecompute: Option<usize>,
+    pub addrindexfullrecomputebudget: Option<u64>,
 }
 
 const ADDRINDEX_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
-    ("addrindexsubscriptions", "N", StratumArgKind::Usize, "Maximum concurrent per-scripthash subscriptions, server-wide (default: 50000)"),
+    (
+        "addrindexsubscriptions",
+        "N",
+        StratumArgKind::Usize,
+        "Maximum concurrent per-scripthash subscriptions, server-wide (default: 50000)",
+    ),
     (
         "addrindexmaxhistory",
         "N",
         StratumArgKind::Usize,
         "Refuse Electrum and Esplora queries for a script with more than N transactions; 0 = no cap (default: 200000)",
+    ),
+    (
+        "addrindexmaxfullrecompute",
+        "N",
+        StratumArgKind::Usize,
+        "Recompute every subscribed script on each block while at most N are subscribed; above that, only the scripts the block touched; 0 = always only those (default: 1000)",
+    ),
+    (
+        "addrindexfullrecomputebudget",
+        "MS",
+        StratumArgKind::U64,
+        "Milliseconds per block for recomputing the subscribed scripts the block did not touch; the rest continue on the next block; 0 = no limit (default: 2000)",
     ),
 ];
 
@@ -8118,6 +10082,8 @@ impl clap::FromArgMatches for AddrIndexArgs {
         Ok(Self {
             addrindexsubscriptions: m.remove_one("addrindexsubscriptions"),
             addrindexmaxhistory: m.remove_one("addrindexmaxhistory"),
+            addrindexmaxfullrecompute: m.remove_one("addrindexmaxfullrecompute"),
+            addrindexfullrecomputebudget: m.remove_one("addrindexfullrecomputebudget"),
         })
     }
 
@@ -8165,7 +10131,9 @@ impl clap::FromArgMatches for ChainWorkArgs {
     }
 
     fn from_arg_matches_mut(m: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { minimumchainwork: m.remove_one("minimumchainwork") })
+        Ok(Self {
+            minimumchainwork: m.remove_one("minimumchainwork"),
+        })
     }
 
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
@@ -8191,16 +10159,66 @@ pub struct ZmqPubArgs {
 
 /// Help text is Core's own (v31.1 `src/init.cpp:617-626`).
 const ZMQ_PUB_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
-    ("zmqpubhashblock", "ADDRESS", StratumArgKind::TextList, "Enable publish hash block in <address>"),
-    ("zmqpubhashtx", "ADDRESS", StratumArgKind::TextList, "Enable publish hash transaction in <address>"),
-    ("zmqpubrawblock", "ADDRESS", StratumArgKind::TextList, "Enable publish raw block in <address>"),
-    ("zmqpubrawtx", "ADDRESS", StratumArgKind::TextList, "Enable publish raw transaction in <address>"),
-    ("zmqpubsequence", "ADDRESS", StratumArgKind::TextList, "Enable publish hash block and tx sequence in <address>"),
-    ("zmqpubhashblockhwm", "N", StratumArgKind::Text, "Set publish hash block outbound message high water mark (default: 1000)"),
-    ("zmqpubhashtxhwm", "N", StratumArgKind::Text, "Set publish hash transaction outbound message high water mark (default: 1000)"),
-    ("zmqpubrawblockhwm", "N", StratumArgKind::Text, "Set publish raw block outbound message high water mark (default: 1000)"),
-    ("zmqpubrawtxhwm", "N", StratumArgKind::Text, "Set publish raw transaction outbound message high water mark (default: 1000)"),
-    ("zmqpubsequencehwm", "N", StratumArgKind::Text, "Set publish hash sequence message high water mark (default: 1000)"),
+    (
+        "zmqpubhashblock",
+        "ADDRESS",
+        StratumArgKind::TextList,
+        "Enable publish hash block in <address>",
+    ),
+    (
+        "zmqpubhashtx",
+        "ADDRESS",
+        StratumArgKind::TextList,
+        "Enable publish hash transaction in <address>",
+    ),
+    (
+        "zmqpubrawblock",
+        "ADDRESS",
+        StratumArgKind::TextList,
+        "Enable publish raw block in <address>",
+    ),
+    (
+        "zmqpubrawtx",
+        "ADDRESS",
+        StratumArgKind::TextList,
+        "Enable publish raw transaction in <address>",
+    ),
+    (
+        "zmqpubsequence",
+        "ADDRESS",
+        StratumArgKind::TextList,
+        "Enable publish hash block and tx sequence in <address>",
+    ),
+    (
+        "zmqpubhashblockhwm",
+        "N",
+        StratumArgKind::Text,
+        "Set publish hash block outbound message high water mark (default: 1000)",
+    ),
+    (
+        "zmqpubhashtxhwm",
+        "N",
+        StratumArgKind::Text,
+        "Set publish hash transaction outbound message high water mark (default: 1000)",
+    ),
+    (
+        "zmqpubrawblockhwm",
+        "N",
+        StratumArgKind::Text,
+        "Set publish raw block outbound message high water mark (default: 1000)",
+    ),
+    (
+        "zmqpubrawtxhwm",
+        "N",
+        StratumArgKind::Text,
+        "Set publish raw transaction outbound message high water mark (default: 1000)",
+    ),
+    (
+        "zmqpubsequencehwm",
+        "N",
+        StratumArgKind::Text,
+        "Set publish hash sequence message high water mark (default: 1000)",
+    ),
 ];
 
 impl clap::Args for ZmqPubArgs {
@@ -8224,8 +10242,10 @@ impl clap::FromArgMatches for ZmqPubArgs {
     fn from_arg_matches_mut(m: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
         let mut args = Self::default();
         for topic in CoreZmqTopic::ALL {
-            args.addresses[topic.index()] =
-                m.remove_many(topic.option()).map(|v| v.collect()).unwrap_or_default();
+            args.addresses[topic.index()] = m
+                .remove_many(topic.option())
+                .map(|v| v.collect())
+                .unwrap_or_default();
             args.hwm[topic.index()] = m.remove_one(topic.hwm_option());
         }
         Ok(args)
@@ -8263,14 +10283,22 @@ fn core_atoi_i64(value: &str) -> i64 {
         Some(rest) => (true, rest),
         None => (false, s),
     };
-    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
     if end == 0 {
         return 0;
     }
     let mut n: i64 = 0;
     for b in digits[..end].bytes() {
         let d = i64::from(b - b'0');
-        n = match n.checked_mul(10).and_then(|n| if negative { n.checked_sub(d) } else { n.checked_add(d) }) {
+        n = match n.checked_mul(10).and_then(|n| {
+            if negative {
+                n.checked_sub(d)
+            } else {
+                n.checked_add(d)
+            }
+        }) {
             Some(n) => n,
             None => return if negative { i64::MIN } else { i64::MAX },
         };
@@ -8307,7 +10335,10 @@ fn resolve_zmq_pub(
     let mut zmq_hwm = [DEFAULT_ZMQ_SNDHWM; 5];
     let mut notes = Vec::new();
     let ZmqPubArgs { addresses, hwm } = cli;
-    for (topic, (cli_values, cli_hwm)) in CoreZmqTopic::ALL.into_iter().zip(addresses.into_iter().zip(hwm)) {
+    for (topic, (cli_values, cli_hwm)) in CoreZmqTopic::ALL
+        .into_iter()
+        .zip(addresses.into_iter().zip(hwm))
+    {
         let option = topic.option();
         let mut values = cli_values;
         if let Some(cf) = config_file {
@@ -8351,7 +10382,11 @@ fn resolve_zmq_pub(
             }
         }
     }
-    Ok(ZmqPubFields { zmq_pub, zmq_hwm, notes })
+    Ok(ZmqPubFields {
+        zmq_pub,
+        zmq_hwm,
+        notes,
+    })
 }
 
 /// The resolved Stratum [`Config`] fields.
@@ -8383,10 +10418,11 @@ struct StratumFields {
 /// places keeps the intersection. Taking only one source would leave a user
 /// less restricted than the operator's Core config intends.
 ///
-/// An empty `rpcwhitelistdefault=` is true, as Core's `InterpretBool("")`
-/// reads it. An unreadable one is refused rather than falling back to the
-/// default: `rpcwhitelistdefault=on` with no list would otherwise leave every
-/// user unrestricted on a node its operator meant to lock.
+/// The file value reads as Core's `InterpretBool` does ([`conf_bool`]):
+/// empty is true, `2` is true. One that is no boolean at all is refused
+/// rather than read as false: `rpcwhitelistdefault=on` with no list would
+/// otherwise leave every user unrestricted on a node its operator meant to
+/// lock.
 #[inline(never)]
 fn resolve_rpc_whitelist(
     cli: RpcWhitelistArgs,
@@ -8399,11 +10435,10 @@ fn resolve_rpc_whitelist(
         Some(v) => Some(v),
         None => match file_get("rpcwhitelistdefault") {
             None => None,
-            Some(v) if v.is_empty() => Some(true),
-            Some(v) => Some(parse_bool(&v).ok_or_else(|| {
+            Some(v) => Some(conf_bool_strict(&v).ok_or_else(|| {
                 format!(
-                    "Invalid rpcwhitelistdefault value {v:?}: expected one of \
-                     0/1/true/false/yes/no"
+                    "Invalid rpcwhitelistdefault value {v:?}: expected empty, an integer, \
+                     or one of true/false/yes/no"
                 )
             })?),
         },
@@ -8411,19 +10446,66 @@ fn resolve_rpc_whitelist(
     Ok(node::rpc::whitelist::RpcWhitelist::new(&entries, default))
 }
 
-/// Resolve `-addrindexsubscriptions` and `-addrindexmaxhistory` from CLI
+/// A whole number from the command line, else the config file, else
+/// `default`. A file value that is not one is an error, an empty value
+/// included: 0 can mean something an operator did not ask for.
+fn file_whole_number<T: std::str::FromStr>(
+    cli: Option<T>,
+    key: &str,
+    default: T,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<T, String> {
+    match (cli, file_get(key)) {
+        (Some(n), _) => Ok(n),
+        (None, Some(v)) => v
+            .parse()
+            .map_err(|_| format!("invalid {key} {v:?}: expected a non-negative integer")),
+        (None, None) => Ok(default),
+    }
+}
+
+/// The address-index limits, resolved.
+struct AddrIndexLimits {
+    subscriptions: usize,
+    max_history: usize,
+    max_full_recompute: usize,
+    full_recompute_budget: u64,
+}
+
+/// Resolve `-addrindexsubscriptions`, `-addrindexmaxhistory`,
+/// `-addrindexmaxfullrecompute` and `-addrindexfullrecomputebudget` from CLI
 /// then config file.
 #[inline(never)]
-fn resolve_addrindex_limits(cli: AddrIndexArgs, file_get: &dyn Fn(&str) -> Option<String>) -> (usize, usize) {
+fn resolve_addrindex_limits(
+    cli: AddrIndexArgs,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<AddrIndexLimits, String> {
     let subscriptions = cli
         .addrindexsubscriptions
-        .or_else(|| file_get("addrindexsubscriptions").and_then(|v| v.parse().ok()))
+        .or(file_value("addrindexsubscriptions", &file_get)?)
         .unwrap_or(node_index::config::DEFAULT_MAX_SUBSCRIPTIONS);
     let max_history = cli
         .addrindexmaxhistory
-        .or_else(|| file_get("addrindexmaxhistory").and_then(|v| v.parse().ok()))
+        .or(file_value("addrindexmaxhistory", &file_get)?)
         .unwrap_or(node_index::DEFAULT_MAX_HISTORY_ENTRIES);
-    (subscriptions, max_history)
+    let max_full_recompute = file_whole_number(
+        cli.addrindexmaxfullrecompute,
+        "addrindexmaxfullrecompute",
+        node_index::config::DEFAULT_MAX_FULL_RECOMPUTE,
+        file_get,
+    )?;
+    let full_recompute_budget = file_whole_number(
+        cli.addrindexfullrecomputebudget,
+        "addrindexfullrecomputebudget",
+        node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS,
+        file_get,
+    )?;
+    Ok(AddrIndexLimits {
+        subscriptions,
+        max_history,
+        max_full_recompute,
+        full_recompute_budget,
+    })
 }
 
 /// Resolve `-cmpctblockprefill` and `-cmpctblockprefillbytes` from CLI then
@@ -8435,9 +10517,13 @@ fn resolve_cmpctblock_prefill(
 ) -> Result<(bool, usize), String> {
     let prefill = cli
         .cmpctblockprefill
-        .or_else(|| file_get("cmpctblockprefill").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("cmpctblockprefill").map(|v| conf_bool(&v)))
         .unwrap_or(false);
-    let bytes = match cli.cmpctblockprefillbytes.map(|n| n.to_string()).or_else(|| file_get("cmpctblockprefillbytes")) {
+    let bytes = match cli
+        .cmpctblockprefillbytes
+        .map(|n| n.to_string())
+        .or_else(|| file_get("cmpctblockprefillbytes"))
+    {
         None => node::net::compact::DEFAULT_CMPCTBLOCK_PREFILL_BYTES,
         Some(v) => v
             .trim()
@@ -8451,13 +10537,13 @@ fn resolve_cmpctblock_prefill(
 #[inline(never)]
 fn resolve_stratum(
     cli: StratumArgs,
-    network: bitcoin::Network,
+    chain: Chain,
     file_get: &dyn Fn(&str) -> Option<String>,
     file_get_all: &dyn Fn(&str) -> Vec<String>,
 ) -> Result<StratumFields, String> {
     let stratum = cli
         .stratum
-        .or_else(|| file_get("stratum").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratum").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     let stratum_bind = cli
         .stratumbind
@@ -8472,7 +10558,7 @@ fn resolve_stratum(
         .or_else(|| file_get("stratumtlskey").map(std::path::PathBuf::from));
     let stratum_mtls = cli
         .stratummtls
-        .or_else(|| file_get("stratummtls").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratummtls").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     let stratum_mtls_client_ca = cli
         .stratummtlsclientca
@@ -8496,21 +10582,19 @@ fn resolve_stratum(
     let stratum_difficulty = match cli.stratumdifficulty {
         Some(d) => Some(d),
         None => match file_get("stratumdifficulty") {
-            Some(v) => Some(
-                v.trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid stratumdifficulty={v:?}: expected a positive integer"))?,
-            ),
+            Some(v) => Some(v.trim().parse::<u64>().map_err(|_| {
+                format!("invalid stratumdifficulty={v:?}: expected a positive integer")
+            })?),
             None => None,
         },
     };
     let stratum_max_conns = cli
         .stratummaxconns
-        .or_else(|| file_get("stratummaxconns").and_then(|v| v.parse().ok()))
+        .or(file_value("stratummaxconns", &file_get)?)
         .unwrap_or(64);
     let stratum_allow_plaintext_remote = cli
         .stratumallowplaintextremote
-        .or_else(|| file_get("stratumallowplaintextremote").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratumallowplaintextremote").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     let stratum_v2_bind = cli.stratumv2bind.or_else(|| file_get("stratumv2bind"));
     let stratum_v2_key = cli
@@ -8518,17 +10602,17 @@ fn resolve_stratum(
         .or_else(|| file_get("stratumv2key").map(std::path::PathBuf::from));
     let stratum_v2_max_channels = cli
         .stratumv2maxchannels
-        .or_else(|| file_get("stratumv2maxchannels").and_then(|v| v.parse().ok()))
+        .or(file_value("stratumv2maxchannels", &file_get)?)
         .unwrap_or(16);
     let stratum_v2_jd = cli
         .stratumv2jd
-        .or_else(|| file_get("stratumv2jd").and_then(|v| parse_bool(&v)))
+        .or_else(|| file_get("stratumv2jd").map(|v| conf_bool(&v)))
         .unwrap_or(false);
     if stratum_v2_jd && stratum_v2_bind.is_none() {
         return Err("--stratumv2jd=1 requires --stratumv2bind".to_string());
     }
     validate_stratum(&StratumSettings {
-        network,
+        chain,
         enabled: stratum,
         bind: &stratum_bind,
         tls_bind: stratum_tls_bind.as_deref(),
@@ -8566,7 +10650,7 @@ fn resolve_stratum(
 /// The Stratum settings [`validate_stratum`] judges, resolved from CLI and
 /// config file.
 struct StratumSettings<'a> {
-    network: bitcoin::Network,
+    chain: Chain,
     enabled: bool,
     bind: &'a str,
     tls_bind: Option<&'a str>,
@@ -8609,7 +10693,7 @@ fn validate_stratum(s: &StratumSettings<'_>) -> Result<(), String> {
     }
     // No template carries a signet block solution (BIP 325), so every block
     // a miner found would be invalid.
-    if s.network == bitcoin::Network::Signet {
+    if s.chain == Chain::Signet {
         return Err(
             "--stratum is not available on signet: signet blocks require the network's signing key"
                 .to_string(),
@@ -8639,8 +10723,10 @@ fn validate_stratum(s: &StratumSettings<'_>) -> Result<(), String> {
         address
             .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
             .map_err(|e| format!("invalid --stratumaddress {address:?}: {e}"))?
-            .require_network(s.network)
-            .map_err(|_| format!("--stratumaddress {address:?} is not an address for this network"))?;
+            .require_network(s.chain.network())
+            .map_err(|_| {
+                format!("--stratumaddress {address:?} is not an address for this network")
+            })?;
     }
     if s.difficulty == Some(0) {
         return Err("--stratumdifficulty must be at least 1".to_string());
@@ -8671,12 +10757,11 @@ fn validate_stratum(s: &StratumSettings<'_>) -> Result<(), String> {
 /// keeps them: Core's "zombie" config values, which it preserves for
 /// backwards compatibility.
 fn merge_list(cli: Vec<String>, file: Vec<String>, negation: Option<&str>) -> Vec<String> {
-    let after_last_negation = |values: Vec<String>| match negation
-        .and_then(|n| values.iter().rposition(|v| v == n))
-    {
-        Some(i) => values[i + 1..].to_vec(),
-        None => values,
-    };
+    let after_last_negation =
+        |values: Vec<String>| match negation.and_then(|n| values.iter().rposition(|v| v == n)) {
+            Some(i) => values[i + 1..].to_vec(),
+            None => values,
+        };
     let cli_ends_negated = negation.is_some_and(|n| cli.last().is_some_and(|v| v == n));
     let mut merged = after_last_negation(cli);
     if !cli_ends_negated {
@@ -8702,6 +10787,7 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "regtest",
     "testnet",
     "testnet4",
+    "testnet5",
     "signet",
     "listen",
     "blocksonly",
@@ -8716,6 +10802,7 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "fixedseeds",
     "listenonion",
     "proxyrandomize",
+    "privatebroadcast",
     "txannouncedelay",
     "txindex",
     "addressindex",
@@ -8732,12 +10819,19 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "nap",
     "napstorerecover",
     "napaggregator",
+    "peersurvey",
+    "peersurveyprobes",
+    "crawl",
+    "crawlprobes",
+    "enable-dangerously-large-outbound-peer-limit",
     "networkactive",
     "esplora",
     "esploramtls",
+    "esploraproxyprotocol",
     "esploraauthbearer",
     "electrum",
     "electrummtls",
+    "electrumproxyprotocol",
     "rpcmtls",
     "rpcdisableauth",
     "rpcauthbearer",
@@ -8795,6 +10889,53 @@ fn parse_minimum_chain_work(value: &str) -> Result<[u8; 32], String> {
     Ok(work)
 }
 
+/// What [`check_private_broadcast`] reads.
+struct PrivateBroadcastInputs<'a> {
+    privatebroadcast: bool,
+    reachable: &'a node::net::reachable::ReachableNets,
+    proxy: bool,
+    onion: bool,
+    noonion: bool,
+    automatic_outbound: bool,
+}
+
+/// Core's startup refusals for `-privatebroadcast` (`AppInitMain`,
+/// `src/init.cpp`), in Core's words.
+///
+/// - Onion must be reachable: allowed by `-onlynet` and with a proxy that
+///   reaches it (`-onion`, or `-proxy` without `-onion=0`). Core also
+///   accepts `-listenonion` alone, since its Tor controller can supply the
+///   proxy later; satd's does not, so `-listenonion` alone is refused here
+///   too. satd has no I2P, so Tor is the only private network.
+/// - `-connect` is refused: private broadcast opens its own connections.
+///
+/// With `-proxyrandomize=0` Core warns that the circuits may be correlated;
+/// satd does not, because it gives every private broadcast connection
+/// credentials of its own whatever `-proxyrandomize` says.
+fn check_private_broadcast(i: &PrivateBroadcastInputs<'_>) -> Result<(), String> {
+    if !i.privatebroadcast {
+        return Ok(());
+    }
+    let onion_proxy = i.onion || (i.proxy && !i.noonion);
+    if !(i.reachable.onion && onion_proxy) {
+        return Err(
+            "Private broadcast of own transactions requested (-privatebroadcast), but none of Tor \
+             or I2P networks is reachable"
+                .to_string(),
+        );
+    }
+    if !i.automatic_outbound {
+        return Err(
+            "Private broadcast of own transactions requested (-privatebroadcast), but -connect is \
+             also configured. They are incompatible because the private broadcast needs to open \
+             new connections to randomly chosen Tor or I2P peers. Consider using \
+             -maxconnections=0 -addnode=... instead"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// What [`resolve_reachable`] reads.
 struct ReachableInputs<'a> {
     onlynet: &'a [String],
@@ -8811,13 +10952,24 @@ struct ReachableInputs<'a> {
 /// messages. satd has no I2P or CJDNS transport, so it never dials either
 /// automatically; `-onlynet=i2p` is refused as Core refuses it without
 /// `-i2psam`, which satd does not implement.
-fn resolve_reachable(i: &ReachableInputs<'_>) -> Result<node::net::reachable::ReachableNets, String> {
+fn resolve_reachable(
+    i: &ReachableInputs<'_>,
+) -> Result<node::net::reachable::ReachableNets, String> {
     use node::net::reachable::{Network, ReachableNets, parse_network};
     // An onion proxy is `-onion`, or `-proxy` unless `-onion=0`.
     let onion_proxy = i.onion || (i.proxy && !i.noonion);
-    let mut nets = ReachableNets { cjdns_flip: i.cjdnsreachable, ..ReachableNets::default() };
+    let mut nets = ReachableNets {
+        cjdns_flip: i.cjdnsreachable,
+        ..ReachableNets::default()
+    };
     if !i.onlynet.is_empty() {
-        nets = ReachableNets { ipv4: false, ipv6: false, onion: false, cjdns: false, cjdns_flip: i.cjdnsreachable };
+        nets = ReachableNets {
+            ipv4: false,
+            ipv6: false,
+            onion: false,
+            cjdns: false,
+            cjdns_flip: i.cjdnsreachable,
+        };
         let mut i2p = false;
         for name in i.onlynet {
             match parse_network(name) {
@@ -8830,9 +10982,11 @@ fn resolve_reachable(i: &ReachableInputs<'_>) -> Result<node::net::reachable::Re
             }
         }
         if nets.cjdns && !i.cjdnsreachable_set {
-            return Err("Outbound connections restricted to CJDNS (-onlynet=cjdns) but -cjdnsreachable is \
+            return Err(
+                "Outbound connections restricted to CJDNS (-onlynet=cjdns) but -cjdnsreachable is \
                  not provided"
-                .to_string());
+                    .to_string(),
+            );
         }
         if nets.onion && i.noonion {
             return Err("Outbound connections restricted to Tor (-onlynet=onion) but the proxy for reaching \
@@ -8855,8 +11009,10 @@ fn resolve_reachable(i: &ReachableInputs<'_>) -> Result<node::net::reachable::Re
                 .to_string());
         }
         if i2p {
-            return Err("Outbound connections restricted to i2p (-onlynet=i2p) but -i2psam is not provided"
-                .to_string());
+            return Err(
+                "Outbound connections restricted to i2p (-onlynet=i2p) but -i2psam is not provided"
+                    .to_string(),
+            );
         }
     }
     if !i.cjdnsreachable_set {
@@ -8870,6 +11026,108 @@ fn resolve_reachable(i: &ReachableInputs<'_>) -> Result<node::net::reachable::Re
     Ok(nets)
 }
 
+/// Check `--events-grpc-local-bind` values: each an `addr:port` on a
+/// loopback address, none repeated, none the same as `--events-grpc-bind`
+/// (`main`), and only with `main` set. A local listener is plain h2c, so one
+/// off loopback would expose an unencrypted stream (and any bearer token
+/// sent on it) to the network; that is refused, not warned about.
+fn validate_events_grpc_local_binds(binds: &[String], main: Option<&String>) -> Result<(), String> {
+    if binds.is_empty() {
+        return Ok(());
+    }
+    if main.is_none() {
+        return Err(
+            "--events-grpc-local-bind requires --events-grpc-bind (it adds a listener beside \
+             that one). For a loopback-only events gRPC server, set --events-grpc-bind to a \
+             loopback address instead."
+                .to_string(),
+        );
+    }
+    let main_addr = main.and_then(|m| m.parse::<SocketAddr>().ok());
+    let mut seen: Vec<SocketAddr> = Vec::with_capacity(binds.len());
+    for raw in binds {
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            format!(
+                "invalid --events-grpc-local-bind {raw:?}: {e}. Use [host]:port notation for IPv6."
+            )
+        })?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} is not a loopback address. A local listener is \
+                 plain h2c with no TLS; bind it to 127.0.0.1 or [::1], and use \
+                 --events-grpc-bind with TLS for remote clients."
+            ));
+        }
+        // Port 0 asks the OS for a free port, so it never clashes.
+        if addr.port() == 0 {
+            continue;
+        }
+        let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if seen.contains(&canonical) {
+            return Err(format!("--events-grpc-local-bind={raw} is given twice"));
+        }
+        // The same address, or the same port under a wildcard main bind
+        // (0.0.0.0 or [::], which also takes loopback), would fail later at
+        // bind time with a vaguer error.
+        let overlaps_main = main_addr.is_some_and(|m| {
+            let (mi, ai) = (m.ip().to_canonical(), addr.ip().to_canonical());
+            m.port() == addr.port() && (mi == ai || mi.is_unspecified())
+        });
+        if overlaps_main {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} overlaps --events-grpc-bind (same address, or \
+                 the same port under a wildcard bind); a local listener needs a port of its own"
+            ));
+        }
+        seen.push(canonical);
+    }
+    Ok(())
+}
+
+/// Check `-esploraproxybind` / `-electrumproxybind` values (`flag`): each
+/// an `addr:port` on a loopback address, none repeated, none the same as
+/// one of the server's other listeners (`others`, by flag name). A PROXY
+/// listener admits only loopback peers (the local proxy or Tor daemon), so
+/// one bound to any other address would refuse every connection while
+/// looking open; that is refused here rather than warned about.
+fn validate_proxy_binds(
+    flag: &str,
+    binds: &[String],
+    others: &[(&str, Option<&String>)],
+) -> Result<(), String> {
+    let mut seen: Vec<SocketAddr> = Vec::with_capacity(binds.len());
+    for raw in binds {
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            format!("invalid --{flag} {raw:?}: {e}. Use [host]:port notation for IPv6.")
+        })?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "--{flag}={raw} is not a loopback address. A PROXY listener admits only \
+                 loopback peers (the local proxy or Tor daemon); bind it to 127.0.0.1 or [::1]."
+            ));
+        }
+        // Port 0 asks the OS for a free port, so it never clashes.
+        if addr.port() == 0 {
+            continue;
+        }
+        if seen.contains(&addr) {
+            return Err(format!("--{flag}={raw} is given twice"));
+        }
+        for (other_flag, other) in others {
+            if let Some(other) = other
+                && other.parse::<SocketAddr>().ok() == Some(addr)
+            {
+                return Err(format!(
+                    "--{flag}={raw} is the same address as --{other_flag}; a PROXY listener \
+                     needs an address of its own"
+                ));
+            }
+        }
+        seen.push(addr);
+    }
+    Ok(())
+}
+
 pub fn normalize_args(args: Vec<String>) -> Vec<String> {
     // Translate index-control aliases first so the rest of the
     // pipeline sees the canonical `--addressindex` form.
@@ -8880,6 +11138,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "regtest",
         "testnet",
         "testnet4",
+        "testnet5",
         "signet",
         "chain",
         "datadir",
@@ -8939,6 +11198,32 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "nap",
         "napstorerecover",
         "napaggregator",
+        "peersurvey",
+        "peersurveyinterval",
+        "peersurveyprobes",
+        "peerflagpolicy",
+        "crawl",
+        "crawlconcurrency",
+        "crawltorconcurrency",
+        "crawlrate",
+        "crawlliveness",
+        "crawlreachablefor",
+        "crawlmaxage",
+        "crawlnet",
+        "crawlbind",
+        "crawlproxy",
+        "crawlseed",
+        "crawluacomment",
+        "crawlprobes",
+        "crawlexportkeyfile",
+        "crawlexportmink",
+        "maxoutboundfullrelay",
+        "enable-dangerously-large-outbound-peer-limit",
+        "altslots",
+        "altprefer",
+        "altuatrust",
+        "altfillwait",
+        "altrotate",
         "minrelaytxfee",
         "dustrelayfee",
         "datacarriersize",
@@ -8962,6 +11247,8 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "silentpaymentindex",
         "addrindexsubscriptions",
         "addrindexmaxhistory",
+        "addrindexmaxfullrecompute",
+        "addrindexfullrecomputebudget",
         "esplora",
         "esplorabind",
         "esploratlsbind",
@@ -8976,6 +11263,14 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "esploramaxconns",
         "esplorasseconns",
         "esploramaxsockets",
+        "esploraproxyprotocol",
+        "esploraratelimit",
+        "esploramaxinflightperclient",
+        "esploramaxsseperclient",
+        "esploraproxybind",
+        "esploraproxyauth",
+        "broadcastratelimit",
+        "broadcastratelimittotal",
         "esploraauth",
         "esploraauthbearer",
         "esploracookiefile",
@@ -8989,9 +11284,16 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummtlsclientca",
         "electrummtlsclientallow",
         "electrummaxconns",
+        "electrummaxconnsperip",
+        "electrumproxyprotocol",
+        "electrumratelimit",
+        "electrummaxsubsperclient",
+        "electrumproxybind",
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
+        "electrumidletimeout",
         "electrummaxbatchrequests",
+        "electrummaxreplybytes",
         "electrummaxbroadcastpackagetxs",
         "electrumfeehistogramttl",
         "electrumbanner",
@@ -9024,6 +11326,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "upgradechainstate",
         "maxconnections",
         "maxinboundperip",
+        "inboundrelaypercent",
         "blockreconstructionextratxn",
         "cmpctblockprefill",
         "cmpctblockprefillbytes",
@@ -9045,12 +11348,14 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "whitelist",
         "whitebind",
         "asmap",
+        "countryfile",
         "bantime",
         "rebroadcastinterval",
         "broadcastconfirmpeers",
         "txannouncedelay",
         "proxy",
         "proxyrandomize",
+        "privatebroadcast",
         "onion",
         "torcontrol",
         "torpassword",
@@ -9230,7 +11535,9 @@ fn negated_bool_with_value(arg: &str) -> Option<(&str, &str)> {
     }
     let (key, value) = arg.trim_start_matches('-').split_once('=')?;
     let flag = key.strip_prefix("no")?;
-    NEGATABLE_BOOL_FLAGS.contains(&flag).then_some((flag, value))
+    NEGATABLE_BOOL_FLAGS
+        .contains(&flag)
+        .then_some((flag, value))
 }
 
 /// Core's `InterpretBool`: empty is true, otherwise the leading integer is
@@ -9241,7 +11548,9 @@ fn core_interpret_bool(value: &str) -> bool {
     }
     let s = value.trim_start();
     let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
     digits[..end].bytes().any(|b| b != b'0')
 }
 
@@ -9252,7 +11561,9 @@ pub fn double_negative_warnings(args: &[String]) -> Vec<String> {
         .skip(1)
         .filter_map(|arg| negated_bool_with_value(arg))
         .filter(|(_, value)| !core_interpret_bool(value))
-        .map(|(flag, value)| format!("Parsed potentially confusing double-negative -{flag}={value}"))
+        .map(|(flag, value)| {
+            format!("Parsed potentially confusing double-negative -{flag}={value}")
+        })
         .collect()
 }
 
@@ -9345,7 +11656,10 @@ pub fn filter_unsupported_core_cli_args(
         let key = rest.split('=').next().unwrap_or(rest);
         // Core negates a boolean with a `-no` prefix; classify on the base key
         // so `-nodebuglogfile` is recognised as `debuglogfile`.
-        let base = key.strip_prefix("no").filter(|b| is_core_v30_key(b)).unwrap_or(key);
+        let base = key
+            .strip_prefix("no")
+            .filter(|b| is_core_v30_key(b))
+            .unwrap_or(key);
 
         if !is_core_v30_key(base) {
             kept.push(arg.clone());
@@ -9370,6 +11684,10 @@ pub fn filter_unsupported_core_cli_args(
 
     Ok((kept, warnings))
 }
+
+/// The `bitcoin.conf` sections satd reads: each network's [`Chain::chain_name`].
+/// A key qualified with one of these (`regtest.rpcport=`) belongs to it.
+const NETWORK_SECTIONS: &[&str] = &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
 
 /// Trim a `bitcoin.conf` line, key or value the way Bitcoin Core does
 /// (`TrimString(str, " \t\r\n")` in src/common/config.cpp): spaces, tabs,
@@ -9426,14 +11744,25 @@ impl ConfigFile {
                 continue;
             }
 
-            // Key=value or bare key
-            let (key, value) = if let Some(eq_pos) = trimmed.find('=') {
-                let k = trim_conf_whitespace(&trimmed[..eq_pos]).to_string();
-                let v = trim_conf_whitespace(&trimmed[eq_pos + 1..]).to_string();
-                (k, v)
-            } else {
-                (trimmed.to_string(), "1".to_string())
+            // `key=value`. A line without `=` is a parse error, as in Core's
+            // GetConfigOptions; it used to be read as `key=1`, which made a
+            // bare `maxmempool` a 1 MB mempool. Core's hint for a `no…` line
+            // is kept word for word.
+            let Some(eq_pos) = trimmed.find('=') else {
+                let mut err = format!(
+                    "Error reading configuration file: parse error on line {line_no}: {trimmed}"
+                );
+                // Core's hint here is `use no<key>=1`, which satd's file does
+                // not take (no `no` negation in the file): point at `<key>=0`.
+                if let Some(base) = trimmed.strip_prefix("no").filter(|b| !b.is_empty()) {
+                    err.push_str(&format!(
+                        ", if you intended to specify a negated option, use {base}=0 instead"
+                    ));
+                }
+                return Err(err);
             };
+            let key = trim_conf_whitespace(&trimmed[..eq_pos]).to_string();
+            let value = trim_conf_whitespace(&trimmed[eq_pos + 1..]).to_string();
 
             // Core refuses a `#` on an rpcpassword line rather than guess
             // whether it starts a comment or belongs to the password. Its
@@ -9444,6 +11773,29 @@ impl ConfigFile {
                      in rpcpassword can be ambiguous and should be avoided"
                 ));
             }
+
+            // A network-qualified key outside a section (`regtest.rpcport=`)
+            // means the key inside that section, as in Core, where a section
+            // header only prefixes `<section>.` to the keys under it and
+            // `InterpretKey` (common/args.cpp) splits the name at its first
+            // `.`. Inside a section the prefix comes on top of the section's,
+            // so Core reads `[main]` + `regtest.rpcport=` as the key
+            // `regtest.rpcport` and refuses it as unknown; so does satd, below.
+            // Every check from here on is on the key without its prefix. A
+            // key qualified for another network lands in that network's
+            // section and is never read on this one. Only a network's name
+            // is split off: Core takes any prefix and only warns about an
+            // unknown one ("Section [regetst] is not recognized"), but a
+            // typo'd prefix would make the key silently unread, so here
+            // `regetst.rpcport` stays one key and is refused as unknown.
+            let (scope, key) = match (&current_section, key.split_once('.')) {
+                (None, Some((prefix, rest))) if NETWORK_SECTIONS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
+                }
+                // A leading `.` names the default section, as in Core.
+                (None, Some(("", rest))) => (None, rest.to_string()),
+                _ => (current_section.clone(), key),
+            };
 
             // Accept Bitcoin Core's hyphenated `reindex-chainstate` config
             // spelling — Core's own conf-file key is hyphenated, so a
@@ -9503,8 +11855,8 @@ impl ConfigFile {
                 }
             }
 
-            let map = match &current_section {
-                Some(section) => file.sections.entry(section.clone()).or_default(),
+            let map = match scope {
+                Some(section) => file.sections.entry(section).or_default(),
                 None => &mut file.global,
             };
             map.entry(key).or_default().push(value);
@@ -9631,6 +11983,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "regtest",
     "testnet",
     "testnet4",
+    "testnet5",
     "signet",
     "chain",
     // Filesystem
@@ -9703,6 +12056,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "whitelist",
     "whitebind",
     "asmap",
+    "countryfile",
     "port",
     "bind",
     "connect",
@@ -9711,6 +12065,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "seednode",
     "maxconnections",
     "maxinboundperip",
+    "inboundrelaypercent",
     "blockreconstructionextratxn",
     "cmpctblockprefill",
     "cmpctblockprefillbytes",
@@ -9732,6 +12087,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     // Proxy / Tor
     "proxy",
     "proxyrandomize",
+    "privatebroadcast",
     "onion",
     "torcontrol",
     "torpassword",
@@ -9751,6 +12107,8 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "silentpaymentindex",
     "addrindexsubscriptions",
     "addrindexmaxhistory",
+    "addrindexmaxfullrecompute",
+    "addrindexfullrecomputebudget",
     "blockfilterindex",
     "coinstatsindex",
     "txospenderindex",
@@ -9783,6 +12141,32 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "napmaxattestations",
     "napaggregator",
     "napaggregatormax",
+    "peersurvey",
+    "peersurveyinterval",
+    "peersurveyprobes",
+    "peerflagpolicy",
+    "crawl",
+    "crawlconcurrency",
+    "crawltorconcurrency",
+    "crawlrate",
+    "crawlliveness",
+    "crawlreachablefor",
+    "crawlmaxage",
+    "crawlnet",
+    "crawlbind",
+    "crawlproxy",
+    "crawlseed",
+    "crawluacomment",
+    "crawlprobes",
+    "crawlexportkeyfile",
+    "crawlexportmink",
+    "maxoutboundfullrelay",
+    "enable-dangerously-large-outbound-peer-limit",
+    "altslots",
+    "altprefer",
+    "altuatrust",
+    "altfillwait",
+    "altrotate",
     "networkactive",
     // Esplora
     "esplora",
@@ -9799,6 +12183,14 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "esploramaxconns",
     "esplorasseconns",
     "esploramaxsockets",
+    "esploraproxyprotocol",
+    "esploraratelimit",
+    "esploramaxinflightperclient",
+    "esploramaxsseperclient",
+    "esploraproxybind",
+    "esploraproxyauth",
+    "broadcastratelimit",
+    "broadcastratelimittotal",
     "esploraauth",
     "esploraauthbearer",
     "esploracookiefile",
@@ -9813,9 +12205,16 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummtlsclientca",
     "electrummtlsclientallow",
     "electrummaxconns",
+    "electrummaxconnsperip",
+    "electrumproxyprotocol",
+    "electrumratelimit",
+    "electrummaxsubsperclient",
+    "electrumproxybind",
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
+    "electrumidletimeout",
     "electrummaxbatchrequests",
+    "electrummaxreplybytes",
     "electrummaxbroadcastpackagetxs",
     "electrumfeehistogramttl",
     "electrumbanner",
@@ -9868,11 +12267,14 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     // Mining
     "blockmaxweight",
     "blockmintxfee",
+    // Regtest only, as in Core: main.rs applies it on regtest alone.
+    "blockversion",
     "par",
     // Events
     "eventsnodeid",
     "eventsregion",
     "eventsgrpcbind",
+    "eventsgrpclocalbind",
     "eventsgrpcallowremote",
     "eventsgrpcauth",
     "eventsgrpcmaxconns",
@@ -9969,32 +12371,64 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
 /// actionable reason naming the satd equivalent. (Default is warn-and-continue;
 /// only auth / exposure / privacy keys belong here.)
 const FATAL_UNSUPPORTED_KEYS: &[(&str, &str)] = &[
-    ("i2psam", "I2P is out of scope; Tor is satd's supported anonymity network (-proxy / -onion / -torcontrol). Leaving this in place would route traffic over clearnet instead of the privacy network you configured."),
-    ("i2pacceptincoming", "I2P is out of scope (see i2psam); Tor is satd's supported anonymity network."),
-    ("privatebroadcast", "satd does not implement Bitcoin Core's private broadcast. Leaving this in place would announce transactions submitted by sendrawtransaction to every peer instead of only through short-lived Tor or I2P connections."),
+    (
+        "i2psam",
+        "I2P is out of scope; Tor is satd's supported anonymity network (-proxy / -onion / -torcontrol). Leaving this in place would route traffic over clearnet instead of the privacy network you configured.",
+    ),
+    (
+        "i2pacceptincoming",
+        "I2P is out of scope (see i2psam); Tor is satd's supported anonymity network.",
+    ),
 ];
 
 /// Optional, richer guidance appended to the warning when a *skipped* Core key
 /// has a satd-specific replacement the operator should switch to. Keys not
 /// listed here get a generic "recognized but not implemented" warning.
 const SKIP_GUIDANCE: &[(&str, &str)] = &[
-    ("rest", "satd ships a native Esplora REST API instead of Core's /rest/ surface; enable it with -esplora (on by default)."),
-    ("peerbloomfilters", "BIP37 bloom filters are intentionally unsupported (privacy / DoS); use BIP157/158 compact filters via -blockfilterindex / -peerblockfilters."),
-    ("maxorphantx", "this option was removed in Bitcoin Core v30 as well."),
-    ("natpmp", "satd does not implement PCP/NAT-PMP port mapping; configure port forwarding externally."),
-    ("debuglogfile", "satd logs to stdout/journald and has no debug.log; manage retention via journald or your container runtime."),
-    ("shrinkdebugfile", "satd logs to stdout/journald and has no debug.log to shrink; manage retention via journald or your container runtime."),
-    ("printtoconsole", "satd always logs to stdout; there is no debug.log alternative to toggle."),
+    (
+        "rest",
+        "satd ships a native Esplora REST API instead of Core's /rest/ surface; enable it with -esplora (on by default).",
+    ),
+    (
+        "peerbloomfilters",
+        "BIP37 bloom filters are intentionally unsupported (privacy / DoS); use BIP157/158 compact filters via -blockfilterindex / -peerblockfilters.",
+    ),
+    (
+        "maxorphantx",
+        "this option was removed in Bitcoin Core v30 as well.",
+    ),
+    (
+        "natpmp",
+        "satd does not implement PCP/NAT-PMP port mapping; configure port forwarding externally.",
+    ),
+    (
+        "debuglogfile",
+        "satd logs to stdout/journald and has no debug.log; manage retention via journald or your container runtime.",
+    ),
+    (
+        "shrinkdebugfile",
+        "satd logs to stdout/journald and has no debug.log to shrink; manage retention via journald or your container runtime.",
+    ),
+    (
+        "printtoconsole",
+        "satd always logs to stdout; there is no debug.log alternative to toggle.",
+    ),
     // The *notify shell-hook family. satd honors -blocknotify, -alertnotify,
     // -startupnotify and -shutdownnotify for Core convenience (see
     // KNOWN_CONFIG_KEYS), but the supported way to build on satd is the
     // Streaming Consumption API (reorg-safe, replayable, decoupled from
     // consensus). Only -walletnotify is unsupported — satd is keyless.
-    ("walletnotify", "satd is keyless (no wallet), so -walletnotify has nothing to fire on; watch addresses/scripts via the Streaming Consumption API or the Esplora API."),
+    (
+        "walletnotify",
+        "satd is keyless (no wallet), so -walletnotify has nothing to fire on; watch addresses/scripts via the Streaming Consumption API or the Esplora API.",
+    ),
     // satd's structured logger always emits high-precision (sub-second)
     // timestamps; there is no seconds-only mode to toggle, so this Core knob
     // is a no-op rather than a behavior change. Skipped, not honored.
-    ("logtimemicros", "satd's logger always emits sub-second timestamps; there is no seconds-only mode, so this toggle has no effect. Use -logtimestamps=0 to drop timestamps entirely."),
+    (
+        "logtimemicros",
+        "satd's logger always emits sub-second timestamps; there is no seconds-only mode, so this toggle has no effect. Use -logtimestamps=0 to drop timestamps entirely.",
+    ),
 ];
 
 /// The frozen set of Bitcoin Core **v30** config keys (bitcoind node + wallet +
@@ -10014,42 +12448,197 @@ const SKIP_GUIDANCE: &[(&str, &str)] = &[
 /// (the same extraction at `v32.1`, listed last). Keys Core adds in later
 /// releases are treated as typos until this list is bumped.
 const CORE_V30_KEYS: &[&str] = &[
-    "acceptnonstdtxn", "acceptstalefeeestimates", "addnode", "addresstype", "alertnotify", "allowignoredconf",
-    "asmap", "assumevalid", "avoidpartialspends", "bantime", "bind", "blockfilterindex",
-    "blockmaxweight", "blockmintxfee", "blocknotify", "blockreconstructionextratxn", "blockreservedweight", "blocksdir",
-    "blocksonly", "blockversion", "bytespersigop", "capturemessages", "chain",
-    "changetype", "checkaddrman", "checkblockindex", "checkblocks", "checklevel", "checkmempool",
-    "checkpoints", "cjdnsreachable", "coinstatsindex", "conf", "connect", "consolidatefeerate",
-    "daemon", "daemonwait", "datacarrier", "datacarriersize", "datadir", "dbbatchsize",
-    "dbcache", "debug", "debugexclude", "debuglogfile", "deprecatedrpc", "disablewallet",
-    "discardfee", "discover", "dns",
-    "dnsseed", "dustrelayfee", "externalip", "fallbackfee", "fastprune", "fixedseeds",
-    "forcednsseed", "help", "help-debug", "i2pacceptincoming", "i2psam", "includeconf",
-    "incrementalrelayfee", "ipcbind", "keypool", "limitancestorcount", "limitancestorsize", "limitdescendantcount",
-    "limitdescendantsize", "listen", "listenonion", "loadblock", "logips", "loglevel",
-    "loglevelalways", "logratelimit", "logsourcelocations", "logthreadnames", "logtimemicros", "logtimestamps",
-    "maxapsfee", "maxconnections", "maxmempool", "maxorphantx", "maxreceivebuffer", "maxsendbuffer",
-    "maxsigcachesize", "maxtipage", "maxtxfee", "maxuploadtarget", "mempoolexpiry", "minimumchainwork",
-    "minrelaytxfee", "mintxfee", "mocktime", "natpmp", "networkactive", "onion",
-    "onlynet", "par", "paytxfee", "peerblockfilters", "peerbloomfilters", "peertimeout",
-    "permitbaremultisig", "persistmempool", "persistmempoolv1", "pid", "port", "printpriority",
-    "printtoconsole", "proxy", "proxyrandomize", "prune", "regtest", "reindex",
+    "acceptnonstdtxn",
+    "acceptstalefeeestimates",
+    "addnode",
+    "addresstype",
+    "alertnotify",
+    "allowignoredconf",
+    "asmap",
+    "assumevalid",
+    "avoidpartialspends",
+    "bantime",
+    "bind",
+    "blockfilterindex",
+    "blockmaxweight",
+    "blockmintxfee",
+    "blocknotify",
+    "blockreconstructionextratxn",
+    "blockreservedweight",
+    "blocksdir",
+    "blocksonly",
+    "blockversion",
+    "bytespersigop",
+    "capturemessages",
+    "chain",
+    "changetype",
+    "checkaddrman",
+    "checkblockindex",
+    "checkblocks",
+    "checklevel",
+    "checkmempool",
+    "checkpoints",
+    "cjdnsreachable",
+    "coinstatsindex",
+    "conf",
+    "connect",
+    "consolidatefeerate",
+    "daemon",
+    "daemonwait",
+    "datacarrier",
+    "datacarriersize",
+    "datadir",
+    "dbbatchsize",
+    "dbcache",
+    "debug",
+    "debugexclude",
+    "debuglogfile",
+    "deprecatedrpc",
+    "disablewallet",
+    "discardfee",
+    "discover",
+    "dns",
+    "dnsseed",
+    "dustrelayfee",
+    "externalip",
+    "fallbackfee",
+    "fastprune",
+    "fixedseeds",
+    "forcednsseed",
+    "help",
+    "help-debug",
+    "i2pacceptincoming",
+    "i2psam",
+    "includeconf",
+    "incrementalrelayfee",
+    "ipcbind",
+    "keypool",
+    "limitancestorcount",
+    "limitancestorsize",
+    "limitdescendantcount",
+    "limitdescendantsize",
+    "listen",
+    "listenonion",
+    "loadblock",
+    "logips",
+    "loglevel",
+    "loglevelalways",
+    "logratelimit",
+    "logsourcelocations",
+    "logthreadnames",
+    "logtimemicros",
+    "logtimestamps",
+    "maxapsfee",
+    "maxconnections",
+    "maxmempool",
+    "maxorphantx",
+    "maxreceivebuffer",
+    "maxsendbuffer",
+    "maxsigcachesize",
+    "maxtipage",
+    "maxtxfee",
+    "maxuploadtarget",
+    "mempoolexpiry",
+    "minimumchainwork",
+    "minrelaytxfee",
+    "mintxfee",
+    "mocktime",
+    "natpmp",
+    "networkactive",
+    "onion",
+    "onlynet",
+    "par",
+    "paytxfee",
+    "peerblockfilters",
+    "peerbloomfilters",
+    "peertimeout",
+    "permitbaremultisig",
+    "persistmempool",
+    "persistmempoolv1",
+    "pid",
+    "port",
+    "printpriority",
+    "printtoconsole",
+    "proxy",
+    "proxyrandomize",
+    "prune",
+    "regtest",
+    "reindex",
     "reindex-chainstate",
-    "rest", "rpcallowip", "rpcauth", "rpcbind", "rpccookiefile", "rpccookieperms",
-    "rpcdoccheck", "rpcpassword", "rpcport", "rpcservertimeout", "rpcthreads", "rpcuser",
-    "rpcwhitelist", "rpcwhitelistdefault", "rpcworkqueue", "seednode", "server", "settings",
-    "shrinkdebugfile", "shutdownnotify", "signer", "signet", "signetchallenge", "signetseednode",
+    "rest",
+    "rpcallowip",
+    "rpcauth",
+    "rpcbind",
+    "rpccookiefile",
+    "rpccookieperms",
+    "rpcdoccheck",
+    "rpcpassword",
+    "rpcport",
+    "rpcservertimeout",
+    "rpcthreads",
+    "rpcuser",
+    "rpcwhitelist",
+    "rpcwhitelistdefault",
+    "rpcworkqueue",
+    "seednode",
+    "server",
+    "settings",
+    "shrinkdebugfile",
+    "shutdownnotify",
+    "signer",
+    "signet",
+    "signetchallenge",
+    "signetseednode",
     "spendzeroconfchange",
-    "startupnotify", "stopafterblockimport", "stopatheight", "test", "testactivationheight", "testnet",
-    "testnet4", "timeout", "torcontrol", "torpassword", "txconfirmtarget", "txindex",
-    "txospenderindex", "txreconciliation", "uacomment", "unsafesqlitesync", "v2transport", "vbparams", "version",
-    "wallet", "walletbroadcast", "walletcrosschain", "walletdir", "walletnotify", "walletrbf",
-    "walletrejectlongchains", "whitebind", "whitelist", "whitelistforcerelay", "whitelistrelay", "zmqpubhashblock",
-    "zmqpubhashblockhwm", "zmqpubhashtx", "zmqpubhashtxhwm", "zmqpubrawblock", "zmqpubrawblockhwm", "zmqpubrawtx",
-    "zmqpubrawtxhwm", "zmqpubsequence", "zmqpubsequencehwm",
+    "startupnotify",
+    "stopafterblockimport",
+    "stopatheight",
+    "test",
+    "testactivationheight",
+    "testnet",
+    "testnet4",
+    "testnet5",
+    "timeout",
+    "torcontrol",
+    "torpassword",
+    "txconfirmtarget",
+    "txindex",
+    "txospenderindex",
+    "txreconciliation",
+    "uacomment",
+    "unsafesqlitesync",
+    "v2transport",
+    "vbparams",
+    "version",
+    "wallet",
+    "walletbroadcast",
+    "walletcrosschain",
+    "walletdir",
+    "walletnotify",
+    "walletrbf",
+    "walletrejectlongchains",
+    "whitebind",
+    "whitelist",
+    "whitelistforcerelay",
+    "whitelistrelay",
+    "zmqpubhashblock",
+    "zmqpubhashblockhwm",
+    "zmqpubhashtx",
+    "zmqpubhashtxhwm",
+    "zmqpubrawblock",
+    "zmqpubrawblockhwm",
+    "zmqpubrawtx",
+    "zmqpubrawtxhwm",
+    "zmqpubsequence",
+    "zmqpubsequencehwm",
     // Added by Core v31 and v32.1.
-    "inboundrelaypercent", "limitclustercount", "limitclustersize", "prevoutfetchthreads",
-    "privatebroadcast", "rpcmaxconnections", "txsendrate",
+    "inboundrelaypercent",
+    "limitclustercount",
+    "limitclustersize",
+    "prevoutfetchthreads",
+    "privatebroadcast",
+    "rpcmaxconnections",
+    "txsendrate",
 ];
 
 /// Is the given config-file key recognised? Returns true for any
@@ -10110,6 +12699,7 @@ pub const DEBUG_CATEGORIES: &[&str] = &[
     "mempool",
     "mempoolrej",
     "net",
+    "privatebroadcast",
     "proxy",
     "prune",
     "reindex",
@@ -10135,6 +12725,9 @@ pub(crate) fn debug_category_target(category: &str) -> Option<&'static str> {
         "stratum" => Some("node::stratum"),
         // Both ZMQ publishers: Core's `-zmqpub*` and satd's `-eventszmqbind`.
         "zmq" => Some("events::zmq"),
+        // `-privatebroadcast`'s connections and queue, as Core's
+        // `privatebroadcast` category.
+        "privatebroadcast" => Some("privatebroadcast"),
         _ => None,
     }
 }
@@ -10156,11 +12749,16 @@ pub fn debug_directives(debug: &[String], debugexclude: &[String]) -> (bool, Vec
     // Core's `SetLoggingCategories` (`src/init/common.cpp`): categories
     // before the last `0` or `none` are disregarded, and the ones after it
     // still apply. `-debug=net -debug=0` enabled `net` here.
-    let debug = match debug.iter().rposition(|c| matches!(norm(c).as_str(), "0" | "none")) {
+    let debug = match debug
+        .iter()
+        .rposition(|c| matches!(norm(c).as_str(), "0" | "none"))
+    {
         Some(i) => &debug[i + 1..],
         None => debug,
     };
-    let enable_all = debug.iter().any(|c| matches!(norm(c).as_str(), "1" | "all"));
+    let enable_all = debug
+        .iter()
+        .any(|c| matches!(norm(c).as_str(), "1" | "all"));
 
     let excluded: std::collections::BTreeSet<&'static str> = debugexclude
         .iter()
@@ -10324,24 +12922,12 @@ fn default_api_threads() -> usize {
     (cores / 4).max(2)
 }
 
-fn default_rpc_port(network: Network) -> u16 {
-    match network {
-        Network::Bitcoin => 8332,
-        Network::Testnet => 18332,
-        Network::Testnet4 => 48332,
-        Network::Signet => 38332,
-        Network::Regtest => 18443,
-    }
+fn default_rpc_port(chain: Chain) -> u16 {
+    chain.default_rpc_port()
 }
 
-fn default_p2p_port(network: Network) -> u16 {
-    match network {
-        Network::Bitcoin => 8333,
-        Network::Testnet => 18333,
-        Network::Testnet4 => 48333,
-        Network::Signet => 38333,
-        Network::Regtest => 18444,
-    }
+fn default_p2p_port(chain: Chain) -> u16 {
+    chain.default_p2p_port()
 }
 
 /// Parse a single `-rpcbind=<addr>[:port]` value. Accepts:
@@ -10480,7 +13066,9 @@ fn parse_maxuploadtarget(s: &str) -> Result<u64, String> {
     if s.is_empty() {
         return Err("maxuploadtarget: empty value".to_string());
     }
-    let split = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
     let (num_str, unit) = s.split_at(split);
     let num: f64 = num_str
         .parse()
@@ -10500,19 +13088,42 @@ fn parse_maxuploadtarget(s: &str) -> Result<u64, String> {
     Ok((num * mult as f64) as u64)
 }
 
-fn parse_chain_name(s: &str) -> Result<Network, String> {
+fn parse_chain_name(s: &str) -> Result<Chain, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "main" | "mainnet" | "bitcoin" => Ok(Network::Bitcoin),
-        "test" | "testnet" | "testnet3" => Ok(Network::Testnet),
-        "testnet4" => Ok(Network::Testnet4),
-        "signet" => Ok(Network::Signet),
-        "regtest" => Ok(Network::Regtest),
+        "main" | "mainnet" | "bitcoin" => Ok(Chain::Main),
+        "test" | "testnet" | "testnet3" => Ok(Chain::Testnet3),
+        "testnet4" => Ok(Chain::Testnet4),
+        "testnet5" => Ok(Chain::Testnet5),
+        "signet" => Ok(Chain::Signet),
+        "regtest" => Ok(Chain::Regtest),
         other => Err(format!(
-            "--chain: unknown network {other:?}. Accepted values: main, test, testnet4, signet, regtest."
+            "--chain: unknown network {other:?}. Accepted values: main, test, testnet4, testnet5, signet, regtest."
         )),
     }
 }
 
+/// A boolean read from the config file: Core's `InterpretBool`
+/// ([`core_interpret_bool`]: empty is true, otherwise the leading integer is
+/// nonzero), plus satd's spellings `true` and `yes`, which the command line
+/// also takes. Every config-file boolean goes through here, so `k=` and
+/// `k=2` mean what they mean to Core instead of silently taking the default.
+fn conf_bool(value: &str) -> bool {
+    matches!(value, "true" | "yes") || core_interpret_bool(value)
+}
+
+/// [`conf_bool`] for the keys that refuse a value that is no boolean at all
+/// (`on`, `maybe`) rather than read it as false: `None` unless the value is
+/// empty, one of `true`/`false`/`yes`/`no`, or starts with an integer.
+fn conf_bool_strict(value: &str) -> Option<bool> {
+    let s = value.trim_start();
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let readable = value.is_empty()
+        || matches!(value, "true" | "false" | "yes" | "no")
+        || digits.starts_with(|c: char| c.is_ascii_digit());
+    readable.then(|| conf_bool(value))
+}
+
+/// The command line's boolean spellings, which clap refuses outside this set.
 fn parse_bool(s: &str) -> Option<bool> {
     match s {
         "1" | "true" | "yes" => Some(true),
@@ -10603,11 +13214,19 @@ pub fn parse_bind_spec(raw: &str, default_port: u16) -> Result<BindSpec, String>
     let addr = match addr_part.parse::<SocketAddr>() {
         Ok(sa) => sa,
         Err(_) => {
-            let port = if onion { default_port.wrapping_add(1) } else { default_port };
+            let port = if onion {
+                default_port.wrapping_add(1)
+            } else {
+                default_port
+            };
             parse_p2p_bind(addr_part, port)?
         }
     };
-    Ok(BindSpec { addr, onion, derived: false })
+    Ok(BindSpec {
+        addr,
+        onion,
+        derived: false,
+    })
 }
 
 /// Join a `-bind` address and `-port` into a P2P socket address.
@@ -10722,6 +13341,10 @@ mod onlynet_tests;
 mod addrindexmaxhistory_tests;
 
 #[cfg(test)]
+#[path = "config_addrindexmaxfullrecompute_tests.rs"]
+mod addrindexmaxfullrecompute_tests;
+
+#[cfg(test)]
 #[path = "config_bytespersigop_tests.rs"]
 mod bytespersigop_tests;
 
@@ -10768,7 +13391,11 @@ mod tests {
             .filter_map(|a| a.get_long().map(str::to_string))
             .filter(|l| l != "help" && l != "version")
             .collect();
-        assert!(longs.len() > 100, "expected a large CLI surface, got {}", longs.len());
+        assert!(
+            longs.len() > 100,
+            "expected a large CLI surface, got {}",
+            longs.len()
+        );
 
         let mut unreachable = Vec::new();
         for long in &longs {
@@ -10815,7 +13442,12 @@ mod tests {
     /// unsupported options and dropped.
     #[test]
     fn core_named_satd_flags_are_not_dropped() {
-        for flag in ["-blockfilterindex=1", "-peerblockfilters=1", "-txindex=1", "-prune=550"] {
+        for flag in [
+            "-blockfilterindex=1",
+            "-peerblockfilters=1",
+            "-txindex=1",
+            "-prune=550",
+        ] {
             let args = normalize_args(vec!["satd".to_string(), flag.to_string()]);
             let (kept, warnings) = filter_unsupported_core_cli_args(args).expect("no fatal key");
             assert_eq!(kept.len(), 2, "{flag} was dropped");
@@ -10845,7 +13477,10 @@ mod tests {
         // absurd rate is an error rather than a number the node then has to
         // saturate around in every fee computation. 21 million BTC/kvB is the
         // ceiling, in either spelling.
-        assert_eq!(parse_fee_rate_value("21000000.0"), Ok(21_000_000 * 100_000_000));
+        assert_eq!(
+            parse_fee_rate_value("21000000.0"),
+            Ok(21_000_000 * 100_000_000)
+        );
         assert!(parse_fee_rate_value("21000001.0").is_err());
         assert_eq!(
             parse_fee_rate_value("2100000000000000"),
@@ -10859,7 +13494,16 @@ mod tests {
     /// or truncated to something the operator did not ask for.
     #[test]
     fn unrepresentable_fee_rates_are_rejected() {
-        for bad in ["-0.001", "abc", "", ".", "0.000000001", "1.2.3", "0x10", "1e-5"] {
+        for bad in [
+            "-0.001",
+            "abc",
+            "",
+            ".",
+            "0.000000001",
+            "1.2.3",
+            "0x10",
+            "1e-5",
+        ] {
             assert!(parse_fee_rate_value(bad).is_err(), "{bad:?} was accepted");
         }
     }
@@ -10884,7 +13528,11 @@ mod tests {
     /// failed to start.
     #[test]
     fn bare_blockfilterindex_means_basic() {
-        for spelling in ["-blockfilterindex", "-blockfilterindex=basic", "-blockfilterindex=1"] {
+        for spelling in [
+            "-blockfilterindex",
+            "-blockfilterindex=basic",
+            "-blockfilterindex=1",
+        ] {
             let args = normalize_args(vec!["satd".to_string(), spelling.to_string()]);
             let cli = parse_cli(args).unwrap_or_else(|e| panic!("{spelling}: {e}"));
             assert_eq!(cli.blockfilterindex, Some(true), "{spelling}");
@@ -10919,9 +13567,14 @@ mod tests {
         ] {
             assert_eq!(parse_opreturn_prune_size(v), Ok(want), "{v}");
         }
-        for v in ["", "1.5k", "10 k", "10kib", "-5", "5G", "1GiB", "4000001", "5MiB", "k", "10KiBs"] {
+        for v in [
+            "", "1.5k", "10 k", "10kib", "-5", "5G", "1GiB", "4000001", "5MiB", "k", "10KiBs",
+        ] {
             let err = parse_opreturn_prune_size(v).expect_err(v);
-            assert!(err.contains("KiB or MiB"), "{v}: lists the accepted forms: {err}");
+            assert!(
+                err.contains("KiB or MiB"),
+                "{v}: lists the accepted forms: {err}"
+            );
         }
     }
 
@@ -10953,26 +13606,64 @@ mod tests {
         let build = |body: &str, extra: &[&str]| {
             let conf = dir.path().join("strip.conf");
             std::fs::write(&conf, body).unwrap();
-            let mut args = vec!["satd", "--datadir", dir.path().to_str().unwrap(), "--conf", conf.to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+                "--conf",
+                conf.to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
             Config::from_cli(parse_cli(args).unwrap())
         };
         let off = build("", &[]).unwrap();
         assert_eq!(
-            (off.opreturn_prune_depth, off.opreturn_prune_size, off.opreturn_prune_peers),
+            (
+                off.opreturn_prune_depth,
+                off.opreturn_prune_size,
+                off.opreturn_prune_peers
+            ),
             (0, 4096, PrunePeers::Limited),
             "defaults: off, 4096, limited"
         );
-        let file = build("pruneopreturn=all\npruneopreturnsize=10KiB\npruneopreturnpeers=intact\n", &[]).unwrap();
+        let file = build(
+            "pruneopreturn=all\npruneopreturnsize=10KiB\npruneopreturnpeers=intact\n",
+            &[],
+        )
+        .unwrap();
         assert_eq!(
-            (file.opreturn_prune_depth, file.opreturn_prune_size, file.opreturn_prune_peers),
+            (
+                file.opreturn_prune_depth,
+                file.opreturn_prune_size,
+                file.opreturn_prune_peers
+            ),
             (288, 10_240, PrunePeers::Intact)
         );
-        let cli = build("pruneopreturn=4320\n", &["--pruneopreturn=52560", "--pruneopreturnsize=1k"]).unwrap();
-        assert_eq!((cli.opreturn_prune_depth, cli.opreturn_prune_size), (52560, 1000), "the CLI wins");
-        assert!(build("pruneopreturn=100\n", &[]).unwrap_err().contains("at least 288"));
-        assert!(build("", &["--pruneopreturnsize=1.5k"]).unwrap_err().contains("KiB or MiB"));
-        assert!(build("pruneopreturnpeers=open\n", &[]).unwrap_err().contains("limited or intact"));
+        let cli = build(
+            "pruneopreturn=4320\n",
+            &["--pruneopreturn=52560", "--pruneopreturnsize=1k"],
+        )
+        .unwrap();
+        assert_eq!(
+            (cli.opreturn_prune_depth, cli.opreturn_prune_size),
+            (52560, 1000),
+            "the CLI wins"
+        );
+        assert!(
+            build("pruneopreturn=100\n", &[])
+                .unwrap_err()
+                .contains("at least 288")
+        );
+        assert!(
+            build("", &["--pruneopreturnsize=1.5k"])
+                .unwrap_err()
+                .contains("KiB or MiB")
+        );
+        assert!(
+            build("pruneopreturnpeers=open\n", &[])
+                .unwrap_err()
+                .contains("limited or intact")
+        );
     }
 
     /// Plan §11.3: `-restoreopreturns` with any OP_RETURN pruning option, at
@@ -10983,30 +13674,68 @@ mod tests {
         let build = |body: &str, extra: &[&str]| {
             let conf = dir.path().join("restore.conf");
             std::fs::write(&conf, body).unwrap();
-            let mut args = vec!["satd", "--datadir", dir.path().to_str().unwrap(), "--conf", conf.to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+                "--conf",
+                conf.to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
             Config::from_cli(parse_cli(args).unwrap())
         };
         assert!(!build("", &[]).unwrap().restore_opreturns, "off by default");
-        assert!(build("", &["--restoreopreturns"]).unwrap().restore_opreturns, "alone, from the CLI");
-        assert!(build("restoreopreturns=1\n", &[]).unwrap().restore_opreturns, "alone, from the file");
-        for option in ["pruneopreturn=0", "pruneopreturn=all", "pruneopreturnsize=0", "pruneopreturnpeers=limited"] {
+        assert!(
+            build("", &["--restoreopreturns"])
+                .unwrap()
+                .restore_opreturns,
+            "alone, from the CLI"
+        );
+        assert!(
+            build("restoreopreturns=1\n", &[])
+                .unwrap()
+                .restore_opreturns,
+            "alone, from the file"
+        );
+        for option in [
+            "pruneopreturn=0",
+            "pruneopreturn=all",
+            "pruneopreturnsize=0",
+            "pruneopreturnpeers=limited",
+        ] {
             let key = option.split('=').next().unwrap();
             for (body, cli) in [
                 (format!("restoreopreturns=1\n{option}\n"), vec![]),
-                (String::new(), vec!["--restoreopreturns".to_string(), format!("--{option}")]),
-                (format!("{option}\n"), vec!["--restoreopreturns=1".to_string()]),
+                (
+                    String::new(),
+                    vec!["--restoreopreturns".to_string(), format!("--{option}")],
+                ),
+                (
+                    format!("{option}\n"),
+                    vec!["--restoreopreturns=1".to_string()],
+                ),
             ] {
                 let cli: Vec<&str> = cli.iter().map(String::as_str).collect();
                 let err = build(&body, &cli).expect_err(option);
-                assert!(err.contains("-restoreopreturns") && err.contains(&format!("-{key}")), "{option}: {err}");
+                assert!(
+                    err.contains("-restoreopreturns") && err.contains(&format!("-{key}")),
+                    "{option}: {err}"
+                );
             }
         }
         // Turned off, it conflicts with nothing.
-        assert!(!build("restoreopreturns=0\npruneopreturn=all\n", &[]).unwrap().restore_opreturns);
+        assert!(
+            !build("restoreopreturns=0\npruneopreturn=all\n", &[])
+                .unwrap()
+                .restore_opreturns
+        );
         let err = build("", &["--restoreopreturns", "--allowteststrip"]).unwrap_err();
         assert!(err.contains("-allowteststrip"), "{err}");
-        assert!(build("restoreopreturns=maybe\n", &[]).unwrap_err().contains("0 or 1"));
+        assert!(
+            build("restoreopreturns=maybe\n", &[])
+                .unwrap_err()
+                .contains("expected empty, an integer")
+        );
     }
 
     #[test]
@@ -11025,24 +13754,52 @@ mod tests {
             args.extend_from_slice(extra);
             Config::from_cli(parse_cli(args).unwrap())
         };
-        let core_refusal = "Specified -blockmaxweight (4000001) exceeds consensus maximum block weight (4000000)";
+        let core_refusal =
+            "Specified -blockmaxweight (4000001) exceeds consensus maximum block weight (4000000)";
 
-        assert_eq!(build("", &[]).unwrap().blockmaxweight, 4_000_000, "Core's default is the consensus maximum");
-        assert_eq!(build("blockmaxweight=4000000\n", &[]).unwrap().blockmaxweight, 4_000_000);
-        assert_eq!(build("blockmaxweight=100000\n", &[]).unwrap().blockmaxweight, 100_000);
-        assert_eq!(build("blockmaxweight=100\n", &[]).unwrap().blockmaxweight, 100);
-        assert_eq!(build("", &["--blockmaxweight=4000000"]).unwrap().blockmaxweight, 4_000_000);
+        assert_eq!(
+            build("", &[]).unwrap().blockmaxweight,
+            4_000_000,
+            "Core's default is the consensus maximum"
+        );
+        assert_eq!(
+            build("blockmaxweight=4000000\n", &[])
+                .unwrap()
+                .blockmaxweight,
+            4_000_000
+        );
+        assert_eq!(
+            build("blockmaxweight=100000\n", &[])
+                .unwrap()
+                .blockmaxweight,
+            100_000
+        );
+        assert_eq!(
+            build("blockmaxweight=100\n", &[]).unwrap().blockmaxweight,
+            100
+        );
+        assert_eq!(
+            build("", &["--blockmaxweight=4000000"])
+                .unwrap()
+                .blockmaxweight,
+            4_000_000
+        );
         assert_eq!(
             build("blockmaxweight=4000001\n", &[]).expect_err("above the maximum in the file"),
             core_refusal
         );
         assert_eq!(
-            build("", &["--blockmaxweight=4000001"]).expect_err("above the maximum on the command line"),
+            build("", &["--blockmaxweight=4000001"])
+                .expect_err("above the maximum on the command line"),
             core_refusal
         );
         let err = build("blockmaxweight=abc\n", &[]).expect_err("garbage must not be accepted");
-        assert!(err.contains("blockmaxweight in config file") && err.contains("\"abc\""), "unhelpful error: {err}");
-        let err = build("blockmaxweight=-1\n", &[]).expect_err("a negative weight must not be accepted");
+        assert!(
+            err.contains("blockmaxweight in config file") && err.contains("\"abc\""),
+            "unhelpful error: {err}"
+        );
+        let err =
+            build("blockmaxweight=-1\n", &[]).expect_err("a negative weight must not be accepted");
         assert!(err.contains("blockmaxweight"), "unhelpful error: {err}");
     }
 
@@ -11068,25 +13825,36 @@ mod tests {
             )
         };
 
-        let cfg = build("minrelaytxfee=0.00002
+        let cfg = build(
+            "minrelaytxfee=0.00002
 dustrelayfee=0.00005
 blockmintxfee=0.00001
-")
-            .expect("Core-spelled fee rates must be honoured");
+",
+        )
+        .expect("Core-spelled fee rates must be honoured");
         assert_eq!(cfg.minrelaytxfee, 2_000, "BTC/kvB was not applied");
         assert_eq!(cfg.dustrelayfee, 5_000, "BTC/kvB was not applied");
         assert_eq!(cfg.blockmintxfee, 1_000, "BTC/kvB was not applied");
 
         // satd's own spelling keeps working.
-        let cfg = build("minrelaytxfee=1500
-").expect("sat/kvB must still be honoured");
+        let cfg = build(
+            "minrelaytxfee=1500
+",
+        )
+        .expect("sat/kvB must still be honoured");
         assert_eq!(cfg.minrelaytxfee, 1_500);
 
-        let err = build("minrelaytxfee=wat
-").expect_err("garbage must not be accepted");
+        let err = build(
+            "minrelaytxfee=wat
+",
+        )
+        .expect_err("garbage must not be accepted");
         assert!(err.contains("minrelaytxfee"), "unhelpful error: {err}");
-        let err = build("blockmintxfee=wat
-").expect_err("garbage must not be accepted");
+        let err = build(
+            "blockmintxfee=wat
+",
+        )
+        .expect_err("garbage must not be accepted");
         assert!(err.contains("blockmintxfee"), "unhelpful error: {err}");
     }
 
@@ -11116,13 +13884,19 @@ blockmintxfee=0.00001
     #[test]
     fn a_repeated_scalar_option_takes_the_last_value() {
         let args = normalize_args(
-            ["satd", "-v2transport=0", "-v2transport=1"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "-v2transport=0", "-v2transport=1"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cli = parse_cli(args).expect("a repeated option must not abort startup");
         assert_eq!(cli.v2transport, Some(true), "the last value must win");
 
         let args = normalize_args(
-            ["satd", "-port=1111", "-port=2222"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "-port=1111", "-port=2222"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         assert_eq!(parse_cli(args).unwrap().port, Some(2222));
     }
@@ -11133,10 +13907,16 @@ blockmintxfee=0.00001
     #[test]
     fn repeatable_options_still_accumulate() {
         let args = normalize_args(
-            ["satd", "-bind=127.0.0.1", "-bind=127.0.0.2", "-connect=10.0.0.1:8333", "-connect=10.0.0.2:8333"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            [
+                "satd",
+                "-bind=127.0.0.1",
+                "-bind=127.0.0.2",
+                "-connect=10.0.0.1:8333",
+                "-connect=10.0.0.2:8333",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         );
         let cli = parse_cli(args).expect("repeatable options must parse");
         assert_eq!(cli.bind.len(), 2, "-bind must accumulate: {:?}", cli.bind);
@@ -11160,7 +13940,10 @@ blockmintxfee=0.00001
                 .unwrap(),
             )
         };
-        assert_eq!(load("4").err().as_deref(), Some("-maxmempool must be at least 5 MB"));
+        assert_eq!(
+            load("4").err().as_deref(),
+            Some("-maxmempool must be at least 5 MB")
+        );
         assert_eq!(load("5").expect("Core's floor is allowed").maxmempool, 5);
         assert_eq!(load("0").expect("Core allows 0").maxmempool, 0);
     }
@@ -11171,11 +13954,18 @@ blockmintxfee=0.00001
     fn txannouncedelay_is_on_by_default_and_can_be_turned_off() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .expect("loads")
-                .txannouncedelay
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .expect("loads")
+            .txannouncedelay
         };
         assert!(load(&[]));
         assert!(!load(&["-txannouncedelay=0"]));
@@ -11192,19 +13982,41 @@ blockmintxfee=0.00001
     fn deprecatedrpc_is_read_and_unknown_names_warned() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .expect("loads")
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .expect("loads")
         };
         assert!(load(&[]).deprecatedrpc.is_empty());
-        assert_eq!(load(&["-deprecatedrpc=warnings"]).deprecatedrpc, vec!["warnings"]);
-        std::fs::write(dir.path().join("bitcoin.conf"), "deprecatedrpc=warnings\ndeprecatedrpc=create_bdb\n").unwrap();
+        assert_eq!(
+            load(&["-deprecatedrpc=warnings"]).deprecatedrpc,
+            vec!["warnings"]
+        );
+        std::fs::write(
+            dir.path().join("bitcoin.conf"),
+            "deprecatedrpc=warnings\ndeprecatedrpc=create_bdb\n",
+        )
+        .unwrap();
         let c = load(&[]);
         assert_eq!(c.deprecatedrpc, vec!["warnings", "create_bdb"]);
         let notes: Vec<&str> = c.pending_notes.iter().map(|n| n.message.as_str()).collect();
-        assert!(notes.iter().any(|m| m.contains("-deprecatedrpc=create_bdb")), "{notes:?}");
-        assert!(!notes.iter().any(|m| m.contains("-deprecatedrpc=warnings")), "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|m| m.contains("-deprecatedrpc=create_bdb")),
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|m| m.contains("-deprecatedrpc=warnings")),
+            "{notes:?}"
+        );
     }
 
     /// `reindex` and `reindexchainstate` are read from the file, as Core
@@ -11214,16 +14026,27 @@ blockmintxfee=0.00001
     fn reindex_keys_are_read_from_the_config_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            let c = Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .expect("loads");
+            let c = Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .expect("loads");
             (c.reindex, c.reindex_chainstate)
         };
         assert_eq!(load(&[]), (false, false));
         std::fs::write(dir.path().join("bitcoin.conf"), "reindex=1\n").unwrap();
         assert_eq!(load(&[]), (true, false), "reindex from the file");
-        assert_eq!(load(&["-reindex=0"]), (false, false), "the command line wins");
+        assert_eq!(
+            load(&["-reindex=0"]),
+            (false, false),
+            "the command line wins"
+        );
         std::fs::write(dir.path().join("bitcoin.conf"), "reindexchainstate=1\n").unwrap();
         assert_eq!(load(&[]), (false, true), "reindexchainstate from the file");
         std::fs::write(dir.path().join("bitcoin.conf"), "reindex-chainstate=1\n").unwrap();
@@ -11231,8 +14054,16 @@ blockmintxfee=0.00001
         std::fs::write(dir.path().join("bitcoin.conf"), "reindex=0\n").unwrap();
         assert_eq!(load(&[]), (false, false));
         // Core's `InterpretBool("")` is true.
-        std::fs::write(dir.path().join("bitcoin.conf"), "reindex=\nreindexchainstate=\n").unwrap();
-        assert_eq!(load(&[]), (true, true), "an empty value asks for the rebuild, as in Core");
+        std::fs::write(
+            dir.path().join("bitcoin.conf"),
+            "reindex=\nreindexchainstate=\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load(&[]),
+            (true, true),
+            "an empty value asks for the rebuild, as in Core"
+        );
     }
 
     /// `-nap`, a satd extension: off by default, on from the command line in
@@ -11241,11 +14072,18 @@ blockmintxfee=0.00001
     fn nap_is_off_by_default_and_can_be_turned_on() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .expect("loads")
-                .nap
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .expect("loads")
+            .nap
         };
         assert!(!load(&[]));
         assert!(load(&["-nap"]));
@@ -11262,16 +14100,31 @@ blockmintxfee=0.00001
     fn napaggregator_defaults_off_and_reads_both_sources() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .map(|c| (c.napaggregator, c.nap))
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .map(|c| (c.napaggregator, c.nap))
         };
         assert_eq!(load(&[]), Ok((false, false)));
-        assert_eq!(load(&["-napaggregator=1"]), Ok((true, false)), "independent of -nap");
+        assert_eq!(
+            load(&["-napaggregator=1"]),
+            Ok((true, false)),
+            "independent of -nap"
+        );
         std::fs::write(dir.path().join("bitcoin.conf"), "napaggregator=1\n").unwrap();
         assert_eq!(load(&[]), Ok((true, false)), "from the file");
-        assert_eq!(load(&["--napaggregator=0"]), Ok((false, false)), "the command line wins");
+        assert_eq!(
+            load(&["--napaggregator=0"]),
+            Ok((false, false)),
+            "the command line wins"
+        );
     }
 
     /// `-napaggregatormax`: 1,000,000 by default, from either source, the
@@ -11280,16 +14133,27 @@ blockmintxfee=0.00001
     fn napaggregatormax_defaults_to_a_million() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .map(|c| c.napaggregatormax)
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .map(|c| c.napaggregatormax)
         };
         assert_eq!(load(&[]), Ok(1_000_000));
         assert_eq!(load(&["-napaggregatormax=5"]), Ok(5));
         std::fs::write(dir.path().join("bitcoin.conf"), "napaggregatormax=40\n").unwrap();
         assert_eq!(load(&[]), Ok(40), "from the file");
-        assert_eq!(load(&["--napaggregatormax=7"]), Ok(7), "the command line wins");
+        assert_eq!(
+            load(&["--napaggregatormax=7"]),
+            Ok(7),
+            "the command line wins"
+        );
         std::fs::write(dir.path().join("bitcoin.conf"), "napaggregatormax=lots\n").unwrap();
         assert!(load(&[]).unwrap_err().contains("-napaggregatormax"));
     }
@@ -11300,19 +14164,617 @@ blockmintxfee=0.00001
     fn napmaxattestations_defaults_to_no_limit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .map(|c| c.napmaxattestations)
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .map(|c| c.napmaxattestations)
         };
         assert_eq!(load(&[]), Ok(0));
         assert_eq!(load(&["-napmaxattestations=500"]), Ok(500));
         std::fs::write(dir.path().join("bitcoin.conf"), "napmaxattestations=40\n").unwrap();
         assert_eq!(load(&[]), Ok(40), "from the file");
-        assert_eq!(load(&["--napmaxattestations=7"]), Ok(7), "the command line wins");
+        assert_eq!(
+            load(&["--napmaxattestations=7"]),
+            Ok(7),
+            "the command line wins"
+        );
         std::fs::write(dir.path().join("bitcoin.conf"), "napmaxattestations=lots\n").unwrap();
         assert!(load(&[]).unwrap_err().contains("-napmaxattestations"));
         assert!(parse_cli(["satd", "--napmaxattestations=-1"]).is_err());
+    }
+
+    /// `-peerflagpolicy`: `observe` by default, `evict` from either source,
+    /// the command line winning, anything else refused; reported by
+    /// `getconfig`.
+    #[test]
+    fn peerflagpolicy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+        };
+        let c = load(&[]).unwrap();
+        assert_eq!(c.flag_policy(), node::net::flags::FlagPolicy::Observe);
+        assert_eq!(c.effective_view()["p2p"]["peer_flag_policy"], "observe");
+        let c = load(&["-peerflagpolicy=EVICT"]).unwrap();
+        assert_eq!(
+            (c.peerflagpolicy.as_str(), c.flag_policy()),
+            ("evict", node::net::flags::FlagPolicy::Evict)
+        );
+        assert!(
+            load(&["-peerflagpolicy=ban"])
+                .unwrap_err()
+                .contains("-peerflagpolicy must be observe or evict")
+        );
+        std::fs::write(dir.path().join("bitcoin.conf"), "peerflagpolicy=evict\n").unwrap();
+        assert_eq!(
+            load(&[]).unwrap().flag_policy(),
+            node::net::flags::FlagPolicy::Evict,
+            "from the file"
+        );
+        assert_eq!(
+            load(&["--peerflagpolicy=observe"]).unwrap().flag_policy(),
+            node::net::flags::FlagPolicy::Observe,
+            "the command line wins"
+        );
+    }
+
+    /// `-maxoutboundfullrelay` and the alt-slot options: Core's 8 and no
+    /// alt-slots by default; the limits refused as startup errors; rules
+    /// from both sources, canonicalized, the command line winning.
+    #[test]
+    fn maxoutboundfullrelay_and_altslots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+        };
+        let c = load(&[]).unwrap();
+        assert_eq!(
+            (c.maxoutboundfullrelay, c.altslots, c.altfillwait),
+            (8, 0, 600)
+        );
+        assert_eq!(c.altuatrust, "consistent");
+        assert_eq!(c.alt_slot_config().rules.len(), 1, "family:non-core");
+        assert_eq!(
+            load(&["-maxoutboundfullrelay=16"])
+                .unwrap()
+                .maxoutboundfullrelay,
+            16
+        );
+        assert!(
+            load(&["-maxoutboundfullrelay=17"])
+                .unwrap_err()
+                .contains("-enable-dangerously-large-outbound-peer-limit")
+        );
+        let c = load(&[
+            "-maxoutboundfullrelay=17",
+            "-enable-dangerously-large-outbound-peer-limit",
+        ])
+        .unwrap();
+        assert!(c.dangerous_outbound_limit && c.maxoutboundfullrelay == 17);
+        assert!(
+            load(&[
+                "-maxoutboundfullrelay=65",
+                "-enable-dangerously-large-outbound-peer-limit"
+            ])
+            .is_err()
+        );
+        assert!(load(&["-maxoutboundfullrelay=0"]).is_err());
+        assert!(load(&["-altslots=9"]).unwrap_err().contains("-altslots"));
+        assert!(
+            load(&["-altslots=4", "-maxconnections=3"])
+                .unwrap_err()
+                .contains("-maxconnections")
+        );
+        assert!(
+            load(&["-altslots=2", "-altprefer=family:knots"])
+                .unwrap_err()
+                .contains("unknown family")
+        );
+        assert!(load(&["-altuatrust=sometimes"]).is_err());
+        let c = load(&[
+            "-altslots=3",
+            "-altprefer=FAMILY:btcd@1",
+            "-altprefer=svc:COMPACT_FILTERS",
+            "-altuatrust=strict",
+            "-altfillwait=30",
+        ])
+        .unwrap();
+        assert_eq!(
+            c.altprefer,
+            vec![
+                "family:btcd@1".to_string(),
+                "svc:compact_filters".to_string()
+            ]
+        );
+        let alt = c.alt_slot_config();
+        assert_eq!(
+            (alt.slots, alt.rules.len(), alt.ua_trust),
+            (3, 2, node::net::altslots::UaTrust::Strict)
+        );
+        assert_eq!(alt.fill_wait, std::time::Duration::from_secs(30));
+        assert_eq!(alt.rotate, std::time::Duration::ZERO, "-altrotate is off");
+        let c = load(&["-altslots=2", "-altrotate=6"]).unwrap();
+        assert_eq!(c.altrotate, 6);
+        assert_eq!(
+            c.alt_slot_config().rotate,
+            std::time::Duration::from_secs(6 * 3600)
+        );
+        assert_eq!(c.effective_view()["p2p"]["alt_slots"]["rotate_hours"], 6);
+        assert!(
+            load(&["-altrotate=87601"])
+                .unwrap_err()
+                .contains("-altrotate")
+        );
+        std::fs::write(
+            dir.path().join("bitcoin.conf"),
+            "altslots=2\naltprefer=family:floresta\naltprefer=family:btcd\n",
+        )
+        .unwrap();
+        let c = load(&[]).unwrap();
+        assert_eq!(
+            (c.altslots, c.altprefer.len()),
+            (2, 2),
+            "from the file, repeatable"
+        );
+        assert_eq!(
+            load(&["-altprefer=family:bcoin"]).unwrap().altprefer,
+            vec!["family:bcoin".to_string()]
+        );
+        std::fs::write(dir.path().join("bitcoin.conf"), "altslots=lots\n").unwrap();
+        assert!(load(&[]).is_err());
+    }
+
+    /// D26: `-altslots` above 0 turns the survey on at 120 s unless
+    /// `-peersurvey` was set, on either source; `-peersurveyinterval` still
+    /// sets the pace; with no alt-slots the survey stays off at 60 s.
+    #[test]
+    fn altslots_turn_the_survey_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .unwrap()
+        };
+        let got = |c: Config| (c.peersurvey, c.peersurvey_implied, c.peersurveyinterval);
+        assert_eq!(got(load(&[])), (false, false, 60));
+        assert_eq!(got(load(&["-altslots=0"])), (false, false, 60));
+        assert_eq!(got(load(&["-altslots=2"])), (true, true, 120));
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurveyinterval=30"])),
+            (true, true, 30)
+        );
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurvey=0"])),
+            (false, false, 60)
+        );
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurvey=1"])),
+            (true, false, 60)
+        );
+        assert_eq!(got(load(&["-peersurvey=1"])), (true, false, 60));
+        std::fs::write(dir.path().join("bitcoin.conf"), "peersurvey=0\n").unwrap();
+        assert_eq!(
+            got(load(&["-altslots=1"])),
+            (false, false, 60),
+            "set off in the file"
+        );
+        std::fs::write(dir.path().join("bitcoin.conf"), "altslots=1\n").unwrap();
+        assert_eq!(got(load(&[])), (true, true, 120), "alt-slots from the file");
+        let json = load(&[]).effective_view();
+        assert_eq!(json["peer_survey"]["implied_by_altslots"], true);
+    }
+
+    /// `-crawl` and its options: off by default with the plan's defaults;
+    /// every limit refused past its ceiling, which no option lifts; the
+    /// networks, source addresses, seeds and user-agent comment checked;
+    /// the config file read, the command line winning.
+    #[test]
+    fn crawl_options() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+        };
+        let c = load(&[]).unwrap();
+        assert!(!c.crawl);
+        assert_eq!(
+            (c.crawlconcurrency, c.crawltorconcurrency, c.crawlrate),
+            (32, 8, 10)
+        );
+        assert_eq!((c.crawlliveness, c.crawlmaxage), (7200, 432000));
+        assert_eq!(
+            c.crawlreachablefor, 7200,
+            "the liveness interval by default"
+        );
+        assert!(
+            c.crawlprobes
+                && c.crawlnet.is_empty()
+                && c.crawlbind.is_empty()
+                && c.crawlseed.is_empty()
+        );
+        let cc = c.crawl_config(None);
+        assert_eq!(cc.limits, node::net::crawl::Limits::new(32, 8, 10));
+        assert_eq!(cc.networks, None);
+
+        assert!(load(&["-crawl"]).unwrap().crawl);
+        assert!(!load(&["-nocrawl"]).unwrap().crawl);
+        assert_eq!(
+            load(&["-crawlconcurrency=256"]).unwrap().crawlconcurrency,
+            256
+        );
+        for bad in [
+            "-crawlconcurrency=257",
+            "-crawlconcurrency=0",
+            "-crawltorconcurrency=257",
+            "-crawlrate=101",
+            "-crawlrate=0",
+            "-crawlliveness=3600",
+            "-crawlmaxage=60",
+            "-crawlnet=i2p",
+            "-crawlnet=cjdns",
+            "-crawlnet=tor",
+            "-crawlbind=not-an-ip",
+            "-crawlseed=seed.example.com",
+            "-crawluacomment=a/b",
+        ] {
+            assert!(load(&[bad]).is_err(), "{bad} accepted");
+        }
+        assert!(
+            load(&["-crawlbind=192.0.2.1", "-crawlbind=192.0.2.2"])
+                .unwrap_err()
+                .contains("second IPv4")
+        );
+        // An onion with no port takes the network's, as a bare IP does.
+        let onion = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+        let c = load(&[&format!("-crawlseed={onion}")]).expect("a portless onion seed");
+        assert_eq!(
+            c.crawlseed,
+            vec![format!("{onion}:18444")],
+            "the regtest port"
+        );
+
+        let c = load(&[
+            "-crawl=1",
+            "-crawlnet=IPv4,onion",
+            "-crawlbind=192.0.2.1",
+            "-crawlbind=[2001:db8::1]",
+            "-crawlseed=203.0.113.9",
+            "-crawlseed=pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333",
+            "-crawluacomment=census",
+            "-crawlprobes=0",
+            "-crawlliveness=10800",
+        ])
+        .unwrap();
+        assert_eq!(c.crawlnet, vec!["ipv4".to_string(), "onion".to_string()]);
+        let cc = c.crawl_config(None);
+        use node::net::crawlbook::Network as Net;
+        assert_eq!(cc.networks, Some(vec![Net::Ipv4, Net::Onion]));
+        assert_eq!(cc.bind_v4, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(cc.bind_v6, Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(cc.seeds.len(), 2);
+        assert_eq!(cc.seeds[0].port(), 18444, "the network's port by default");
+        assert_eq!(cc.ua_comment.as_deref(), Some("census"));
+        assert!(!cc.probes);
+        assert_eq!(cc.liveness_secs, 10800);
+        assert_eq!(cc.reachable_for_secs, Some(10800), "follows -crawlliveness");
+
+        // -crawlreachablefor: at least the liveness interval.
+        let c = load(&["-crawlreachablefor=28800"]).unwrap();
+        assert_eq!((c.crawlliveness, c.crawlreachablefor), (7200, 28800));
+        assert_eq!(c.crawl_config(None).reachable_for_secs, Some(28800));
+        assert_eq!(
+            load(&["-crawlliveness=10800", "-crawlreachablefor=10800"])
+                .unwrap()
+                .crawlreachablefor,
+            10800
+        );
+        let refused = load(&["-crawlliveness=10800", "-crawlreachablefor=7200"]).unwrap_err();
+        assert!(
+            refused.contains("-crawlreachablefor=7200 is shorter than -crawlliveness=10800"),
+            "{refused}"
+        );
+        assert!(load(&["-crawlreachablefor=3600"]).is_err());
+
+        std::fs::write(
+            dir.path().join("bitcoin.conf"),
+            "crawl=1\ncrawlrate=20\ncrawlseed=203.0.113.1\ncrawlseed=203.0.113.2\n",
+        )
+        .unwrap();
+        let c = load(&[]).unwrap();
+        assert!(c.crawl);
+        assert_eq!(
+            (c.crawlrate, c.crawlseed.len()),
+            (20, 2),
+            "from the file, repeatable"
+        );
+        let c = load(&["-crawlrate=5", "-crawlseed=203.0.113.3"]).unwrap();
+        assert_eq!(
+            (c.crawlrate, c.crawlseed.len()),
+            (5, 1),
+            "the command line wins"
+        );
+        std::fs::write(dir.path().join("bitcoin.conf"), "crawlrate=1000\n").unwrap();
+        assert!(load(&[]).is_err(), "the ceiling holds in the file too");
+        std::fs::write(dir.path().join("bitcoin.conf"), "crawlnope=1\n").unwrap();
+        assert!(load(&[]).is_err(), "an unknown crawl key is refused");
+    }
+
+    /// `-crawlproxy`: an IP address and port, v4 or v6, from the command
+    /// line or the file, into the crawl's config and the effective view; a
+    /// name, a bare address or port 0 is refused at startup. Unset, none.
+    #[test]
+    fn crawlproxy_is_an_ip_address_and_port() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+        };
+        let c = load(&[]).unwrap();
+        assert_eq!(c.crawlproxy, None);
+        assert_eq!(c.crawl_config(None).proxy, None);
+        assert_eq!(
+            c.effective_view()["crawl"]["proxy"],
+            serde_json::Value::Null
+        );
+
+        let c = load(&["-crawlproxy=127.0.0.1:1081"]).unwrap();
+        let want: std::net::SocketAddr = "127.0.0.1:1081".parse().unwrap();
+        assert_eq!(c.crawlproxy, Some(want));
+        assert_eq!(c.crawl_config(None).proxy, Some(want));
+        assert_eq!(c.effective_view()["crawl"]["proxy"], "127.0.0.1:1081");
+        let c = load(&["-crawlproxy=[::1]:1081"]).unwrap();
+        assert_eq!(c.crawlproxy, Some("[::1]:1081".parse().unwrap()));
+
+        for bad in [
+            "-crawlproxy=proxy.example.com:1080",
+            "-crawlproxy=127.0.0.1",
+            "-crawlproxy=127.0.0.1:0",
+            "-crawlproxy=127.0.0.1:99999",
+            "-crawlproxy=::1:1080",
+            "-crawlproxy=0.0.0.0:9050",
+            "-crawlproxy=[::]:9050",
+            "-crawlproxy=[::ffff:0.0.0.0]:9050",
+        ] {
+            let err = load(&[bad]).expect_err(bad);
+            assert!(err.contains("-crawlproxy"), "{bad}: {err}");
+        }
+
+        std::fs::write(
+            dir.path().join("bitcoin.conf"),
+            "crawlproxy=192.0.2.7:1080\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load(&[]).unwrap().crawlproxy,
+            Some("192.0.2.7:1080".parse().unwrap()),
+            "from the file"
+        );
+        std::fs::write(dir.path().join("bitcoin.conf"), "crawlproxy=nope\n").unwrap();
+        assert!(load(&[]).is_err(), "a bad value in the file is refused too");
+        std::fs::write(dir.path().join("bitcoin.conf"), "").unwrap();
+
+        // Never the Tor proxy: -proxy or -onion at the same address, in
+        // another spelling too.
+        for tor in [
+            "-proxy=127.0.0.1:9050",
+            "-onion=127.0.0.1:9050",
+            "-proxy=[::ffff:127.0.0.1]:9050",
+        ] {
+            let err = load(&[tor, "-crawlproxy=127.0.0.1:9050"]).expect_err(tor);
+            assert!(
+                err.contains("-crawlproxy must not be the Tor proxy"),
+                "{tor}: {err}"
+            );
+        }
+        let err = load(&[
+            "-proxy=127.0.0.1:9050",
+            "-crawlproxy=[::ffff:127.0.0.1]:9050",
+        ])
+        .expect_err("the crawl proxy spelled another way");
+        assert!(err.contains("Tor exits"), "{err}");
+        // Loopback in the other family, or another loopback address, is the
+        // same host: one Tor daemon may listen on all of them.
+        for (tor, crawl) in [
+            ("-proxy=127.0.0.1:9050", "-crawlproxy=[::1]:9050"),
+            ("-onion=[::1]:9050", "-crawlproxy=127.0.0.1:9050"),
+            ("-proxy=127.0.0.1:9050", "-crawlproxy=127.0.0.2:9050"),
+        ] {
+            let err = load(&[tor, crawl]).expect_err(crawl);
+            assert!(err.contains("Tor exits"), "{tor} {crawl}: {err}");
+        }
+        assert!(load(&["-proxy=127.0.0.1:9050", "-crawlproxy=[::1]:1081"]).is_ok());
+        assert!(load(&["-proxy=127.0.0.1:9050", "-crawlproxy=127.0.0.1:1081"]).is_ok());
+        // A host name is resolved, at startup only: whatever this host's
+        // `localhost` names first is refused there, never while the config
+        // is read (a reload must not wait on a lookup); a name that
+        // resolves to nothing is not refused.
+        use std::net::ToSocketAddrs as _;
+        if let Some(local) = "localhost:9050"
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+        {
+            let c = load(&["-proxy=localhost:9050", &format!("-crawlproxy={local}")])
+                .expect("no name is looked up while the config is read");
+            let err = c
+                .check_crawlproxy_tor_names()
+                .expect_err("a -proxy host name is resolved");
+            assert!(err.contains("(-proxy)"), "{err}");
+            let c = load(&["-onion=localhost:9050", &format!("-crawlproxy={local}")])
+                .expect("no name is looked up while the config is read");
+            let err = c
+                .check_crawlproxy_tor_names()
+                .expect_err("an -onion host name is resolved");
+            assert!(err.contains("(-onion)"), "{err}");
+        }
+        let c = load(&["-proxy=proxy.invalid:9050", "-crawlproxy=127.0.0.1:9050"]).unwrap();
+        assert!(c.check_crawlproxy_tor_names().is_ok());
+    }
+
+    /// The comparison against resolved addresses: any of a name's addresses
+    /// matching `-crawlproxy`, canonically, is refused; none matching is
+    /// not; an option that resolved to nothing never refuses.
+    #[test]
+    fn crawlproxy_clashes_with_any_resolved_tor_address() {
+        let localhost: Vec<std::net::SocketAddr> = vec![
+            "127.0.0.1:9050".parse().unwrap(),
+            "[::1]:9050".parse().unwrap(),
+        ];
+        for crawl in ["127.0.0.1:9050", "[::1]:9050", "[::ffff:127.0.0.1]:9050"] {
+            let err = crawlproxy_clashes(
+                crawl.parse().unwrap(),
+                &[("-proxy", localhost.clone()), ("-onion", Vec::new())],
+            )
+            .expect_err(crawl);
+            assert!(err.contains("(-proxy)"), "{crawl}: {err}");
+        }
+        let err = crawlproxy_clashes(
+            "[::1]:9050".parse().unwrap(),
+            &[("-proxy", Vec::new()), ("-onion", localhost.clone())],
+        )
+        .unwrap_err();
+        assert!(err.contains("(-onion)"), "{err}");
+        assert!(
+            crawlproxy_clashes(
+                "127.0.0.1:1081".parse().unwrap(),
+                &[("-proxy", localhost.clone()), ("-onion", localhost)],
+            )
+            .is_ok()
+        );
+        assert!(
+            crawlproxy_clashes(
+                "127.0.0.1:9050".parse().unwrap(),
+                &[("-proxy", Vec::new()), ("-onion", Vec::new())],
+            )
+            .is_ok(),
+            "unresolved: not refused"
+        );
+    }
+
+    /// The crawl's export options: `crawlexportkeyfile` relative to the
+    /// network's data directory and never the default file, which the
+    /// first keyed export creates; `crawlexportmink` 10 by default, 1 to
+    /// 100000; the book, the snapshots and the key all under the data
+    /// directory, and none without one.
+    #[test]
+    fn crawl_export_options() {
+        use node::net::crawlsnapshot::KeySource;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+        };
+        let net = std::path::Path::new("/data/regtest");
+        let c = load(&[]).unwrap();
+        assert_eq!(
+            (c.crawlexportkeyfile.as_ref(), c.crawlexportmink),
+            (None, 10)
+        );
+        let cc = c.crawl_config(Some(net));
+        assert_eq!(cc.path, Some(net.join("crawlbook.dat")));
+        assert_eq!(cc.snapshot_dir, Some(net.join("crawl")));
+        assert_eq!(
+            cc.export_key,
+            Some(KeySource::Default(net.join("crawlexport.key")))
+        );
+        assert_eq!(cc.export_min_k, 10);
+        let none = c.crawl_config(None);
+        assert!(none.path.is_none() && none.snapshot_dir.is_none() && none.export_key.is_none());
+
+        let c = load(&["-crawlexportkeyfile=census.key", "-crawlexportmink=25"]).unwrap();
+        let cc = c.crawl_config(Some(net));
+        assert_eq!(
+            cc.export_key,
+            Some(KeySource::Supplied(net.join("census.key"))),
+            "relative to the data directory"
+        );
+        assert_eq!(cc.export_min_k, 25);
+        let c = load(&["-crawlexportkeyfile=/keys/census.key"]).unwrap();
+        assert_eq!(
+            c.crawl_config(Some(net)).export_key,
+            Some(KeySource::Supplied("/keys/census.key".into()))
+        );
+        for bad in [
+            "-crawlexportmink=0",
+            "-crawlexportmink=100001",
+            "-crawlexportkeyfile=",
+        ] {
+            assert!(load(&[bad]).is_err(), "{bad} accepted");
+        }
+        assert_eq!(load(&["-crawlexportmink=1"]).unwrap().crawlexportmink, 1);
+        std::fs::write(
+            dir.path().join("bitcoin.conf"),
+            "crawlexportmink=12\ncrawlexportkeyfile=k\n",
+        )
+        .unwrap();
+        let c = load(&[]).unwrap();
+        assert_eq!(
+            (c.crawlexportmink, c.crawlexportkeyfile),
+            (12, Some("k".into())),
+            "from the file"
+        );
+        assert_eq!(
+            load(&["-crawlexportmink=3"]).unwrap().crawlexportmink,
+            3,
+            "the command line wins"
+        );
     }
 
     /// `-napstorerecover`: off by default, on from the command line in either
@@ -11321,10 +14783,17 @@ blockmintxfee=0.00001
     fn napstorerecover_is_off_by_default_and_can_be_turned_on() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            let c = Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
-                .expect("loads");
+            let c = Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .expect("loads");
             (c.nap, c.napstorerecover)
         };
         assert_eq!(load(&[]), (false, false));
@@ -11333,7 +14802,11 @@ blockmintxfee=0.00001
         assert_eq!(load(&["-nonapstorerecover"]), (false, false));
         std::fs::write(dir.path().join("bitcoin.conf"), "napstorerecover=1\n").unwrap();
         assert_eq!(load(&[]), (false, true), "from the file");
-        assert_eq!(load(&["-napstorerecover=0"]), (false, false), "the command line wins");
+        assert_eq!(
+            load(&["-napstorerecover=0"]),
+            (false, false),
+            "the command line wins"
+        );
     }
 
     /// The derived builder runs on [`on_cli_stack`]'s own thread, so a caller
@@ -11344,7 +14817,10 @@ blockmintxfee=0.00001
             .stack_size(512 * 1024)
             .spawn(|| {
                 let cfg = Config::from_cli(parse_cli(["satd", "--regtest"]).unwrap()).unwrap();
-                (cfg.limitclustercount, cli_command().get_arguments().count() > 100)
+                (
+                    cfg.limitclustercount,
+                    cli_command().get_arguments().count() > 100,
+                )
             })
             .unwrap()
             .join()
@@ -11367,9 +14843,19 @@ blockmintxfee=0.00001
             .unwrap(),
         )
         .unwrap();
-        assert_eq!((cfg.limitancestorcount, cfg.limitdescendantcount, cfg.limitclustercount), (7, 8, 9));
+        assert_eq!(
+            (
+                cfg.limitancestorcount,
+                cfg.limitdescendantcount,
+                cfg.limitclustercount
+            ),
+            (7, 8, 9)
+        );
         assert!(parse_cli(["satd", "--limitclustercount=x"]).is_err());
-        assert!(Config::from_cli(parse_cli(["satd", "--regtest", "--limitclustercount=65"]).unwrap()).is_err());
+        assert!(
+            Config::from_cli(parse_cli(["satd", "--regtest", "--limitclustercount=65"]).unwrap())
+                .is_err()
+        );
     }
 
     /// `-limitclustersize` is Core v31's, in kvB, and moves the `-maxmempool`
@@ -11379,17 +14865,36 @@ blockmintxfee=0.00001
     fn limitclustersize_is_read_and_moves_the_maxmempool_floor() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
         };
         assert_eq!(load(&[]).expect("defaults").limitclustersize, 101);
-        assert_eq!(load(&["-limitclustersize=10"]).expect("Core's spelling").limitclustersize, 10);
         assert_eq!(
-            load(&["-limitclustersize=200", "-maxmempool=7"]).err().as_deref(),
+            load(&["-limitclustersize=10"])
+                .expect("Core's spelling")
+                .limitclustersize,
+            10
+        );
+        assert_eq!(
+            load(&["-limitclustersize=200", "-maxmempool=7"])
+                .err()
+                .as_deref(),
             Some("-maxmempool must be at least 8 MB")
         );
-        assert_eq!(load(&["-limitclustersize=200", "-maxmempool=8"]).expect("at the floor").maxmempool, 8);
+        assert_eq!(
+            load(&["-limitclustersize=200", "-maxmempool=8"])
+                .expect("at the floor")
+                .maxmempool,
+            8
+        );
     }
 
     /// `-txospenderindex` is refused with pruning, as in Core, and without the
@@ -11398,19 +14903,43 @@ blockmintxfee=0.00001
     fn txospenderindex_needs_the_address_index_and_no_pruning() {
         let dir = tempfile::tempdir().expect("tempdir");
         let load = |extra: &[&str]| {
-            let mut args = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             args.extend_from_slice(extra);
-            Config::from_cli(parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap())
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
         };
-        assert!(load(&["-txospenderindex"]).expect("with the default address index").txospenderindex);
+        assert!(
+            load(&["-txospenderindex"])
+                .expect("with the default address index")
+                .txospenderindex
+        );
         assert_eq!(
             load(&["-txospenderindex", "-prune=550"]).err().as_deref(),
             Some("Prune mode is incompatible with -txospenderindex.")
         );
         assert!(load(&["-prune=550"]).is_ok(), "pruning alone still loads");
-        let without = load(&["-txospenderindex", "-addressindex=0", "-esplora=0", "-electrum=0"]).err().unwrap_or_default();
-        assert!(without.starts_with("txospenderindex=1 with addressindex=0"), "{without}");
-        assert!(load(&["-addressindex=0", "-esplora=0", "-electrum=0"]).is_ok(), "no address index alone still loads");
+        let without = load(&[
+            "-txospenderindex",
+            "-addressindex=0",
+            "-esplora=0",
+            "-electrum=0",
+        ])
+        .err()
+        .unwrap_or_default();
+        assert!(
+            without.starts_with("txospenderindex=1 with addressindex=0"),
+            "{without}"
+        );
+        assert!(
+            load(&["-addressindex=0", "-esplora=0", "-electrum=0"]).is_ok(),
+            "no address index alone still loads"
+        );
     }
 
     /// Core's stock Tor configuration must load: the two bare entries are
@@ -11441,7 +14970,12 @@ blockmintxfee=0.00001
     fn bind_with_listen_disabled_is_refused_like_core() {
         let dir = tempfile::tempdir().expect("tempdir");
         let with = |extra: &[&str]| {
-            let mut argv = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut argv = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             argv.extend_from_slice(extra);
             Config::from_cli(parse_cli(argv).unwrap())
         };
@@ -11472,9 +15006,15 @@ blockmintxfee=0.00001
             "0.0.0.0:7777"
         );
         // IPv6, bare and bracketed.
-        assert_eq!(parse_bind_spec("::1", 7777).unwrap().addr.to_string(), "[::1]:7777");
         assert_eq!(
-            parse_bind_spec("[::1]:8888", 7777).unwrap().addr.to_string(),
+            parse_bind_spec("::1", 7777).unwrap().addr.to_string(),
+            "[::1]:7777"
+        );
+        assert_eq!(
+            parse_bind_spec("[::1]:8888", 7777)
+                .unwrap()
+                .addr
+                .to_string(),
             "[::1]:8888"
         );
         // The onion suffix is recognised, with and without a port.
@@ -11501,7 +15041,12 @@ blockmintxfee=0.00001
     fn multiple_binds_resolve_to_multiple_listeners() {
         let dir = tempfile::tempdir().expect("tempdir");
         let with = |extra: &[&str]| {
-            let mut a = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut a = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             a.extend_from_slice(extra);
             Config::from_cli(parse_cli(a).unwrap()).unwrap()
         };
@@ -11513,17 +15058,26 @@ blockmintxfee=0.00001
         let cfg = with(&["--bind", "127.0.0.1:8001", "--bind", "127.0.0.2:8002=onion"]);
         assert_eq!(cfg.binds.len(), 2);
         assert_eq!(cfg.binds[0].addr.to_string(), "127.0.0.1:8001");
-        assert!(cfg.binds[1].onion, "the =onion suffix must survive resolution");
         assert!(
-            !cfg.binds.iter().any(|b| b.addr.ip().to_string() == "0.0.0.0"),
+            cfg.binds[1].onion,
+            "the =onion suffix must survive resolution"
+        );
+        assert!(
+            !cfg.binds
+                .iter()
+                .any(|b| b.addr.ip().to_string() == "0.0.0.0"),
             "an explicit -bind must replace the default, not add to it",
         );
 
         // The config file is the same namespace, and repeatable there too.
         let conf = dir.path().join("bind.conf");
-        std::fs::write(&conf, "bind=127.0.0.1:9001
+        std::fs::write(
+            &conf,
+            "bind=127.0.0.1:9001
 bind=127.0.0.1:9002
-").unwrap();
+",
+        )
+        .unwrap();
         let cfg = Config::from_cli(
             parse_cli([
                 "satd",
@@ -11536,7 +15090,11 @@ bind=127.0.0.1:9002
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(cfg.binds.len(), 2, "bind= is repeatable in bitcoin.conf too");
+        assert_eq!(
+            cfg.binds.len(),
+            2,
+            "bind= is repeatable in bitcoin.conf too"
+        );
     }
 
     /// Two listeners cannot share an address, so Core refuses the config up
@@ -11547,7 +15105,12 @@ bind=127.0.0.1:9002
     fn a_duplicate_binding_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = |extra: &[&str]| {
-            let mut a = vec!["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()];
+            let mut a = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
             a.extend_from_slice(extra);
             Config::from_cli(parse_cli(a).unwrap())
         };
@@ -11556,7 +15119,10 @@ bind=127.0.0.1:9002
             [format!("--bind={A}"), format!("--bind={A}")],
             [format!("--bind={A}"), format!("--bind={A}=onion")],
             [format!("--bind={A}"), format!("--whitebind=noban@{A}")],
-            [format!("--bind={A}=onion"), format!("--whitebind=noban@{A}")],
+            [
+                format!("--bind={A}=onion"),
+                format!("--whitebind=noban@{A}"),
+            ],
         ] {
             let args: Vec<&str> = pair.iter().map(|s| s.as_str()).collect();
             let err = cfg(&args).expect_err(&format!("{pair:?} must be refused"));
@@ -11623,7 +15189,10 @@ bind=127.0.0.1:9002
 
         // Only incrementalrelayfee set, and higher: the raise applies. This is
         // the "allow only setting incremental fee to control both" case.
-        assert_eq!(base(&["--incrementalrelayfee=0.00001"]).minrelaytxfee, 1_000);
+        assert_eq!(
+            base(&["--incrementalrelayfee=0.00001"]).minrelaytxfee,
+            1_000
+        );
 
         // Both set: the operator's floor stands, even below the incremental.
         assert_eq!(
@@ -11642,8 +15211,11 @@ bind=127.0.0.1:9002
         // Set from the config file rather than the command line: same rule.
         let confdir = tempfile::tempdir().expect("tempdir");
         let conf = confdir.path().join("bitcoin.conf");
-        std::fs::write(&conf, "regtest=1\nminrelaytxfee=0\nincrementalrelayfee=0.00001\n")
-            .unwrap();
+        std::fs::write(
+            &conf,
+            "regtest=1\nminrelaytxfee=0\nincrementalrelayfee=0.00001\n",
+        )
+        .unwrap();
         let cfg = Config::from_cli(
             parse_cli([
                 "satd",
@@ -11677,10 +15249,26 @@ bind=127.0.0.1:9002
             Config::from_cli(parse_cli(argv).unwrap())
         };
 
-        assert!(load("regtest=1\nblockfilterindex=\n").unwrap().blockfilterindex);
-        assert!(load("regtest=1\nblockfilterindex=basic\n").unwrap().blockfilterindex);
-        assert!(load("regtest=1\nblockfilterindex=1\n").unwrap().blockfilterindex);
-        assert!(!load("regtest=1\nblockfilterindex=0\n").unwrap().blockfilterindex);
+        assert!(
+            load("regtest=1\nblockfilterindex=\n")
+                .unwrap()
+                .blockfilterindex
+        );
+        assert!(
+            load("regtest=1\nblockfilterindex=basic\n")
+                .unwrap()
+                .blockfilterindex
+        );
+        assert!(
+            load("regtest=1\nblockfilterindex=1\n")
+                .unwrap()
+                .blockfilterindex
+        );
+        assert!(
+            !load("regtest=1\nblockfilterindex=0\n")
+                .unwrap()
+                .blockfilterindex
+        );
 
         let err = load("regtest=1\nblockfilterindex=basci\n").unwrap_err();
         assert!(err.contains("Unknown -blockfilterindex value"), "{err}");
@@ -11694,7 +15282,10 @@ bind=127.0.0.1:9002
         let addr = parse_p2p_bind("::1", 18444).expect("-bind=::1 must resolve");
         assert!(addr.is_ipv6());
         assert_eq!(addr.to_string(), "[::1]:18444");
-        assert_eq!(parse_p2p_bind("[::1]", 18444).map(|a| a.to_string()), Ok("[::1]:18444".into()));
+        assert_eq!(
+            parse_p2p_bind("[::1]", 18444).map(|a| a.to_string()),
+            Ok("[::1]:18444".into())
+        );
         assert_eq!(
             parse_p2p_bind("0.0.0.0", 18444).map(|a| a.to_string()),
             Ok("0.0.0.0:18444".into())
@@ -11708,10 +15299,16 @@ bind=127.0.0.1:9002
     #[test]
     fn unsupported_core_cli_options_warn_instead_of_aborting() {
         let args = normalize_args(
-            ["satd", "-datadir=/tmp/x", "-fallbackfee=0.0002", "-uacomment=node0", "-logtimemicros"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            [
+                "satd",
+                "-datadir=/tmp/x",
+                "-fallbackfee=0.0002",
+                "-uacomment=node0",
+                "-logtimemicros",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         );
         let (kept, warnings) = filter_unsupported_core_cli_args(args).expect("no fatal key");
         // -uacomment is implemented, so it survives the filter rather than
@@ -11748,7 +15345,10 @@ bind=127.0.0.1:9002
     fn typos_are_left_for_clap_to_reject() {
         let args = normalize_args(vec!["satd".to_string(), "-daatdir=/tmp/x".to_string()]);
         let (kept, warnings) = filter_unsupported_core_cli_args(args).expect("no fatal key");
-        assert_eq!(kept, vec!["satd".to_string(), "-daatdir=/tmp/x".to_string()]);
+        assert_eq!(
+            kept,
+            vec!["satd".to_string(), "-daatdir=/tmp/x".to_string()]
+        );
         assert!(warnings.is_empty());
         assert!(parse_cli(kept).is_err(), "clap must still reject the typo");
     }
@@ -11776,13 +15376,16 @@ bind=127.0.0.1:9002
     fn negated_supported_option_is_not_silently_dropped() {
         for flag in ["-noonion", "-noproxy"] {
             let args = normalize_args(vec!["satd".to_string(), flag.to_string()]);
-            let (kept, warnings) =
-                filter_unsupported_core_cli_args(args).expect("not a fatal key");
+            let (kept, warnings) = filter_unsupported_core_cli_args(args).expect("not a fatal key");
             assert!(
-                kept.iter().any(|a| a.contains(flag.trim_start_matches('-'))),
+                kept.iter()
+                    .any(|a| a.contains(flag.trim_start_matches('-'))),
                 "{flag} was dropped: kept={kept:?} warnings={warnings:?}"
             );
-            assert!(warnings.is_empty(), "{flag} warned instead of erroring: {warnings:?}");
+            assert!(
+                warnings.is_empty(),
+                "{flag} warned instead of erroring: {warnings:?}"
+            );
             assert!(
                 parse_cli(kept).is_err(),
                 "{flag} must reach clap and be rejected"
@@ -11811,10 +15414,36 @@ bind=127.0.0.1:9002
         // The reverse direction: every category the mapping honours must be
         // listed. Core's full category set is the search space.
         for cat in [
-            "addrman", "bench", "blockstorage", "cmpctblock", "coindb", "estimatefee", "http",
-            "i2p", "leveldb", "libevent", "lock", "mempool", "mempoolrej", "net", "prune",
-            "proxy", "qt", "rand", "reindex", "rpc", "scan", "selectcoins", "tor", "txpackages",
-            "txreconciliation", "validation", "walletdb", "zmq", "kernel", "privatebroadcast",
+            "addrman",
+            "bench",
+            "blockstorage",
+            "cmpctblock",
+            "coindb",
+            "estimatefee",
+            "http",
+            "i2p",
+            "leveldb",
+            "libevent",
+            "lock",
+            "mempool",
+            "mempoolrej",
+            "net",
+            "prune",
+            "proxy",
+            "qt",
+            "rand",
+            "reindex",
+            "rpc",
+            "scan",
+            "selectcoins",
+            "tor",
+            "txpackages",
+            "txreconciliation",
+            "validation",
+            "walletdb",
+            "zmq",
+            "kernel",
+            "privatebroadcast",
             // satd-only categories.
             "stratum",
         ] {
@@ -11842,11 +15471,19 @@ bind=127.0.0.1:9002
         // No -listenonion: no onion bind, and the clearnet default is intact.
         let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd, "--port=19000"])
             .expect("starts");
-        assert!(!cfg.binds.iter().any(|b| b.onion), "no -listenonion, no onion bind");
+        assert!(
+            !cfg.binds.iter().any(|b| b.onion),
+            "no -listenonion, no onion bind"
+        );
 
         // -listenonion with no explicit entry: Core's port+1 default.
         let cfg = parse_negation(&[
-            "satd", "--regtest", "--datadir", dd, "--port=19000", "--listenonion=1",
+            "satd",
+            "--regtest",
+            "--datadir",
+            dd,
+            "--port=19000",
+            "--listenonion=1",
         ])
         .expect("starts");
         let onion: Vec<_> = cfg.binds.iter().filter(|b| b.onion).collect();
@@ -11857,7 +15494,11 @@ bind=127.0.0.1:9002
 
         // An explicit `=onion` entry wins; no default is added beside it.
         let cfg = parse_negation(&[
-            "satd", "--regtest", "--datadir", dd, "--listenonion=1",
+            "satd",
+            "--regtest",
+            "--datadir",
+            dd,
+            "--listenonion=1",
             "--bind=127.0.0.1:19500=onion",
         ])
         .expect("starts");
@@ -11869,12 +15510,20 @@ bind=127.0.0.1:9002
         // listener on the same address would turn a working config into a
         // duplicate-binding startup error.
         let cfg = parse_negation(&[
-            "satd", "--regtest", "--datadir", dd, "--port=19000", "--listenonion=1",
+            "satd",
+            "--regtest",
+            "--datadir",
+            dd,
+            "--port=19000",
+            "--listenonion=1",
             "--bind=127.0.0.1:19001",
         ])
         .expect("an already-bound port+1 must not become a startup error");
         assert_eq!(
-            cfg.binds.iter().filter(|b| b.addr.to_string() == "127.0.0.1:19001").count(),
+            cfg.binds
+                .iter()
+                .filter(|b| b.addr.to_string() == "127.0.0.1:19001")
+                .count(),
             1,
             "{:?}",
             cfg.binds
@@ -11883,7 +15532,12 @@ bind=127.0.0.1:9002
         // With -listen=0 there is no accept loop to serve it, so no phantom
         // bind is invented.
         let cfg = parse_negation(&[
-            "satd", "--regtest", "--datadir", dd, "--listenonion=1", "--listen=0",
+            "satd",
+            "--regtest",
+            "--datadir",
+            dd,
+            "--listenonion=1",
+            "--listen=0",
         ])
         .expect("starts");
         assert!(!cfg.binds.iter().any(|b| b.onion), "{:?}", cfg.binds);
@@ -11928,18 +15582,17 @@ rpcport=8332
     }
 
     #[test]
-    fn test_config_file_bare_keys() {
-        let content = "listen\nserver\n";
-        let cf = ConfigFile::parse(content).unwrap();
-        assert_eq!(cf.global.get("listen").unwrap().last().unwrap(), "1");
-        assert_eq!(cf.global.get("server").unwrap().last().unwrap(), "1");
+    fn test_config_file_bare_keys_are_refused() {
+        // Core refuses a key without `=`; see
+        // `a_line_without_equals_is_a_parse_error`.
+        assert!(ConfigFile::parse("listen\nserver\n").is_err());
     }
 
     #[test]
     fn test_default_ports() {
-        assert_eq!(default_rpc_port(Network::Regtest), 18443);
-        assert_eq!(default_rpc_port(Network::Bitcoin), 8332);
-        assert_eq!(default_p2p_port(Network::Regtest), 18444);
+        assert_eq!(default_rpc_port(Chain::Regtest), 18443);
+        assert_eq!(default_rpc_port(Chain::Main), 8332);
+        assert_eq!(default_p2p_port(Chain::Regtest), 18444);
     }
 
     #[test]
@@ -11960,15 +15613,22 @@ rpcport=8332
         let cf = ConfigFile::parse(content)
             .expect("config carrying rpcthreads/rpcworkqueue should parse");
         assert_eq!(cf.global.get("rpcthreads").unwrap().last().unwrap(), "8");
-        assert_eq!(cf.global.get("rpcworkqueue").unwrap().last().unwrap(), "128");
+        assert_eq!(
+            cf.global.get("rpcworkqueue").unwrap().last().unwrap(),
+            "128"
+        );
     }
 
     #[test]
     fn rpc_admission_defaults_match_core() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cli =
-            parse_cli(["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()])
-                .unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         // Bitcoin Core's defaults.
         assert_eq!(cfg.rpc_threads, 16);
@@ -12000,7 +15660,12 @@ rpcport=8332
 
         // Defaults come from the single source of truth in `node::health`, so
         // the config layer and the detector can never disagree about them.
-        let cfg = parse_boxed(&["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()]);
+        let cfg = parse_boxed(&[
+            "satd",
+            "--regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+        ]);
         assert_eq!(cfg.alert_disk_free_mb, 10_240);
         assert_eq!(cfg.alert_mempool_full_pct, 90);
         // Three defaults are network-dependent, all because the alert would
@@ -12010,27 +15675,53 @@ rpcport=8332
         // and constantly — competing-chain and `invalidateblock` tests are the
         // point of the harness — and only has blocks when a test mines them, so
         // an idle chain is its resting state rather than a stall.
-        assert_eq!(cfg.alert_tip_stall_seconds, 0, "regtest only has blocks on demand");
-        assert_eq!(cfg.alert_peer_floor, 0, "regtest defaults the peer floor off");
+        assert_eq!(
+            cfg.alert_tip_stall_seconds, 0,
+            "regtest only has blocks on demand"
+        );
+        assert_eq!(
+            cfg.alert_peer_floor, 0,
+            "regtest defaults the peer floor off"
+        );
         assert_eq!(cfg.alert_reorg_depth, 0, "regtest reorgs deliberately");
 
         // ...all armed where the condition really does mean something is
         // wrong.
         let cfg_mainnet = parse_boxed(&["satd", "--datadir", dir.path().to_str().unwrap()]);
-        assert_eq!(cfg_mainnet.alert_tip_stall_seconds, 3_600, "mainnet keeps the hour");
+        assert_eq!(
+            cfg_mainnet.alert_tip_stall_seconds, 3_600,
+            "mainnet keeps the hour"
+        );
         assert_eq!(cfg_mainnet.alert_peer_floor, 3, "mainnet keeps the floor");
-        assert_eq!(cfg_mainnet.alert_reorg_depth, 3, "3 deep is an incident on mainnet");
+        assert_eq!(
+            cfg_mainnet.alert_reorg_depth, 3,
+            "3 deep is an incident on mainnet"
+        );
 
         // Test networks reorg a few blocks deep as an ordinary consequence of
         // thin hashrate. Paging on that trains the operator to ignore the
         // alert, which costs them the mainnet one too — so the floor is raised
         // rather than defaulted to mainnet's sensitivity.
-        let cfg_signet = parse_boxed(&["satd", "--signet", "--datadir", dir.path().to_str().unwrap()]);
-        assert_eq!(cfg_signet.alert_reorg_depth, 10, "signet does not page on routine reorgs");
-        assert_eq!(cfg_signet.alert_peer_floor, 3, "but signet is a real network with peers");
+        let cfg_signet = parse_boxed(&[
+            "satd",
+            "--signet",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+        ]);
+        assert_eq!(
+            cfg_signet.alert_reorg_depth, 10,
+            "signet does not page on routine reorgs"
+        );
+        assert_eq!(
+            cfg_signet.alert_peer_floor, 3,
+            "but signet is a real network with peers"
+        );
         // A stall is not an ordinary property of a thin-hashrate chain the way
         // a shallow reorg is, so the hour holds on the test networks.
-        assert_eq!(cfg_signet.alert_tip_stall_seconds, 3_600, "and it should still make blocks");
+        assert_eq!(
+            cfg_signet.alert_tip_stall_seconds, 3_600,
+            "and it should still make blocks"
+        );
 
         // Explicit CLI values parse through, including 0 (= detector off),
         // which must not be swallowed by the `unwrap_or(default)`.
@@ -12055,6 +15746,35 @@ rpcport=8332
         assert_eq!(cfg.alert_mempool_full_pct, 75);
         assert_eq!(cfg.alert_peer_floor, 0, "0 must disable, not fall back");
         assert_eq!(cfg.alert_reorg_depth, 6);
+    }
+
+    /// Core's `-test=addrman`: accepted on regtest (it was refused by name),
+    /// refused elsewhere with Core's message, as every `-test` option is.
+    /// `reindex_after_failure_noninteractive_yes` is still refused.
+    #[test]
+    fn test_addrman_is_accepted_on_regtest_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = |args: &[&str]| {
+            let mut argv = vec!["satd", "--datadir", dir.path().to_str().unwrap()];
+            argv.extend_from_slice(args);
+            Config::from_cli(parse_cli(argv).unwrap())
+        };
+        assert!(!with(&["--regtest"]).unwrap().test_addrman);
+        let cfg = with(&["--regtest", "--test=addrman"]).unwrap();
+        assert!(cfg.test_addrman && !cfg.regtest_bip94 && !cfg.regtest_bip54);
+        let cfg = with(&["--regtest", "--test=addrman", "--test=bip94"]).unwrap();
+        assert!(cfg.test_addrman && cfg.regtest_bip94);
+        let err = with(&["--signet", "--test=addrman"]).unwrap_err();
+        assert!(
+            err.contains("-test=<option> can only be used with regtest"),
+            "{err}"
+        );
+        let err = with(&[
+            "--regtest",
+            "--test=reindex_after_failure_noninteractive_yes",
+        ])
+        .unwrap_err();
+        assert!(err.contains("does not support"), "{err}");
     }
 
     /// Core's `-testactivationheight=name@height` (#548): regtest-only,
@@ -12098,10 +15818,7 @@ rpcport=8332
             "--testactivationheight=segwit@700",
         ])
         .unwrap();
-        assert_eq!(
-            cfg.test_activation_overrides.unwrap().segwit,
-            Some(700)
-        );
+        assert_eq!(cfg.test_activation_overrides.unwrap().segwit, Some(700));
 
         // Malformed values are startup errors, mirroring Core's messages.
         let err = with(&["--regtest", "--testactivationheight=segwit"]).unwrap_err();
@@ -12113,13 +15830,21 @@ rpcport=8332
 
         // Core parses the height as int32_t: negatives, >= INT_MAX, and a
         // leading '+' (rejected by its from_chars parse) are all invalid.
-        for bad in ["segwit@-1", "segwit@2147483647", "segwit@99999999999", "segwit@+5"] {
+        for bad in [
+            "segwit@-1",
+            "segwit@2147483647",
+            "segwit@99999999999",
+            "segwit@+5",
+        ] {
             let err = with(&["--regtest", &format!("--testactivationheight={bad}")]).unwrap_err();
             assert!(err.contains("Invalid height value"), "{bad}: {err}");
         }
         // One below INT_MAX is the largest Core accepts.
         let cfg = with(&["--regtest", "--testactivationheight=segwit@2147483646"]).unwrap();
-        assert_eq!(cfg.test_activation_overrides.unwrap().segwit, Some(2147483646));
+        assert_eq!(
+            cfg.test_activation_overrides.unwrap().segwit,
+            Some(2147483646)
+        );
 
         // Off regtest Core never reads the key (ReadRegTestArgs runs only for
         // the regtest branch), so satd warns and ignores rather than refusing
@@ -12296,10 +16021,20 @@ testactivationheight=bip34@2
         // threshold governs, so a node wired to eight peers is not held to
         // needing all eight.
         let many: Vec<&str> = vec![
-            "--connect", "10.0.0.1:8333", "--connect", "10.0.0.2:8333", "--connect",
-            "10.0.0.3:8333", "--connect", "10.0.0.4:8333",
+            "--connect",
+            "10.0.0.1:8333",
+            "--connect",
+            "10.0.0.2:8333",
+            "--connect",
+            "10.0.0.3:8333",
+            "--connect",
+            "10.0.0.4:8333",
         ];
-        assert_eq!(with(&many).alert_peer_floor, 3, "the cap is the stock floor");
+        assert_eq!(
+            with(&many).alert_peer_floor,
+            3,
+            "the cap is the stock floor"
+        );
 
         // An explicit value still wins over the derived default, in both
         // directions.
@@ -12335,8 +16070,15 @@ testactivationheight=bip34@2
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(cfg.connect.len(), 2, "the fixture must actually take effect");
-        assert_eq!(cfg.alert_peer_floor, 2, "connect= from bitcoin.conf counts too");
+        assert_eq!(
+            cfg.connect.len(),
+            2,
+            "the fixture must actually take effect"
+        );
+        assert_eq!(
+            cfg.alert_peer_floor, 2,
+            "connect= from bitcoin.conf counts too"
+        );
     }
 
     #[test]
@@ -12353,10 +16095,17 @@ testactivationheight=bip34@2
         let cf = ConfigFile::parse("alerttipstallseconds=120\nalertpeerfloor=1\n")
             .expect("alert threshold keys should parse from bitcoin.conf");
         assert_eq!(
-            cf.global.get("alerttipstallseconds").unwrap().last().unwrap(),
+            cf.global
+                .get("alerttipstallseconds")
+                .unwrap()
+                .last()
+                .unwrap(),
             "120"
         );
-        assert_eq!(cf.global.get("alertpeerfloor").unwrap().last().unwrap(), "1");
+        assert_eq!(
+            cf.global.get("alertpeerfloor").unwrap().last().unwrap(),
+            "1"
+        );
     }
 
     #[test]
@@ -12364,9 +16113,13 @@ testactivationheight=bip34@2
         let dir = tempfile::tempdir().expect("tempdir");
 
         // Defaults: no policy file, 50 MB quarantine budget.
-        let cli =
-            parse_cli(["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()])
-                .unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         assert!(cfg.policyfile.is_none());
         assert_eq!(cfg.quarantinemempool, 50);
@@ -12384,7 +16137,10 @@ testactivationheight=bip34@2
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.policyfile.as_deref(), Some(std::path::Path::new("/etc/satd/policy.conf")));
+        assert_eq!(
+            cfg.policyfile.as_deref(),
+            Some(std::path::Path::new("/etc/satd/policy.conf"))
+        );
         assert_eq!(cfg.quarantinemempool, 200);
     }
 
@@ -12410,9 +16166,13 @@ testactivationheight=bip34@2
     #[test]
     fn rpc_readonly_listener_disabled_by_default() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cli =
-            parse_cli(["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()])
-                .unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         // Opt-in: no read-only listener unless -rpcreadonlybind is set.
         assert!(cfg.rpc_readonly_bind.is_empty());
@@ -12475,7 +16235,11 @@ testactivationheight=bip34@2
     fn server_and_peer_timeouts_come_from_the_config_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let conf = dir.path().join("bitcoin.conf");
-        std::fs::write(&conf, "regtest=1\n[regtest]\nrpcservertimeout=99000\npeertimeout=7\n").unwrap();
+        std::fs::write(
+            &conf,
+            "regtest=1\n[regtest]\nrpcservertimeout=99000\npeertimeout=7\n",
+        )
+        .unwrap();
         let argv = [
             "satd",
             "--datadir",
@@ -12484,7 +16248,10 @@ testactivationheight=bip34@2
             conf.to_str().unwrap(),
         ];
         let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
-        assert_eq!(cfg.rpc_server_timeout, Some(std::time::Duration::from_secs(99_000)));
+        assert_eq!(
+            cfg.rpc_server_timeout,
+            Some(std::time::Duration::from_secs(99_000))
+        );
         assert_eq!(cfg.peertimeout, 7);
         assert!(is_known_config_key("rpcservertimeout"));
         assert!(is_known_config_key("peertimeout"));
@@ -12617,12 +16384,20 @@ testactivationheight=bip34@2
     fn api_threads_default_and_override() {
         // Default: max(2, cores/4), and never below the floor of 2.
         assert!(default_api_threads() >= 2, "API thread floor is 2");
-        assert!(is_known_config_key("apithreads"), "apithreads must be known");
+        assert!(
+            is_known_config_key("apithreads"),
+            "apithreads must be known"
+        );
 
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--datadir", dir.path().to_str().unwrap()])
-                .unwrap(),
+            parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ])
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(cfg.api_threads, default_api_threads());
@@ -12673,6 +16448,7 @@ testactivationheight=bip34@2
             testnet: Some(false),
             signet: Some(false),
             testnet4: None,
+            testnet5: None,
             chain: None,
             blocksdir: None,
             signetseednode: Vec::new(),
@@ -12684,6 +16460,9 @@ testactivationheight=bip34@2
             tx_announce_args: TxAnnounceArgs::default(),
             opreturn_prune_args: OpReturnPruneArgs::default(),
             nap_args: NapArgs::default(),
+            peer_survey_args: PeerSurveyArgs::default(),
+            crawl_args: CrawlArgs::default(),
+            alt_slot_args: AltSlotArgs::default(),
             peertimeout: None,
             cjdnsreachable: None,
             datadir: Some(PathBuf::from("/tmp/satd-test")),
@@ -12734,6 +16513,7 @@ testactivationheight=bip34@2
             whitelist: vec![],
             whitebind: vec![],
             asmap: None,
+            countryfile: None,
             assumevalid: None,
             assumevalidage: None,
             stopatheight: None,
@@ -12773,6 +16553,14 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            esploraproxybind: vec![],
+            esploraproxyauth: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -12786,9 +16574,16 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
+            electrumproxybind: vec![],
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
+            electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
             electrumfeehistogramttl: None,
             electrumbanner: None,
@@ -12807,6 +16602,7 @@ testactivationheight=bip34@2
             upgradechainstate: None,
             maxconnections: None,
             maxinboundperip: None,
+            inboundrelaypercent: None,
             blockreconstructionextratxn: None,
             compact_prefill_args: CompactPrefillArgs::default(),
             maxuploadtarget: None,
@@ -12834,6 +16630,7 @@ testactivationheight=bip34@2
             par: None,
             proxy: None,
             proxyrandomize: None,
+            privatebroadcast: None,
             onion: None,
             torcontrol: None,
             torpassword: None,
@@ -12909,6 +16706,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -12939,7 +16737,7 @@ testactivationheight=bip34@2
             events_zmq_nodeevent: None,
         };
         let config = Config::from_cli(cli).unwrap();
-        assert_eq!(config.network, Network::Regtest);
+        assert_eq!(config.chain, Chain::Regtest);
         assert_eq!(config.rpcport, 18443);
         assert_eq!(
             config.network_datadir(),
@@ -12957,34 +16755,34 @@ testactivationheight=bip34@2
         // No -blocksdir: blocks live under the network datadir. Mainnet
         // has no chain subdir; the others do.
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Bitcoin),
+            resolve_blocks_dir(None, data, Chain::Main, None),
             PathBuf::from("/data/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Regtest),
+            resolve_blocks_dir(None, data, Chain::Regtest, None),
             PathBuf::from("/data/regtest/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Signet),
+            resolve_blocks_dir(None, data, Chain::Signet, None),
             PathBuf::from("/data/signet/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(None, data, Network::Testnet),
+            resolve_blocks_dir(None, data, Chain::Testnet3, None),
             PathBuf::from("/data/testnet3/blocks")
         );
 
         // With -blocksdir: the flag is the ROOT; the chain subdir + blocks
         // are appended so different networks never share a flat-file dir.
         assert_eq!(
-            resolve_blocks_dir(Some(blk), data, Network::Bitcoin),
+            resolve_blocks_dir(Some(blk), data, Chain::Main, None),
             PathBuf::from("/mnt/blocks/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(Some(blk), data, Network::Regtest),
+            resolve_blocks_dir(Some(blk), data, Chain::Regtest, None),
             PathBuf::from("/mnt/blocks/regtest/blocks")
         );
         assert_eq!(
-            resolve_blocks_dir(Some(blk), data, Network::Signet),
+            resolve_blocks_dir(Some(blk), data, Chain::Signet, None),
             PathBuf::from("/mnt/blocks/signet/blocks")
         );
     }
@@ -12996,6 +16794,7 @@ testactivationheight=bip34@2
             testnet: Some(false),
             signet: Some(false),
             testnet4: None,
+            testnet5: None,
             chain: None,
             blocksdir: None,
             signetseednode: Vec::new(),
@@ -13007,6 +16806,9 @@ testactivationheight=bip34@2
             tx_announce_args: TxAnnounceArgs::default(),
             opreturn_prune_args: OpReturnPruneArgs::default(),
             nap_args: NapArgs::default(),
+            peer_survey_args: PeerSurveyArgs::default(),
+            crawl_args: CrawlArgs::default(),
+            alt_slot_args: AltSlotArgs::default(),
             peertimeout: None,
             cjdnsreachable: None,
             datadir: Some(PathBuf::from("/tmp/satd-test")),
@@ -13057,6 +16859,7 @@ testactivationheight=bip34@2
             whitelist: vec![],
             whitebind: vec![],
             asmap: None,
+            countryfile: None,
             assumevalid: None,
             assumevalidage: None,
             stopatheight: None,
@@ -13096,6 +16899,14 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            esploraproxybind: vec![],
+            esploraproxyauth: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -13109,9 +16920,16 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
+            electrumproxybind: vec![],
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
+            electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
             electrumfeehistogramttl: None,
             electrumbanner: None,
@@ -13130,6 +16948,7 @@ testactivationheight=bip34@2
             upgradechainstate: None,
             maxconnections: None,
             maxinboundperip: None,
+            inboundrelaypercent: None,
             blockreconstructionextratxn: None,
             compact_prefill_args: CompactPrefillArgs::default(),
             maxuploadtarget: None,
@@ -13157,6 +16976,7 @@ testactivationheight=bip34@2
             par: None,
             proxy: None,
             proxyrandomize: None,
+            privatebroadcast: None,
             onion: None,
             torcontrol: None,
             torpassword: None,
@@ -13232,6 +17052,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -13288,7 +17109,10 @@ testactivationheight=bip34@2
             "--fast-start=http://example.com/utxo-840000.dat",
         ];
         let err = fast_start_config(&args).unwrap_err();
-        assert!(err.contains("https://"), "expected https-required error, got: {err}");
+        assert!(
+            err.contains("https://"),
+            "expected https-required error, got: {err}"
+        );
 
         // https:// is accepted and preserved.
         let args = [
@@ -13322,7 +17146,10 @@ testactivationheight=bip34@2
             "--prune=550",
         ];
         let err = fast_start_config(&args).unwrap_err();
-        assert!(err.contains("prune"), "expected prune-conflict error, got: {err}");
+        assert!(
+            err.contains("prune"),
+            "expected prune-conflict error, got: {err}"
+        );
 
         // An unsupported scheme is rejected.
         let args = [
@@ -13366,6 +17193,343 @@ testactivationheight=bip34@2
             config.fast_start_sha256.as_deref(),
             Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
         );
+    }
+
+    /// Load a config from `extra` flags and, when given, a `bitcoin.conf`.
+    fn proxy_bind_config(extra: &[&str], conf: Option<&str>) -> Result<Config, String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        if let Some(body) = conf {
+            std::fs::write(dir.path().join("bitcoin.conf"), body).unwrap();
+        }
+        let mut args = vec![
+            "satd".to_string(),
+            "--regtest".to_string(),
+            format!("--datadir={}", dir.path().display()),
+        ];
+        args.extend(extra.iter().map(|a| a.to_string()));
+        Config::from_cli(parse_cli(normalize_args(args)).unwrap())
+    }
+
+    /// With no new flag nothing changes: no PROXY listeners, Electrum's
+    /// plain listener on its default, the per-client limits off on the
+    /// ordinary listeners, and the PROXY-on defaults kept for PROXY binds.
+    #[test]
+    fn proxy_binds_default_to_none() {
+        let c = proxy_bind_config(&[], None).unwrap();
+        assert!(c.esplora_proxy_binds.is_empty() && c.electrum_proxy_binds.is_empty());
+        assert_eq!(
+            c.esplora_proxy_auth,
+            esplora_handlers::ProxyBindAuth::Inherit
+        );
+        assert_eq!(c.electrum_bind.as_deref(), Some("127.0.0.1:50001"));
+        assert_eq!(c.esplora_bind, "127.0.0.1:3000");
+        assert_eq!(
+            (
+                c.esplora_rate_limit,
+                c.esplora_max_inflight_per_client,
+                c.esplora_max_sse_per_client
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (c.electrum_rate_limit, c.electrum_max_subs_per_client),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                c.esplora_proxy_bind_rate_limit,
+                c.esplora_proxy_bind_max_inflight_per_client,
+                c.esplora_proxy_bind_max_sse_per_client
+            ),
+            (50, 16, 8)
+        );
+        assert_eq!(
+            (
+                c.electrum_proxy_bind_rate_limit,
+                c.electrum_proxy_bind_max_subs_per_client
+            ),
+            (100, 10_000)
+        );
+    }
+
+    /// PROXY binds, repeatable from the command line or the file; their
+    /// limits take the PROXY-on defaults while the ordinary listeners' stay
+    /// off, and an explicit value applies to both.
+    #[test]
+    fn proxy_binds_are_read_with_their_own_limit_defaults() {
+        let c = proxy_bind_config(
+            &[
+                "-esploraproxybind=127.0.0.1:3010",
+                "-esploraproxybind=[::1]:3011",
+                "-esploraproxyauth=none",
+                "-electrumproxybind=127.0.0.1:50010",
+                "-electrumratelimit=7",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "[::1]:3011"]);
+        assert_eq!(c.esplora_proxy_auth, esplora_handlers::ProxyBindAuth::None);
+        assert_eq!(c.esplora_rate_limit, 0, "the ordinary listeners unchanged");
+        assert_eq!(c.esplora_proxy_bind_rate_limit, 50);
+        assert_eq!(c.electrum_proxy_binds, ["127.0.0.1:50010"]);
+        assert_eq!(
+            (c.electrum_rate_limit, c.electrum_proxy_bind_rate_limit),
+            (7, 7)
+        );
+        assert_eq!(c.electrum_proxy_bind_max_subs_per_client, 10_000);
+
+        let c = proxy_bind_config(
+            &[],
+            Some("esploraproxybind=127.0.0.1:3010\nesploraproxybind=127.0.0.1:3012\nelectrumproxybind=127.0.0.1:50010\n"),
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "127.0.0.1:3012"]);
+        assert_eq!(c.electrum_proxy_binds, ["127.0.0.1:50010"]);
+    }
+
+    /// `-electrumproxybind` without `-electrumbind` opens no plain Electrum
+    /// listener; with it, both. Esplora's plain listener is never dropped.
+    #[test]
+    fn an_electrum_proxy_bind_alone_opens_no_plain_listener() {
+        let c = proxy_bind_config(&["-electrum=1", "-electrumproxybind=127.0.0.1:50010"], None)
+            .unwrap();
+        assert_eq!(c.electrum_bind, None);
+        let c = proxy_bind_config(
+            &[
+                "-electrum=1",
+                "-electrumproxybind=127.0.0.1:50010",
+                "-electrumbind=127.0.0.1:50001",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.electrum_bind.as_deref(), Some("127.0.0.1:50001"));
+        let c = proxy_bind_config(&["-esploraproxybind=127.0.0.1:3010"], None).unwrap();
+        assert_eq!(c.esplora_bind, "127.0.0.1:3000");
+    }
+
+    /// Refused: a PROXY bind off loopback, one that does not parse, one
+    /// given twice or equal to another listener of the server, an unknown
+    /// `-esploraproxyauth`, and `-esploraproxyauth=none` with no PROXY bind.
+    /// Binds from `bitcoin.conf` and the command line add up, as for
+    /// `-rpcbind`; an address in both is refused as given twice.
+    #[test]
+    fn proxy_binds_merge_the_conf_file_and_the_command_line() {
+        let c = proxy_bind_config(
+            &[
+                "-electrum=1",
+                "-esploraproxybind=127.0.0.1:3010",
+                "-electrumproxybind=127.0.0.1:50010",
+            ],
+            Some("esploraproxybind=127.0.0.1:3011\nelectrumproxybind=127.0.0.1:50011\n"),
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "127.0.0.1:3011"]);
+        assert_eq!(
+            c.electrum_proxy_binds,
+            ["127.0.0.1:50010", "127.0.0.1:50011"]
+        );
+        let err = proxy_bind_config(
+            &["-esploraproxybind=127.0.0.1:3010"],
+            Some("esploraproxybind=127.0.0.1:3010\n"),
+        )
+        .expect_err("the same bind in the file and on the command line");
+        assert!(err.contains("given twice"), "{err}");
+    }
+
+    #[test]
+    fn proxy_bind_misconfigurations_are_refused() {
+        for (args, needle) in [
+            (
+                vec!["-esploraproxybind=0.0.0.0:3010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-esploraproxybind=192.0.2.1:3010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-electrumproxybind=[::]:50010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-electrumproxybind=localhost:50010"],
+                "invalid --electrumproxybind",
+            ),
+            (
+                vec![
+                    "-esploraproxybind=127.0.0.1:3010",
+                    "-esploraproxybind=127.0.0.1:3010",
+                ],
+                "given twice",
+            ),
+            (
+                vec!["-esploraproxybind=127.0.0.1:3000"],
+                "same address as --esplorabind",
+            ),
+            (
+                vec![
+                    "-electrumproxybind=127.0.0.1:50001",
+                    "-electrumbind=127.0.0.1:50001",
+                ],
+                "same address as --electrumbind",
+            ),
+            (vec!["-esploraproxyauth=open"], "--esploraproxyauth"),
+            (
+                vec!["-esploraproxyauth=none"],
+                "requires --esploraproxybind",
+            ),
+        ] {
+            let err = proxy_bind_config(&args, None).expect_err(&format!("{args:?} refused"));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+        // `inherit` (the default) is accepted without a bind.
+        assert!(proxy_bind_config(&["-esploraproxyauth=inherit"], None).is_ok());
+    }
+
+    /// Without `--events-grpc-local-bind` nothing changes: no local
+    /// listeners, the main bind as given.
+    #[test]
+    fn events_grpc_local_binds_default_to_none() {
+        let c = proxy_bind_config(&[], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind, None);
+        let c = proxy_bind_config(&["--events-grpc-bind=127.0.0.1:50051"], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind.as_deref(), Some("127.0.0.1:50051"));
+    }
+
+    /// Local binds beside a main bind, repeatable, from the command line
+    /// (both spellings) and `bitcoin.conf`, which add up.
+    #[test]
+    fn events_grpc_local_binds_are_read_and_merged() {
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=0.0.0.0:50051",
+                "--events-grpc-local-bind=127.0.0.1:50052",
+                "-events-grpc-local-bind=[::1]:50053",
+                "--events-grpc-allow-remote=1",
+                "--events-grpc-mtls=1",
+                "--events-grpc-tls-cert=/nonexistent/cert.pem",
+                "--events-grpc-tls-key=/nonexistent/key.pem",
+                "--events-grpc-mtls-client-ca=/nonexistent/ca.pem",
+            ],
+            Some("eventsgrpclocalbind=127.0.0.1:50054\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.events_grpc_local_binds,
+            ["127.0.0.1:50052", "[::1]:50053", "127.0.0.1:50054"]
+        );
+        // From the file alone, with the main bind there too.
+        let c = proxy_bind_config(
+            &[],
+            Some("eventsgrpcbind=127.0.0.1:50051\neventsgrpclocalbind=127.0.0.1:50052\n"),
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds, ["127.0.0.1:50052"]);
+        // Port 0 may repeat: the OS picks a free port for each.
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds.len(), 2);
+    }
+
+    /// Refused: a local bind off loopback, one that does not parse, one
+    /// given twice (also across the file and the command line), one on the
+    /// main bind's address, and a local bind with no main bind.
+    #[test]
+    fn events_grpc_local_bind_misconfigurations_are_refused() {
+        let main = "--events-grpc-bind=127.0.0.1:50051";
+        for (args, conf, needle) in [
+            (
+                vec![main, "--events-grpc-local-bind=0.0.0.0:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=192.0.2.7:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=[::]:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=localhost:50052"],
+                None,
+                "invalid --events-grpc-local-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                ],
+                None,
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50052"],
+                Some("eventsgrpclocalbind=127.0.0.1:50052\n"),
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50051"],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=0.0.0.0:50051",
+                    "--events-grpc-local-bind=127.0.0.1:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=[::]:50051",
+                    "--events-grpc-local-bind=[::1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=127.0.0.1:50051",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50052",
+                ],
+                None,
+                "given twice",
+            ),
+            (
+                vec!["--events-grpc-local-bind=127.0.0.1:50052"],
+                None,
+                "requires --events-grpc-bind",
+            ),
+        ] {
+            let err = proxy_bind_config(&args, conf).expect_err(&format!("{args:?} refused"));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
     }
 
     #[test]
@@ -13419,10 +17583,7 @@ testactivationheight=bip34@2
         ])
         .unwrap();
         let config = Config::from_cli(cli).expect("complete --esploratls* triple should load");
-        assert_eq!(
-            config.esplora_tls_bind.as_deref(),
-            Some("127.0.0.1:3001")
-        );
+        assert_eq!(config.esplora_tls_bind.as_deref(), Some("127.0.0.1:3001"));
     }
 
     /// The metrics TLS listener refuses every partial configuration, and a
@@ -13441,15 +17602,24 @@ testactivationheight=bip34@2
             "--metricstlskey=/tmp/key.pem",
         ];
         let without = |flag: &str| -> Vec<&str> {
-            full.iter().copied().filter(|a| !a.starts_with(flag)).collect()
+            full.iter()
+                .copied()
+                .filter(|a| !a.starts_with(flag))
+                .collect()
         };
 
         let err = load(&without("--metricsport=")).unwrap_err();
         assert!(err.contains("requires --metricsport"), "got: {err}");
         let err = load(&without("--metricstlscert=")).unwrap_err();
-        assert!(err.contains("--metricstlscert AND --metricstlskey"), "got: {err}");
+        assert!(
+            err.contains("--metricstlscert AND --metricstlskey"),
+            "got: {err}"
+        );
         let err = load(&without("--metricstlskey=")).unwrap_err();
-        assert!(err.contains("--metricstlscert AND --metricstlskey"), "got: {err}");
+        assert!(
+            err.contains("--metricstlscert AND --metricstlskey"),
+            "got: {err}"
+        );
 
         let mut bad = without("--metricstlsbind=");
         bad.push("--metricstlsbind=localhost");
@@ -13457,7 +17627,10 @@ testactivationheight=bip34@2
         assert!(err.contains("invalid --metricstlsbind"), "got: {err}");
 
         let err = load(&["--metricsport=9332", "--metricsmtls=1"]).unwrap_err();
-        assert!(err.contains("--metricsmtls=1 requires --metricstlsbind"), "got: {err}");
+        assert!(
+            err.contains("--metricsmtls=1 requires --metricstlsbind"),
+            "got: {err}"
+        );
         let mut mtls = full.to_vec();
         mtls.push("--metricsmtls=1");
         let err = load(&mtls).unwrap_err();
@@ -13476,7 +17649,10 @@ testactivationheight=bip34@2
         mtls.push("--metricsmtlsclientallow=prometheus,grafana");
         let config = load(&mtls).expect("a complete mTLS set loads");
         assert!(config.metrics_mtls);
-        assert_eq!(config.metrics_mtls_client_allow, vec!["prometheus", "grafana"]);
+        assert_eq!(
+            config.metrics_mtls_client_allow,
+            vec!["prometheus", "grafana"]
+        );
     }
 
     /// `--rpctlsbind` without the matching cert/key flags must be
@@ -13764,19 +17940,20 @@ testactivationheight=bip34@2
             "--rpcmtlsclientca=/tmp/ca.pem",
             "--rpcdisableauth=1",
         ];
-        let ok = Config::from_cli(parse_cli(base).unwrap())
-            .expect("auth-disabled mTLS alone loads");
+        let ok =
+            Config::from_cli(parse_cli(base).unwrap()).expect("auth-disabled mTLS alone loads");
         assert!(ok.rpc_whitelist.is_inert());
-        for extra in [
-            "--rpcwhitelist=u:getblockcount",
-            "--rpcwhitelistdefault=1",
-        ] {
+        for extra in ["--rpcwhitelist=u:getblockcount", "--rpcwhitelistdefault=1"] {
             let argv: Vec<&str> = base.iter().copied().chain([extra]).collect();
             let err = Config::from_cli(parse_cli(argv).unwrap()).unwrap_err();
             assert!(err.contains("rpcwhitelist"), "{extra}: {err}");
         }
         // An explicit default of 0 with no list restricts nobody: allowed.
-        let argv: Vec<&str> = base.iter().copied().chain(["--rpcwhitelistdefault=0"]).collect();
+        let argv: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--rpcwhitelistdefault=0"])
+            .collect();
         Config::from_cli(parse_cli(argv).unwrap()).expect("inert whitelist");
     }
 
@@ -13795,12 +17972,19 @@ testactivationheight=bip34@2
         .unwrap();
         let dirs = dir.path().to_str().unwrap();
         let confs = conf.to_str().unwrap();
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--datadir", dirs, "--conf", confs]).unwrap(),
-        )
-        .unwrap();
-        assert!(!cfg.rpc_whitelist.default_deny(), "the file's default=0 applies");
-        assert!(cfg.rpc_whitelist.scope_for("u").unwrap().allows("getbestblockhash"));
+        let cfg =
+            Config::from_cli(parse_cli(["satd", "--datadir", dirs, "--conf", confs]).unwrap())
+                .unwrap();
+        assert!(
+            !cfg.rpc_whitelist.default_deny(),
+            "the file's default=0 applies"
+        );
+        assert!(
+            cfg.rpc_whitelist
+                .scope_for("u")
+                .unwrap()
+                .allows("getbestblockhash")
+        );
         assert_eq!(cfg.rpc_whitelist.scope_for("other"), None);
 
         let cfg = Config::from_cli(
@@ -13819,8 +18003,14 @@ testactivationheight=bip34@2
         let scope = cfg.rpc_whitelist.scope_for("u").unwrap();
         assert!(scope.allows("getblockcount"));
         assert!(!scope.allows("getbestblockhash"), "command line ∩ file");
-        assert!(cfg.rpc_whitelist.default_deny(), "the command line's default wins");
-        assert_eq!(cfg.rpc_whitelist.scope_for("other"), Some(MethodScope::DenyAll));
+        assert!(
+            cfg.rpc_whitelist.default_deny(),
+            "the command line's default wins"
+        );
+        assert_eq!(
+            cfg.rpc_whitelist.scope_for("other"),
+            Some(MethodScope::DenyAll)
+        );
     }
 
     /// An empty `rpcwhitelistdefault=` in the file is true, as in Core; a
@@ -13843,9 +18033,24 @@ testactivationheight=bip34@2
                 .unwrap(),
             )
         };
-        assert!(load("rpcwhitelistdefault=\n").unwrap().rpc_whitelist.default_deny());
-        assert!(load("rpcwhitelistdefault=1\n").unwrap().rpc_whitelist.default_deny());
-        assert!(!load("rpcwhitelistdefault=0\n").unwrap().rpc_whitelist.default_deny());
+        assert!(
+            load("rpcwhitelistdefault=\n")
+                .unwrap()
+                .rpc_whitelist
+                .default_deny()
+        );
+        assert!(
+            load("rpcwhitelistdefault=1\n")
+                .unwrap()
+                .rpc_whitelist
+                .default_deny()
+        );
+        assert!(
+            !load("rpcwhitelistdefault=0\n")
+                .unwrap()
+                .rpc_whitelist
+                .default_deny()
+        );
         let err = load("rpcwhitelistdefault=on\n").unwrap_err();
         assert!(err.contains("rpcwhitelistdefault"), "{err}");
     }
@@ -13864,8 +18069,16 @@ testactivationheight=bip34@2
             let (kept, _) = filter_unsupported_core_cli_args(normalize_args(argv)).unwrap();
             Config::from_cli(parse_cli(kept).unwrap()).unwrap()
         };
-        assert!(parse(&["-rpcwhitelistdefault"]).rpc_whitelist.default_deny());
-        assert!(!parse(&["-norpcwhitelistdefault"]).rpc_whitelist.default_deny());
+        assert!(
+            parse(&["-rpcwhitelistdefault"])
+                .rpc_whitelist
+                .default_deny()
+        );
+        assert!(
+            !parse(&["-norpcwhitelistdefault"])
+                .rpc_whitelist
+                .default_deny()
+        );
         let bare = parse(&["-rpcwhitelist"]).rpc_whitelist;
         assert!(bare.default_deny());
         assert_eq!(bare.users().map(|(u, _)| u).collect::<Vec<_>>(), vec![""]);
@@ -13973,12 +18186,7 @@ testactivationheight=bip34@2
     /// on the Config. Default 10s when unset.
     #[test]
     fn test_rpc_tls_handshake_timeout_parses() {
-        let cli = parse_cli([
-            "satd",
-            "--regtest",
-            "--datadir=/tmp/satd-test",
-        ])
-        .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-test"]).unwrap();
         let config = Config::from_cli(cli).unwrap();
         assert_eq!(config.rpc_tls_handshake_timeout, 10);
 
@@ -14122,7 +18330,10 @@ testactivationheight=bip34@2
         assert!(config.stratum, "a bare flag means 1");
         assert_eq!(config.stratum_bind, "127.0.0.1:3400");
         assert_eq!(config.stratum_tls_bind.as_deref(), Some("127.0.0.1:4400"));
-        assert_eq!(config.stratum_tls_key, Some(std::path::PathBuf::from("/tmp/key.pem")));
+        assert_eq!(
+            config.stratum_tls_key,
+            Some(std::path::PathBuf::from("/tmp/key.pem"))
+        );
         assert!(config.stratum_mtls);
         let mut names = config.stratum_mtls_client_allow.clone();
         names.sort();
@@ -14139,17 +18350,26 @@ testactivationheight=bip34@2
     /// network-reachable without TLS; it still needs the server enabled.
     #[test]
     fn stratum_v2_bind_rules() {
-        let config = stratum_config(&["--regtest", "--stratum=1", "--stratumv2bind=0.0.0.0:3336"]).unwrap();
+        let config =
+            stratum_config(&["--regtest", "--stratum=1", "--stratumv2bind=0.0.0.0:3336"]).unwrap();
         assert_eq!(config.stratum_v2_bind.as_deref(), Some("0.0.0.0:3336"));
         assert_eq!(config.stratum_v2_max_channels, 16);
         assert_eq!(config.stratum_v2_key, None);
 
         let err = stratum_config(&["--regtest", "--stratumv2bind=127.0.0.1:3336"]).unwrap_err();
-        assert!(err.contains("--stratumv2bind requires --stratum=1"), "got: {err}");
-        let err = stratum_config(&["--regtest", "--stratum=1", "--stratumv2bind=nope"]).unwrap_err();
+        assert!(
+            err.contains("--stratumv2bind requires --stratum=1"),
+            "got: {err}"
+        );
+        let err =
+            stratum_config(&["--regtest", "--stratum=1", "--stratumv2bind=nope"]).unwrap_err();
         assert!(err.contains("invalid --stratumv2bind"), "got: {err}");
-        let err = stratum_config(&["--regtest", "--stratum=1", "--stratumv2maxchannels=0"]).unwrap_err();
-        assert!(err.contains("--stratumv2maxchannels must be at least 1"), "got: {err}");
+        let err =
+            stratum_config(&["--regtest", "--stratum=1", "--stratumv2maxchannels=0"]).unwrap_err();
+        assert!(
+            err.contains("--stratumv2maxchannels must be at least 1"),
+            "got: {err}"
+        );
         let config = stratum_config(&[
             "--regtest",
             "--stratum=1",
@@ -14157,12 +18377,18 @@ testactivationheight=bip34@2
             "--stratumv2maxchannels=2",
         ])
         .unwrap();
-        assert_eq!(config.stratum_v2_key, Some(std::path::PathBuf::from("/tmp/k.key")));
+        assert_eq!(
+            config.stratum_v2_key,
+            Some(std::path::PathBuf::from("/tmp/k.key"))
+        );
         assert_eq!(config.stratum_v2_max_channels, 2);
         assert!(!config.stratum_v2_jd, "Job Declaration is off by default");
 
         let err = stratum_config(&["--regtest", "--stratum=1", "--stratumv2jd=1"]).unwrap_err();
-        assert!(err.contains("--stratumv2jd=1 requires --stratumv2bind"), "got: {err}");
+        assert!(
+            err.contains("--stratumv2jd=1 requires --stratumv2bind"),
+            "got: {err}"
+        );
         let config = stratum_config(&[
             "--regtest",
             "--stratum=1",
@@ -14195,9 +18421,15 @@ testactivationheight=bip34@2
             "--stratummtls=1",
         ])
         .unwrap_err();
-        assert!(err.contains("--stratummtls=1 requires --stratummtlsclientca"), "got: {err}");
+        assert!(
+            err.contains("--stratummtls=1 requires --stratummtlsclientca"),
+            "got: {err}"
+        );
         let err = stratum_config(&["--regtest", "--stratummtlsclientallow=rig"]).unwrap_err();
-        assert!(err.contains("--stratummtlsclientallow requires --stratummtls=1"), "got: {err}");
+        assert!(
+            err.contains("--stratummtlsclientallow requires --stratummtls=1"),
+            "got: {err}"
+        );
 
         // A mainnet address is not a regtest payout.
         let err = stratum_config(&[
@@ -14206,9 +18438,16 @@ testactivationheight=bip34@2
             "--stratumaddress=bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
         ])
         .unwrap_err();
-        assert!(err.contains("not an address for this network"), "got: {err}");
-        let err = stratum_config(&["--regtest", "--stratum=1", "--stratumdifficulty=0"]).unwrap_err();
-        assert!(err.contains("--stratumdifficulty must be at least 1"), "got: {err}");
+        assert!(
+            err.contains("not an address for this network"),
+            "got: {err}"
+        );
+        let err =
+            stratum_config(&["--regtest", "--stratum=1", "--stratumdifficulty=0"]).unwrap_err();
+        assert!(
+            err.contains("--stratumdifficulty must be at least 1"),
+            "got: {err}"
+        );
     }
 
     // ---- PR-1: --rpcbind / --rpcallowip / --rpcauth / cookie tests ----
@@ -14385,12 +18624,7 @@ testactivationheight=bip34@2
 
     #[test]
     fn default_rpcbind_is_both_loopbacks() {
-        let cli = parse_cli([
-            "satd",
-            "--regtest",
-            "--datadir=/tmp/satd-rpc-compat-test4",
-        ])
-        .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-rpc-compat-test4"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         // Core's `HTTPBindAddresses` default: 127.0.0.1 first, then ::1.
         assert!(cfg.rpcbind_is_default);
@@ -14423,7 +18657,10 @@ testactivationheight=bip34@2
             ])
             .unwrap();
             let err = Config::from_cli(cli).unwrap_err();
-            assert_eq!(err, format!("Invalid port specified in -rpcbind: '{entry}'"));
+            assert_eq!(
+                err,
+                format!("Invalid port specified in -rpcbind: '{entry}'")
+            );
         }
         // A valid port, and forms with no port at all, are not port errors.
         for entry in ["127.0.0.1:8332", "[::1]:8332", "127.0.0.1", "[::1]", "::1"] {
@@ -14449,12 +18686,7 @@ testactivationheight=bip34@2
 
     #[test]
     fn authfile_defaults_to_none() {
-        let cli = parse_cli([
-            "satd",
-            "--regtest",
-            "--datadir=/tmp/satd-authfile-test1",
-        ])
-        .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-authfile-test1"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         assert!(cfg.authfile.is_none());
     }
@@ -14469,7 +18701,10 @@ testactivationheight=bip34@2
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.authfile.as_deref(), Some(std::path::Path::new("/etc/satd/auth.toml")));
+        assert_eq!(
+            cfg.authfile.as_deref(),
+            Some(std::path::Path::new("/etc/satd/auth.toml"))
+        );
     }
 
     #[test]
@@ -14496,12 +18731,7 @@ testactivationheight=bip34@2
 
     #[test]
     fn rpcauthbearer_defaults_off() {
-        let cli = parse_cli([
-            "satd",
-            "--regtest",
-            "--datadir=/tmp/satd-bearer-test1",
-        ])
-        .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-bearer-test1"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         assert!(!cfg.rpc_auth_bearer);
     }
@@ -14516,7 +18746,10 @@ testactivationheight=bip34@2
         ])
         .unwrap();
         let err = Config::from_cli(cli).unwrap_err();
-        assert!(err.contains("authfile"), "expected authfile requirement, got: {err}");
+        assert!(
+            err.contains("authfile"),
+            "expected authfile requirement, got: {err}"
+        );
     }
 
     #[test]
@@ -14811,17 +19044,17 @@ testactivationheight=bip34@2
 
     #[test]
     fn chain_selector_parses_core_names() {
-        assert_eq!(parse_chain_name("main").unwrap(), Network::Bitcoin);
-        assert_eq!(parse_chain_name("mainnet").unwrap(), Network::Bitcoin);
-        assert_eq!(parse_chain_name("bitcoin").unwrap(), Network::Bitcoin);
-        assert_eq!(parse_chain_name("test").unwrap(), Network::Testnet);
-        assert_eq!(parse_chain_name("testnet").unwrap(), Network::Testnet);
-        assert_eq!(parse_chain_name("testnet3").unwrap(), Network::Testnet);
-        assert_eq!(parse_chain_name("signet").unwrap(), Network::Signet);
-        assert_eq!(parse_chain_name("regtest").unwrap(), Network::Regtest);
+        assert_eq!(parse_chain_name("main").unwrap(), Chain::Main);
+        assert_eq!(parse_chain_name("mainnet").unwrap(), Chain::Main);
+        assert_eq!(parse_chain_name("bitcoin").unwrap(), Chain::Main);
+        assert_eq!(parse_chain_name("test").unwrap(), Chain::Testnet3);
+        assert_eq!(parse_chain_name("testnet").unwrap(), Chain::Testnet3);
+        assert_eq!(parse_chain_name("testnet3").unwrap(), Chain::Testnet3);
+        assert_eq!(parse_chain_name("signet").unwrap(), Chain::Signet);
+        assert_eq!(parse_chain_name("regtest").unwrap(), Chain::Regtest);
         // Case-insensitive.
-        assert_eq!(parse_chain_name("REGTEST").unwrap(), Network::Regtest);
-        assert_eq!(parse_chain_name("Signet").unwrap(), Network::Signet);
+        assert_eq!(parse_chain_name("REGTEST").unwrap(), Chain::Regtest);
+        assert_eq!(parse_chain_name("Signet").unwrap(), Chain::Signet);
     }
 
     #[test]
@@ -14832,14 +19065,10 @@ testactivationheight=bip34@2
 
     #[test]
     fn chain_flag_routes_to_network() {
-        let cli = parse_cli([
-            "satd",
-            "--chain=regtest",
-            "--datadir=/tmp/satd-chain-test1",
-        ])
-        .unwrap();
+        let cli =
+            parse_cli(["satd", "--chain=regtest", "--datadir=/tmp/satd-chain-test1"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Regtest);
+        assert_eq!(cfg.chain, Chain::Regtest);
     }
 
     #[test]
@@ -14906,12 +19135,7 @@ testactivationheight=bip34@2
 
     #[test]
     fn blocksdir_defaults_to_none() {
-        let cli = parse_cli([
-            "satd",
-            "--regtest",
-            "--datadir=/tmp/satd-chain-test5",
-        ])
-        .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-chain-test5"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         assert!(cfg.blocksdir.is_none());
     }
@@ -14974,7 +19198,7 @@ rpcport=39999
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Regtest);
+        assert_eq!(cfg.chain, Chain::Regtest);
     }
 
     /// `-stopatheight=0` is Core's default, and off, whether it comes from
@@ -15063,20 +19287,31 @@ rpcport=39999
             "includeconf=override.conf\nrpcport=18443\n",
             &[("override.conf", "rpcport=19999\n")],
         );
-        assert_eq!(before.unwrap().rpcport, 18443, "includeconf before the setting");
+        assert_eq!(
+            before.unwrap().rpcport,
+            18443,
+            "includeconf before the setting"
+        );
 
         let (_d2, after) = load_with_files(
             "rpcport=18443\nincludeconf=override.conf\n",
             &[("override.conf", "rpcport=19999\n")],
         );
-        assert_eq!(after.unwrap().rpcport, 18443, "includeconf after the setting");
+        assert_eq!(
+            after.unwrap().rpcport,
+            18443,
+            "includeconf after the setting"
+        );
     }
 
     #[test]
     fn includeconf_multiple_files_in_order() {
         let (_d, cfg) = load_with_files(
             "includeconf=a.conf\nincludeconf=b.conf\n",
-            &[("a.conf", "rpcuser=from_a\n"), ("b.conf", "rpcpassword=from_b\n")],
+            &[
+                ("a.conf", "rpcuser=from_a\n"),
+                ("b.conf", "rpcpassword=from_b\n"),
+            ],
         );
         let cfg = cfg.unwrap();
         assert_eq!(cfg.rpcuser.as_deref(), Some("from_a"));
@@ -15097,7 +19332,10 @@ rpcport=39999
         );
         let cfg = cfg.unwrap();
         assert_eq!(cfg.maxconnections, 42, "mid.conf value should apply");
-        assert_ne!(cfg.maxconnections, 999, "nested include must not be followed");
+        assert_ne!(
+            cfg.maxconnections, 999,
+            "nested include must not be followed"
+        );
         assert!(
             cfg.pending_notes
                 .iter()
@@ -15110,8 +19348,14 @@ rpcport=39999
     fn includeconf_missing_file_hard_errors() {
         let (_d, cfg) = load_with_files("includeconf=nope.conf\n", &[]);
         let err = cfg.unwrap_err();
-        assert!(err.contains("includeconf"), "error should name includeconf: {err}");
-        assert!(err.contains("nope.conf"), "error should name the missing file: {err}");
+        assert!(
+            err.contains("includeconf"),
+            "error should name includeconf: {err}"
+        );
+        assert!(
+            err.contains("nope.conf"),
+            "error should name the missing file: {err}"
+        );
     }
 
     #[test]
@@ -15120,7 +19364,10 @@ rpcport=39999
         let (_d, cfg) =
             load_with_files("includeconf=bad.conf\n", &[("bad.conf", "rpusser=typo\n")]);
         let err = cfg.unwrap_err();
-        assert!(err.contains("rpusser"), "should reject the typo'd key: {err}");
+        assert!(
+            err.contains("rpusser"),
+            "should reject the typo'd key: {err}"
+        );
     }
 
     #[test]
@@ -15131,7 +19378,11 @@ rpcport=39999
         let inc = [("rt.conf", "rpcport=19999\n")];
 
         let (_d, cfg) = load_with_files(main, &inc);
-        assert_eq!(cfg.unwrap().rpcport, 19999, "regtest section include should apply");
+        assert_eq!(
+            cfg.unwrap().rpcport,
+            19999,
+            "regtest section include should apply"
+        );
 
         // Same files, but loaded on mainnet → the [regtest] include is
         // never processed.
@@ -15148,7 +19399,10 @@ rpcport=39999
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.rpcport, 8332, "mainnet must not process the [regtest] include");
+        assert_eq!(
+            cfg.rpcport, 8332,
+            "mainnet must not process the [regtest] include"
+        );
     }
 
     #[test]
@@ -15229,7 +19483,10 @@ rpcport=39999
             );
             assert!(cfg.connect.is_empty(), "{spelling} names no peer to dial");
             // ...and the same `-listen` interaction a `-connect` triggers.
-            assert!(!cfg.listen, "{spelling} must soft-set listen=0 as Core does");
+            assert!(
+                !cfg.listen,
+                "{spelling} must soft-set listen=0 as Core does"
+            );
         }
 
         // Core's double negation resolves to the address `1` and dials it.
@@ -15370,9 +19627,16 @@ rpcport=39999
         assert!(!cfg.listenonion);
 
         // Soft, as Core's `SoftSetBoolArg` is: a stated -listenonion wins.
-        let cfg = load(&["-connect=1.2.3.4", "-torcontrol=127.0.0.1:9051", "-listenonion=1"]);
+        let cfg = load(&[
+            "-connect=1.2.3.4",
+            "-torcontrol=127.0.0.1:9051",
+            "-listenonion=1",
+        ]);
         assert!(!cfg.listen);
-        assert!(cfg.listenonion, "an explicit -listenonion=1 is not overridden");
+        assert!(
+            cfg.listenonion,
+            "an explicit -listenonion=1 is not overridden"
+        );
 
         // And a listening node is untouched.
         let cfg = load(&["-torcontrol=127.0.0.1:9051"]);
@@ -15380,11 +19644,11 @@ rpcport=39999
         assert!(cfg.listenonion);
     }
 
-    /// `parse_bool` accepts a narrower set than Core's `atoi`-based
-    /// `InterpretBool`. A value it cannot read must not count as an explicit
-    /// `-listen`: doing so suppressed the `-connect` interaction *and*
-    /// discarded the value, leaving a pinned node reachable on the strength
-    /// of a setting nothing could parse.
+    /// A `listen=` value that is no number reads as Core's `atoi` does, as
+    /// `0`, so `listen=on` is an explicit off. Before the file was read through
+    /// [`conf_bool`] it counted as explicit while its value was discarded,
+    /// leaving a pinned node reachable on the strength of a setting nothing
+    /// could parse.
     #[test]
     fn an_unparseable_listen_value_is_not_explicit() {
         let tmpdir = tempfile::tempdir().unwrap();
@@ -15457,8 +19721,8 @@ mcpallowedhost=node.local
     }
 
     /// Core's condition is `maxconnections <= 0`. Parsing the file value as
-    /// `usize` made a negative one fail outright and fall through to the 125
-    /// default — so the node listened *and* took 125 peers where Core takes
+    /// `usize` made a negative one fail outright and fall through to the
+    /// default — so the node listened *and* took peers where Core takes
     /// none.
     #[test]
     fn a_negative_maxconnections_lands_on_cores_zero_branch() {
@@ -15468,6 +19732,81 @@ mcpallowedhost=node.local
         let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd]).expect("starts");
         assert_eq!(cfg.maxconnections, 0);
         assert!(!cfg.listen, "maxconnections <= 0 soft-sets listen=0");
+    }
+
+    /// Core v32.1 caps `-maxconnections` at 2000 (bitcoin/bitcoin#35919)
+    /// with "Reducing -maxconnections from X to 2000.", from the command
+    /// line or the file. An oversized value saturates to `int`'s maximum
+    /// first, as Core's `GetArg<int>` does, so it reaches the cap instead of
+    /// a parse error (command line) or the silent default (file).
+    #[test]
+    fn maxconnections_is_capped_at_cores_2000() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let dd = tmpdir.path().to_str().unwrap();
+        let warned = |cfg: &Config| -> Vec<String> {
+            cfg.pending_notes
+                .iter()
+                .filter(|n| matches!(n.level, NoteLevel::Warn))
+                .map(|n| n.message.clone())
+                .filter(|m| m.starts_with("Reducing -maxconnections"))
+                .collect()
+        };
+        for (arg, parsed) in [
+            ("-maxconnections=2001", 2001u64),
+            ("-maxconnections=18446744073709551616", 2147483647),
+        ] {
+            let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd, arg]).expect("starts");
+            assert_eq!(cfg.maxconnections, 2000, "{arg}");
+            assert_eq!(
+                warned(&cfg),
+                vec![format!("Reducing -maxconnections from {parsed} to 2000.")],
+                "{arg}"
+            );
+        }
+        let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd, "-maxconnections=2000"])
+            .expect("starts");
+        assert_eq!(cfg.maxconnections, 2000);
+        assert!(warned(&cfg).is_empty(), "2000 itself is taken as given");
+
+        std::fs::write(
+            tmpdir.path().join("bitcoin.conf"),
+            "maxconnections=99999999999999999999\n",
+        )
+        .unwrap();
+        let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd]).expect("starts");
+        assert_eq!(cfg.maxconnections, 2000);
+        assert_eq!(
+            warned(&cfg),
+            vec!["Reducing -maxconnections from 2147483647 to 2000.".to_string()]
+        );
+    }
+
+    /// Core v32's connection defaults: `-maxconnections` 200 and
+    /// `-inboundrelaypercent` 50, the percentage clamped to 0..=100 from the
+    /// command line or the file (`init.cpp`). The mining profile takes Core's
+    /// default too.
+    #[test]
+    fn core_v32_connection_defaults() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let dd = tmpdir.path().to_str().unwrap();
+        let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd]).expect("starts");
+        assert_eq!((cfg.maxconnections, cfg.inboundrelaypercent), (200, 50));
+        assert_eq!(Profile::Mining.defaults().maxconnections, Some(200));
+        for (arg, pct) in [
+            ("-inboundrelaypercent=100", 100),
+            ("-inboundrelaypercent=-5", 0),
+            ("-inboundrelaypercent=250", 100),
+        ] {
+            let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd, arg]).expect("starts");
+            assert_eq!(cfg.inboundrelaypercent, pct, "{arg}");
+        }
+        std::fs::write(
+            tmpdir.path().join("bitcoin.conf"),
+            "inboundrelaypercent=30\n",
+        )
+        .unwrap();
+        let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd]).expect("starts");
+        assert_eq!(cfg.inboundrelaypercent, 30);
     }
 
     /// Core's `InitParameterInteraction`: `-connect` (set or negated), or
@@ -15494,16 +19833,25 @@ mcpallowedhost=node.local
         assert!(!listen_with(&["-maxconnections=0"]), "-maxconnections=0");
 
         // An explicit -listen wins, from the command line...
-        assert!(listen_with(&["-connect=1.2.3.4", "-listen=1"]), "explicit -listen=1");
+        assert!(
+            listen_with(&["-connect=1.2.3.4", "-listen=1"]),
+            "explicit -listen=1"
+        );
         // ...and -bind holds the default up, as Core's earlier SoftSet does.
-        assert!(listen_with(&["-connect=1.2.3.4", "-bind=127.0.0.1"]), "-bind");
+        assert!(
+            listen_with(&["-connect=1.2.3.4", "-bind=127.0.0.1"]),
+            "-bind"
+        );
         assert!(
             listen_with(&["-connect=1.2.3.4", "-whitebind=noban@127.0.0.1:19999"]),
             "-whitebind"
         );
 
         // -addnode is not -connect: it does not disable anything.
-        assert!(listen_with(&["-addnode=1.2.3.4"]), "-addnode does not pin the node");
+        assert!(
+            listen_with(&["-addnode=1.2.3.4"]),
+            "-addnode does not pin the node"
+        );
     }
 
     /// An explicit `listen=1` in `bitcoin.conf` is as explicit as the flag:
@@ -15515,7 +19863,10 @@ mcpallowedhost=node.local
         let dd = tmpdir.path().to_str().unwrap();
         let cfg = parse_negation(&["satd", "--regtest", "--datadir", dd, "-connect=1.2.3.4"])
             .expect("starts");
-        assert!(cfg.listen, "a config-file listen=1 must beat the interaction");
+        assert!(
+            cfg.listen,
+            "a config-file listen=1 must beat the interaction"
+        );
     }
 
     #[test]
@@ -15551,7 +19902,7 @@ mcpallowedhost=node.local
             "-noregtest",
         ])
         .unwrap();
-        assert_eq!(cfg.network, Network::Bitcoin, "-noregtest should leave mainnet");
+        assert_eq!(cfg.chain, Chain::Main, "-noregtest should leave mainnet");
     }
 
     #[test]
@@ -15625,7 +19976,7 @@ mcpallowedhost=node.local
     fn testnet4_via_chain_selector() {
         let cli = parse_cli(["satd", "--chain=testnet4"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Testnet4);
+        assert_eq!(cfg.chain, Chain::Testnet4);
         assert_eq!(cfg.rpcport, 48332);
         assert_eq!(cfg.port, 48333);
     }
@@ -15634,7 +19985,7 @@ mcpallowedhost=node.local
     fn testnet4_via_flag() {
         let cli = parse_cli(["satd", "--testnet4"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Testnet4);
+        assert_eq!(cfg.chain, Chain::Testnet4);
     }
 
     #[test]
@@ -15642,7 +19993,7 @@ mcpallowedhost=node.local
         let argv = normalize_args(vec!["satd".into(), "-notestnet4".into()]);
         let cli = parse_cli(argv).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Bitcoin);
+        assert_eq!(cfg.chain, Chain::Main);
     }
 
     #[test]
@@ -15653,7 +20004,69 @@ mcpallowedhost=node.local
 
     #[test]
     fn parse_chain_name_accepts_testnet4() {
-        assert_eq!(parse_chain_name("testnet4").unwrap(), Network::Testnet4);
+        assert_eq!(parse_chain_name("testnet4").unwrap(), Chain::Testnet4);
+    }
+
+    // ---- testnet5 (BIP 95) ----
+
+    #[test]
+    fn testnet5_via_chain_selector_flag_and_negation() {
+        let cfg = Config::from_cli(parse_cli(["satd", "--chain=testnet5"]).unwrap()).unwrap();
+        assert_eq!(cfg.chain, Chain::Testnet5);
+        assert_eq!(cfg.rpcport, 18352);
+        assert_eq!(cfg.port, 18353);
+        let argv = normalize_args(vec!["satd".into(), "-testnet5".into()]);
+        let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
+        assert_eq!(cfg.chain, Chain::Testnet5);
+        let argv = normalize_args(vec!["satd".into(), "-notestnet5".into()]);
+        let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
+        assert_eq!(cfg.chain, Chain::Main);
+        assert_eq!(parse_chain_name("testnet5").unwrap(), Chain::Testnet5);
+    }
+
+    #[test]
+    fn testnet5_conflicts_like_the_other_selectors() {
+        for argv in [
+            ["satd", "--chain=main", "--testnet5"],
+            ["satd", "--chain=testnet5", "--testnet4"],
+        ] {
+            assert!(
+                Config::from_cli(parse_cli(argv).unwrap()).is_err(),
+                "{argv:?}"
+            );
+        }
+        assert_eq!(network_from_conf("testnet5=1\n").unwrap(), Chain::Testnet5);
+        assert_eq!(
+            network_from_conf("chain=testnet5\n").unwrap(),
+            Chain::Testnet5
+        );
+        let err = network_from_conf("testnet4=1\ntestnet5=1\n").unwrap_err();
+        assert!(err.contains("more than one network"), "got: {err}");
+        let err = network_from_conf("chain=testnet4\ntestnet5=1\n").unwrap_err();
+        assert!(err.contains("conflicting"), "got: {err}");
+    }
+
+    /// Testnet5 keeps its data in `testnet5/`, and its hidden service gets
+    /// the next port up, 18354, as in Core #35861.
+    #[test]
+    fn testnet5_datadir_and_onion_port() {
+        let cfg = Config::from_cli(parse_cli(["satd", "--testnet5", "--datadir=/data"]).unwrap())
+            .unwrap();
+        assert_eq!(cfg.network_datadir(), PathBuf::from("/data/testnet5"));
+        assert_eq!(cfg.blocks_dir(), PathBuf::from("/data/testnet5/blocks"));
+        assert_eq!(
+            chain_subdir(Chain::Testnet5, None).as_deref(),
+            Some("testnet5")
+        );
+        let cfg = Config::from_cli(
+            parse_cli(["satd", "--testnet5", "--listenonion=1", "--listen=1"]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cfg.binds.iter().any(|b| b.onion && b.addr.port() == 18354),
+            "{:?}",
+            cfg.binds
+        );
     }
 
     // ---- bare network selectors in bitcoin.conf (Core drop-in compat) ----
@@ -15661,7 +20074,7 @@ mcpallowedhost=node.local
     /// Resolve the active network from a config-file body with NO CLI
     /// network selector (datadir + --conf only). Returns the resolved
     /// network or the load error.
-    fn network_from_conf(body: &str) -> Result<Network, String> {
+    fn network_from_conf(body: &str) -> Result<Chain, String> {
         let tmpdir = tempfile::tempdir().unwrap();
         let conf_path = tmpdir.path().join("bitcoin.conf");
         std::fs::write(&conf_path, body).unwrap();
@@ -15673,35 +20086,112 @@ mcpallowedhost=node.local
             conf_path.to_str().unwrap(),
         ])
         .unwrap();
-        Config::from_cli(cli).map(|c| c.network)
+        Config::from_cli(cli).map(|c| c.chain)
     }
 
     #[test]
     fn config_file_signet_selector_selects_signet() {
         // Core honours `signet=1` in bitcoin.conf; before this fix satd
         // silently treated it as mainnet.
-        assert_eq!(network_from_conf("signet=1\n").unwrap(), Network::Signet);
+        assert_eq!(network_from_conf("signet=1\n").unwrap(), Chain::Signet);
     }
 
     #[test]
     fn config_file_testnet4_selector_selects_testnet4() {
-        assert_eq!(network_from_conf("testnet4=1\n").unwrap(), Network::Testnet4);
+        assert_eq!(network_from_conf("testnet4=1\n").unwrap(), Chain::Testnet4);
     }
 
     #[test]
     fn config_file_testnet_selector_selects_testnet() {
-        assert_eq!(network_from_conf("testnet=1\n").unwrap(), Network::Testnet);
+        assert_eq!(network_from_conf("testnet=1\n").unwrap(), Chain::Testnet3);
     }
 
     #[test]
     fn config_file_regtest_selector_selects_regtest() {
-        assert_eq!(network_from_conf("regtest=1\n").unwrap(), Network::Regtest);
+        assert_eq!(network_from_conf("regtest=1\n").unwrap(), Chain::Regtest);
+    }
+
+    /// Core's `InterpretBool` reads an empty value as true and otherwise the
+    /// leading integer, so `regtest=` selects regtest. It used to select
+    /// nothing, and a conf meant for regtest or signet started mainnet.
+    #[test]
+    fn config_file_empty_or_integer_selector_selects() {
+        assert_eq!(network_from_conf("regtest=\n").unwrap(), Chain::Regtest);
+        assert_eq!(network_from_conf("signet=\n").unwrap(), Chain::Signet);
+        assert_eq!(network_from_conf("testnet4=2\n").unwrap(), Chain::Testnet4);
+        assert_eq!(network_from_conf("regtest=00\n").unwrap(), Chain::Main);
+        let err = network_from_conf("regtest=\nsignet=\n").unwrap_err();
+        assert!(err.contains("more than one network"), "got: {err}");
+    }
+
+    /// [`conf_bool`] is Core's `InterpretBool` plus satd's `true` / `yes`.
+    #[test]
+    fn conf_bool_reads_like_core_interpret_bool() {
+        for v in ["", "1", "2", "-1", "+3", " 4", "2x", "true", "yes"] {
+            assert!(conf_bool(v), "{v:?} is true");
+        }
+        for v in ["0", "00", "-0", "abc", "on", "false", "no", "True", "x1"] {
+            assert!(!conf_bool(v), "{v:?} is false");
+        }
+        assert_eq!(conf_bool_strict(""), Some(true));
+        assert_eq!(conf_bool_strict("2"), Some(true));
+        assert_eq!(conf_bool_strict("no"), Some(false));
+        assert_eq!(conf_bool_strict("-0"), Some(false));
+        assert_eq!(conf_bool_strict("on"), None);
+    }
+
+    /// Every config-file boolean reads through [`conf_bool`]: `k=` and `k=2`
+    /// are true rather than the default, and the network section still beats
+    /// the default scope.
+    #[test]
+    fn config_file_booleans_read_like_core() {
+        let load = |body: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let conf = dir.path().join("bitcoin.conf");
+            std::fs::write(&conf, body).unwrap();
+            parse_negation(&[
+                "satd",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+                "--conf",
+                conf.to_str().unwrap(),
+            ])
+            .unwrap()
+        };
+        assert!(load("regtest=1\ntxindex=\n").txindex, "txindex= enables");
+        assert!(!load("regtest=1\ntxindex=0\nesplora=0\n").txindex);
+        assert!(load("regtest=1\nlisten=2\nconnect=127.0.0.1\n").listen);
+        assert!(load("regtest=1\nlisten=\nconnect=127.0.0.1\n").listen);
+        assert!(!load("regtest=1\nlisten=0\n").listen);
+        assert!(load("regtest=1\nblocksonly=\n").blocksonly);
+        assert!(!load("regtest=1\ndnsseed=0\n").dnsseed);
+        assert!(load("regtest=\nserver=\n").server);
+        // The network section beats the default scope, either way round.
+        assert!(!load("regtest=1\nlisten=\n[regtest]\nlisten=0\n").listen);
+        assert!(load("regtest=1\nlisten=0\nconnect=127.0.0.1\n[regtest]\nlisten=\n").listen);
+        // Another network's section is not read.
+        assert!(load("regtest=1\n[main]\nlisten=0\n").listen);
+        // The command line still beats the file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = dir.path().join("bitcoin.conf");
+        std::fs::write(&conf, "regtest=\nlisten=\n").unwrap();
+        let cfg = parse_negation(&[
+            "satd",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--conf",
+            conf.to_str().unwrap(),
+            "-nolisten",
+        ])
+        .unwrap();
+        assert_eq!(cfg.chain, Chain::Regtest);
+        assert!(!cfg.listen, "-nolisten beats listen=");
     }
 
     #[test]
     fn config_file_false_selector_resolves_to_mainnet() {
         // An explicit `signet=0` selects nothing → mainnet.
-        assert_eq!(network_from_conf("signet=0\n").unwrap(), Network::Bitcoin);
+        assert_eq!(network_from_conf("signet=0\n").unwrap(), Chain::Main);
     }
 
     #[test]
@@ -15713,10 +20203,7 @@ mcpallowedhost=node.local
     #[test]
     fn config_file_chain_and_conflicting_selector_error() {
         let err = network_from_conf("chain=signet\ntestnet4=1\n").unwrap_err();
-        assert!(
-            err.contains("conflicting network selector"),
-            "got: {err}"
-        );
+        assert!(err.contains("conflicting network selector"), "got: {err}");
     }
 
     #[test]
@@ -15724,7 +20211,7 @@ mcpallowedhost=node.local
         // chain= and a bare selector that agree are not a conflict.
         assert_eq!(
             network_from_conf("chain=signet\nsignet=1\n").unwrap(),
-            Network::Signet
+            Chain::Signet
         );
     }
 
@@ -15743,7 +20230,7 @@ mcpallowedhost=node.local
             conf_path.to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(Config::from_cli(cli).unwrap().network, Network::Regtest);
+        assert_eq!(Config::from_cli(cli).unwrap().chain, Chain::Regtest);
     }
 
     #[test]
@@ -15763,7 +20250,7 @@ mcpallowedhost=node.local
             conf_path.to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(Config::from_cli(cli).unwrap().network, Network::Signet);
+        assert_eq!(Config::from_cli(cli).unwrap().chain, Chain::Signet);
     }
 
     #[test]
@@ -15777,7 +20264,7 @@ mcpallowedhost=node.local
             tmpdir.path().to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(Config::from_cli(cli).unwrap().network, Network::Regtest);
+        assert_eq!(Config::from_cli(cli).unwrap().chain, Chain::Regtest);
     }
 
     // ---- forcednsseed / fixedseeds ----
@@ -15792,8 +20279,7 @@ mcpallowedhost=node.local
     #[test]
     fn forcednsseed_and_fixedseeds_flags() {
         let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--forcednsseed", "--fixedseeds=0"])
-                .unwrap(),
+            parse_cli(["satd", "--regtest", "--forcednsseed", "--fixedseeds=0"]).unwrap(),
         )
         .unwrap();
         assert!(cfg.forcednsseed);
@@ -15803,7 +20289,10 @@ mcpallowedhost=node.local
     #[test]
     fn forcednsseed_fixedseeds_negation() {
         let argv = normalize_args(
-            ["satd", "--regtest", "-nofixedseeds"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-nofixedseeds"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
         assert!(!cfg.fixedseeds);
@@ -15824,12 +20313,18 @@ mcpallowedhost=node.local
     fn discover_is_off_by_default() {
         let cfg = Config::from_cli(parse_cli(["satd", "--regtest"]).unwrap()).unwrap();
         assert!(!cfg.discover, "discover defaults off");
-        for argv in [vec!["satd", "--regtest", "-discover"], vec!["satd", "--regtest", "-discover=1"]] {
+        for argv in [
+            vec!["satd", "--regtest", "-discover"],
+            vec!["satd", "--regtest", "-discover=1"],
+        ] {
             let argv = normalize_args(argv.iter().map(|s| s.to_string()).collect());
             assert!(Config::from_cli(parse_cli(argv).unwrap()).unwrap().discover);
         }
         let argv = normalize_args(
-            ["satd", "--regtest", "-discover", "-nodiscover"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-discover", "-nodiscover"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         assert!(!Config::from_cli(parse_cli(argv).unwrap()).unwrap().discover);
         assert!(is_known_config_key("discover"));
@@ -15843,9 +20338,12 @@ mcpallowedhost=node.local
         let tmpdir = tempfile::tempdir().unwrap();
         std::fs::write(tmpdir.path().join("ip_asn.map"), b"\x00\x00").unwrap();
         let cli = parse_cli([
-            "satd", "--regtest",
-            "--datadir", tmpdir.path().to_str().unwrap(),
-            "--asmap", "ip_asn.map",
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--asmap",
+            "ip_asn.map",
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
@@ -15856,18 +20354,87 @@ mcpallowedhost=node.local
     fn asmap_missing_file_errors() {
         let tmpdir = tempfile::tempdir().unwrap();
         let cli = parse_cli([
-            "satd", "--regtest",
-            "--datadir", tmpdir.path().to_str().unwrap(),
-            "--asmap", "nope.map",
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--asmap",
+            "nope.map",
         ])
         .unwrap();
-        assert!(Config::from_cli(cli).unwrap_err().contains("asmap file not found"));
+        assert!(
+            Config::from_cli(cli)
+                .unwrap_err()
+                .contains("asmap file not found")
+        );
     }
 
     #[test]
     fn asmap_now_recognised() {
         assert_eq!(classify_unsupported_key("asmap"), None);
         assert!(is_known_config_key("asmap"));
+    }
+
+    // ---- countryfile ----
+
+    /// `-countryfile` is resolved against the data directory (the base one,
+    /// as `-asmap` is), from the command line or `bitcoin.conf`; an absolute
+    /// path is kept; a missing file or an empty path fails the config; unset
+    /// it is none. The file's contents are read at startup, not here.
+    #[test]
+    fn countryfile_resolves_relative_to_datadir_and_requires_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("country.mmdb"), b"not read here").unwrap();
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+        };
+        assert_eq!(load(&[]).unwrap().countryfile, None, "off by default");
+        let want = Some(dir.path().join("country.mmdb"));
+        assert_eq!(
+            load(&["--countryfile", "country.mmdb"])
+                .unwrap()
+                .countryfile,
+            want
+        );
+        assert_eq!(
+            load(&["-countryfile=country.mmdb"]).unwrap().countryfile,
+            want
+        );
+        let abs = dir.path().join("country.mmdb");
+        assert_eq!(
+            load(&[&format!("-countryfile={}", abs.display())])
+                .unwrap()
+                .countryfile,
+            Some(abs)
+        );
+        assert!(
+            load(&["-countryfile=nope.mmdb"])
+                .unwrap_err()
+                .contains("country file not found")
+        );
+        assert!(load(&["-countryfile="]).unwrap_err().contains("empty path"));
+        std::fs::write(
+            dir.path().join("bitcoin.conf"),
+            "countryfile=country.mmdb\n",
+        )
+        .unwrap();
+        let c = load(&[]).unwrap();
+        assert_eq!(c.countryfile, want, "from bitcoin.conf");
+        assert_eq!(
+            c.effective_view()["p2p"]["countryfile"],
+            serde_json::json!(dir.path().join("country.mmdb").display().to_string())
+        );
+        assert_eq!(classify_unsupported_key("countryfile"), None);
+        assert!(is_known_config_key("countryfile"));
     }
 
     // ---- maxuploadtarget ----
@@ -15886,8 +20453,7 @@ mcpallowedhost=node.local
 
     #[test]
     fn maxuploadtarget_flows_to_config() {
-        let cli =
-            parse_cli(["satd", "--regtest", "--maxuploadtarget", "250M"]).unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--maxuploadtarget", "250M"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         assert_eq!(cfg.max_upload_target, 250 * 1024 * 1024);
         // default off
@@ -15900,9 +20466,12 @@ mcpallowedhost=node.local
     #[test]
     fn whitelist_parses_perms_and_subnet() {
         let cli = parse_cli([
-            "satd", "--regtest",
-            "--whitelist", "noban,relay@10.0.0.0/8",
-            "--whitelist", "192.168.1.5",
+            "satd",
+            "--regtest",
+            "--whitelist",
+            "noban,relay@10.0.0.0/8",
+            "--whitelist",
+            "192.168.1.5",
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
@@ -15917,11 +20486,7 @@ mcpallowedhost=node.local
 
     #[test]
     fn whitebind_parses_addr_and_perms() {
-        let cli = parse_cli([
-            "satd", "--regtest",
-            "--whitebind", "noban@127.0.0.1:19999",
-        ])
-        .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--whitebind", "noban@127.0.0.1:19999"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
         assert_eq!(cfg.whitebind.len(), 1);
         assert_eq!(cfg.whitebind[0].0.to_string(), "127.0.0.1:19999");
@@ -15930,9 +20495,7 @@ mcpallowedhost=node.local
 
     #[test]
     fn whitelist_invalid_subnet_errors() {
-        let cli =
-            parse_cli(["satd", "--regtest", "--whitelist", "relay@not-an-ip"])
-                .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--whitelist", "relay@not-an-ip"]).unwrap();
         assert!(Config::from_cli(cli).unwrap_err().contains("whitelist"));
     }
 
@@ -15948,9 +20511,12 @@ mcpallowedhost=node.local
     #[test]
     fn externalip_parses_ip_and_ip_port() {
         let cli = parse_cli([
-            "satd", "--regtest",
-            "--externalip", "203.0.113.7",
-            "--externalip", "198.51.100.9:12345",
+            "satd",
+            "--regtest",
+            "--externalip",
+            "203.0.113.7",
+            "--externalip",
+            "198.51.100.9:12345",
         ])
         .unwrap();
         let cfg = Config::from_cli(cli).unwrap();
@@ -15962,9 +20528,7 @@ mcpallowedhost=node.local
 
     #[test]
     fn externalip_rejects_hostname() {
-        let cli =
-            parse_cli(["satd", "--regtest", "--externalip", "node.example.com"])
-                .unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--externalip", "node.example.com"]).unwrap();
         let err = Config::from_cli(cli).unwrap_err();
         assert!(err.contains("externalip"), "got: {err}");
     }
@@ -15983,7 +20547,10 @@ mcpallowedhost=node.local
         assert!(Config::from_cli(cli).unwrap().blocksonly);
 
         let argv = normalize_args(
-            ["satd", "--regtest", "-noblocksonly"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-noblocksonly"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cli = parse_cli(argv).unwrap();
         assert!(!Config::from_cli(cli).unwrap().blocksonly);
@@ -15995,13 +20562,24 @@ mcpallowedhost=node.local
     fn blockreconstructionextratxn_defaults_to_cores_100_and_clamps_negative_to_zero() {
         let parse = |argv: &[&str]| {
             let argv = normalize_args(argv.iter().map(|s| s.to_string()).collect());
-            Config::from_cli(parse_cli(argv).unwrap()).unwrap().blockreconstructionextratxn
+            Config::from_cli(parse_cli(argv).unwrap())
+                .unwrap()
+                .blockreconstructionextratxn
         };
         assert_eq!(parse(&["satd", "--regtest"]), 100);
-        assert_eq!(parse(&["satd", "--regtest", "-blockreconstructionextratxn=7"]), 7);
-        assert_eq!(parse(&["satd", "--regtest", "--blockreconstructionextratxn=0"]), 0);
+        assert_eq!(
+            parse(&["satd", "--regtest", "-blockreconstructionextratxn=7"]),
+            7
+        );
+        assert_eq!(
+            parse(&["satd", "--regtest", "--blockreconstructionextratxn=0"]),
+            0
+        );
         // Core: `std::max(GetIntArg(...), 0)`.
-        assert_eq!(parse(&["satd", "--regtest", "--blockreconstructionextratxn=-5"]), 0);
+        assert_eq!(
+            parse(&["satd", "--regtest", "--blockreconstructionextratxn=-5"]),
+            0
+        );
     }
 
     // ---- cmpctblockprefill ----
@@ -16014,9 +20592,28 @@ mcpallowedhost=node.local
             (c.cmpctblockprefill, c.cmpctblockprefillbytes)
         };
         assert_eq!(parse(&["satd", "--regtest"]), (false, 8192));
-        assert_eq!(parse(&["satd", "--regtest", "-cmpctblockprefill"]), (true, 8192));
-        assert_eq!(parse(&["satd", "--regtest", "-cmpctblockprefill=1", "-cmpctblockprefillbytes=4096"]), (true, 4096));
-        assert_eq!(parse(&["satd", "--regtest", "-cmpctblockprefill", "-nocmpctblockprefill"]), (false, 8192));
+        assert_eq!(
+            parse(&["satd", "--regtest", "-cmpctblockprefill"]),
+            (true, 8192)
+        );
+        assert_eq!(
+            parse(&[
+                "satd",
+                "--regtest",
+                "-cmpctblockprefill=1",
+                "-cmpctblockprefillbytes=4096"
+            ]),
+            (true, 4096)
+        );
+        assert_eq!(
+            parse(&[
+                "satd",
+                "--regtest",
+                "-cmpctblockprefill",
+                "-nocmpctblockprefill"
+            ]),
+            (false, 8192)
+        );
     }
 
     // ---- logging format knobs ----
@@ -16047,7 +20644,10 @@ mcpallowedhost=node.local
 
         // Core-style `-nologtimestamps` disables the timestamp column.
         let argv = normalize_args(
-            ["satd", "--regtest", "-nologtimestamps"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-nologtimestamps"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
         assert!(!cfg.log_timestamps);
@@ -16056,7 +20656,10 @@ mcpallowedhost=node.local
     #[test]
     fn log_format_knobs_via_config_file() {
         let cf = ConfigFile::parse("logthreadnames=1\nlogtimestamps=0\n").unwrap();
-        assert_eq!(cf.global.get("logthreadnames").map(|v| v.as_slice()), Some(&["1".to_string()][..]));
+        assert_eq!(
+            cf.global.get("logthreadnames").map(|v| v.as_slice()),
+            Some(&["1".to_string()][..])
+        );
         assert!(is_known_config_key("logtimestamps"));
         assert!(is_known_config_key("logthreadnames"));
         assert!(is_known_config_key("logsourcelocations"));
@@ -16070,10 +20673,8 @@ mcpallowedhost=node.local
         assert!(is_known_config_key("loglevel"));
 
         // CLI bare level.
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--loglevel=debug"]).unwrap(),
-        )
-        .unwrap();
+        let cfg = Config::from_cli(parse_cli(["satd", "--regtest", "--loglevel=debug"]).unwrap())
+            .unwrap();
         assert_eq!(cfg.log_level, vec!["debug".to_string()]);
 
         // Config-file per-category form is recognized + stored.
@@ -16120,10 +20721,9 @@ mcpallowedhost=node.local
     fn loglevel_builds_env_filter_directives() {
         // A bare global level and a per-category override both reach the
         // EnvFilter (build succeeds — invalid tokens would warn, not panic).
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--loglevel=net:debug"]).unwrap(),
-        )
-        .unwrap();
+        let cfg =
+            Config::from_cli(parse_cli(["satd", "--regtest", "--loglevel=net:debug"]).unwrap())
+                .unwrap();
         let rendered = format!("{}", build_env_filter(&cfg));
         assert!(
             rendered.contains("node::net"),
@@ -16140,15 +20740,16 @@ mcpallowedhost=node.local
         assert!(cfg.enforce_checkpoints, "checkpoints enforced by default");
         assert!(is_known_config_key("checkpoints"));
 
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--checkpoints=0"]).unwrap(),
-        )
-        .unwrap();
+        let cfg =
+            Config::from_cli(parse_cli(["satd", "--regtest", "--checkpoints=0"]).unwrap()).unwrap();
         assert!(!cfg.enforce_checkpoints);
 
         // Core-style `-nocheckpoints` negation.
         let argv = normalize_args(
-            ["satd", "--regtest", "-nocheckpoints"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-nocheckpoints"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
         assert!(!cfg.enforce_checkpoints);
@@ -16157,13 +20758,15 @@ mcpallowedhost=node.local
     #[test]
     fn acceptnonstdtxn_defaults_off_and_is_honored() {
         let cfg = Config::from_cli(parse_cli(["satd", "--regtest"]).unwrap()).unwrap();
-        assert!(!cfg.acceptnonstdtxn, "standard relay by default (Core parity)");
+        assert!(
+            !cfg.acceptnonstdtxn,
+            "standard relay by default (Core parity)"
+        );
         assert!(is_known_config_key("acceptnonstdtxn"));
 
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--acceptnonstdtxn=1"]).unwrap(),
-        )
-        .unwrap();
+        let cfg =
+            Config::from_cli(parse_cli(["satd", "--regtest", "--acceptnonstdtxn=1"]).unwrap())
+                .unwrap();
         assert!(cfg.acceptnonstdtxn);
 
         let cf = ConfigFile::parse("acceptnonstdtxn=1\n").unwrap();
@@ -16176,15 +20779,16 @@ mcpallowedhost=node.local
         assert!(cfg.networkactive, "networking enabled by default");
         assert!(is_known_config_key("networkactive"));
 
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--networkactive=0"]).unwrap(),
-        )
-        .unwrap();
+        let cfg = Config::from_cli(parse_cli(["satd", "--regtest", "--networkactive=0"]).unwrap())
+            .unwrap();
         assert!(!cfg.networkactive);
 
         // Core-style `-nonetworkactive` negation.
         let argv = normalize_args(
-            ["satd", "--regtest", "-nonetworkactive"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-nonetworkactive"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
         assert!(!cfg.networkactive);
@@ -16206,15 +20810,16 @@ mcpallowedhost=node.local
         let cfg = Config::from_cli(parse_cli(["satd", "--regtest"]).unwrap()).unwrap();
         assert_eq!(cfg.blocksxor, None);
 
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--blocksxor=1"]).unwrap(),
-        )
-        .unwrap();
+        let cfg =
+            Config::from_cli(parse_cli(["satd", "--regtest", "--blocksxor=1"]).unwrap()).unwrap();
         assert_eq!(cfg.blocksxor, Some(true));
 
         // Core-style `-noblocksxor` negation and single-dash form.
         let argv = normalize_args(
-            ["satd", "--regtest", "-noblocksxor"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-noblocksxor"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
         assert_eq!(cfg.blocksxor, Some(false));
@@ -16245,20 +20850,17 @@ mcpallowedhost=node.local
         assert!(!cfg.allow_ignored_conf);
         assert!(is_known_config_key("allowignoredconf"));
 
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--allowignoredconf"]).unwrap(),
-        )
-        .unwrap();
+        let cfg = Config::from_cli(parse_cli(["satd", "--regtest", "--allowignoredconf"]).unwrap())
+            .unwrap();
         assert!(cfg.allow_ignored_conf);
     }
 
     #[test]
     fn whitelistrelay_modifies_implicit_entry_perms() {
         // Default: implicit whitelist entry keeps relay, no forcerelay.
-        let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--whitelist=127.0.0.1"]).unwrap(),
-        )
-        .unwrap();
+        let cfg =
+            Config::from_cli(parse_cli(["satd", "--regtest", "--whitelist=127.0.0.1"]).unwrap())
+                .unwrap();
         assert!(cfg.whitelist_relay && !cfg.whitelist_force_relay);
         assert!(cfg.whitelist[0].perms.relay);
         assert!(!cfg.whitelist[0].perms.force_relay);
@@ -16320,8 +20922,7 @@ mcpallowedhost=node.local
 
         // CLI: the %s placeholder is preserved verbatim for runtime substitution.
         let cfg = Config::from_cli(
-            parse_cli(["satd", "--regtest", "--blocknotify=/usr/bin/notify %s"])
-                .unwrap(),
+            parse_cli(["satd", "--regtest", "--blocknotify=/usr/bin/notify %s"]).unwrap(),
         )
         .unwrap();
         assert_eq!(cfg.block_notify.as_deref(), Some("/usr/bin/notify %s"));
@@ -16344,7 +20945,10 @@ mcpallowedhost=node.local
         .unwrap();
         for k in ["alertnotify", "startupnotify", "shutdownnotify"] {
             assert!(is_known_config_key(k), "{k} should be a known config key");
-            assert!(cf.global.contains_key(k), "{k} should be honored, not skipped");
+            assert!(
+                cf.global.contains_key(k),
+                "{k} should be honored, not skipped"
+            );
             assert!(
                 !cf.ignored.iter().any(|m| m.contains(k)),
                 "{k} should not warn-and-skip"
@@ -16373,7 +20977,11 @@ mcpallowedhost=node.local
         assert!(cf.global.contains_key("server"));
         assert!(!cf.global.contains_key("walletnotify"));
         assert!(cf.ignored.iter().any(|m| m.contains("walletnotify")));
-        assert!(skip_guidance("walletnotify").unwrap().contains("Streaming Consumption API"));
+        assert!(
+            skip_guidance("walletnotify")
+                .unwrap()
+                .contains("Streaming Consumption API")
+        );
     }
 
     #[test]
@@ -16395,14 +21003,20 @@ mcpallowedhost=node.local
     fn v2transport_defaults_true_v2only_false() {
         let cli = parse_cli(["satd", "--regtest"]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert!(cfg.v2transport, "v2transport should default on (Core parity)");
+        assert!(
+            cfg.v2transport,
+            "v2transport should default on (Core parity)"
+        );
         assert!(!cfg.v2only);
     }
 
     #[test]
     fn v2transport_negation_and_v2only_flag() {
         let argv = normalize_args(
-            ["satd", "--regtest", "-nov2transport"].iter().map(|s| s.to_string()).collect(),
+            ["satd", "--regtest", "-nov2transport"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         let cli = parse_cli(argv).unwrap();
         assert!(!Config::from_cli(cli).unwrap().v2transport);
@@ -16419,7 +21033,7 @@ mcpallowedhost=node.local
         let hex = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
         let cli = parse_cli(["satd", "--signet", "--signetchallenge", hex]).unwrap();
         let cfg = Config::from_cli(cli).unwrap();
-        assert_eq!(cfg.network, Network::Signet);
+        assert_eq!(cfg.chain, Chain::Signet);
         let ch = cfg.signet_challenge.expect("challenge should be set");
         use bitcoin::hashes::hex::DisplayHex;
         assert_eq!(ch.as_hex().to_string(), hex);
@@ -16437,8 +21051,7 @@ mcpallowedhost=node.local
 
     #[test]
     fn signetchallenge_invalid_hex_errors() {
-        let cli =
-            parse_cli(["satd", "--signet", "--signetchallenge", "zzzz"]).unwrap();
+        let cli = parse_cli(["satd", "--signet", "--signetchallenge", "zzzz"]).unwrap();
         let err = Config::from_cli(cli).unwrap_err();
         // Core's `ReadSigNetArgs` wording; feature_signet.py matches it.
         assert_eq!(err, "-signetchallenge must be hex, not 'zzzz'.");
@@ -16447,11 +21060,63 @@ mcpallowedhost=node.local
     #[test]
     fn signetchallenge_refuses_multiple_values() {
         let cli = parse_cli([
-            "satd", "--signet", "--signetchallenge", "51", "--signetchallenge", "51",
+            "satd",
+            "--signet",
+            "--signetchallenge",
+            "51",
+            "--signetchallenge",
+            "51",
         ])
         .unwrap();
         let err = Config::from_cli(cli).unwrap_err();
         assert_eq!(err, "-signetchallenge cannot be multiple values.");
+    }
+
+    /// #1271: a custom signet's datadir and blocks dir are
+    /// `signet_<message start>`, as in Core's `GetSignetDataDir`; the default
+    /// challenge given explicitly keeps `signet`. An empty challenge is a
+    /// custom signet, as in Core's `ReadSigNetArgs`.
+    #[test]
+    fn a_custom_signet_has_a_datadir_of_its_own() {
+        let dirs = |args: &[&str]| {
+            let mut argv = vec!["satd", "--signet", "--datadir=/data"];
+            argv.extend_from_slice(args);
+            let cfg = Config::from_cli(parse_cli(argv).unwrap()).unwrap();
+            (cfg.network_datadir(), cfg.blocks_dir())
+        };
+        assert_eq!(
+            dirs(&[]),
+            (
+                PathBuf::from("/data/signet"),
+                PathBuf::from("/data/signet/blocks")
+            )
+        );
+        let default = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
+        assert_eq!(
+            dirs(&["--signetchallenge", default]),
+            (
+                PathBuf::from("/data/signet"),
+                PathBuf::from("/data/signet/blocks")
+            )
+        );
+        assert_eq!(
+            dirs(&["--signetchallenge", "51"]),
+            (
+                PathBuf::from("/data/signet_54d26fbd"),
+                PathBuf::from("/data/signet_54d26fbd/blocks")
+            )
+        );
+        assert_eq!(
+            dirs(&["--signetchallenge", "51", "--blocksdir=/mnt"]),
+            (
+                PathBuf::from("/data/signet_54d26fbd"),
+                PathBuf::from("/mnt/signet_54d26fbd/blocks")
+            )
+        );
+        assert_eq!(
+            dirs(&["--signetchallenge="]).0,
+            PathBuf::from("/data/signet_1406e058")
+        );
     }
 
     #[test]
@@ -16506,7 +21171,10 @@ notarealkey=1
         // are recognized Core keys → skipped with a warning, NOT fatal, so the
         // node still starts. (They are not auth/exposure/privacy keys.)
         let cf = ConfigFile::parse("wallet=mywallet.dat\nserver=1\n").unwrap();
-        assert!(!cf.global.contains_key("wallet"), "wallet should be skipped");
+        assert!(
+            !cf.global.contains_key("wallet"),
+            "wallet should be skipped"
+        );
         assert!(cf.global.contains_key("server"));
         assert!(
             cf.ignored.iter().any(|m| m.contains("wallet")),
@@ -16517,17 +21185,32 @@ notarealkey=1
 
     /// Core v32.1's own test framework writes `prevoutfetchthreads=1` into
     /// every node's `bitcoin.conf`, so a Core v31/v32.1 key must load (warned
-    /// and skipped), not be refused as a typo. `privatebroadcast` is the
-    /// exception: skipping it would broadcast publicly, so it is fatal.
+    /// and skipped), not be refused as a typo. `privatebroadcast` is
+    /// implemented: it loads and is honoured, not skipped.
     #[test]
     fn core_v32_keys_load_with_a_warning() {
-        for k in ["prevoutfetchthreads", "inboundrelaypercent", "rpcmaxconnections", "txsendrate"] {
+        for k in ["prevoutfetchthreads", "rpcmaxconnections", "txsendrate"] {
             let cf = ConfigFile::parse(&format!("{k}=1\nserver=1\n"))
                 .unwrap_or_else(|e| panic!("{k} must load: {e}"));
-            assert!(cf.ignored.iter().any(|m| m.contains(k)), "{k}: {:?}", cf.ignored);
+            assert!(
+                cf.ignored.iter().any(|m| m.contains(k)),
+                "{k}: {:?}",
+                cf.ignored
+            );
         }
-        let err = ConfigFile::parse("privatebroadcast=1\n").unwrap_err();
-        assert!(err.contains("privatebroadcast") && err.contains("Remove this line"), "{err}");
+        let cf = ConfigFile::parse("privatebroadcast=1\n").expect("privatebroadcast loads");
+        assert_eq!(
+            cf.global
+                .get("privatebroadcast")
+                .and_then(|v| v.last())
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            !cf.ignored.iter().any(|m| m.contains("privatebroadcast")),
+            "honoured, not skipped: {:?}",
+            cf.ignored
+        );
     }
 
     #[test]
@@ -16578,7 +21261,10 @@ notarealkey=1
         // about security / exposure / privacy. These stay fatal with an
         // actionable, per-key message.
         for (k, _) in FATAL_UNSUPPORTED_KEYS {
-            assert!(classify_unsupported_key(k).is_some(), "{k:?} should be fatal");
+            assert!(
+                classify_unsupported_key(k).is_some(),
+                "{k:?} should be fatal"
+            );
             assert!(!is_known_config_key(k), "{k:?} must not be honored");
             let err = ConfigFile::parse(&format!("{k}=1")).unwrap_err();
             assert!(
@@ -16633,7 +21319,9 @@ notarealkey=1
                 .unwrap_or_else(|e| panic!("{k:?} should be skipped, not rejected: {e}"));
             assert!(!cf.global.contains_key(k), "{k:?} should not be honored");
             assert!(
-                cf.ignored.iter().any(|m| m.contains(k) && m.contains("debug.log")),
+                cf.ignored
+                    .iter()
+                    .any(|m| m.contains(k) && m.contains("debug.log")),
                 "{k:?} warning should explain the no-debug.log behavior, got: {:?}",
                 cf.ignored
             );
@@ -16645,10 +21333,8 @@ notarealkey=1
         // Drop-in goal: a recognized-but-unsupported Core v30 key does NOT
         // stop the node — it is skipped with a warning and the rest of the
         // config still loads.
-        let cf = ConfigFile::parse(
-            "maxorphantx=100\nnatpmp=1\nprintpriority=1\nserver=1\n",
-        )
-        .unwrap();
+        let cf =
+            ConfigFile::parse("maxorphantx=100\nnatpmp=1\nprintpriority=1\nserver=1\n").unwrap();
         // The supported key is stored; the skipped ones are not.
         assert!(cf.global.contains_key("server"));
         assert!(!cf.global.contains_key("maxorphantx"));
@@ -16670,7 +21356,9 @@ notarealkey=1
         for (k, needle) in cases {
             let cf = ConfigFile::parse(&format!("{k}=1\n")).unwrap();
             assert!(
-                cf.ignored.iter().any(|m| m.contains(needle) && m.contains(k)),
+                cf.ignored
+                    .iter()
+                    .any(|m| m.contains(needle) && m.contains(k)),
                 "expected {k:?} warning to mention {needle:?}, got: {:?}",
                 cf.ignored
             );
@@ -16691,13 +21379,314 @@ notarealkey=1
         }
     }
 
+    /// #1466: a line without `=` is refused as Core's GetConfigOptions
+    /// refuses it, with Core's hint on a `no…` line. It used to read as
+    /// `key=1`, so a bare `maxmempool` meant a 1 MB mempool.
+    #[test]
+    fn a_line_without_equals_is_a_parse_error() {
+        assert_eq!(
+            ConfigFile::parse("server=1\nmaxmempool\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 2: maxmempool"
+        );
+        assert_eq!(
+            ConfigFile::parse("  nolisten  # off\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 1: nolisten, if you \
+             intended to specify a negated option, use listen=0 instead"
+        );
+        // `n` alone is too short for the hint, as in Core.
+        assert_eq!(
+            ConfigFile::parse("[regtest]\nn\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 2: n"
+        );
+        // An empty value is still a value.
+        assert!(ConfigFile::parse("server=\n").is_ok());
+    }
+
+    /// #1465: `regtest.rpcport=` outside a section is `rpcport=` in
+    /// `[regtest]`, as Core's `InterpretKey` reads it; the key checks apply
+    /// to the key without its prefix; a key qualified for another network is
+    /// not read on this one; inside a section the prefix is not split off.
+    #[test]
+    fn network_qualified_keys_are_read_as_core_reads_them() {
+        let cf = ConfigFile::parse("regtest.rpcport=19000\nmain.rpcport=19001\n").unwrap();
+        assert_eq!(cf.sections["regtest"]["rpcport"], ["19000"]);
+        assert_eq!(cf.sections["main"]["rpcport"], ["19001"]);
+        assert!(cf.global.is_empty());
+
+        let (_d, cfg) = load_with_files(
+            "main.rpcport=19001\nregtest.rpcport=19000\ntest.maxmempool=garbage\n",
+            &[],
+        );
+        assert_eq!(cfg.unwrap().rpcport, 19000);
+        // Inside a section the prefix stays on the key, which is unknown.
+        let (_d, cfg) = load_with_files("[regtest]\nrpcport=19002\n[main]\nregtest.x=1\n", &[]);
+        let err = cfg.unwrap_err();
+        assert!(err.contains("unrecognized key 'regtest.x'"), "{err}");
+
+        let err = ConfigFile::parse("regtest.rpcusser=alice\n").unwrap_err();
+        assert!(err.contains("unrecognized key 'rpcusser'"), "{err}");
+        let err = ConfigFile::parse("signet.i2psam=127.0.0.1:7656\n").unwrap_err();
+        assert!(err.contains("'i2psam' is a Bitcoin Core option"), "{err}");
+        let cf = ConfigFile::parse("testnet4.reindex-chainstate=1\n").unwrap();
+        assert_eq!(cf.sections["testnet4"]["reindexchainstate"], ["1"]);
+        // A prefix that names no network is not split off: a typo'd network
+        // is refused rather than leaving the key silently unread.
+        let err = ConfigFile::parse("regetst.rpcport=8332\n").unwrap_err();
+        assert!(err.contains("unrecognized key 'regetst.rpcport'"), "{err}");
+        // A leading `.` names the default section, as in Core.
+        let cf = ConfigFile::parse(".server=1\n").unwrap();
+        assert_eq!(cf.global["server"], ["1"]);
+    }
+
+    /// #1464: every typed setting refuses a value it cannot parse, naming
+    /// the key and the value, instead of starting on the default.
+    #[test]
+    fn an_unparsable_typed_value_refuses_to_start() {
+        let mut failures = Vec::new();
+        for key in [
+            "addrindexmaxhistory",
+            "addrindexsubscriptions",
+            "alertdiskfreemb",
+            "alertmempoolfullpct",
+            "alertpeerfloor",
+            "alertreorgdepth",
+            "alerttipstallseconds",
+            "apithreads",
+            "assumevalidage",
+            "bantime",
+            "broadcastconfirmpeers",
+            "broadcastratelimit",
+            "broadcastratelimittotal",
+            "compactiondiagintervalsecs",
+            "compactionintervalsecs",
+            "compactionl0at",
+            "datacarriersize",
+            "electrumfeehistogramttl",
+            "electrumidletimeout",
+            "electrummaxbatchrequests",
+            "electrummaxbroadcastpackagetxs",
+            "electrummaxconns",
+            "electrummaxconnsperip",
+            "electrummaxreplybytes",
+            "electrummaxsubsperclient",
+            "electrummaxsubsperconn",
+            "electrumratelimit",
+            "electrumrequesttimeout",
+            "esploramaxconns",
+            "esploramaxinflightperclient",
+            "esploramaxsockets",
+            "esploramaxsseperclient",
+            "esploraratelimit",
+            "esplorarequesttimeout",
+            "esplorasseconns",
+            "eventsgrpcmaxconns",
+            "eventsgrpcmaxsubscriptions",
+            "eventsgrpctlshandshaketimeout",
+            "ibdl0pauseat",
+            "inboundrelaypercent",
+            "limitancestorcount",
+            "limitclustercount",
+            "limitdescendantcount",
+            "maxinboundperip",
+            "maxmempool",
+            "maxopenfiles",
+            "maxshutdownsecs",
+            "mcpport",
+            "mempoolexpiry",
+            "metricsport",
+            "mocktime",
+            "par",
+            "port",
+            "prefetchworkers",
+            "prune",
+            "quarantinemempool",
+            "rebroadcastinterval",
+            "rocksdbbackgroundjobs",
+            "rocksdbsubcompactions",
+            "rocksdbwalmb",
+            "rpcport",
+            "rpcreadonlyport",
+            "rpcreadonlythreads",
+            "rpcreadonlyworkqueue",
+            "rpcservertimeout",
+            "rpcthreads",
+            "rpctlshandshaketimeout",
+            "rpcworkqueue",
+            "shadowqueuemb",
+            "shadowqueuesize",
+            "shadowworkers",
+            "stallabortsecs",
+            "stallwatchdogsecs",
+            "stopatheight",
+            "stratummaxconns",
+            "stratumv2maxchannels",
+            "streammaxresyncblocks",
+            "streamprefixmaxbits",
+            "streamprefixminbits",
+            "streamwsmaxconns",
+            "streamwsmaxmessagebytes",
+            "streamwsmaxsockets",
+            "streamwsmaxsubscriptions",
+            "maxconnections",
+        ] {
+            let (_d, cfg) = load_with_files(&format!("{key}=300MB\n"), &[]);
+            match cfg {
+                Err(err) if err.contains(key) && err.contains("\"300MB\"") => {}
+                other => failures.push(format!("{key}: {:?}", other.err())),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        for (key, value) in [
+            ("dbcache", "lots"),
+            ("maxahead", "x%"),
+            ("maxahead", "many"),
+        ] {
+            let (_d, cfg) = load_with_files(&format!("{key}={value}\n"), &[]);
+            let err = cfg.expect_err(key);
+            assert!(err.contains(key) && err.contains(value), "{key}: {err}");
+        }
+        // A parsable value still loads.
+        let (_d, cfg) = load_with_files("maxmempool=300\ndbcache=auto\nmaxahead=50%\n", &[]);
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.maxmempool, 300);
+    }
+
+    /// #1464: the command-line `-dbcache` and `-maxahead`, read through the
+    /// same path as the file, refuse an unparsable value too.
+    #[test]
+    fn an_unparsable_dbcache_or_maxahead_on_the_command_line_is_refused() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        // A bad file value is refused even when the command line sets the
+        // key, as for every other typed setting.
+        for (key, arg) in [("dbcache", "--dbcache=100"), ("maxahead", "--maxahead=10")] {
+            std::fs::write(tmpdir.path().join("bitcoin.conf"), format!("{key}=lots\n")).unwrap();
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            assert!(Config::from_cli(cli).is_err(), "{key}");
+        }
+        std::fs::remove_file(tmpdir.path().join("bitcoin.conf")).unwrap();
+        for arg in ["--dbcache=lots", "--maxahead=many"] {
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            assert!(Config::from_cli(cli).is_err(), "{arg}");
+        }
+    }
+
+    /// #1500: a `-storageprofile` or `-consensus` value that names no
+    /// profile or engine refuses startup, from the file or the command line,
+    /// instead of warning and starting on the default.
+    #[test]
+    fn an_unknown_storageprofile_or_consensus_refuses_to_start() {
+        for (key, value) in [("storageprofile", "nvme2"), ("consensus", "rust-only")] {
+            let (_d, cfg) = load_with_files(&format!("{key}={value}\n"), &[]);
+            let err = cfg.expect_err(key);
+            assert_eq!(
+                err.split(':').take(2).collect::<Vec<_>>().join(":"),
+                format!("Error reading configuration file: invalid value \"{value}\" for {key}"),
+            );
+        }
+        let tmpdir = tempfile::tempdir().unwrap();
+        for (key, arg) in [
+            ("storageprofile", "--storageprofile=nvme2"),
+            ("consensus", "--consensus=rust-only"),
+        ] {
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            let err = Config::from_cli(cli).expect_err(arg);
+            assert!(
+                err.starts_with("invalid value") && err.contains(key),
+                "{err}"
+            );
+        }
+        // A good value still loads, from either place.
+        let (_d, cfg) = load_with_files("storageprofile=hdd\nconsensus=rust\n", &[]);
+        let cfg = cfg.unwrap();
+        assert_eq!(
+            cfg.storage_profile,
+            node::storage::profile::StorageProfile::Hdd
+        );
+        assert_eq!(cfg.consensus, ConsensusEngine::Rust);
+    }
+
+    /// #1500: `blockversion` in `bitcoin.conf` is read, not skipped as a
+    /// recognised but unsupported Core key.
+    #[test]
+    fn blockversion_is_read_from_the_file() {
+        let (_d, cfg) = load_with_files("blockversion=536870913\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(536_870_913));
+        let (_d, cfg) = load_with_files("blockversion=high\n", &[]);
+        assert!(cfg.unwrap_err().contains("for blockversion"));
+        // Out of `int` range saturates, as Core's `GetIntArg<int>` does.
+        let (_d, cfg) = load_with_files("blockversion=4294967296\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(i64::from(i32::MAX)));
+        let (_d, cfg) = load_with_files("blockversion=-99999999999999999999\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(i64::from(i32::MIN)));
+        let tmpdir = tempfile::tempdir().unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=4294967296",
+        ])
+        .unwrap();
+        assert_eq!(
+            Config::from_cli(cli).unwrap().blockversion,
+            Some(i64::from(i32::MAX))
+        );
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=-99999999999999999999",
+        ])
+        .unwrap();
+        assert_eq!(
+            Config::from_cli(cli).unwrap().blockversion,
+            Some(i64::from(i32::MIN))
+        );
+        // A bad file value is refused even when the command line sets it.
+        std::fs::write(tmpdir.path().join("bitcoin.conf"), "blockversion=abc\n").unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=4",
+        ])
+        .unwrap();
+        assert!(Config::from_cli(cli).is_err());
+    }
+
     #[test]
     fn includeconf_is_now_a_recognised_key() {
         // includeconf used to hard-error (not-yet-implemented). It is
         // now honoured, so the bare parse stores it rather than
         // rejecting it; resolution happens later against the datadir.
         let cf = ConfigFile::parse("includeconf=secrets.conf\nserver=1\n").unwrap();
-        assert_eq!(cf.global.get("includeconf").map(|v| v.as_slice()), Some(&["secrets.conf".to_string()][..]));
+        assert_eq!(
+            cf.global.get("includeconf").map(|v| v.as_slice()),
+            Some(&["secrets.conf".to_string()][..])
+        );
         assert_eq!(classify_unsupported_key("includeconf"), None);
         assert!(is_known_config_key("includeconf"));
     }
@@ -16762,10 +21751,72 @@ notarealkey=1
     // ---- config-migration completeness: listenonion / seeds / debug /
     //      persistmempool ----
 
+    /// `-privatebroadcast` loads only where it can work: onion reachable
+    /// through a proxy (`-proxy`, or `-onion`), and no `-connect`. Refused,
+    /// in Core's words, without a proxy, with `-listenonion` alone (satd
+    /// cannot take the proxy from the control port), with `-onion=0`, with
+    /// `-onlynet` excluding onion, and with `-connect`. `-proxyrandomize=0`
+    /// is accepted without a warning: isolation is forced for these
+    /// connections.
+    #[test]
+    fn privatebroadcast_needs_tor_and_no_connect() {
+        let load = |extra: &[&str]| {
+            let mut args = vec!["satd", "--regtest", "--datadir=/tmp/satd-pb-cfg"];
+            args.extend_from_slice(extra);
+            Config::from_cli(parse_cli(args).unwrap())
+        };
+        assert!(!load(&[]).unwrap().privatebroadcast, "off by default");
+        for ok in [
+            &["--privatebroadcast", "--proxy=127.0.0.1:9050"][..],
+            &["--privatebroadcast=1", "--onion=127.0.0.1:9050"],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--onlynet=onion",
+            ],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--proxyrandomize=0",
+            ],
+        ] {
+            let c = load(ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            assert!(c.privatebroadcast, "{ok:?}");
+        }
+        let unreachable = "Private broadcast of own transactions requested (-privatebroadcast), but none of Tor or I2P networks is reachable";
+        for bad in [
+            &["--privatebroadcast"][..],
+            &["--privatebroadcast", "--listenonion=1"],
+            &["--privatebroadcast", "--proxy=127.0.0.1:9050", "--onion=0"],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--onlynet=ipv4",
+            ],
+        ] {
+            let e = load(bad).map(|_| ()).unwrap_err();
+            assert_eq!(e, unreachable, "{bad:?}");
+        }
+        let e = load(&[
+            "--privatebroadcast",
+            "--proxy=127.0.0.1:9050",
+            "--connect=127.0.0.1:18444",
+        ])
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            e.starts_with(
+                "Private broadcast of own transactions requested (-privatebroadcast), but -connect is also configured."
+            ),
+            "{e}"
+        );
+        // Off, none of it is checked.
+        assert!(load(&["--privatebroadcast=0", "--connect=127.0.0.1:18444"]).is_ok());
+    }
+
     #[test]
     fn listenonion_defaults_off() {
-        let cli =
-            parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-lo-1"]).unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-lo-1"]).unwrap();
         assert!(!Config::from_cli(cli).unwrap().listenonion);
     }
 
@@ -16810,8 +21861,7 @@ notarealkey=1
 
     #[test]
     fn dnsseed_defaults_true_and_parses_false() {
-        let cli =
-            parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-ds-1"]).unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-ds-1"]).unwrap();
         assert!(Config::from_cli(cli).unwrap().dnsseed);
         let cli = parse_cli([
             "satd",
@@ -16839,8 +21889,7 @@ notarealkey=1
 
     #[test]
     fn persistmempool_defaults_on_and_parses_off() {
-        let cli =
-            parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-pm-1"]).unwrap();
+        let cli = parse_cli(["satd", "--regtest", "--datadir=/tmp/satd-pm-1"]).unwrap();
         assert!(Config::from_cli(cli).unwrap().persistmempool);
         let cli = parse_cli([
             "satd",
@@ -16868,8 +21917,7 @@ notarealkey=1
 
     #[test]
     fn debug_directives_maps_known_categories() {
-        let (all, dirs) =
-            debug_directives(&["net".to_string(), "mempool".to_string()], &[]);
+        let (all, dirs) = debug_directives(&["net".to_string(), "mempool".to_string()], &[]);
         assert!(!all);
         assert!(dirs.contains(&"node::net=debug".to_string()));
         assert!(dirs.contains(&"node::mempool=debug".to_string()));
@@ -16919,7 +21967,8 @@ notarealkey=1
     /// `bitcoin.conf` with `conf` as its content.
     fn zmq_config(args: &[&str], conf: Option<&str>) -> Result<Config, String> {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut argv: Vec<String> = vec!["satd".into(), format!("-datadir={}", dir.path().display())];
+        let mut argv: Vec<String> =
+            vec!["satd".into(), format!("-datadir={}", dir.path().display())];
         if let Some(conf) = conf {
             let path = dir.path().join("bitcoin.conf");
             std::fs::write(&path, conf).unwrap();
@@ -16948,7 +21997,10 @@ notarealkey=1
         let conf = "regtest=1\nzmqpubrawtx=tcp://127.0.0.1:3\nzmqpubrawtxhwm=7\n\
                     [regtest]\nzmqpubrawtx=tcp://127.0.0.1:2\nzmqpubhashblock=unix:/tmp/h.sock\n";
         let cfg = zmq_config(
-            &["-zmqpubsequence=tcp://127.0.0.1:9", "-zmqpubrawtx=tcp://127.0.0.1:1"],
+            &[
+                "-zmqpubsequence=tcp://127.0.0.1:9",
+                "-zmqpubrawtx=tcp://127.0.0.1:1",
+            ],
             Some(conf),
         )
         .unwrap();
@@ -16971,11 +22023,16 @@ notarealkey=1
     /// one.
     #[test]
     fn zmqpub_hwm_precedence_is_cores() {
-        let conf = "regtest=1\nzmqpubhashtxhwm=11\n[regtest]\nzmqpubhashtxhwm=22\nzmqpubhashtxhwm=33\n";
+        let conf =
+            "regtest=1\nzmqpubhashtxhwm=11\n[regtest]\nzmqpubhashtxhwm=22\nzmqpubhashtxhwm=33\n";
         let cfg = zmq_config(&["-zmqpubhashtx=tcp://127.0.0.1:1"], Some(conf)).unwrap();
         assert_eq!(cfg.zmq_hwm[CoreZmqTopic::HashTx.index()], 22);
         let cfg = zmq_config(
-            &["-zmqpubhashtx=tcp://127.0.0.1:1", "-zmqpubhashtxhwm=5", "-zmqpubhashtxhwm=6"],
+            &[
+                "-zmqpubhashtx=tcp://127.0.0.1:1",
+                "-zmqpubhashtxhwm=5",
+                "-zmqpubhashtxhwm=6",
+            ],
             Some(conf),
         )
         .unwrap();
@@ -16998,12 +22055,18 @@ notarealkey=1
             ("2147483648", 1000, true),
         ] {
             let cfg = zmq_config(
-                &["-zmqpubrawblock=tcp://127.0.0.1:1", &format!("-zmqpubrawblockhwm={value}")],
+                &[
+                    "-zmqpubrawblock=tcp://127.0.0.1:1",
+                    &format!("-zmqpubrawblockhwm={value}"),
+                ],
                 None,
             )
             .unwrap_or_else(|e| panic!("{value}: {e}"));
             assert_eq!(cfg.zmq_hwm[CoreZmqTopic::RawBlock.index()], want, "{value}");
-            let note = cfg.pending_notes.iter().any(|n| n.message.contains("zmqpubrawblockhwm"));
+            let note = cfg
+                .pending_notes
+                .iter()
+                .any(|n| n.message.contains("zmqpubrawblockhwm"));
             assert_eq!(note, noted, "{value}: {:?}", cfg.pending_notes);
         }
         assert_eq!(core_atoi_i64("99999999999999999999"), i64::MAX);
@@ -17019,11 +22082,17 @@ notarealkey=1
     fn zmqpub_port_validation_matches_core() {
         for bad in ["127.0.0.1:abc", "localhost:0", "[::1]:70000", ":x"] {
             let err = zmq_config(&[&format!("-zmqpubrawtx={bad}")], None).expect_err(bad);
-            assert_eq!(err, format!("Invalid port specified in -zmqpubrawtx: '{bad}'"));
+            assert_eq!(
+                err,
+                format!("Invalid port specified in -zmqpubrawtx: '{bad}'")
+            );
         }
         let conf = "regtest=1\nzmqpubsequence=host:notaport\n";
         let err = zmq_config(&[], Some(conf)).expect_err("config file values are checked too");
-        assert_eq!(err, "Invalid port specified in -zmqpubsequence: 'host:notaport'");
+        assert_eq!(
+            err,
+            "Invalid port specified in -zmqpubsequence: 'host:notaport'"
+        );
         for ok in [
             "tcp://127.0.0.1:28332",
             "tcp://[::1]:28332",
@@ -17033,7 +22102,8 @@ notarealkey=1
             "ipc:///tmp/a.sock",
             "localhost:28332",
         ] {
-            zmq_config(&[&format!("-zmqpubrawtx={ok}")], None).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            zmq_config(&[&format!("-zmqpubrawtx={ok}")], None)
+                .unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
     }
 
@@ -17058,7 +22128,12 @@ notarealkey=1
     fn bare_single_dash_listenonion_parses_true() {
         // `satd -listenonion` (Core-style bare boolean) must enable it,
         // not error with "a value is required".
-        let cfg = parse_raw(&["satd", "-regtest", "-listenonion", "-datadir=/tmp/satd-h1-1"]);
+        let cfg = parse_raw(&[
+            "satd",
+            "-regtest",
+            "-listenonion",
+            "-datadir=/tmp/satd-h1-1",
+        ]);
         assert!(cfg.listenonion);
     }
 
@@ -17127,8 +22202,15 @@ notarealkey=1
     #[test]
     fn connect_zero_means_no_peers_and_no_automatic_outbound() {
         let cfg = parse_raw(&["satd", "-regtest", "-connect=0", "-datadir=/tmp/satd-h1-6"]);
-        assert!(cfg.connect.is_empty(), "`0` is not an address to dial: {:?}", cfg.connect);
-        assert!(!cfg.automatic_outbound, "-connect=0 must stop gossip dialling");
+        assert!(
+            cfg.connect.is_empty(),
+            "`0` is not an address to dial: {:?}",
+            cfg.connect
+        );
+        assert!(
+            !cfg.automatic_outbound,
+            "-connect=0 must stop gossip dialling"
+        );
 
         // Any other `-connect` keeps its peers and still disables gossip.
         let cfg = parse_raw(&[
@@ -17153,7 +22235,10 @@ notarealkey=1
     #[test]
     fn connect_zero_does_not_raise_the_peer_floor() {
         let isolated = parse_raw(&["satd", "-signet", "-connect=0", "-datadir=/tmp/satd-h1-9"]);
-        assert_eq!(isolated.alert_peer_floor, 0, "a node told to have no peers must not alert");
+        assert_eq!(
+            isolated.alert_peer_floor, 0,
+            "a node told to have no peers must not alert"
+        );
 
         let pinned = parse_raw(&[
             "satd",
@@ -17161,7 +22246,10 @@ notarealkey=1
             "-connect=1.2.3.4",
             "-datadir=/tmp/satd-h1-10",
         ]);
-        assert_eq!(pinned.alert_peer_floor, 1, "one named peer, one expected peer");
+        assert_eq!(
+            pinned.alert_peer_floor, 1,
+            "one named peer, one expected peer"
+        );
 
         let normal = parse_raw(&["satd", "-signet", "-datadir=/tmp/satd-h1-11"]);
         assert_eq!(normal.alert_peer_floor, 3, "the default is unchanged");

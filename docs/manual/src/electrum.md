@@ -15,8 +15,8 @@ the address index for scripthash history (on by default) and
 `--txindex=1` for the confirmed-transaction and merkle-proof methods
 (off by default). Startup fails if either index is disabled.
 
-- Protocol version: `1.4`, advertised as both `protocol_min` and
-  `protocol_max`. satd serves a single protocol version.
+- Protocol versions: `1.4` (`protocol_min`) to `1.6` (`protocol_max`),
+  negotiated per connection; see [Protocol version](#protocol-version).
 - Transport: line-delimited JSON-RPC over plain TCP (default
   `127.0.0.1:50001`) and/or TLS (default port 50002). Expose the server
   over Tor / `.onion` rather than directly on the LAN.
@@ -27,12 +27,61 @@ the address index for scripthash history (on by default) and
 > are planned but not yet implemented. See
 > [Authentication & Authorization](authentication.md).
 
+## Protocol version
+
+Each connection negotiates its protocol version with `server.version`, by
+the rule in the Electrum protocol spec (spesmilo/electrum-protocol,
+`docs/protocol-methods.rst`, `server.version`): the version is the lower of
+the client's maximum and satd's (`protocol_max`), and there is none in
+common when that is below the higher of the two minimums. A single string
+`v` is the range `[v, v]`. satd speaks `1.4` to `1.6`, so a client offering
+`["1.4", "1.6"]` (Electrum 4.7 and later, BDK's `electrum-client`) gets
+`1.6`, Sparrow's `["1.3", "1.4.2"]` gets `1.4.2`, and Electrum 4.6 and
+earlier, which ask for `"1.4"`, get `1.4`. `1.5` is a version number the
+protocol skipped; a client that negotiates it is served as at `1.4`.
+
+- **No version in common:** `server.version` answers an error (code 1,
+  `unsupported protocol version; server speaks 1.4 to 1.6`) and satd closes the
+  connection, as the spec requires and ElectrumX does.
+- **Only the first `server.version` is accepted.** A second one on the same
+  connection answers the error `server.version already sent` (code 1); the
+  connection stays open at the version first agreed.
+- **Arguments after the protocol version are ignored**, as the spec requires
+  since 1.6.
+- **`server.version` need not come first.** Since 1.6 the spec asks clients
+  to send it as the first message, and ElectrumX disconnects one that does
+  not. satd does not require it: a connection that never sends it is served
+  at `1.4`, so a script that skips the handshake keeps working.
+- rbitcoin's dialect `1.4.2-asof` is a 1.4.2 session; see
+  [Chain-tip stamps](#chain-tip-stamps).
+
+Every method is served at the versions the spec gives it; a method outside
+the connection's version answers "method not found" (`-32601`). What 1.6
+changes:
+
+| | Below 1.6 | 1.6 |
+|---|---|---|
+| `blockchain.block.headers` | headers as one concatenated `hex` string | headers as a list, `headers: ["<hex>", ...]` |
+| `blockchain.relayfee` | served | removed: `mempool.get_info`'s `minrelaytxfee` replaces it |
+| `mempool.get_info` | not served | `mempoolminfee`, `minrelaytxfee`, `incrementalrelayfee` in BTC/kvB, as `getmempoolinfo` reports them |
+
+`blockchain.estimatefee`'s `mode` and `broadcast_package`'s `submitpackage`
+semantics (below) apply at every version. The canonical mempool order the
+1.6 spec mandates for the status hash and `get_mempool`, `(-height,
+tx_hash)`, is the order satd has always used.
+
+satd's own
+extensions (`blockchain.headers.get`, `blockchain.scripthash.get_first_use`,
+`blockchain.tweaks.subscribe`, and `blockchain.transaction.broadcast_package`
+below 1.6) and `blockchain.scripthash.unsubscribe` are served at every
+version.
+
 ## Configuration
 
 | Flag | Default | Notes |
 |---|---|---|
 | `--electrum=<0\|1>` | `0` | Enable the Electrum server. Requires `--addressindex=1` and `--txindex=1`. |
-| `--electrumbind=<addr:port>` | `127.0.0.1:50001` | Plain-TCP listener bind. |
+| `--electrumbind=<addr:port>` | `127.0.0.1:50001`, or none with `--electrumproxybind` | Plain-TCP listener bind. When `--electrumproxybind` is given and this is not, no plain listener opens. |
 | `--electrumtlsbind=<addr:port>` | none | TLS listener bind (standard port 50002). Requires cert + key. |
 | `--electrumtlscert=<path>` | none | PEM TLS certificate. |
 | `--electrumtlskey=<path>` | none | PEM TLS private key. |
@@ -41,8 +90,17 @@ the address index for scripthash history (on by default) and
 | `--electrummtlsclientallow=<subj>` | any CA-signed | Allowlist of accepted client-cert CN / DNS-SAN values. |
 | `--electrummaxconns=<n>` | `64` | Hard cap on simultaneously-open connections. |
 | `--electrummaxsubsperconn=<n>` | `10000` | Per-connection scripthash subscription cap. See [Subscription limits](#subscription-limits) for how it relates to the server-wide `--addrindexsubscriptions`. |
-| `--electrumrequesttimeout=<secs>` | `30` | Per-request handler timeout. A request still running after this long is answered with a `request timed out` error and its connection is closed. The handler's work cannot be interrupted, so the connection keeps its `--electrummaxconns` slot until that work ends. |
+| `--electrumrequesttimeout=<secs>` | `30` | Per-request handler timeout. A request still running after this long is answered with a `request timed out` error under its own `id` (in a batch, one per request under each `id`) and its connection is closed; a request whose handler fails is answered with an `internal error` the same way. The handler's work cannot be interrupted, so the connection keeps its `--electrummaxconns` slot until that work ends. |
+| `--electrummaxconnsperip=<n>` | `12` | Most connections per IPv4 address or IPv6 /64 at once, over the plain and TLS listeners together; Fulcrum's `max_clients_per_ip` default. IPv6 is counted per /64 because a host usually holds a whole /64 and could otherwise rotate addresses for more slots; ElectrumX likewise groups sessions by subnet (`SESSION_GROUP_BY_SUBNET_IPV6`), though for cost throttling rather than a hard cap. IPv4 stays per address so users behind a shared NAT are not locked out together. A connection past it is closed at accept and takes no `--electrummaxconns` slot, so one address cannot fill the server. An IPv4-mapped IPv6 address counts as its IPv4 address. Loopback (`127.0.0.0/8`, `::1`) is exempt, as Fulcrum exempts localhost: behind a Tor onion service every client arrives from the local Tor daemon. With `--electrumproxyprotocol=1` it counts the client the PROXY header names instead, nothing is exempt, and a connection past it is answered with code `1`, `excessive resource usage: this client holds N connections already`, before it is closed. Raise it if many users share one NAT address. `0` disables. |
+| `--electrumproxyprotocol=<0\|1>` | `0` | Read a PROXY protocol header (v1 or v2) at the start of every connection, on the plain and TLS listeners (before TLS), and apply the per-client limits to the client it names. Only a loopback peer may connect; a connection with no valid header within 5 seconds is closed. For an onion service or reverse proxy in front of Electrum: see [Behind an onion service or a reverse proxy](#behind-an-onion-service-or-a-reverse-proxy). |
+| `--electrumproxybind=<addr:port>` | none | An extra plain-TCP listener that requires a PROXY protocol header on every connection, as `--electrumproxyprotocol=1` does for the others: loopback peers only, the header within 5 seconds, the per-client limits keyed on the client it names. Must be a loopback address. Repeat for several. The other listeners are unchanged. See [A PROXY listener beside the others](#a-proxy-listener-beside-the-others). |
+| `--electrumratelimit=<n>` | `100` with `--electrumproxyprotocol=1` or on a `--electrumproxybind` listener, else `0` | Requests a second one client may send, each request in a batch counted, with 20 seconds' worth (2,000 at the default) at once. A request past it is answered with code `1`, `excessive resource usage: request rate limit; retry in Ns`, and not run; the rest of its batch still is. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--electrummaxsubsperclient=<n>` | `10000` with `--electrumproxyprotocol=1` or on a `--electrumproxybind` listener, else `0` | Scripthash subscriptions one client may hold across all its connections. Past it a subscribe is answered with code `3`, `subscription cap reached (N for this client)`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. See [Subscription limits](#subscription-limits). |
+| `--broadcastratelimit=<n>` | `30` | Transactions a minute one client may broadcast through `blockchain.transaction.broadcast`, `broadcast_package` (each transaction counted) and Esplora's `POST /tx` together, with a minute's worth at once. Every attempt counts, including one the mempool refuses or that does not decode. A broadcast past it is answered with code `1`, `excessive resource usage: broadcast limit; retry in Ns`. Loopback clients are exempt unless they come through a PROXY listener, so the node's own wallet and tools are not limited. `0` disables. |
+| `--broadcastratelimittotal=<n>` | `300` | Transactions a minute all those clients together may broadcast through Electrum and Esplora. `0` disables. |
+| `--electrumidletimeout=<secs>` | `600` | Close a connection that completes no request for this long, as ElectrumX's `SESSION_TIMEOUT` (whose default this is). A subscription notification sent to the client does not count, nor does part of a request line, so neither a silent client nor one that trickles bytes keeps its `--electrummaxconns` slot. A wallet that only listens for notifications must send a request (`server.ping`) within the window, as it must for ElectrumX. `0` keeps idle connections open. |
 | `--electrummaxbatchrequests=<n>` | `345` | Max requests per JSON-RPC batch line. A batch over the cap is refused whole. Sparrow sends up to 250 `blockchain.transaction.get_merkle` calls in one batch when it verifies a wallet's transactions, so a cap below 250 fails verification for a wallet with more than that many. 345 is Fulcrum's default. |
+| `--electrummaxreplybytes=<n>` | `16777216` | Max bytes in one JSON-RPC batch reply. Once a batch's answers pass it, the rest of the batch is not run and the batch is answered with one `response too large` error (code -32600), as ElectrumX does past its `MAX_SEND`. A single request is not held to it. The default (16 MiB) clears Sparrow's page of 250 `get_merkle` answers (about 250 KB), a page of 100 transactions of an ordinary wallet, and a batch carrying the largest possible transaction in hex (8 MB). |
 | `--electrummaxbroadcastpackagetxs=<n>` | `25` | Max txs per `blockchain.transaction.broadcast_package`. |
 | `--electrumfeehistogramttl=<secs>` | `10` | TTL for the `mempool.get_fee_histogram` cache. |
 | `--electrumbanner=<text>` | `powered by satd <version>` | Override for `server.banner`. |
@@ -72,6 +130,118 @@ block and the mempool. `-addrindexmaxhistory=<n>` sets the cap, for Electrum
 and Esplora together; `0` removes it, and a request for a busy scripthash
 then reads its whole history again.
 
+## Behind an onion service or a reverse proxy
+
+A Tor onion service, HAProxy or nginx in front of the Electrum server
+forwards every client from loopback. Without more, the server sees one
+client: `--electrummaxconnsperip` exempts loopback, so one onion visitor can
+take all `--electrummaxconns` connections, and the per-client limits have
+nothing to tell clients apart by. With `--electrumproxyprotocol=1` the proxy
+sends a [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)
+header (version 1 or 2) at the start of each connection naming the client,
+and every per-client limit counts that client:
+
+- `--electrummaxconnsperip` (12) connections, with nothing exempt;
+- `--electrumratelimit` (100 a second) requests;
+- `--electrummaxsubsperclient` (10,000) scripthash subscriptions;
+- `--broadcastratelimit` (30 a minute) broadcasts, shared with Esplora.
+
+The defaults in brackets are the ones `--electrumproxyprotocol=1` turns on;
+each flag set explicitly wins. The server-wide caps stay the ceiling over all
+clients together: `--electrummaxconns`, `--addrindexsubscriptions` and
+`--broadcastratelimittotal`.
+
+With the option on, the header is read only from a loopback peer: a
+connection from any other address is closed at accept, since anyone who can
+reach the listener directly could name any client they liked. A connection
+that sends no valid header within 5 seconds is closed. The option applies to
+both listeners, so a wallet on the same host must also connect through the
+proxy (or the onion address); bind the listeners to loopback. Without the
+option nothing changes: no header is read and loopback stays exempt.
+
+For a Tor onion service, `HiddenServiceExportCircuitID haproxy` sends a
+version 1 header whose source address is `fc00:dead:beef:4dad::/64` with the
+circuit's id in the low 32 bits, so each Tor circuit is a client. Each
+address in that range is counted on its own; other IPv6 addresses are
+counted per /64, as without a proxy. In `torrc`:
+
+```text
+HiddenServiceDir ~/.tor/satd-electrum
+HiddenServicePort 50001 127.0.0.1:50001
+HiddenServiceExportCircuitID haproxy
+```
+
+and in `bitcoin.conf`:
+
+```ini
+electrum=1
+electrumbind=127.0.0.1:50001
+electrumproxyprotocol=1
+```
+
+`HiddenServiceExportCircuitID` applies to every port of the onion service,
+so an onion service that also forwards to Esplora needs
+`esploraproxyprotocol=1` too, or one onion service for each. A Tor client
+can open new circuits, so the per-client limits hold back one well-behaved
+wallet and slow a hostile client down; the server-wide caps, and Tor's own
+`HiddenServiceMaxStreams` and proof-of-work defense
+(`HiddenServicePoWDefensesEnabled`), bound the rest.
+
+HAProxy sends the header with `send-proxy` (version 1) or `send-proxy-v2` on
+the `server` line; nginx's `stream` module with `proxy_protocol on;`. A
+version 2 `LOCAL` header (a health check) and a version 1 `UNKNOWN` header
+are accepted and counted as the proxy's own address.
+
+### A PROXY listener beside the others
+
+`--electrumproxyprotocol=1` covers every listener of the server, so local
+applications already using the existing listener would have to go through
+the proxy too. `--electrumproxybind=<addr:port>` instead opens an extra
+listener for the proxy alone, and leaves the others exactly as they were:
+no header read there, loopback still exempt.
+
+A `--electrumproxybind` listener follows the same rules as
+`--electrumproxyprotocol=1`: only a loopback peer may connect, a connection
+without a valid header within 5 seconds is closed, and
+`--electrummaxconnsperip` counts the header's client with nothing exempt.
+Its per-client limits take the defaults `--electrumproxyprotocol=1` turns
+on (`--electrumratelimit` 100, `--electrummaxsubsperclient` 10,000) unless
+set explicitly, while the other listeners keep theirs (off, unless set).
+`--broadcastratelimit` applies to its clients as to any client that is not
+local. The server-wide caps (`--electrummaxconns`,
+`--addrindexsubscriptions`, `--broadcastratelimittotal`) count all
+listeners together. The listener is plain TCP: a Tor onion service already
+encrypts the connection. Its address must be a loopback address and must
+differ from the other listeners'; satd refuses to start otherwise.
+
+When `--electrumproxybind` is given and `--electrumbind` is not, no plain
+listener opens: the server is reachable only through its PROXY listeners
+(and the TLS listener, if `--electrumtlsbind` is set). This is how to run
+Electrum for an onion service alone, with no Electrum port open to local or
+remote clients. Give `--electrumbind` as well to keep a plain listener.
+
+An onion service for Electrum alone, with no other Electrum port, in
+`torrc`:
+
+```text
+HiddenServiceDir ~/.tor/satd-electrum
+HiddenServicePort 50001 127.0.0.1:50011
+HiddenServiceExportCircuitID haproxy
+```
+
+and in `bitcoin.conf`:
+
+```ini
+electrum=1
+electrumproxybind=127.0.0.1:50011
+```
+
+To keep a plain listener for local wallets as well, add
+`electrumbind=127.0.0.1:50001`. The Electrum server has no credentials of
+its own, so there is no auth setting for the PROXY listener; see
+[A PROXY listener beside the others](esplora.md#a-proxy-listener-beside-the-others)
+in the Esplora chapter for that server's.
+
 ## Supported methods
 
 A scripthash is the SHA-256 of an output `scriptPubKey`, reversed (hex),
@@ -85,7 +255,7 @@ exactly as in the Electrum protocol.
 | `server.ping` | Keepalive; returns null. |
 | `server.banner` | Server banner text (configurable via `--electrumbanner`). |
 | `server.donation_address` | Configured donation address (empty if unset). |
-| `server.features` | Feature/identity dict: genesis hash, `protocol_min`/`protocol_max` (both `1.4`), hosts, `tweaks` (whether `blockchain.tweaks.subscribe` can be served), `chain_tip` (`true`: answers name the tip they were read at), `asof` / `asof_protocol` ([As of a block](#as-of-a-block)), etc. |
+| `server.features` | Feature/identity dict: genesis hash, `protocol_min`/`protocol_max` ([Protocol version](#protocol-version)), hosts, `tweaks` (whether `blockchain.tweaks.subscribe` can be served), `chain_tip` (`true`: answers name the tip they were read at), `asof` / `asof_protocol` ([As of a block](#as-of-a-block)), etc. |
 | `server.peers.subscribe` | Peer-server discovery list (satd returns an empty set; no peer gossip). |
 
 ### Headers & blocks
@@ -94,8 +264,8 @@ exactly as in the Electrum protocol.
 |---|---|
 | `blockchain.headers.subscribe` | Subscribe to new-tip notifications; returns the current tip header and pushes on each new block. |
 | `blockchain.headers.get` | Fetch a header by height. |
-| `blockchain.block.header` | A block header (with an optional merkle proof to a checkpoint). |
-| `blockchain.block.headers` | A contiguous range of headers (with optional checkpoint proof). |
+| `blockchain.block.header` | A block header. A nonzero `cp_height` (checkpoint proof) is refused. |
+| `blockchain.block.headers` | A contiguous range of headers: one `hex` string below 1.6, a `headers` list from 1.6. A nonzero `cp_height` (checkpoint proof) is refused at every version. |
 
 ### Scripthash (address) queries
 
@@ -116,15 +286,16 @@ exactly as in the Electrum protocol.
 | `blockchain.transaction.get` | Raw transaction by txid (verbose decode optional). Needs `--txindex`. |
 | `blockchain.transaction.get_merkle` | Merkle inclusion proof for a confirmed tx. Needs `--txindex`. |
 | `blockchain.transaction.id_from_pos` | Txid at a `(height, position)`, optionally with a merkle proof. Needs `--txindex`. |
-| `blockchain.transaction.broadcast` | Submit a raw transaction to the network. |
-| `blockchain.transaction.broadcast_package` | Submit a package of transactions (bounded by `--electrummaxbroadcastpackagetxs`). |
+| `blockchain.transaction.broadcast` | Submit a raw transaction to the network, with `sendrawtransaction`'s default limits: a fee above 0.10 BTC/kvB or any value sent to an unspendable output is refused as `mempool reject: <reason>`. |
+| `blockchain.transaction.broadcast_package` | Submit a package, as `submitpackage` does: one child and its direct parents, sorted, the child last, accepted together so the child can pay for a parent below the minimum feerate. Answers `{"success": bool}` plus `errors: [{"txid", "error"}]` for refused members; with `verbose=true`, `submitpackage`'s own answer. A package of another shape, or with a member sending value to an unspendable output (`submitpackage`'s default `maxburnamount`), is a JSON-RPC error; `submitpackage`'s default `maxfeerate` applies. At most 25 transactions, and at most `--electrummaxbroadcastpackagetxs`. Served at every version. |
 
 ### Fees
 
 | Method | Description |
 |---|---|
-| `blockchain.estimatefee` | Estimated fee rate (BTC/kB) for a confirmation target. |
-| `blockchain.relayfee` | The node's minimum relay fee rate. |
+| `blockchain.estimatefee` | Estimated fee rate (BTC/kB) for a confirmation target. The optional `mode` is Core's `ECONOMICAL` (the default) or `CONSERVATIVE`, in any case, as `estimatesmartfee` takes it; any other mode is refused with `unknown estimatefee mode: <MODE>`. |
+| `blockchain.relayfee` | The node's minimum relay fee rate. Below 1.6 only. |
+| `mempool.get_info` | `mempoolminfee`, `minrelaytxfee` and `incrementalrelayfee` in BTC/kvB. From 1.6. |
 | `mempool.get_fee_histogram` | Mempool fee-rate histogram (cached; TTL `--electrumfeehistogramttl`). |
 
 ### Silent payments
@@ -165,13 +336,17 @@ do not describe one chain.
 - A disconnect while a request runs (a reorg, or `invalidateblock`) runs it
   again at the new tip. One that a disconnect interrupts eight times in a
   row is answered with the error `chain view moved`.
+- A reorg is not over until its disconnected transactions have been offered
+  back to the mempool, which would otherwise show a coin they spend as
+  unspent. A request arriving before then waits up to half a second for it,
+  and otherwise is answered with the error `chain view moved`.
 - The mempool part of an answer is read as it is when the request reads it.
 - Errors, and every other method, carry no stamp.
 
 `server.version` also accepts rbitcoin's protocol string `1.4.2-asof`, alone
 or at either end of a `[min, max]` range, and answers with it, so a client
-written for rbitcoin negotiates as it does there. The protocol spoken is
-still 1.4, and the stamps do not depend on it.
+written for rbitcoin negotiates as it does there. The connection is a 1.4.2
+session, and the stamps do not depend on it.
 
 ### As of a block
 
@@ -233,15 +408,24 @@ connection whatever the cap:
   therefore check an announced status by hashing the `get_history` answer
   as received.
 
-Status notifications are computed after every block for every subscribed
-scripthash, and after every mempool change for the subscribed scripthashes
-it touches, by reading each history from the index. That work runs on the
-blocking pool, never on a runtime worker, and block events that arrive while
-one pass is running share the next pass.
+Status notifications are computed by reading each history from the index.
+After a connected block, every subscribed scripthash is recomputed while at
+most `--addrindexmaxfullrecompute` distinct ones are subscribed, which also
+corrects a status that went stale. Those the block touched go first and
+always complete; the others then get `--addrindexfullrecomputebudget`
+milliseconds, in turn, and the next block carries on where the time ran out.
+Blocks that share a pass share its budget. Above that count, only the ones the
+block touched are: the scripts its outputs pay, the scripts its inputs spend,
+and those of mempool transactions spending its outputs. A disconnected block,
+a reorg, missed chain events, or a block whose data cannot be read recomputes
+every subscribed scripthash at any count, with no budget. A mempool change
+recomputes the ones it touches. That work runs on the blocking pool, never on
+a runtime worker, and block events that arrive while one pass is running share
+the next pass.
 
 ### Subscription limits
 
-Two caps apply to `blockchain.scripthash.subscribe`:
+Three caps apply to `blockchain.scripthash.subscribe`:
 
 - `--electrummaxsubsperconn` (default `10000`) bounds one connection. A
   desktop wallet subscribes every address it has used plus its gap-limit
@@ -253,6 +437,11 @@ Two caps apply to `blockchain.scripthash.subscribe`:
   too. Once it is full, every further subscribe of a new scripthash is
   refused with `subscribe: subscription cap reached (N scripthashes)`,
   whichever connection asks.
+- `--electrummaxsubsperclient` (default `10000` with
+  `--electrumproxyprotocol=1`, else off) bounds one client across all its
+  connections, so a client that opens more connections gets no more of the
+  registry. Loopback clients are exempt unless they come through a PROXY
+  listener.
 
 With the defaults, five connections at their own cap fill the server-wide
 registry while 59 of the 64 connection slots are still free, and satd logs
@@ -261,10 +450,27 @@ first, set `--addrindexsubscriptions` to at least
 `--electrummaxconns` × `--electrummaxsubsperconn` (640,000 with the
 defaults), plus room for the Esplora SSE streams you serve. Each subscribed
 scripthash costs about 4.6 KB of memory (about 230 MB for a full default
-registry) and a history read after every block (tens of microseconds for a
-short history on a warm index, more for a long one), so size it to the
-wallets you serve. `--addrindexsubscriptions` can be
+registry) and, up to `--addrindexmaxfullrecompute`, a history read after every
+block (tens of microseconds for a short history on a warm index, more for a
+long one), so size it to the wallets you serve. `--addrindexsubscriptions` can be
 changed with `SIGHUP`; lowering it does not drop existing subscriptions.
+
+`--addrindexmaxfullrecompute` (default `1000`, changeable with `SIGHUP`) is
+not a cap on subscriptions: reaching it refuses and drops nothing. It is the
+most distinct scripthashes, server-wide, for which every block recomputes all
+of them. Above it a block recomputes only the ones it touched; `0` always
+does. It counts scripthashes, not their transactions. satd logs when a pass
+finds the count on the other side of it.
+
+`--addrindexfullrecomputebudget` (milliseconds, default `2000`, changeable
+with `SIGHUP`) bounds that pass for the scripthashes the block did not touch;
+`0` is no limit. It is checked between scripthashes, never inside one history
+read, so one busy history can overrun it, and every pass recomputes at least
+one untouched scripthash. The scripthashes a block did touch are outside it.
+
+For both, a value that is no whole number refuses to start, on the command
+line and in `bitcoin.conf`, where an empty value (`key=`) counts as one: to
+unset a setting, remove or comment out its line.
 
 `blockchain.tweaks.subscribe` also pushes notifications, but it is a bounded
 chunk rather than a standing subscription — it ends itself with
@@ -396,9 +602,8 @@ backend.
   wire carries an ordinal.
 - **Histories over the cap are refused**, not truncated: see
   [History cap](#history-cap).
-- satd advertises a single protocol version (`protocol_min == protocol_max
-  == 1.4`); it does not negotiate a range. The one other string it accepts
-  is rbitcoin's `1.4.2-asof` ([Chain-tip stamps](#chain-tip-stamps)).
+- satd does not require `server.version` to be the first message, as
+  ElectrumX does; see [Protocol version](#protocol-version).
 - `server.peers.subscribe` returns an empty list: satd does not participate
   in Electrum peer gossip.
 - **OP_RETURN-pruned blocks** (`pruneopreturn`, see

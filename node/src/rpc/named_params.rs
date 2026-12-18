@@ -111,13 +111,19 @@ const SATD_SLOT_ALIASES: &[&str] = &["allowquarantined"];
 const SATD_EXTRA_ARGS: &[(&str, &str)] = &[("createpsbt", "psbt_version")];
 
 pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
+    // Generated rows, one per line: `gen-named-params.py --check` compares
+    // them line by line, so rustfmt must not reflow them.
+    #[rustfmt::skip]
     let args: &'static [ArgSpec] = match method {
+        "abortprivatebroadcast" => &[("id", false)],
         "addconnection" => &[("address", false), ("connection_type", false), ("v2transport", false)],
         "addnode" => &[("node", false), ("command", false), ("v2transport", false)],
         "addpeeraddress" => &[("address", false), ("port", false), ("tried", false)],
         "analyzepsbt" => &[("psbt", false)],
         "backfillindex" => &[("index_name", false)],
         "cancelindex" => &[("index_name", false)],
+        // SATD_ONLY: checkcrawlnode
+        "checkcrawlnode" => &[("address", false), ("requester", false)],
         "clearbanned" => &[],
         "combinepsbt" => &[("txs", false)],
         "combinerawtransaction" => &[("txs", false)],
@@ -134,6 +140,8 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         // SATD_ONLY: deriveaddresses, getdescriptorinfo
         "deriveaddresses" => &[("descriptor", false), ("range", false)],
         "disconnectnode" => &[("address", false), ("nodeid", false)],
+        // SATD_ONLY: dumpcrawlsnapshot
+        "dumpcrawlsnapshot" => &[("raw", false)],
         "dumptxoutset" => &[("path", false), ("type", false), ("rollback", true), ("in_memory", true), ("options", false)],
         "echo" => &[("arg0", false), ("arg1", false), ("arg2", false), ("arg3", false), ("arg4", false), ("arg5", false), ("arg6", false), ("arg7", false), ("arg8", false), ("arg9", false)],
         "echoipc" => &[("arg", false)],
@@ -144,6 +152,8 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         // SATD_ONLY: exportnapsnapshot
         "exportnapsnapshot" => &[("path", false)],
         "finalizepsbt" => &[("psbt", false), ("extract", false)],
+        // SATD_ONLY: fingerprintnode
+        "fingerprintnode" => &[("address", false)],
         "generate" => &[],
         "generateblock" => &[("output", false), ("transactions", false), ("submit", false)],
         "generatetoaddress" => &[("nblocks", false), ("address", false), ("maxtries", false)],
@@ -169,6 +179,11 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         "getchaintxstats" => &[("nblocks", false), ("blockhash", false)],
         "getconfig" => &[],
         "getconnectioncount" => &[],
+        "getcrawlinfo" => &[],
+        // SATD_ONLY: getcrawlnodes
+        "getcrawlnodes" => &[("verbose", false)],
+        // SATD_ONLY: getcrawluseragents
+        "getcrawluseragents" => &[("count", false)],
         "getdeploymentinfo" => &[("blockhash", false)],
         "getdescriptorinfo" => &[("descriptor", false)],
         "getdifficulty" => &[],
@@ -176,8 +191,10 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         "getindexinfo" => &[("index_name", false)],
         "getmemoryinfo" => &[("mode", false)],
         "getmempoolancestors" => &[("txid", false), ("verbose", false)],
+        "getmempoolcluster" => &[("txid", false)],
         "getmempooldescendants" => &[("txid", false), ("verbose", false)],
         "getmempoolentry" => &[("txid", false)],
+        "getmempoolfeeratediagram" => &[],
         "getmempoolhistory" => &[("since_secs", false)],
         "getmempoolinfo" => &[],
         "getmempoolsummary" => &[("top_n", false)],
@@ -191,9 +208,16 @@ pub fn arg_names(method: &str) -> Option<&'static [ArgSpec]> {
         "getopreturnpruneinfo" => &[],
         "getorphaninfo" => &[],
         "getorphantxs" => &[("verbosity", false)],
+        // SATD_ONLY: getpeerbehavior
+        "getpeerbehavior" => &[("peer_id", false)],
         "getpeerinfo" => &[],
+        // SATD_ONLY: getpeersurvey
+        "getpeersurvey" => &[("verbose", false)],
+        // SATD_ONLY: getpeersurveyuseragents
+        "getpeersurveyuseragents" => &[("count", false)],
         "getpolicyinfo" => &[],
         "getprioritisedtransactions" => &[],
+        "getprivatebroadcastinfo" => &[],
         "getquarantineentry" => &[("txid", false)],
         "getquarantineinfo" => &[],
         "getrawaddrman" => &[],
@@ -337,51 +361,171 @@ fn check_arity(method: &str, specs: &[ArgSpec], given: usize) -> Result<(), Erro
 /// and the handler parses the array again, so counting must not cost a second
 /// full materialisation.
 fn count_slots(body: &str) -> Option<usize> {
-    serde_json::from_str::<Vec<&serde_json::value::RawValue>>(body).ok().map(|v| v.len())
+    serde_json::from_str::<Vec<&serde_json::value::RawValue>>(body)
+        .ok()
+        .map(|v| v.len())
 }
 
 /// Every method known to the named-parameter table, in the same order as the
 /// `match` arm above. Used by the `help("dump_all_command_conversions")` RPC
 /// to build the conversion table that Core's `rpc_help.py` test validates.
 pub(crate) const ALL_METHODS: &[&str] = &[
-    "addconnection", "addnode", "addpeeraddress", "analyzepsbt", "backfillindex", "cancelindex", "clearbanned",
-    "combinepsbt", "combinerawtransaction", "converttopsbt", "createnapattestation", "createpsbt",
-    "createrawtransaction", "decodepsbt", "decoderawtransaction", "decodescript",
-    "deriveaddresses", "disconnectnode", "dumptxoutset",
-    "echo", "echoipc", "echojson",
-    "estimatefees", "estimaterawfee", "estimatesmartfee", "exportnapsnapshot",
-    "finalizepsbt", "generate", "generateblock", "generatetoaddress",
+    "abortprivatebroadcast",
+    "addconnection",
+    "addnode",
+    "addpeeraddress",
+    "analyzepsbt",
+    "backfillindex",
+    "cancelindex",
+    "checkcrawlnode",
+    "clearbanned",
+    "combinepsbt",
+    "combinerawtransaction",
+    "converttopsbt",
+    "createnapattestation",
+    "createpsbt",
+    "createrawtransaction",
+    "decodepsbt",
+    "decoderawtransaction",
+    "decodescript",
+    "deriveaddresses",
+    "disconnectnode",
+    "dumpcrawlsnapshot",
+    "dumptxoutset",
+    "echo",
+    "echoipc",
+    "echojson",
+    "estimatefees",
+    "estimaterawfee",
+    "estimatesmartfee",
+    "exportnapsnapshot",
+    "finalizepsbt",
+    "fingerprintnode",
+    "generate",
+    "generateblock",
+    "generatetoaddress",
     "generatetodescriptor",
-    "getaddednodeinfo", "getaddressbalance", "getaddrmaninfo", "getaddresshistory",
-    "getaddressutxos", "getbestblockhash", "getblock", "getblockchaininfo",
-    "getblockcount", "getblockfileaudit", "getblockfilter", "getblockfrompeer",
-    "getblockhash", "getblockheader", "getblockstats", "getblocktemplate",
-    "getchainstates", "getchaintips", "getchaintxstats", "getconfig",
-    "getconnectioncount", "getdeploymentinfo", "getdescriptorinfo", "getdifficulty",
-    "getibdprogress", "getindexinfo",
+    "getaddednodeinfo",
+    "getaddressbalance",
+    "getaddrmaninfo",
+    "getaddresshistory",
+    "getaddressutxos",
+    "getbestblockhash",
+    "getblock",
+    "getblockchaininfo",
+    "getblockcount",
+    "getblockfileaudit",
+    "getblockfilter",
+    "getblockfrompeer",
+    "getblockhash",
+    "getblockheader",
+    "getblockstats",
+    "getblocktemplate",
+    "getchainstates",
+    "getchaintips",
+    "getchaintxstats",
+    "getconfig",
+    "getconnectioncount",
+    "getcrawlinfo",
+    "getcrawlnodes",
+    "getcrawluseragents",
+    "getdeploymentinfo",
+    "getdescriptorinfo",
+    "getdifficulty",
+    "getibdprogress",
+    "getindexinfo",
     "getmemoryinfo",
-    "getmempoolancestors", "getmempooldescendants", "getmempoolentry",
-    "getmempoolhistory", "getmempoolinfo", "getmempoolsummary",
-    "getmininginfo", "getnapreport", "getnettotals",
-    "getnetworkhashps", "getnetworkinfo", "getnodeaddresses", "getopreturnpruneinfo", "getorphaninfo", "getorphantxs", "getpeerinfo",
-    "getpolicyinfo", "getprioritisedtransactions", "getquarantineentry",
-    "getquarantineinfo", "getrawaddrman", "getrawmempool",
-    "getrawtransaction", "getreorghistory", "getrpcinfo", "getserverstatus",
-    "getsatdindexinfo", "getsilentpaymentblockdata", "getstoragefootprint", "getstratuminfo",
-    "getsysteminfo", "gettxout",
-    "gettxoutproof", "gettxoutsetinfo", "gettxspendingprevout",
-    "getwarnings", "getzmqnotifications",
-    "help", "invalidateblock", "joinpsbts", "listbanned", "listnapaggregate", "listnapattestations",
-    "listquarantine", "loadtxoutset", "logging",
-    "pauseindex", "ping", "policytest", "preciousblock", "prioritisetransaction",
+    "getmempoolancestors",
+    "getmempoolcluster",
+    "getmempooldescendants",
+    "getmempoolentry",
+    "getmempoolfeeratediagram",
+    "getmempoolhistory",
+    "getmempoolinfo",
+    "getmempoolsummary",
+    "getmininginfo",
+    "getnapreport",
+    "getnettotals",
+    "getnetworkhashps",
+    "getnetworkinfo",
+    "getnodeaddresses",
+    "getopreturnpruneinfo",
+    "getorphaninfo",
+    "getorphantxs",
+    "getpeerbehavior",
+    "getpeerinfo",
+    "getpeersurvey",
+    "getpeersurveyuseragents",
+    "getpolicyinfo",
+    "getprioritisedtransactions",
+    "getprivatebroadcastinfo",
+    "getquarantineentry",
+    "getquarantineinfo",
+    "getrawaddrman",
+    "getrawmempool",
+    "getrawtransaction",
+    "getreorghistory",
+    "getrpcinfo",
+    "getserverstatus",
+    "getsatdindexinfo",
+    "getsilentpaymentblockdata",
+    "getstoragefootprint",
+    "getstratuminfo",
+    "getsysteminfo",
+    "gettxout",
+    "gettxoutproof",
+    "gettxoutsetinfo",
+    "gettxspendingprevout",
+    "getwarnings",
+    "getzmqnotifications",
+    "help",
+    "invalidateblock",
+    "joinpsbts",
+    "listbanned",
+    "listnapaggregate",
+    "listnapattestations",
+    "listquarantine",
+    "loadtxoutset",
+    "logging",
+    "pauseindex",
+    "ping",
+    "policytest",
+    "preciousblock",
+    "prioritisetransaction",
     "pruneblockchain",
-    "reconsiderblock", "removenapattestation", "replaynapsnapshot", "resumeindex", "savemempool", "scantxoutset",
-    "sendmsgtopeer", "sendrawtransaction", "setban", "setmocktime", "setnetworkactive",
-    "signmessagewithprivkey", "signrawtransactionwithkey", "stop", "stripopreturns", "submitblock", "submitheader",
-    "submitnapattestation", "submitpackage", "subscribemempool", "syncwithvalidationinterfacequeue",
-    "testmempoolaccept", "unsubscribemempool", "uptime",
-    "utxoupdatepsbt", "validateaddress", "verifybip322", "verifychain", "verifymessage", "verifytxoutproof",
-    "waitforblock", "waitforblockheight", "waitfornewblock",
+    "reconsiderblock",
+    "removenapattestation",
+    "replaynapsnapshot",
+    "resumeindex",
+    "savemempool",
+    "scantxoutset",
+    "sendmsgtopeer",
+    "sendrawtransaction",
+    "setban",
+    "setmocktime",
+    "setnetworkactive",
+    "signmessagewithprivkey",
+    "signrawtransactionwithkey",
+    "stop",
+    "stripopreturns",
+    "submitblock",
+    "submitheader",
+    "submitnapattestation",
+    "submitpackage",
+    "subscribemempool",
+    "syncwithvalidationinterfacequeue",
+    "testmempoolaccept",
+    "unsubscribemempool",
+    "uptime",
+    "utxoupdatepsbt",
+    "validateaddress",
+    "verifybip322",
+    "verifychain",
+    "verifymessage",
+    "verifytxoutproof",
+    "waitforblock",
+    "waitforblockheight",
+    "waitfornewblock",
 ];
 
 /// Build the conversion table for `help("dump_all_command_conversions")`.
@@ -724,8 +868,8 @@ mod tests {
     #[test]
     fn satd_extra_args_are_trailing() {
         for (method, extra) in SATD_EXTRA_ARGS {
-            let row = arg_names(method)
-                .unwrap_or_else(|| panic!("{method} has no named-parameter row"));
+            let row =
+                arg_names(method).unwrap_or_else(|| panic!("{method} has no named-parameter row"));
             assert_eq!(
                 row.last().map(|(name, _)| *name),
                 Some(*extra),
@@ -765,11 +909,19 @@ mod tests {
     #[test]
     fn a_surplus_positional_argument_is_refused() {
         let err = dispatch("getblockheader", json!(["ff", true, "EXTRA", 99])).unwrap_err();
-        assert_eq!(err.code(), -1, "Core's HelpResult surfaces as RPC_MISC_ERROR");
+        assert_eq!(
+            err.code(),
+            -1,
+            "Core's HelpResult surfaces as RPC_MISC_ERROR"
+        );
         // Core's message is the help text, which begins with the method name;
         // `rpc_estimatefee.py` and `rpc_blockchain.py` assert exactly that
         // substring, so it has to lead here too.
-        assert!(err.message().starts_with("getblockheader"), "{}", err.message());
+        assert!(
+            err.message().starts_with("getblockheader"),
+            "{}",
+            err.message()
+        );
         assert!(err.message().contains('4'), "{}", err.message());
     }
 
@@ -779,7 +931,11 @@ mod tests {
     fn a_method_with_no_arguments_refuses_all_of_them() {
         let err = dispatch("getblockcount", json!([1, 2, 3])).unwrap_err();
         assert_eq!(err.code(), -1);
-        assert!(err.message().contains("takes no arguments"), "{}", err.message());
+        assert!(
+            err.message().contains("takes no arguments"),
+            "{}",
+            err.message()
+        );
         // ... and still accepts the empty array every client sends.
         dispatch("getblockcount", json!([])).unwrap();
     }
@@ -827,12 +983,23 @@ mod tests {
     /// the limit. Core checks the transformed params for the same reason.
     #[test]
     fn a_named_call_is_translated_and_then_counted() {
-        let out = dispatch("getblockheader", json!({"blockhash": "ff", "verbose": false})).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!(["ff", false]));
+        let out = dispatch(
+            "getblockheader",
+            json!({"blockhash": "ff", "verbose": false}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!(["ff", false])
+        );
 
         let err = dispatch("getblockheader", json!({"args": ["ff", true, "EXTRA"]})).unwrap_err();
         assert_eq!(err.code(), -1, "an oversized `args` array is still surplus");
-        assert!(err.message().starts_with("getblockheader"), "{}", err.message());
+        assert!(
+            err.message().starts_with("getblockheader"),
+            "{}",
+            err.message()
+        );
     }
 
     /// Params that are not an array satd can read are left to the layer that
@@ -840,9 +1007,8 @@ mod tests {
     #[test]
     fn unreadable_params_are_passed_through() {
         for params in [json!("not-an-array"), json!(7), json!(null)] {
-            dispatch("getblockcount", params.clone()).unwrap_or_else(|e| {
-                panic!("{params} must pass through, got {}", e.message())
-            });
+            dispatch("getblockcount", params.clone())
+                .unwrap_or_else(|e| panic!("{params} must pass through, got {}", e.message()));
         }
     }
 
@@ -869,12 +1035,19 @@ mod tests {
 
         // Either name alone still resolves to the shared slot.
         assert_eq!(
-            map("sendrawtransaction", json!({"hexstring": "0200", "maxfeerate": 0})).unwrap(),
+            map(
+                "sendrawtransaction",
+                json!({"hexstring": "0200", "maxfeerate": 0})
+            )
+            .unwrap(),
             vec![json!("0200"), json!(0)]
         );
         assert_eq!(
-            map("sendrawtransaction", json!({"hexstring": "0200", "allowquarantined": true}))
-                .unwrap(),
+            map(
+                "sendrawtransaction",
+                json!({"hexstring": "0200", "allowquarantined": true})
+            )
+            .unwrap(),
             vec![json!("0200"), json!(true)]
         );
     }
@@ -940,8 +1113,11 @@ mod tests {
     fn using_both_spellings_of_one_arg_reports_the_second_as_unknown() {
         // Core resolves the first alias present and leaves the other in the
         // map, so it falls out of the unknown-parameter check.
-        let err = map("getblock", json!({"blockhash": "ab", "verbosity": 1, "verbose": 2}))
-            .unwrap_err();
+        let err = map(
+            "getblock",
+            json!({"blockhash": "ab", "verbosity": 1, "verbose": 2}),
+        )
+        .unwrap_err();
         assert_eq!(err, "Unknown named parameter verbose");
     }
 
@@ -950,7 +1126,11 @@ mod tests {
         // Naming only the third argument has to push the first two out as
         // nulls, or `blockhash` would arrive as `verbosity`.
         assert_eq!(
-            map("getrawtransaction", json!({"txid": "ff", "blockhash": "aa"})).unwrap(),
+            map(
+                "getrawtransaction",
+                json!({"txid": "ff", "blockhash": "aa"})
+            )
+            .unwrap(),
             vec![json!("ff"), Value::Null, json!("aa")]
         );
     }
@@ -1016,8 +1196,16 @@ mod tests {
         // The layer passes unknown methods through, so a missing row is a
         // silent Core-compat gap rather than an error. Spot-check the
         // generated table has not lost its Core-derived entries.
-        for m in ["getblock", "sendrawtransaction", "createrawtransaction", "addnode"] {
-            assert!(arg_names(m).is_some_and(|a| !a.is_empty()), "{m} lost its args");
+        for m in [
+            "getblock",
+            "sendrawtransaction",
+            "createrawtransaction",
+            "addnode",
+        ] {
+            assert!(
+                arg_names(m).is_some_and(|a| !a.is_empty()),
+                "{m} lost its args"
+            );
         }
         // satd-only methods take the names the Operator Manual documents.
         assert_eq!(
@@ -1057,14 +1245,21 @@ mod tests {
         // Manual tells operators to pass it by name. Without the alias that call
         // is rejected as an unknown parameter and the transaction is not sent.
         assert_eq!(
-            map("sendrawtransaction", json!({"hexstring": "0200", "allowquarantined": true}))
-                .unwrap(),
+            map(
+                "sendrawtransaction",
+                json!({"hexstring": "0200", "allowquarantined": true})
+            )
+            .unwrap(),
             vec![json!("0200"), json!(true)]
         );
         // Core's own name still binds the same slot, so Core clients are
         // unaffected.
         assert_eq!(
-            map("sendrawtransaction", json!({"hexstring": "0200", "maxfeerate": 0.1})).unwrap(),
+            map(
+                "sendrawtransaction",
+                json!({"hexstring": "0200", "maxfeerate": 0.1})
+            )
+            .unwrap(),
             vec![json!("0200"), json!(0.1)]
         );
     }
@@ -1076,7 +1271,11 @@ mod tests {
         // later argument is not silently promoted into it. `contains_key`
         // rather than `is_null` is what keeps that true.
         assert_eq!(
-            map("getblock", json!({"blockhash": "ab", "verbosity": Value::Null})).unwrap(),
+            map(
+                "getblock",
+                json!({"blockhash": "ab", "verbosity": Value::Null})
+            )
+            .unwrap(),
             vec![json!("ab"), Value::Null]
         );
     }

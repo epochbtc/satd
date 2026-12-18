@@ -9,11 +9,15 @@ pub mod consistency;
 pub mod disconnect;
 pub mod events;
 pub mod height_index_repair;
+pub mod params;
 pub mod pin;
 pub mod prefetch;
 pub mod reorg_log;
-pub mod replay_plan;
 pub mod repair;
+pub mod replay_plan;
+pub mod signet_datadir;
 pub mod state;
 pub mod tip_ancestry;
 pub mod verification_progress;
+
+pub use params::Chain;

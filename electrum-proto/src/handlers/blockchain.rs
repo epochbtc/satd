@@ -32,9 +32,11 @@ use crate::merkle::compute_merkle_branch;
 use crate::state::ElectrumState;
 use crate::status::{compute_status_hash, mempool_facts, status_hash_to_json};
 use crate::types::{
-    BalanceResponse, FeeHistogramEntry, GetMerkleResponse, HeadersResponse,
-    HistoryEntry as WireHistoryEntry, ListUnspentEntry, ScripthashHex, TxidHex, merkle_node_to_hex, parse_wire_scripthash,
+    BalanceResponse, FeeHistogramEntry, GetMerkleResponse, HeadersListResponse, HeadersResponse,
+    HistoryEntry as WireHistoryEntry, ListUnspentEntry, ScripthashHex, TxidHex, merkle_node_to_hex,
+    parse_wire_scripthash,
 };
+use crate::version::ProtocolVersion;
 
 // ── blockchain.headers.* ──────────────────────────────────────────
 
@@ -87,7 +89,15 @@ pub fn block_header(state: &ElectrumState, params: Value) -> Result<Value, JsonR
     Ok(Value::String(hex::encode(serialize(&header))))
 }
 
-pub fn block_headers(state: &ElectrumState, params: Value) -> Result<Value, JsonRpcError> {
+/// `blockchain.block.headers(start_height, count[, cp_height])`. From
+/// protocol 1.6 the headers are a list (`headers`), before it one
+/// concatenated string (`hex`). A nonzero `cp_height` is refused at every
+/// version: satd does not build checkpoint proofs.
+pub fn block_headers(
+    state: &ElectrumState,
+    params: Value,
+    version: &ProtocolVersion,
+) -> Result<Value, JsonRpcError> {
     // `(start_height, count, [cp_height])` — same `cp_height`
     // semantics as `block_header`. Reject nonzero values until
     // checkpoint proofs are implemented (M3, review round 1).
@@ -103,24 +113,28 @@ pub fn block_headers(state: &ElectrumState, params: Value) -> Result<Value, Json
     let max = state.config.max_headers_per_request;
     let want = count_req.min(max);
 
-    // Build the concatenated raw-header hex up to the tip, returning
-    // however many we actually got (`count` may be < requested if
-    // start runs past tip).
-    let mut hex_buf = String::new();
-    let mut got = 0u32;
+    // Every header up to the tip, as hex: `count` may be < requested if
+    // start runs past tip.
+    let mut headers: Vec<String> = Vec::new();
     for h in start..start.saturating_add(want) {
         match state.electrum_extras.header_at(h) {
-            Some(header) => {
-                hex_buf.push_str(&hex::encode(serialize(&header)));
-                got += 1;
-            }
+            Some(header) => headers.push(hex::encode(serialize(&header))),
             None => break,
         }
     }
+    let count = headers.len() as u32;
 
+    if *version >= ProtocolVersion::new(&[1, 6]) {
+        return Ok(serde_json::to_value(HeadersListResponse {
+            count,
+            headers,
+            max,
+        })
+        .unwrap());
+    }
     let resp = HeadersResponse {
-        count: got,
-        hex: hex_buf,
+        count,
+        hex: headers.concat(),
         max,
     };
     Ok(serde_json::to_value(&resp).unwrap())
@@ -318,14 +332,21 @@ impl<'a> LateFacts<'a> {
             let prev = input.previous_output;
             let value = if let Some(entry) = self.state.mempool.get(&prev.txid) {
                 unconfirmed_parent = true;
-                entry.tx.output.get(prev.vout as usize).map(|o| o.value.to_sat())
+                entry
+                    .tx
+                    .output
+                    .get(prev.vout as usize)
+                    .map(|o| o.value.to_sat())
             } else {
                 let pin = *self.pin;
                 self.confirmed(&prev.txid).and_then(|(parent, height)| {
                     if !pin.covers(*height) {
                         unconfirmed_parent = true;
                     }
-                    parent.output.get(prev.vout as usize).map(|o| o.value.to_sat())
+                    parent
+                        .output
+                        .get(prev.vout as usize)
+                        .map(|o| o.value.to_sat())
                 })
             };
             input_sum = input_sum.zip(value).and_then(|(sum, v)| sum.checked_add(v));
@@ -357,7 +378,11 @@ fn spends_above_pin(state: &ElectrumState, tx: &Transaction, pin: &Pin) -> bool 
 
 /// Whether `sh` has a transaction confirmed above the pin: one read of the
 /// newest confirmed transaction.
-fn confirmed_above(state: &ElectrumState, sh: &node_index::Scripthash, pin: &Pin) -> Result<bool, JsonRpcError> {
+fn confirmed_above(
+    state: &ElectrumState,
+    sh: &node_index::Scripthash,
+    pin: &Pin,
+) -> Result<bool, JsonRpcError> {
     let newest = state
         .address_index
         .confirmed_txs_newest_first(sh, None, 1)
@@ -473,7 +498,9 @@ pub fn scripthash_get_balance(
             // under every attempt are a chain view that would not settle.
             attempt += 1;
             if attempt >= node::chain::pin::VIEW_ATTEMPTS {
-                return Err(JsonRpcError::bad_request(node::chain::pin::CHAIN_VIEW_MOVED));
+                return Err(JsonRpcError::bad_request(
+                    node::chain::pin::CHAIN_VIEW_MOVED,
+                ));
             }
         }
     };
@@ -553,7 +580,8 @@ pub fn scripthash_listunspent(
     // mempool height. One spent above the pin is gone from the coin set: as
     // of the pin it had an unconfirmed spend, and a confirmed output with a
     // mempool spend is not listed.
-    let (mut out, mut late): (Vec<ListUnspentEntry>, Vec<ListUnspentEntry>) = (Vec::new(), Vec::new());
+    let (mut out, mut late): (Vec<ListUnspentEntry>, Vec<ListUnspentEntry>) =
+        (Vec::new(), Vec::new());
     let mut facts = LateFacts::new(state, pin);
     for u in utxos {
         // Drop confirmed UTXOs whose outpoint is consumed by a
@@ -744,7 +772,11 @@ pub fn scripthash_unsubscribe(
 
 // ── blockchain.transaction.* ──────────────────────────────────────
 
-pub fn transaction_get(state: &ElectrumState, params: Value, pin: &Pin) -> Result<Value, JsonRpcError> {
+pub fn transaction_get(
+    state: &ElectrumState,
+    params: Value,
+    pin: &Pin,
+) -> Result<Value, JsonRpcError> {
     // `(txid, [verbose])` — `verbose=false` (default) returns the hex
     // string. `verbose=true` returns the full JSON shape Bitcoin Core
     // produces for `getrawtransaction <txid> 1`, which is what
@@ -771,7 +803,7 @@ pub fn transaction_get(state: &ElectrumState, params: Value, pin: &Pin) -> Resul
         {
             let tx = entry.tx;
             (
-                StoredTx { txid, wtxid: tx.compute_wtxid(), stripped: None, tx },
+                StoredTx { txid, wtxid: node::validation::decode::wtxid(&tx), stripped: None, tx },
                 None,
             )
         } else if let Some(stored) = state.electrum_extras.stored_tx(&txid) {
@@ -788,15 +820,19 @@ pub fn transaction_get(state: &ElectrumState, params: Value, pin: &Pin) -> Resul
                 confirmations: pin.height.saturating_sub(c.height).saturating_add(1),
             });
             if location.is_none() && !pin.mempool {
-                return Err(JsonRpcError::bad_request(format!("tx not found: {txid}")));
+                return Err(JsonRpcError::tx_not_found());
             }
             (stored, location)
         } else {
-            return Err(JsonRpcError::bad_request(format!("tx not found: {txid}")));
+            return Err(JsonRpcError::tx_not_found());
         };
 
     if verbose {
-        Ok(verbose_transaction_json(&stored, location.as_ref(), state.network))
+        Ok(verbose_transaction_json(
+            &stored,
+            location.as_ref(),
+            state.network,
+        ))
     } else if stored.stripped.is_some() {
         // The filled bytes are not the transaction: never serve them.
         Err(JsonRpcError::bad_request(TX_DATA_STRIPPED))
@@ -807,7 +843,8 @@ pub fn transaction_get(state: &ElectrumState, params: Value, pin: &Pin) -> Resul
 
 /// The error for a request that needs an OP_RETURN-stripped transaction's
 /// bytes.
-pub(crate) const TX_DATA_STRIPPED: &str = "transaction data not available (OP_RETURN data stripped)";
+pub(crate) const TX_DATA_STRIPPED: &str =
+    "transaction data not available (OP_RETURN data stripped)";
 
 /// Confirmation envelope used by [`verbose_transaction_json`].
 /// `height` is captured for symmetry with Core's verbose tx response
@@ -839,9 +876,11 @@ struct TxLocation {
 ///   strings (e.g. `0.00050000`); serde_json renders f64 without
 ///   trailing zeros (`0.0005`). Both parse to the same numeric value;
 ///   wallets that consume `value` numerically are unaffected.
-/// - `scriptSig.asm` / `scriptPubKey.asm` use rust-bitcoin's `Display`
-///   impl on `Script`, which matches Bitcoin Core's `ScriptToAsmStr`
-///   for all standard opcodes.
+/// - `scriptSig.asm` / `scriptPubKey.asm` are Bitcoin Core's
+///   `ScriptToAsmStr`, the scriptSig's with its sighash decode, as
+///   satd's `getrawtransaction` writes them.
+/// - `scriptPubKey.desc` is the inferred descriptor Core's `ScriptToUniv`
+///   adds.
 /// - `coinbase` variant of `vin[]` omits txid/vout/scriptSig per Core.
 /// - `txinwitness` is omitted (not present in JSON) for non-segwit
 ///   inputs, matching Core.
@@ -883,7 +922,7 @@ fn verbose_transaction_json(
                     "txid": input.previous_output.txid.to_string(),
                     "vout": input.previous_output.vout,
                     "scriptSig": {
-                        "asm": format!("{}", input.script_sig),
+                        "asm": node::rpc::script_asm::script_to_asm_str(input.script_sig.as_bytes(), true),
                         "hex": hex::encode(input.script_sig.as_bytes()),
                     },
                     "sequence": input.sequence.0,
@@ -903,7 +942,8 @@ fn verbose_transaction_json(
         .enumerate()
         .map(|(n, output)| {
             let mut spk = json!({
-                "asm": format!("{}", output.script_pubkey),
+                "asm": node::rpc::script_asm::script_to_asm_str(output.script_pubkey.as_bytes(), false),
+                "desc": node::rpc::descriptor::infer_descriptor(&output.script_pubkey, network),
                 "hex": hex::encode(output.script_pubkey.as_bytes()),
                 "type": script_type_label(&output.script_pubkey),
             });
@@ -944,7 +984,8 @@ fn verbose_transaction_json(
         for (vout, script_len) in stripped {
             if let Some(out) = result["vout"].get_mut(*vout as usize) {
                 out["scriptPubKey"] = json!({
-                    "asm": format!("{}", bare),
+                    "asm": node::rpc::script_asm::script_to_asm_str(bare.as_bytes(), false),
+                    "desc": node::rpc::descriptor::infer_descriptor(&bare, network),
                     "hex": hex::encode(bare.as_bytes()),
                     "type": script_type_label(&bare),
                     "stripped_size": script_len,
@@ -1032,6 +1073,11 @@ pub fn transaction_broadcast(state: &ElectrumState, params: Value) -> Result<Val
         .map_err(|e| JsonRpcError::invalid_params(format!("bad hex: {e}")))?;
     let tx: Transaction =
         deserialize(&bytes).map_err(|e| JsonRpcError::invalid_params(format!("decode: {e}")))?;
+    // `sendrawtransaction`'s default `maxburnamount` and `maxfeerate`: the
+    // wire protocol carries neither, and a server that forwards to Core's
+    // `sendrawtransaction` gets its defaults. Refused as a mempool reject.
+    node::rpc::rawtx::broadcast_default_checks(&state.chain, &state.mempool, &tx)
+        .map_err(|(_code, msg)| JsonRpcError::bad_request(format!("mempool reject: {msg}")))?;
     // Accept + announce in one step so the tx actually propagates — a bare
     // mempool accept leaves it sitting on this node, unannounced.
     let txid = state
@@ -1045,19 +1091,21 @@ pub fn transaction_broadcast(state: &ElectrumState, params: Value) -> Result<Val
     Ok(Value::String(txid.to_string()))
 }
 
-/// `blockchain.transaction.broadcast_package(txs[, verbose])` — accept
-/// an array of hex-encoded transactions and submit each to the local
-/// mempool. The return shape mirrors `romanz/electrs`'s non-verbose
-/// path: `{"success": <bool>}` when every tx accepted, plus an
-/// `"errors": [{"txid": ..., "error": ...}, ...]` array for any
-/// rejections. `success` is true only when no rejections occurred.
+/// `blockchain.transaction.broadcast_package(raw_txs[, verbose])` — Core's
+/// `submitpackage` (spesmilo/electrum-protocol `b3db795b`,
+/// `protocol-methods.rst`): a child and its parents, sorted, the child last,
+/// accepted as one package so a parent below the minimum feerate is carried
+/// by its child (CPFP). Served at every version (satd served it at 1.4
+/// before the spec added it at 1.6).
 ///
-/// `verbose=true` is accepted but treated as identical to `false` —
-/// electrs forwards bitcoind's full `submitpackage` JSON in verbose
-/// mode; satd doesn't have a package-level submission API yet (the
-/// Mempool admits per-tx). Documenting this divergence as a known
-/// v1 limitation; clients that pass `verbose=true` get the same
-/// summary shape and can cross-check against per-tx broadcast.
+/// - `verbose=false`: `{"success": bool}`, plus `"errors": [{"txid",
+///   "error"}]` for each member the mempool refused. `success` is whether
+///   `package_msg` is `success`, as in ElectrumX.
+/// - `verbose=true`: the `submitpackage` answer itself.
+///
+/// A package that is not one child with its direct parents is a JSON-RPC
+/// error, as `submitpackage` makes it, worded as ElectrumX words a daemon
+/// error. Every newly accepted member is announced to peers.
 pub fn transaction_broadcast_package(
     state: &ElectrumState,
     params: Value,
@@ -1066,7 +1114,15 @@ pub fn transaction_broadcast_package(
     let txs_array = arr[0].as_array().ok_or_else(|| {
         JsonRpcError::invalid_params("first arg must be an array of tx hex strings")
     })?;
-    let _verbose = arr.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+    let verbose = arr.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // `-privatebroadcast`: single transactions go out privately; a package
+    // is refused rather than announced to every peer.
+    if state.tx_broadcaster.private_broadcast() {
+        return Err(JsonRpcError::bad_request(
+            node::rpc::server::PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST,
+        ));
+    }
 
     let max_pkg = state.config.max_broadcast_package_txs;
     if txs_array.len() > max_pkg {
@@ -1075,10 +1131,17 @@ pub fn transaction_broadcast_package(
             txs_array.len()
         )));
     }
+    // Core's bound on `submitpackage`'s array, checked before decoding.
+    let max_count = node::mempool::pool::MAX_PACKAGE_COUNT;
+    if txs_array.is_empty() || txs_array.len() > max_count {
+        return Err(package_rejected(&format!(
+            "Array must contain between 1 and {max_count} transactions."
+        )));
+    }
 
-    // Decode every tx up front so a single bad hex doesn't leave us
-    // with a half-broadcast package. Decode failures are JSON-RPC
-    // -32602 (invalid params) — same as `transaction_broadcast`.
+    // Decode every tx up front so a single bad hex rejects the call before
+    // anything is submitted. Decode failures are JSON-RPC -32602 (invalid
+    // params) — same as `transaction_broadcast`.
     let mut decoded = Vec::with_capacity(txs_array.len());
     for v in txs_array {
         let s = v
@@ -1090,51 +1153,59 @@ pub fn transaction_broadcast_package(
             .map_err(|e| JsonRpcError::invalid_params(format!("decode: {e}")))?;
         decoded.push(tx);
     }
-
-    // Accept + announce each tx so accepted ones propagate; a bare
-    // mempool accept would leave them sitting on this node. Submit in
-    // passes until a fixpoint so the package may arrive in any order: a
-    // child listed before its parent fails its first pass on missing
-    // inputs, then succeeds once the parent is admitted. (Core's
-    // `submitpackage` rejects unsorted packages with `package-not-sorted`;
-    // accepting any order is strictly more permissive.) Only the final
-    // no-progress pass's failures are reported.
-    let mut errors: Vec<Value> = Vec::new();
-    let mut pending: Vec<usize> = (0..decoded.len()).collect();
-    loop {
-        let mut next_pending: Vec<usize> = Vec::new();
-        let mut pass_errors: Vec<(usize, String)> = Vec::new();
-        for &i in &pending {
-            if let Err(e) = state
-                .tx_broadcaster
-                .submit_and_announce(decoded[i].clone(), node::mempool::pool::TxSource::Electrum, false)
-            {
-                next_pending.push(i);
-                pass_errors.push((i, e.to_string()));
-            }
-        }
-        if next_pending.len() == pending.len() {
-            // No progress this pass — the remaining failures are final.
-            for (i, err) in pass_errors {
-                errors.push(json!({
-                    "txid": decoded[i].compute_txid().to_string(),
-                    "error": err,
-                }));
-            }
-            break;
-        }
-        if next_pending.is_empty() {
-            break;
-        }
-        pending = next_pending;
+    // `submitpackage`'s default `maxburnamount`, 0, checked per member after
+    // decoding as Core checks it: an RPC error, not a member result.
+    for tx in &decoded {
+        node::rpc::rawtx::check_max_burn_amount(tx, 0)
+            .map_err(|(_code, msg)| package_rejected(&msg))?;
     }
 
-    let success = errors.is_empty();
-    Ok(if errors.is_empty() {
-        json!({ "success": success })
-    } else {
-        json!({ "success": success, "errors": errors })
-    })
+    // Core's `submitpackage` (`src/rpc/mempool.cpp`): one child and its
+    // direct parents, no parent spending another.
+    if decoded.len() > 1 && !node::mempool::pool::is_child_with_parents_tree(&decoded) {
+        return Err(package_rejected(
+            "package topology disallowed. not child-with-parents or parents depend on each other.",
+        ));
+    }
+
+    // `submitpackage`'s default `maxfeerate`, 0.10 BTC/kvB: ElectrumX
+    // passes none. A member that would be relay-quarantined is refused, as
+    // `transaction.broadcast` refuses it.
+    let result = state.mempool.accept_package_from(
+        decoded,
+        &state.chain,
+        state.chain.script_verifier(),
+        Some(node::rpc::rawtx::DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
+        node::mempool::pool::TxSource::Electrum,
+    );
+    for txid in result.newly_accepted() {
+        state.tx_broadcaster.announce(txid);
+    }
+
+    if verbose {
+        return Ok(result.submitpackage_json());
+    }
+    let errors: Vec<Value> = result
+        .tx_results
+        .values()
+        .filter_map(|entry| {
+            let error = entry.get("error")?;
+            Some(json!({"txid": entry.get("txid"), "error": error}))
+        })
+        .collect();
+    let mut answer = json!({"success": result.package_msg == "success"});
+    if !errors.is_empty() {
+        answer["errors"] = Value::Array(errors);
+    }
+    Ok(answer)
+}
+
+/// A package refused before any member is tried, worded as ElectrumX words
+/// a `submitpackage` error (`session.py`, `phandle_package_broadcast`).
+fn package_rejected(message: &str) -> JsonRpcError {
+    JsonRpcError::bad_request(format!(
+        "the tx package was rejected by network rules.\n\n{message}"
+    ))
 }
 
 pub fn transaction_id_from_pos(
@@ -1178,34 +1249,64 @@ pub fn transaction_id_from_pos(
 
 // ── fees ──────────────────────────────────────────────────────────
 
+/// `blockchain.estimatefee(number[, mode])`. `mode` (protocol 1.6, served
+/// at every version as ElectrumX does) is Core's `estimate_mode`:
+/// `ECONOMICAL` or `CONSERVATIVE`, case-insensitive; see
+/// [`estimatefee_conservative`].
 pub fn estimatefee(state: &ElectrumState, params: Value) -> Result<Value, JsonRpcError> {
-    let arr = require_array(&params, 1, "blockchain.estimatefee")?;
+    let arr = require_array_range(&params, 1, 2, "blockchain.estimatefee")?;
     let target = parse_u32(&arr[0], "num_blocks")?;
+    let conservative = estimatefee_conservative(arr.get(1))?;
     // Unified through the shared `smart_fees` resolver (blend mode) so
-    // Electrum agrees with the JSON-RPC `estimatefees`, the TUI and Esplora.
-    // Unauthenticated surface, so the expensive mempool simulation comes from
-    // the shared short-TTL cache instead of being rebuilt per request.
+    // Electrum agrees with the JSON-RPC `estimatesmartfee`, the TUI and
+    // Esplora. Core's two modes are blend with and without `conservative`,
+    // as `estimatesmartfee` passes them. Unauthenticated surface, so the
+    // expensive mempool simulation comes from the shared short-TTL cache
+    // instead of being rebuilt per request.
     let floor_sat_per_kvb = state.mempool.fee_estimate_floor();
     let est = state.fee_estimator.cached_mempool_estimate(&state.mempool);
     let sf = node::mempool::estimate::smart_fees_from_estimate(
         &est,
         &state.fee_estimator,
+        node::mempool::estimate::near_rate(&state.mempool, &state.fee_estimator, conservative),
         &[target],
         node::mempool::estimate::EstimateMode::Blend,
+        conservative,
         floor_sat_per_kvb,
     );
-    // Electrum convention: `-1` signals "no estimate available". Emit it only
-    // on a cold node — no mempool signal (thin) *and* no historical data.
-    // Otherwise return the blended estimate in BTC/kB.
-    if sf.thin_block && state.fee_estimator.estimate_fee(target).is_none() {
-        return Ok(json!(-1.0));
+    Ok(json!(estimatefee_answer(&sf)))
+}
+
+/// Whether `blockchain.estimatefee`'s `mode` asks for Core's conservative
+/// estimate. ElectrumX's rule (spesmilo/electrumx 2.0.1, `session.py`,
+/// `phandle_estimatefee`): a string is upper-cased and must be `ECONOMICAL`
+/// or `CONSERVATIVE`; anything that is not a string is no mode, the
+/// default, which is economical. Any other string is refused with
+/// ElectrumX's message.
+pub(crate) fn estimatefee_conservative(mode: Option<&Value>) -> Result<bool, JsonRpcError> {
+    let Some(Value::String(mode)) = mode else {
+        return Ok(false);
+    };
+    match mode.to_uppercase().as_str() {
+        "ECONOMICAL" => Ok(false),
+        "CONSERVATIVE" => Ok(true),
+        other => Err(JsonRpcError::bad_request(format!(
+            "unknown estimatefee mode: {other}"
+        ))),
     }
-    let sat_per_kvb = sf
-        .targets
-        .first()
-        .map(|t| t.feerate_sat_per_kvb)
-        .unwrap_or(floor_sat_per_kvb);
-    Ok(json!(sat_per_kvb_to_btc_per_kb(sat_per_kvb)))
+}
+
+/// `blockchain.estimatefee`'s answer in BTC/kB for the one target in `sf`,
+/// or Electrum's `-1` ("no estimate available") when the default had
+/// nothing to answer from (no mempool side and no history), which
+/// `resolve_target` reports as `Confidence::Low`.
+fn estimatefee_answer(sf: &node::mempool::estimate::SmartFees) -> f64 {
+    match sf.targets.first() {
+        Some(t) if t.confidence != node::mempool::estimate::Confidence::Low => {
+            sat_per_kvb_to_btc_per_kb(t.feerate_sat_per_kvb)
+        }
+        _ => -1.0,
+    }
 }
 
 pub fn relayfee(state: &ElectrumState) -> Result<Value, JsonRpcError> {
@@ -1307,6 +1408,10 @@ mod historycap_tests;
 mod pin_tests;
 
 #[cfg(test)]
+#[path = "blockchain_session_tests.rs"]
+mod session_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1342,6 +1447,43 @@ mod tests {
     fn fee_histogram_empty_input_yields_empty_output() {
         let buckets = fee_histogram_buckets(&[]);
         assert!(buckets.is_empty());
+    }
+
+    fn answer_for(
+        near: Option<u64>,
+        fee_estimator: &node::mempool::fee::FeeEstimator,
+        target: u32,
+    ) -> f64 {
+        use node::mempool::estimate::{
+            EstimateMode, MAX_SIM_DEPTH, estimate_from_mempool, smart_fees_from_estimate,
+        };
+        let est = estimate_from_mempool(Vec::new(), MAX_SIM_DEPTH);
+        estimatefee_answer(&smart_fees_from_estimate(
+            &est,
+            fee_estimator,
+            near,
+            &[target],
+            EstimateMode::Blend,
+            false,
+            1_000,
+        ))
+    }
+
+    /// `-1` only when nothing answers: a cold node, or a deep target with no
+    /// history yet. The mempool side or any history gives a rate.
+    #[test]
+    fn estimatefee_is_minus_one_only_without_an_estimate() {
+        let cold = node::mempool::fee::FeeEstimator::new();
+        assert_eq!(answer_for(None, &cold, 2), -1.0);
+        assert_eq!(
+            answer_for(Some(20_000), &cold, 25),
+            -1.0,
+            "no history at 25 blocks"
+        );
+        assert!((answer_for(Some(20_000), &cold, 2) - 0.0002).abs() < 1e-12);
+        let warm = node::mempool::fee::FeeEstimator::new();
+        warm.record_block(&[5_000; 50]);
+        assert!((answer_for(None, &warm, 25) - 0.00005).abs() < 1e-12);
     }
 
     #[test]

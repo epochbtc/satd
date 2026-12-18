@@ -1,22 +1,26 @@
 use bitcoin::BlockHash;
-use bitcoin::Network;
 use bitcoin::consensus::serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
 use crate::mempool::pool::Mempool;
 use crate::mining::fee_profile::{BlockFeeProfile, sat_per_vb_core, truncated_median};
 use crate::rpc::amounts::{annotate_units, default_unit, format_amount};
 use crate::rpc::util::univalue_double;
-use crate::storage::{RecentHeightWindow, Store};
 use crate::storage::blockindex::{BlockIndexEntry, target_to_difficulty};
+use crate::storage::{RecentHeightWindow, Store};
 
 /// True when the active chain holds exactly `hash` at `height`.
 ///
 /// A block can be valid, fully stored, and still not be on the active chain —
 /// a stale block from a losing branch. Core distinguishes the two everywhere it
 /// reports `confirmations`, and tooling reasoning about forks depends on it.
-pub(crate) fn is_on_active_chain(chain_state: &ChainState, hash: &bitcoin::BlockHash, height: u32) -> bool {
+pub(crate) fn is_on_active_chain(
+    chain_state: &ChainState,
+    hash: &bitcoin::BlockHash,
+    height: u32,
+) -> bool {
     is_on_active_chain_at(chain_state, hash, height, chain_state.tip_height())
 }
 
@@ -193,7 +197,9 @@ pub fn opreturn_prune_json(chain_state: &ChainState, detailed: bool) -> Value {
         // The height the worker's scan is heading for: every block below it
         // is past the strip depth.
         out["examine_target_height"] = json!(config.map(|c| {
-            chain_state.tip_height().saturating_sub(c.depth.saturating_add(2))
+            chain_state
+                .tip_height()
+                .saturating_sub(c.depth.saturating_add(2))
         }));
         out["filesystem_block_size"] = json!(chain_state.opreturn_strip_fs_block());
         out["probe"] = match (config, chain_state.opreturn_strip_fs_block()) {
@@ -216,13 +222,7 @@ pub fn opreturn_prune_json(chain_state: &ChainState, detailed: bool) -> Value {
 }
 
 pub fn get_blockchain_info(chain_state: &ChainState, prune: PruneMode) -> Value {
-    let chain = match chain_state.network {
-        Network::Regtest => "regtest",
-        Network::Testnet => "test",
-        Network::Testnet4 => "testnet4",
-        Network::Signet => "signet",
-        Network::Bitcoin => "main",
-    };
+    let chain = chain_state.chain.chain_name();
 
     // One read: `tip_snapshot`'s own docs require it of any caller needing both
     // fields, because two reads can straddle a connect and report a height
@@ -240,7 +240,13 @@ pub fn get_blockchain_info(chain_state: &ChainState, prune: PruneMode) -> Value 
                 cw_hex,
             )
         } else {
-            (bitcoin::CompactTarget::from_consensus(0), 0.0, 0u64, 0u64, "0".to_string())
+            (
+                bitcoin::CompactTarget::from_consensus(0),
+                0.0,
+                0u64,
+                0u64,
+                "0".to_string(),
+            )
         };
 
     // Core's latched `IsInitialBlockDownload`: tip age and minimum chain
@@ -326,29 +332,27 @@ impl crate::validation::versionbits::BlockView for ChainBlockView<'_> {
 }
 
 /// Core's `GetScriptFlagNames(GetBlockScriptFlags(block))`, for the
-/// `script_flags` array.
-///
-/// Core keeps P2SH, WITNESS and TAPROOT on unconditionally (bar two
-/// historical exception blocks) and adds the rest as their buried deployments
-/// become active *at* this block — `DeploymentActiveAt`, i.e. `height >=
-/// activation`, one lower than the `active` field of a deployment entry,
-/// which is `DeploymentActiveAfter`. The names come out sorted because Core
-/// reads them from a `std::map<std::string, …>`.
-fn block_script_flag_names(network: Network, height: u32) -> Vec<&'static str> {
-    let h = crate::validation::script::activation_heights(network);
-    let mut names = vec!["P2SH", "TAPROOT", "WITNESS"];
-    if height >= h.dersig {
-        names.push("DERSIG");
-    }
-    if height >= h.cltv {
-        names.push("CHECKLOCKTIMEVERIFY");
-    }
-    if height >= h.csv {
-        names.push("CHECKSEQUENCEVERIFY");
-    }
-    if height >= h.segwit {
-        names.push("NULLDUMMY");
-    }
+/// `script_flags` array: the flags the block `hash` is checked under (see
+/// [`crate::validation::script::block_script_flags`]). The buried ones come
+/// on *at* their height (`DeploymentActiveAt`, `height >= activation`), one
+/// lower than the `active` field of a deployment entry, which is
+/// `DeploymentActiveAfter`. The names come out sorted because Core reads
+/// them from a `std::map<std::string, …>`.
+fn block_script_flag_names(chain: Chain, height: u32, hash: &BlockHash) -> Vec<&'static str> {
+    let flags = crate::validation::script::block_script_flags(chain, height, hash);
+    let mut names: Vec<&'static str> = [
+        (consensus::VERIFY_P2SH, "P2SH"),
+        (consensus::VERIFY_TAPROOT, "TAPROOT"),
+        (consensus::VERIFY_WITNESS, "WITNESS"),
+        (consensus::VERIFY_DERSIG, "DERSIG"),
+        (consensus::VERIFY_CHECKLOCKTIMEVERIFY, "CHECKLOCKTIMEVERIFY"),
+        (consensus::VERIFY_CHECKSEQUENCEVERIFY, "CHECKSEQUENCEVERIFY"),
+        (consensus::VERIFY_NULLDUMMY, "NULLDUMMY"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| flags & bit != 0)
+    .map(|(_, name)| name)
+    .collect();
     names.sort_unstable();
     names
 }
@@ -450,8 +454,8 @@ pub fn get_deployment_info(
         }
     };
     let next_height = height + 1;
-    let network = chain_state.network;
-    let heights = crate::validation::script::activation_heights(network);
+    let chain = chain_state.chain;
+    let heights = crate::validation::script::activation_heights(chain);
 
     // Helper: one buried deployment object.
     let buried = |height: u32| -> Value {
@@ -470,7 +474,7 @@ pub fn get_deployment_info(
     map.insert("segwit".to_string(), buried(heights.segwit));
 
     let view = ChainBlockView(chain_state);
-    let testdummy = vb::testdummy_deployment_configured(network);
+    let testdummy = vb::testdummy_deployment_configured(chain);
     map.insert(
         "testdummy".to_string(),
         bip9_entry(&testdummy, &vb::info(&view, &hash, &testdummy), height),
@@ -478,7 +482,7 @@ pub fn get_deployment_info(
 
     // Taproot: satd's height model, rendered in Core's BIP 9 shape. See the
     // doc comment above for why this does not run the state machine.
-    let taproot_dep = vb::taproot_deployment(network);
+    let taproot_dep = vb::taproot_deployment(chain);
     let taproot_active = next_height >= heights.taproot.max(1) || heights.taproot == 0;
     let taproot_state = if taproot_active {
         vb::ThresholdState::Active
@@ -502,10 +506,21 @@ pub fn get_deployment_info(
         bip9_entry(&taproot_dep, &taproot_info, height),
     );
 
+    // `consensuscleanup` (BIP 54): Core #35793 / #35861 list it as an
+    // always-active BIP 9 deployment on regtest and testnet5 and skip it
+    // where it never activates. satd enforces BIP 54 on testnet5 and on
+    // regtest under `-test=bip54` only, and lists it exactly there.
+    if let Some(cc) = vb::consensuscleanup_deployment(chain) {
+        map.insert(
+            "consensuscleanup".to_string(),
+            bip9_entry(&cc, &vb::info(&view, &hash, &cc), height),
+        );
+    }
+
     Ok(json!({
         "hash": hash.to_string(),
         "height": height,
-        "script_flags": block_script_flag_names(network, height),
+        "script_flags": block_script_flag_names(chain, height, &hash),
         "deployments": map,
     }))
 }
@@ -697,10 +712,7 @@ pub fn get_storage_footprint(chain_state: &ChainState) -> Value {
 }
 
 /// `getblockhash` — return the block hash at a given height.
-pub fn get_block_hash(
-    chain_state: &ChainState,
-    height: u32,
-) -> Result<Value, String> {
+pub fn get_block_hash(chain_state: &ChainState, height: u32) -> Result<Value, String> {
     if height > chain_state.tip_height() {
         return Err("Block height out of range".to_string());
     }
@@ -783,7 +795,7 @@ pub fn get_block(
                     None,
                     per_tx.as_ref().and_then(|p| p[i]),
                     verbosity >= 3,
-                    chain_state.network,
+                    chain_state.network(),
                 )
             })
             .collect();
@@ -989,25 +1001,36 @@ pub fn get_tx_out_view(
     // transaction counts only while every coin it rests on is still a coin
     // at this tip; otherwise the block at the tip has confirmed or conflicted
     // it, and the chain answers.
-    let Some((tip_hash, tip_height, found)) = chain_state.coherent_read(|| {
-        let (tip_hash, tip_height) = chain_state.tip_snapshot();
-        if let Some(mempool) = mempool {
-            use crate::mempool::pool::ActingOutpointView;
-            // Core: `if (!mempool.isSpent(out)) coin = view.GetCoin(out);`,
-            // and a pool transaction with this txid answers for every one
-            // of its outputs. One pool read answers both.
-            match mempool.acting_view_of(&outpoint) {
-                ActingOutpointView::Spent => return (tip_hash, tip_height, Found::Spent),
-                ActingOutpointView::Created { output, rests_on }
-                    if rests_on.iter().all(|op| chain_state.has_coin(op)) =>
-                {
-                    return (tip_hash, tip_height, Found::Pool(output));
+    //
+    // All of it outside a reorg's settling window (`settled_read`): a spend
+    // the reorg disconnected is back in the mempool only once the window
+    // closes, and until then the coin it spent would read as unspent (#1455).
+    let read = || {
+        chain_state.coherent_read(|| {
+            let (tip_hash, tip_height) = chain_state.tip_snapshot();
+            if let Some(mempool) = mempool {
+                use crate::mempool::pool::ActingOutpointView;
+                // Core: `if (!mempool.isSpent(out)) coin = view.GetCoin(out);`,
+                // and a pool transaction with this txid answers for every one
+                // of its outputs. One pool read answers both.
+                match mempool.acting_view_of(&outpoint) {
+                    ActingOutpointView::Spent => return (tip_hash, tip_height, Found::Spent),
+                    ActingOutpointView::Created { output, rests_on }
+                        if rests_on.iter().all(|op| chain_state.has_coin(op)) =>
+                    {
+                        return (tip_hash, tip_height, Found::Pool(output));
+                    }
+                    ActingOutpointView::Created { .. } | ActingOutpointView::NotInPool => {}
                 }
-                ActingOutpointView::Created { .. } | ActingOutpointView::NotInPool => {}
             }
-        }
-        (tip_hash, tip_height, Found::Chain(chain_state.get_coin(&outpoint)))
-    }) else {
+            (
+                tip_hash,
+                tip_height,
+                Found::Chain(chain_state.get_coin(&outpoint)),
+            )
+        })
+    };
+    let Some((tip_hash, tip_height, found)) = chain_state.settled_read(read).flatten() else {
         // -32603 (internal error), NOT -5: -5 is what a permanently absent
         // key returns, and a client that special-cases it would misread a
         // retryable half-second window as "no such output". Same code
@@ -1025,7 +1048,7 @@ pub fn get_tx_out_view(
                 "bestblock": tip_hash.to_string(),
                 "confirmations": 0,
                 "value": format_amount(output.value.to_sat(), unit),
-                "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&output.script_pubkey, chain_state.network),
+                "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&output.script_pubkey, chain_state.network()),
                 "coinbase": false,
             });
             annotate_units(&mut response, unit);
@@ -1056,7 +1079,7 @@ pub fn get_tx_out_view(
         "bestblock": tip_hash.to_string(),
         "confirmations": confirmations,
         "value": value,
-        "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&coin.script_pubkey, chain_state.network),
+        "scriptPubKey": crate::rpc::rawtx::script_pubkey_json(&coin.script_pubkey, chain_state.network()),
         "coinbase": coin.coinbase,
     });
     annotate_units(&mut response, unit);
@@ -1081,7 +1104,10 @@ const SPECIFIC_HEIGHT_NEEDS_INDEX: &str = "Querying specific block heights requi
 
 /// Core's `ParseHashOrHeight` (`src/rpc/blockchain.cpp`): a number is a
 /// height on the active chain, anything else is read as a block hash.
-fn parse_hash_or_height(chain_state: &ChainState, param: &Value) -> Result<BlockHash, (i32, String)> {
+pub(crate) fn parse_hash_or_height(
+    chain_state: &ChainState,
+    param: &Value,
+) -> Result<BlockHash, (i32, String)> {
     if let Value::Number(n) = param {
         // `getInt<int>`: a fraction or a value outside `int` is refused.
         let height = n
@@ -1093,7 +1119,10 @@ fn parse_hash_or_height(chain_state: &ChainState, param: &Value) -> Result<Block
         }
         let tip = chain_state.tip_height();
         if height as u32 > tip {
-            return Err((-8, format!("Target block height {height} after current tip {tip}")));
+            return Err((
+                -8,
+                format!("Target block height {height} after current tip {tip}"),
+            ));
         }
         return chain_state
             .get_block_hash_by_height(height as u32)
@@ -1148,7 +1177,8 @@ pub fn get_tx_out_set_info_with(
             if hash_type == Some("hash_serialized_3") {
                 return Err((
                     -8,
-                    "hash_serialized_3 hash type cannot be queried for a specific block".to_string(),
+                    "hash_serialized_3 hash type cannot be queried for a specific block"
+                        .to_string(),
                 ));
             }
             if args.use_index == Some(false) {
@@ -1163,7 +1193,9 @@ pub fn get_tx_out_set_info_with(
     if let Some(t @ ("muhash" | "hash_serialized_3")) = hash_type {
         return Err((
             -8,
-            format!("satd does not compute a UTXO set hash; hash_type '{t}' is not supported (use 'none')"),
+            format!(
+                "satd does not compute a UTXO set hash; hash_type '{t}' is not supported (use 'none')"
+            ),
         ));
     }
     let response = get_tx_out_set_info(chain_state)?;
@@ -1228,7 +1260,11 @@ fn age_bucket(age: u32) -> usize {
 fn heights_in_age_bucket(lo: u32, hi: u32, tip: u32, bucket: usize) -> u64 {
     // Bucket `b` holds ages `[min_age, max_age)`, i.e. heights
     // `(tip - max_age, tip - min_age]`. Signed so neither end underflows.
-    let min_age = if bucket == 0 { 0 } else { i64::from(AGE_BUCKET_EDGES[bucket - 1]) };
+    let min_age = if bucket == 0 {
+        0
+    } else {
+        i64::from(AGE_BUCKET_EDGES[bucket - 1])
+    };
     let top = i64::from(tip) - min_age;
     let bottom = match AGE_BUCKET_EDGES.get(bucket) {
         Some(&max_age) => i64::from(tip) - i64::from(max_age) + 1,
@@ -1364,10 +1400,7 @@ pub fn get_block_stats_error_code(message: &str) -> i32 {
 }
 
 /// `getblockstats` — return per-block statistics.
-pub fn get_block_stats(
-    chain_state: &ChainState,
-    hash_or_height: &str,
-) -> Result<Value, String> {
+pub fn get_block_stats(chain_state: &ChainState, hash_or_height: &str) -> Result<Value, String> {
     // Parse as height or hash
     let hash = if let Ok(height) = hash_or_height.parse::<u32>() {
         chain_state
@@ -1407,16 +1440,39 @@ pub fn get_block_stats(
     // below and report every fee as zero.) With no undo row (a block that
     // never connected) the live set is the only source, and it is correct
     // for exactly that case: the coins are still there.
+    //
+    // The same coins give the size of every spent output, which
+    // `utxo_size_inc` and `utxo_size_inc_actual` subtract. Without an undo
+    // row only the prevouts still in the live set are subtracted.
     let undo = chain_state
         .read_undo(&hash)
         .map_err(|_| UNDO_READ_FAILED.to_string())?;
-    let profile = match undo {
-        Some(undo) => BlockFeeProfile::from_undo(&block, &undo).map_err(|e| {
-            format!("undo data for block {hash} is inconsistent with the block ({e}); fee statistics unavailable")
-        })?,
-        None => BlockFeeProfile::from_lookup(&block, |prevout| {
-            chain_state.get_coin(prevout).map(|coin| coin.amount)
-        }),
+    let (profile, spent_size) = match undo {
+        Some(undo) => {
+            let profile = BlockFeeProfile::from_undo(&block, &undo).map_err(|e| {
+                format!("undo data for block {hash} is inconsistent with the block ({e}); fee statistics unavailable")
+            })?;
+            let spent: i64 = undo
+                .spent_coins
+                .iter()
+                .map(|c| utxo_size(&c.script_pubkey))
+                .sum();
+            (profile, spent)
+        }
+        None => {
+            let profile = BlockFeeProfile::from_lookup(&block, |prevout| {
+                chain_state.get_coin(prevout).map(|coin| coin.amount)
+            });
+            let spent: i64 = block
+                .txdata
+                .iter()
+                .filter(|tx| !tx.is_coinbase())
+                .flat_map(|tx| tx.input.iter())
+                .filter_map(|txin| chain_state.get_coin(&txin.previous_output))
+                .map(|coin| utxo_size(&coin.script_pubkey))
+                .sum();
+            (profile, spent)
+        }
     };
 
     // Every size, weight and feerate statistic is over the non-coinbase
@@ -1438,17 +1494,40 @@ pub fn get_block_stats(
     // Core's `mediantxsize` is the truncated median of the non-coinbase
     // transactions' total sizes (`CalculateTruncatedMedian(txsize_array)`).
     let mut tx_sizes: Vec<u64> = Vec::with_capacity(num_txs.saturating_sub(1));
+    // Core's `utxo_size_inc` counts every output; the `_actual` pair leaves
+    // out the outputs that never enter the UTXO set: unspendable ones, and
+    // the whole coinbase of the genesis block and of the two BIP30 repeats
+    // (v32.1 `src/rpc/blockchain.cpp:2115-2129`).
+    let mut utxo_size_inc: i64 = 0;
+    let mut utxo_size_inc_actual: i64 = 0;
+    let mut utxos_actual: i64 = 0;
+    let mut inputs: i64 = 0;
+    let coinbase_not_in_set = entry.height == 0
+        || crate::chain::connect::bip30_exempt(chain_state.chain, entry.height, &hash);
 
     for tx in &block.txdata {
-        let out_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
-        total_out += out_sum;
         utxo_increase += tx.output.len() as i64;
+        for out in &tx.output {
+            let size = utxo_size(&out.script_pubkey);
+            utxo_size_inc += size;
+            if (coinbase_not_in_set && tx.is_coinbase())
+                || crate::chain::connect::is_unspendable(&out.script_pubkey)
+            {
+                continue;
+            }
+            utxos_actual += 1;
+            utxo_size_inc_actual += size;
+        }
 
         if tx.is_coinbase() {
             continue;
         }
 
+        // Core leaves the coinbase out of `total_out` ("excluding coinbase
+        // and thus reward", v32.1 `:2133-2138`).
+        total_out += tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
         utxo_increase -= tx.input.len() as i64;
+        inputs += tx.input.len() as i64;
         let tx_size = serialize(tx).len();
         let tx_weight = tx.weight().to_wu();
         tx_sizes.push(tx_size as u64);
@@ -1498,12 +1577,20 @@ pub fn get_block_stats(
     }
 
     let non_coinbase = num_txs.saturating_sub(1) as u64;
-    let avg_fee = if non_coinbase > 0 { total_fee / non_coinbase } else { 0 };
+    let avg_fee = if non_coinbase > 0 {
+        total_fee / non_coinbase
+    } else {
+        0
+    };
     // Core: `totalfee * 4 / total_weight`, over the non-coinbase weight
     // (v32.1 `src/rpc/blockchain.cpp:2205`).
     let avg_fee_rate = sat_per_vb_core(total_fee, total_weight);
     // Core: `total_size / (vtx.size() - 1)` (v32.1 `:2206`).
-    let avg_tx_size = if non_coinbase > 0 { total_size / non_coinbase } else { 0 };
+    let avg_tx_size = if non_coinbase > 0 {
+        total_size / non_coinbase
+    } else {
+        0
+    };
 
     // A real median, not the mean wearing its name. With fees now actually
     // computed the two differ sharply on any block with a fee outlier, which is
@@ -1512,7 +1599,7 @@ pub fn get_block_stats(
     let median_tx_size = truncated_median(&mut tx_sizes);
     let feerate_percentiles = profile.feerate_percentiles();
 
-    let subsidy = crate::chain::connect::block_subsidy(chain_state.network, entry.height);
+    let subsidy = crate::chain::connect::block_subsidy(chain_state.chain, entry.height);
 
     Ok(json!({
         "avgfee": avg_fee,
@@ -1543,8 +1630,23 @@ pub fn get_block_stats(
         "totalfee": total_fee,
         "txs": num_txs,
         "utxo_increase": utxo_increase,
-        "utxo_size_inc": utxo_increase * 50,
+        "utxo_size_inc": utxo_size_inc - spent_size,
+        "utxo_increase_actual": utxos_actual - inputs,
+        "utxo_size_inc_actual": utxo_size_inc_actual - spent_size,
     }))
+}
+
+/// Core's `PER_UTXO_OVERHEAD` (v32.1 `src/rpc/blockchain.cpp:1990`):
+/// `sizeof(COutPoint) + sizeof(uint32_t)`, the outpoint plus the packed
+/// height and coinbase flag.
+const PER_UTXO_OVERHEAD: i64 = 36 + 4;
+
+/// What one output adds to `utxo_size_inc`: Core's
+/// `GetSerializeSize(out) + PER_UTXO_OVERHEAD`, the serialized `CTxOut`
+/// (8-byte value, compact-size length, script) plus the overhead.
+fn utxo_size(script_pubkey: &bitcoin::Script) -> i64 {
+    let len = script_pubkey.len();
+    (8 + bitcoin::consensus::encode::VarInt(len as u64).size() + len) as i64 + PER_UTXO_OVERHEAD
 }
 
 /// `getchaintips` — return info for every chain tip known to the block index.
@@ -1565,12 +1667,14 @@ pub fn get_chain_tips(chain_state: &ChainState) -> Value {
 
     let (active_tip_hash, _active_tip_height) = chain_state.tip_snapshot();
 
-    let mut tips: Vec<(bitcoin::BlockHash, crate::storage::blockindex::BlockIndexEntry)> =
-        chain_state
-            .chain_tip_hashes()
-            .into_iter()
-            .filter_map(|h| chain_state.get_block_index(&h).map(|e| (h, e)))
-            .collect();
+    let mut tips: Vec<(
+        bitcoin::BlockHash,
+        crate::storage::blockindex::BlockIndexEntry,
+    )> = chain_state
+        .chain_tip_hashes()
+        .into_iter()
+        .filter_map(|h| chain_state.get_block_index(&h).map(|e| (h, e)))
+        .collect();
 
     // Height descending, then hash — Core sorts by height and breaks ties on
     // the block-index pointer, which is arbitrary but stable within a process.
@@ -1672,9 +1776,20 @@ pub fn get_chain_tips(chain_state: &ChainState) -> Value {
 /// background validation hasn't reached it) the dependent fields are omitted
 /// exactly as Core does: `txcount` (final block uncounted), `window_tx_count`
 /// (either endpoint uncounted), and `txrate` (no `window_tx_count`).
+/// Core's `getchaintxstats` refusal of an explicit window that is negative
+/// or reaches the final block's height (`RPC_INVALID_PARAMETER`).
+pub const INVALID_BLOCK_COUNT: &str =
+    "Invalid block count: should be between 0 and the block's height - 1";
+
+/// Core's default `getchaintxstats` window, one month of blocks:
+/// `30 * 24 * 60 * 60 / nPowTargetSpacing` (src/rpc/blockchain.cpp,
+/// getchaintxstats). Every network satd serves has a 600 s target spacing,
+/// so this is 4320.
+pub const DEFAULT_CHAIN_TX_STATS_WINDOW: u32 = 30 * 24 * 60 * 60 / 600;
+
 pub fn get_chain_tx_stats(
     chain_state: &ChainState,
-    nblocks: Option<u32>,
+    nblocks: Option<i32>,
     final_blockhash: Option<bitcoin::BlockHash>,
 ) -> Result<Value, String> {
     // Resolve the window's final block (default = tip).
@@ -1701,9 +1816,33 @@ pub fn get_chain_tx_stats(
     };
     let final_height = final_entry.height;
 
-    let window = nblocks.unwrap_or(30).min(final_height);
+    // Core refuses an explicit count below 0, or above 0 and at least the
+    // final block's height, rather than clamping it. An explicit 0 is
+    // accepted. The default is one month of blocks, clamped to the final
+    // block's height - 1 (`std::max(0, std::min(blockcount, nHeight - 1))`).
+    let window = match nblocks {
+        Some(n) if n < 0 || (n > 0 && n as u32 >= final_height) => {
+            return Err(INVALID_BLOCK_COUNT.to_string());
+        }
+        Some(n) => n as u32,
+        None => DEFAULT_CHAIN_TX_STATS_WINDOW.min(final_height.saturating_sub(1)),
+    };
+    let final_cum = chain_state.cumulative_tx_count(&final_hash);
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("time".to_string(), json!(final_entry.header.time));
+    if let Some(txcount) = final_cum {
+        obj.insert("txcount".to_string(), json!(txcount));
+    }
+    obj.insert(
+        "window_final_block_hash".to_string(),
+        json!(final_hash.to_string()),
+    );
+    obj.insert("window_final_block_height".to_string(), json!(final_height));
+    obj.insert("window_block_count".to_string(), json!(window));
+    // Core emits the window fields only when `blockcount > 0`.
     if window == 0 {
-        return Err("Window must be > 0".to_string());
+        return Ok(Value::Object(obj));
     }
     let start_height = final_height - window;
 
@@ -1714,9 +1853,12 @@ pub fn get_chain_tx_stats(
     // height-index pollution — unlike `get_block_hash_by_height` /
     // `get_median_time_past`, which read that index. We descend to the lowest
     // height either MTP window touches.
+    // Only the eleven heights under each endpoint are kept: the default window
+    // walks a month of blocks.
     let mtp_lowest = start_height.saturating_sub(10);
-    let mut ts_by_height: std::collections::HashMap<u32, u32> =
-        std::collections::HashMap::new();
+    let in_mtp_window =
+        |hh: u32| hh + 10 >= final_height || (hh <= start_height && hh + 10 >= start_height);
+    let mut ts_by_height: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     ts_by_height.insert(final_height, final_entry.header.time);
     let mut start_hash: Option<bitcoin::BlockHash> = None;
     let mut cur = final_entry.header.prev_blockhash;
@@ -1726,7 +1868,9 @@ pub fn get_chain_tx_stats(
         let entry = chain_state
             .get_block_index(&cur)
             .ok_or("Block index entry missing while walking the active chain")?;
-        ts_by_height.insert(h, entry.header.time);
+        if in_mtp_window(h) {
+            ts_by_height.insert(h, entry.header.time);
+        }
         if h == start_height {
             start_hash = Some(cur);
         }
@@ -1759,23 +1903,7 @@ pub fn get_chain_tx_stats(
     //   * `txrate`          — omitted unless `window_tx_count` is present and the
     //                         interval (MTP difference, computed above) is positive.
     // `window_interval` is always emitted here (window > 0).
-    let final_cum = chain_state.cumulative_tx_count(&final_hash);
     let start_cum = chain_state.cumulative_tx_count(&start_hash);
-
-    let mut obj = serde_json::Map::new();
-    obj.insert("time".to_string(), json!(final_entry.header.time));
-    if let Some(txcount) = final_cum {
-        obj.insert("txcount".to_string(), json!(txcount));
-    }
-    obj.insert(
-        "window_final_block_hash".to_string(),
-        json!(final_hash.to_string()),
-    );
-    obj.insert(
-        "window_final_block_height".to_string(),
-        json!(final_height),
-    );
-    obj.insert("window_block_count".to_string(), json!(window));
     obj.insert("window_interval".to_string(), json!(time_diff));
     if let (Some(fc), Some(sc)) = (final_cum, start_cum) {
         let window_tx_count = fc.saturating_sub(sc);
@@ -1796,9 +1924,7 @@ pub fn get_mempool_ancestors(
     txid_str: &str,
     verbose: bool,
 ) -> Result<Value, String> {
-    let txid: bitcoin::Txid = txid_str
-        .parse()
-        .map_err(|_| "Invalid txid".to_string())?;
+    let txid: bitcoin::Txid = txid_str.parse().map_err(|_| "Invalid txid".to_string())?;
 
     let ancestors = mempool
         .get_ancestors(&txid)
@@ -1806,8 +1932,9 @@ pub fn get_mempool_ancestors(
 
     if verbose {
         let mut result = serde_json::Map::new();
+        let mut chunks = crate::mempool::pool::ChunkCache::default();
         for anc_txid in &ancestors {
-            if let Some(entry_json) = mempool.get_entry_verbose(anc_txid) {
+            if let Some(entry_json) = mempool.get_entry_verbose_cached(anc_txid, &mut chunks) {
                 result.insert(anc_txid.to_string(), entry_json);
             }
         }
@@ -1824,9 +1951,7 @@ pub fn get_mempool_descendants(
     txid_str: &str,
     verbose: bool,
 ) -> Result<Value, String> {
-    let txid: bitcoin::Txid = txid_str
-        .parse()
-        .map_err(|_| "Invalid txid".to_string())?;
+    let txid: bitcoin::Txid = txid_str.parse().map_err(|_| "Invalid txid".to_string())?;
 
     let descendants = mempool
         .get_descendants(&txid)
@@ -1834,8 +1959,9 @@ pub fn get_mempool_descendants(
 
     if verbose {
         let mut result = serde_json::Map::new();
+        let mut chunks = crate::mempool::pool::ChunkCache::default();
         for desc_txid in &descendants {
-            if let Some(entry_json) = mempool.get_entry_verbose(desc_txid) {
+            if let Some(entry_json) = mempool.get_entry_verbose_cached(desc_txid, &mut chunks) {
                 result.insert(desc_txid.to_string(), entry_json);
             }
         }
@@ -1846,14 +1972,51 @@ pub fn get_mempool_descendants(
     }
 }
 
+/// `getmempoolcluster <txid>` — Core's (`clusterToJSON`,
+/// src/rpc/mempool.cpp): the cluster's sigop-adjusted weight, its
+/// transaction count, and its chunks in linearization order, each with its
+/// modified fee (signed), weight and txids.
+pub fn get_mempool_cluster(mempool: &Mempool, txid_str: &str) -> Result<Value, (i32, String)> {
+    let txid: bitcoin::Txid = crate::rpc::util::parse_hash_v(txid_str, "txid")?;
+    let chunks = mempool
+        .mempool_cluster(&txid)
+        .ok_or_else(|| (-5, "Transaction not in mempool".to_string()))?;
+    let unit = crate::rpc::amounts::default_unit();
+    let weight: i64 = chunks.iter().map(|(_, ff)| ff.size).sum();
+    let count: usize = chunks.iter().map(|(txs, _)| txs.len()).sum();
+    let chunks: Vec<Value> = chunks
+        .into_iter()
+        .map(|(txs, ff)| {
+            json!({
+                "chunkfee": crate::rpc::amounts::format_signed_amount(ff.fee, unit),
+                "chunkweight": ff.size,
+                "txs": txs.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut out = json!({ "clusterweight": weight, "txcount": count, "chunks": chunks });
+    crate::rpc::amounts::annotate_units(&mut out, unit);
+    Ok(out)
+}
+
+/// `getmempoolfeeratediagram` — Core's hidden RPC: the cumulative
+/// sigop-adjusted `weight` and modified `fee` after each chunk of the
+/// mempool in mining order, from `{weight: 0, fee: 0}`.
+pub fn get_mempool_feerate_diagram(mempool: &Mempool) -> Value {
+    let unit = crate::rpc::amounts::default_unit();
+    let points: Vec<Value> = mempool
+        .feerate_diagram()
+        .into_iter()
+        .map(|ff| json!({ "weight": ff.size, "fee": crate::rpc::amounts::format_signed_amount(ff.fee, unit) }))
+        .collect();
+    let mut out = Value::Array(points);
+    crate::rpc::amounts::annotate_units(&mut out, unit);
+    out
+}
+
 /// `getmempoolentry` — return detailed info about a single mempool transaction.
-pub fn get_mempool_entry(
-    mempool: &Mempool,
-    txid_str: &str,
-) -> Result<Value, String> {
-    let txid: bitcoin::Txid = txid_str
-        .parse()
-        .map_err(|_| "Invalid txid".to_string())?;
+pub fn get_mempool_entry(mempool: &Mempool, txid_str: &str) -> Result<Value, String> {
+    let txid: bitcoin::Txid = txid_str.parse().map_err(|_| "Invalid txid".to_string())?;
 
     mempool
         .get_entry_verbose(&txid)
@@ -1866,9 +2029,12 @@ pub fn get_mempool_entry(
 /// Invalid txid strings produce a `null` entry keyed by the raw input.
 pub fn get_mempool_entries_bulk(mempool: &Mempool, txid_strs: &[String]) -> Value {
     let mut out = serde_json::Map::with_capacity(txid_strs.len());
+    let mut chunks = crate::mempool::pool::ChunkCache::default();
     for s in txid_strs {
         let entry = match s.parse::<bitcoin::Txid>() {
-            Ok(txid) => mempool.get_entry_verbose(&txid).unwrap_or(Value::Null),
+            Ok(txid) => mempool
+                .get_entry_verbose_cached(&txid, &mut chunks)
+                .unwrap_or(Value::Null),
             Err(_) => Value::Null,
         };
         out.insert(s.clone(), entry);
@@ -1888,7 +2054,9 @@ pub fn precious_block(
     let hash: bitcoin::BlockHash = hash_str
         .parse()
         .map_err(|_| (-8, "blockhash must be hexadecimal string".to_string()))?;
-    chain_state.precious_block(hash).map_err(map_invalidate_err)?;
+    chain_state
+        .precious_block(hash)
+        .map_err(map_invalidate_err)?;
     Ok(Value::Null)
 }
 
@@ -1917,10 +2085,13 @@ const TIMESTAMP_WINDOW: i64 = 2 * 60 * 60;
 
 /// Core's `PruneAfterHeight` (`kernel/chainparams.cpp`): the chain must be at
 /// least this tall before `pruneblockchain` will do anything.
-fn prune_after_height(network: Network) -> u32 {
-    match network {
-        Network::Bitcoin => 100_000,
-        _ => 1_000,
+fn prune_after_height(chain: Chain) -> u32 {
+    match chain {
+        Chain::Main => 100_000,
+        // Testnet5: Core #35861's `nPruneAfterHeight`.
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            1_000
+        }
     }
 }
 
@@ -1976,7 +2147,7 @@ fn find_earliest_at_least(chain_state: &ChainState, time: i64) -> Option<u32> {
 pub fn prune_blockchain(
     chain_state: &ChainState,
     prune: PruneMode,
-    height_param: i64,
+    height_param: &serde_json::Number,
 ) -> Result<i64, (i32, String)> {
     if !prune.is_on() {
         return Err((
@@ -1984,6 +2155,10 @@ pub fn prune_blockchain(
             "Cannot prune blocks because node is not in prune mode.".to_string(),
         ));
     }
+    // Core's `getInt<int>` comes after the prune-mode check.
+    let height_param: i64 = crate::rpc::params::core_int::<i32>(height_param)
+        .map_err(|e| (e.code(), e.message().to_string()))?
+        .into();
     if height_param < 0 {
         return Err((-8, "Negative block height.".to_string()));
     }
@@ -2000,7 +2175,7 @@ pub fn prune_blockchain(
     };
 
     let chain_height = chain_state.tip_height();
-    if chain_height < prune_after_height(chain_state.network) {
+    if chain_height < prune_after_height(chain_state.chain) {
         return Err((-1, "Blockchain is too short for pruning.".to_string()));
     } else if height > chain_height {
         return Err((
@@ -2026,27 +2201,25 @@ pub fn prune_blockchain(
 
 /// `invalidateblock` — mark a block invalid and re-activate the best valid
 /// chain. Returns `null` on success (Core parity).
-pub fn invalidate_block(
-    chain_state: &ChainState,
-    hash_str: &str,
-) -> Result<Value, (i32, String)> {
+pub fn invalidate_block(chain_state: &ChainState, hash_str: &str) -> Result<Value, (i32, String)> {
     let hash: bitcoin::BlockHash = hash_str
         .parse()
         .map_err(|_| (-8, "blockhash must be hexadecimal string".to_string()))?;
-    chain_state.invalidate_block(hash).map_err(map_invalidate_err)?;
+    chain_state
+        .invalidate_block(hash)
+        .map_err(map_invalidate_err)?;
     Ok(Value::Null)
 }
 
 /// `reconsiderblock` — clear a block's invalid mark (and its descendants') and
 /// re-activate the best valid chain. Returns `null` on success (Core parity).
-pub fn reconsider_block(
-    chain_state: &ChainState,
-    hash_str: &str,
-) -> Result<Value, (i32, String)> {
+pub fn reconsider_block(chain_state: &ChainState, hash_str: &str) -> Result<Value, (i32, String)> {
     let hash: bitcoin::BlockHash = hash_str
         .parse()
         .map_err(|_| (-8, "blockhash must be hexadecimal string".to_string()))?;
-    chain_state.reconsider_block(hash).map_err(map_invalidate_err)?;
+    chain_state
+        .reconsider_block(hash)
+        .map_err(map_invalidate_err)?;
     Ok(Value::Null)
 }
 
@@ -2069,7 +2242,11 @@ pub fn verify_chain(chain_state: &ChainState, check_level: u32, nblocks: u32) ->
     // same shape `get_chain_tx_stats` and `active_chain_range` already use —
     // and `is_pruned` fixes the third.
     let (tip_hash, tip_height) = chain_state.tip_snapshot();
-    let check_blocks = if nblocks == 0 { tip_height } else { nblocks.min(tip_height) };
+    let check_blocks = if nblocks == 0 {
+        tip_height
+    } else {
+        nblocks.min(tip_height)
+    };
 
     let mut hash = tip_hash;
     for _ in 0..=check_blocks {
@@ -2212,8 +2389,8 @@ pub fn load_txout_set(
         .map_err(|e| (-22, format!("invalid snapshot header: {e}")))?;
     drop(header_reader);
 
-    let anchor = assumeutxo::lookup_by_blockhash(chain_state.network, &meta.base_blockhash)
-        .ok_or((
+    let anchor =
+        assumeutxo::lookup_by_blockhash(chain_state.chain, &meta.base_blockhash).ok_or((
             -22,
             format!(
                 "unknown snapshot: base block {} is not a recognized AssumeUTXO anchor for this \
@@ -2235,6 +2412,12 @@ pub fn load_txout_set(
             "base_hash": summary.base_hash.to_string(),
             "tip_height": summary.tip_height,
         })),
+        // Core's loadtxoutset wraps an ActivateSnapshot refusal this way,
+        // under RPC_INTERNAL_ERROR (#1343).
+        Err(crate::chain::state::ChainError::SnapshotBaseRejected(msg)) => Err((
+            -32603,
+            format!("Unable to load UTXO snapshot: {msg}. ({path})"),
+        )),
         Err(e) => Err((-32, e.to_string())),
     }
 }
@@ -2242,6 +2425,7 @@ pub fn load_txout_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::Network;
     use bitcoin::hashes::Hash as _;
 
     // ---- utxo_age_distribution ----
@@ -2275,18 +2459,23 @@ mod tests {
         // Exactly on both sides of every young edge, with a distinct count
         // each so a coin landing in the neighbouring bucket shows.
         let recent = [
-            (tip, 1),        // age 0      -> <1h
-            (tip - 5, 2),    // age 5      -> <1h
-            (tip - 6, 4),    // age 6      -> <1d
-            (tip - 143, 8),  // age 143    -> <1d
-            (tip - 144, 16), // age 144    -> <1w
-            (tip - 1007, 32), // age 1007  -> <1w
-            (tip - 1008, 64), // age 1008  -> <1mo
+            (tip, 1),          // age 0      -> <1h
+            (tip - 5, 2),      // age 5      -> <1h
+            (tip - 6, 4),      // age 6      -> <1d
+            (tip - 143, 8),    // age 143    -> <1d
+            (tip - 144, 16),   // age 144    -> <1w
+            (tip - 1007, 32),  // age 1007  -> <1w
+            (tip - 1008, 64),  // age 1008  -> <1mo
             (tip - 4319, 128), // age 4319 -> <1mo
         ];
         // Older coins in the same chunks as the young ones and below the
         // window: they must not leak into the young buckets.
-        let older = [(tip - 4320, 256), (tip - 4600, 512), (1_500, 1_024), (3, 2_048)];
+        let older = [
+            (tip - 4320, 256),
+            (tip - 4600, 512),
+            (1_500, 1_024),
+            (3, 2_048),
+        ];
         let coins: Vec<(u32, u64)> = recent.iter().chain(older.iter()).copied().collect();
         let (hist, window) = age_inputs(&coins);
 
@@ -2299,7 +2488,11 @@ mod tests {
         // Ages 4320 and 4600 are exact too (the window's margin holds
         // them), and every older coin is at most 10k blocks old.
         assert_eq!(buckets[4], 256 + 512 + 1_024 + 2_048);
-        assert_eq!(buckets.iter().sum::<u64>(), total(&coins), "every coin once");
+        assert_eq!(
+            buckets.iter().sum::<u64>(),
+            total(&coins),
+            "every coin once"
+        );
     }
 
     #[test]
@@ -2375,7 +2568,10 @@ mod tests {
     fn age_buckets_at_genesis_are_empty() {
         let window = RecentHeightWindow::empty([0; 32]);
         assert_eq!(height_hist_to_age_buckets(&[], 0, None), ([0; 8], false));
-        assert_eq!(height_hist_to_age_buckets(&[], 0, Some(&window)), ([0; 8], true));
+        assert_eq!(
+            height_hist_to_age_buckets(&[], 0, Some(&window)),
+            ([0; 8], true)
+        );
     }
 
     #[test]
@@ -2444,14 +2640,15 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
-        4,
-        Default::default(),
-        Default::default(),
-            Default::default(),)
+            4,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
         .unwrap();
         (cs, dir)
     }
@@ -2661,11 +2858,14 @@ mod tests {
     fn pruneblockchain_refuses_what_core_refuses() {
         let (cs, dir) = make_cs();
 
-        let e = prune_blockchain(&cs, PruneMode::Off, 100).unwrap_err();
+        let e = prune_blockchain(&cs, PruneMode::Off, &100.into()).unwrap_err();
         assert_eq!(e.0, -1);
-        assert_eq!(e.1, "Cannot prune blocks because node is not in prune mode.");
+        assert_eq!(
+            e.1,
+            "Cannot prune blocks because node is not in prune mode."
+        );
 
-        let e = prune_blockchain(&cs, PruneMode::Manual, -1).unwrap_err();
+        let e = prune_blockchain(&cs, PruneMode::Manual, &(-1).into()).unwrap_err();
         assert_eq!(e.0, -8);
         assert_eq!(e.1, "Negative block height.");
 
@@ -2673,19 +2873,33 @@ mod tests {
         // only, so every height is answered "too short" rather than
         // "shorter than the attempted prune height".
         for h in [0, 100, 10_000] {
-            let e = prune_blockchain(&cs, PruneMode::Manual, h).unwrap_err();
+            let e = prune_blockchain(&cs, PruneMode::Manual, &h.into()).unwrap_err();
             assert_eq!(e.0, -1, "height {h}");
             assert_eq!(e.1, "Blockchain is too short for pruning.", "height {h}");
         }
 
         // A timestamp argument on a chain with no block that old: Core's
         // separate message, not a silent prune of nothing.
-        let e = prune_blockchain(&cs, PruneMode::Manual, 2_000_000_000).unwrap_err();
+        let e = prune_blockchain(&cs, PruneMode::Manual, &2_000_000_000.into()).unwrap_err();
         assert_eq!(e.0, -8);
         assert_eq!(
             e.1,
             "Could not find block with at least the specified timestamp."
         );
+
+        // Core reads the height with `getInt<int>` after the prune-mode
+        // check: past `int`, or a fraction, is "JSON integer out of range"
+        // on a pruning node, and the prune-mode refusal on any other.
+        for text in ["2147483648", "1.5"] {
+            let n: serde_json::Number = serde_json::from_str(text).unwrap();
+            let e = prune_blockchain(&cs, PruneMode::Manual, &n).unwrap_err();
+            assert_eq!(e, (-1, "JSON integer out of range".to_string()), "{text}");
+            let e = prune_blockchain(&cs, PruneMode::Off, &n).unwrap_err();
+            assert_eq!(
+                e.1, "Cannot prune blocks because node is not in prune mode.",
+                "{text}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2895,8 +3109,8 @@ pub fn scan_tx_out_set_start(
     let mut needles: std::collections::HashMap<bitcoin::ScriptBuf, String> =
         std::collections::HashMap::new();
     for obj in objects {
-        for script in crate::rpc::descriptor::scan_object_to_scripts(obj, chain_state.network)? {
-            let inferred = crate::rpc::descriptor::infer_descriptor(&script, chain_state.network);
+        for script in crate::rpc::descriptor::scan_object_to_scripts(obj, chain_state.network())? {
+            let inferred = crate::rpc::descriptor::infer_descriptor(&script, chain_state.network());
             needles.insert(script, inferred);
         }
     }
@@ -2909,7 +3123,6 @@ pub fn scan_tx_out_set_start(
         .flush_coin_cache()
         .map_err(|e| (-32603, format!("Unable to flush coins: {e}")))?;
 
-
     let mut count: u64 = 0;
     let mut found: Vec<(bitcoin::OutPoint, crate::storage::coinview::Coin)> = Vec::new();
     let mut aborted = false;
@@ -2917,9 +3130,7 @@ pub fn scan_tx_out_set_start(
     let base = chain_state
         .for_each_coin_snapshot(&mut |outpoint, coin| {
             count += 1;
-            if count.is_multiple_of(8192)
-                && (SCAN_ABORT.load(Ordering::Acquire) || interrupted())
-            {
+            if count.is_multiple_of(8192) && (SCAN_ABORT.load(Ordering::Acquire) || interrupted()) {
                 aborted = true;
                 // The store has no cancel channel; unwinding via an error is
                 // how the iteration stops early. `aborted` distinguishes this

@@ -123,7 +123,11 @@ fn get_op<'a>(script: &'a [u8], pc: &mut usize) -> Option<(u8, &'a [u8])> {
 /// Core's `CScript::DecodeOP_N`, for `OP_0` and `OP_1`..`OP_16`.
 fn decode_op_n(opcode: u8) -> u8 {
     debug_assert!(opcode == OP_0 || (OP_1..=OP_16).contains(&opcode));
-    if opcode == OP_0 { 0 } else { opcode - (OP_1 - 1) }
+    if opcode == OP_0 {
+        0
+    } else {
+        opcode - (OP_1 - 1)
+    }
 }
 
 /// Core's `CScript::IsPayToScriptHash`.
@@ -269,8 +273,16 @@ pub fn witness_sigop_count(
 /// Core's `GetLegacySigOpCount`: the inaccurate count of every scriptSig and
 /// every output script of `tx`.
 pub fn legacy_sigop_count(tx: &Transaction) -> u64 {
-    let inputs: u64 = tx.input.iter().map(|i| script_sigop_count(&i.script_sig, false)).sum();
-    let outputs: u64 = tx.output.iter().map(|o| script_sigop_count(&o.script_pubkey, false)).sum();
+    let inputs: u64 = tx
+        .input
+        .iter()
+        .map(|i| script_sigop_count(&i.script_sig, false))
+        .sum();
+    let outputs: u64 = tx
+        .output
+        .iter()
+        .map(|o| script_sigop_count(&o.script_pubkey, false))
+        .sum();
     inputs + outputs
 }
 
@@ -316,9 +328,46 @@ pub fn transaction_sigop_cost(tx: &Transaction, prevouts: &[TxOut], flags: SigOp
         cost += transaction_p2sh_sigop_count(tx, prevouts) * WITNESS_SCALE_FACTOR;
     }
     for (input, prevout) in tx.input.iter().zip(prevouts) {
-        cost += witness_sigop_count(&input.script_sig, &prevout.script_pubkey, &input.witness, flags);
+        cost += witness_sigop_count(
+            &input.script_sig,
+            &prevout.script_pubkey,
+            &input.witness,
+            flags,
+        );
     }
     cost
+}
+
+/// Core's `MAX_TX_BIP54_SIGOPS` (policy's `MAX_TX_LEGACY_SIGOPS` before
+/// #35793): the potentially executed legacy signature operations BIP 54
+/// allows one transaction's inputs.
+pub const MAX_TX_BIP54_SIGOPS: u64 = 2_500;
+
+/// Core's `Consensus::CheckSigopsBIP54`: whether a non-coinbase `tx`'s
+/// inputs stay within [`MAX_TX_BIP54_SIGOPS`]. `spent` yields the
+/// scriptPubKey each input spends, in input order.
+///
+/// Each input counts the accurate sigops of its scriptSig and of the output
+/// it spends, the redeem script's for P2SH ([`p2sh_sigop_count`]), executed
+/// or not: BIP 16's accounting, which BIP 54 reuses. Witness programs add
+/// nothing. The count stops at the first input that crosses the limit.
+///
+/// The consensus rule (`bad-txns-legacy-sigops`, where BIP 54 is enforced)
+/// and the mempool's standardness rule on every network
+/// (`mempool::input_policy`) both call this.
+pub fn within_bip54_sigop_limit<'a>(
+    tx: &Transaction,
+    spent: impl IntoIterator<Item = &'a Script>,
+) -> bool {
+    let mut sigops = 0u64;
+    for (input, script_pubkey) in tx.input.iter().zip(spent) {
+        sigops += script_sigop_count(&input.script_sig, true);
+        sigops += p2sh_sigop_count(script_pubkey, &input.script_sig);
+        if sigops > MAX_TX_BIP54_SIGOPS {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

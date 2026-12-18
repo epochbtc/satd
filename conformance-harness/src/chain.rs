@@ -28,15 +28,16 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use bitcoin::consensus::deserialize;
-use bitcoin::{Block, BlockHash, Network};
+use bitcoin::{Block, BlockHash};
+use node::chain::Chain as NodeChain;
 use node::chain::state::{AssumeValid, ChainError, ChainState};
 use node::net::orphan_blocks::OrphanBlocks;
 use node::storage::blockindex::BlockStatus;
-use node::validation::script::{self, TestActivationOverrides};
 use node::validation::ValidationError;
-use serde_json::{json, Value};
+use node::validation::script::{self, TestActivationOverrides};
+use serde_json::{Value, json};
 
-use crate::{bad_request, field_hex, Fail, Fields};
+use crate::{Fail, Fields, bad_request, field_hex};
 
 /// The operations a [`Worker`] answers.
 pub const OPS: &[&str] = &[
@@ -58,7 +59,8 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn() -> Result<Worker, Fail> {
-        let exe = std::env::current_exe().map_err(|e| internal(format!("locating the harness: {e}")))?;
+        let exe =
+            std::env::current_exe().map_err(|e| internal(format!("locating the harness: {e}")))?;
         let mut child = Command::new(exe)
             .arg("--chain-worker")
             .stdin(Stdio::piped())
@@ -68,7 +70,11 @@ impl Worker {
             .map_err(|e| internal(format!("starting the chain worker: {e}")))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Ok(Worker { child, stdin: Some(stdin), stdout })
+        Ok(Worker {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        })
     }
 
     /// Pass one request line on and return the worker's response line.
@@ -105,7 +111,10 @@ impl Drop for Worker {
 }
 
 fn internal(message: impl Into<String>) -> Fail {
-    Fail { code: "internal", message: message.into() }
+    Fail {
+        code: "internal",
+        message: message.into(),
+    }
 }
 
 /// One chain, from `chain_reset` until the process exits.
@@ -137,18 +146,26 @@ pub fn dispatch(chain: &mut Option<Chain>, op: &str, req: &Fields) -> Result<Fie
         "chain_tip" => Ok(chain.tip()),
         "chain_tips" => Ok(chain.tips()),
         "utxo_hash" => chain.utxo_hash(),
-        _ => Err(Fail { code: "unsupported_op", message: format!("satd does not answer {op}") }),
+        _ => Err(Fail {
+            code: "unsupported_op",
+            message: format!("satd does not answer {op}"),
+        }),
     }
 }
 
 fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
-    let network = match req.get("network").and_then(Value::as_str) {
-        Some("main") => Network::Bitcoin,
-        Some("testnet3") => Network::Testnet,
-        Some("testnet4") => Network::Testnet4,
-        Some("signet") => Network::Signet,
-        Some("regtest") => Network::Regtest,
-        _ => return Err(bad_request("network must be main, testnet3, testnet4, signet or regtest")),
+    let chain = match req.get("network").and_then(Value::as_str) {
+        Some("main") => NodeChain::Main,
+        Some("testnet3") => NodeChain::Testnet3,
+        Some("testnet4") => NodeChain::Testnet4,
+        Some("testnet5") => NodeChain::Testnet5,
+        Some("signet") => NodeChain::Signet,
+        Some("regtest") => NodeChain::Regtest,
+        _ => {
+            return Err(bad_request(
+                "network must be main, testnet3, testnet4, testnet5, signet or regtest",
+            ));
+        }
     };
     let empty = Fields::new();
     let options = match req.get("options") {
@@ -160,31 +177,36 @@ fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
     for (key, value) in options {
         match key.as_str() {
             "testactivationheight" => {
-                if network != Network::Regtest {
+                if chain != NodeChain::Regtest {
                     return Err(bad_request("testactivationheight is regtest-only"));
                 }
                 let overrides = activation_overrides(value)?;
                 script::set_test_activation_overrides(overrides).map_err(internal)?;
             }
             "test" => {
-                let names = value.as_array().ok_or_else(|| bad_request("test must be an array"))?;
+                let names = value
+                    .as_array()
+                    .ok_or_else(|| bad_request("test must be an array"))?;
                 for name in names {
                     match name.as_str() {
-                        Some("bip94") if network == Network::Regtest => {
+                        Some("bip94") if chain == NodeChain::Regtest => {
                             node::validation::pow::set_regtest_bip94().map_err(internal)?;
                         }
                         Some("bip94") => return Err(bad_request("test is regtest-only")),
                         name => {
                             return Err(Fail {
                                 code: "unsupported_op",
-                                message: format!("satd has no -test={} option", name.unwrap_or("?")),
+                                message: format!(
+                                    "satd has no -test={} option",
+                                    name.unwrap_or("?")
+                                ),
                             });
                         }
                     }
                 }
             }
             "signetchallenge" => {
-                if network != Network::Signet {
+                if chain != NodeChain::Signet {
                     return Err(bad_request("signetchallenge is signet-only"));
                 }
                 signet_challenge = Some(field_hex(options, "signetchallenge")?);
@@ -201,27 +223,38 @@ fn reset(req: &Fields) -> Result<(Chain, BlockHash), Fail> {
         .map_err(|e| internal(format!("opening the chainstate: {e}")))?;
     let flat_files = node::storage::flatfile::FlatFileManager::new(&dir.path().join("blocks"))
         .map_err(|e| internal(format!("opening the block files: {e}")))?;
-    let mut cs = ChainState::new(
+    // The challenge goes in at construction, so genesis is framed with the
+    // custom signet's message start like every later block record (#1283).
+    let cs = ChainState::new_with_signet_challenge(
         Box::new(store),
         flat_files,
-        network,
-        Box::new(script::RustVerifier::new(network)),
+        chain,
+        Box::new(script::RustVerifier::new(chain)),
         AssumeValid::Disabled,
         16,
         2,
         Default::default(),
         Default::default(),
         Default::default(),
+        signet_challenge,
     )
     .map_err(|e| internal(format!("creating the chain: {e}")))?;
-    cs.set_signet_challenge(signet_challenge);
     let genesis = cs.tip_hash();
-    Ok((Chain { cs, orphans: OrphanBlocks::new(), _dir: dir }, genesis))
+    Ok((
+        Chain {
+            cs,
+            orphans: OrphanBlocks::new(),
+            _dir: dir,
+        },
+        genesis,
+    ))
 }
 
 /// Core's `-testactivationheight=name@height`, for the five names it takes.
 fn activation_overrides(value: &Value) -> Result<TestActivationOverrides, Fail> {
-    let map = value.as_object().ok_or_else(|| bad_request("testactivationheight must be an object"))?;
+    let map = value
+        .as_object()
+        .ok_or_else(|| bad_request("testactivationheight must be an object"))?;
     let mut o = TestActivationOverrides::default();
     for (name, height) in map {
         let height = height
@@ -295,7 +328,9 @@ impl Outcome {
 fn refusal(cs: &ChainState, hash: &BlockHash, e: ChainError) -> Result<Outcome, Fail> {
     Ok(match e {
         ChainError::Duplicate => {
-            let invalid = cs.get_block_index(hash).is_some_and(|entry| entry.status == BlockStatus::Invalid);
+            let invalid = cs
+                .get_block_index(hash)
+                .is_some_and(|entry| entry.status == BlockStatus::Invalid);
             if invalid {
                 Outcome::Invalid("duplicate-invalid".into())
             } else {
@@ -323,10 +358,12 @@ impl Chain {
         let p2p = via_p2p(req)?;
         let requested = match req.get("requested") {
             None => true,
-            Some(v) => v.as_bool().ok_or_else(|| bad_request("requested must be a bool"))?,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| bad_request("requested must be a bool"))?,
         };
         let bytes = field_hex(req, "block")?;
-        let outcome = match deserialize::<Block>(&bytes) {
+        let outcome = match node::validation::decode::deserialize_block(&bytes) {
             Err(e) => Outcome::Mutated(format!("block-decode: {e}")),
             Ok(block) => self.deliver_block(block, p2p, requested)?,
         };
@@ -339,20 +376,21 @@ impl Chain {
 
     fn deliver_block(&mut self, block: Block, p2p: bool, requested: bool) -> Result<Outcome, Fail> {
         let hash = block.block_hash();
-        let network = self.cs.network;
+        let chain = self.cs.chain;
         if p2p {
             // `PeerManager::reject_if_mutated`, then the block processor's
             // unknown-parent branch (`hold_for_parent`).
             match self.cs.get_block_index(&block.header.prev_blockhash) {
                 Some(parent) => {
-                    let segwit = node::validation::block::segwit_active_at(network, parent.height + 1);
+                    let segwit =
+                        node::validation::block::segwit_active_at(chain, parent.height + 1);
                     if node::validation::block::is_block_mutated(&block, segwit) {
                         return Ok(Outcome::Mutated("mutated-block".into()));
                     }
                 }
                 None => {
                     if requested {
-                        self.orphans.insert(0, block, network, Instant::now());
+                        self.orphans.insert(0, block, chain, Instant::now());
                     }
                     return Ok(Outcome::Orphan);
                 }
@@ -402,8 +440,10 @@ impl Chain {
         // `accept_headers` skips a header it already knows without counting
         // it, so the refused header's position comes from what was known
         // before the call.
-        let known_before: Vec<bool> =
-            headers.iter().map(|h| self.cs.get_block_index(&h.block_hash()).is_some()).collect();
+        let known_before: Vec<bool> = headers
+            .iter()
+            .map(|h| self.cs.get_block_index(&h.block_hash()).is_some())
+            .collect();
         let mut fields = Fields::new();
         let (accepted, refused) = if p2p {
             // `PeerManager::handle_headers`.
@@ -438,7 +478,10 @@ impl Chain {
         };
         self.activate();
         outcome.into_fields(&mut fields);
-        fields.insert("best_header".into(), json!(self.cs.best_header_hash().to_string()));
+        fields.insert(
+            "best_header".into(),
+            json!(self.cs.best_header_hash().to_string()),
+        );
         Ok(fields)
     }
 
@@ -451,7 +494,9 @@ impl Chain {
             .ok_or_else(|| bad_request("hash must be a block hash"))?;
         match self.cs.invalidate_block(hash) {
             Ok(()) => {}
-            Err(ChainError::BlockNotFound) => return Err(bad_request(format!("unknown block {hash}"))),
+            Err(ChainError::BlockNotFound) => {
+                return Err(bad_request(format!("unknown block {hash}")));
+            }
             Err(e) => return Err(internal(format!("invalidate_block: {e}"))),
         }
         let mut fields = Fields::new();
@@ -475,7 +520,11 @@ impl Chain {
     fn tip(&self) -> Fields {
         let mut fields = Fields::new();
         self.insert_tip(&mut fields);
-        let chainwork = self.cs.get_block_index(&self.cs.tip_hash()).map(|e| e.chainwork).unwrap_or([0; 32]);
+        let chainwork = self
+            .cs
+            .get_block_index(&self.cs.tip_hash())
+            .map(|e| e.chainwork)
+            .unwrap_or([0; 32]);
         fields.insert("chainwork".into(), json!(hex::encode(chainwork)));
         fields
     }
@@ -496,21 +545,51 @@ impl Chain {
     }
 
     fn utxo_hash(&self) -> Result<Fields, Fail> {
-        self.cs.flush_coin_cache().map_err(|e| internal(format!("flushing the coin cache: {e}")))?;
+        self.cs
+            .flush_coin_cache()
+            .map_err(|e| internal(format!("flushing the coin cache: {e}")))?;
         // `hash_utxo_set`'s pass, counting the coins as it goes so the count
         // and the hash come from the same view.
         let mut hasher = node::storage::compressed_coin::Hs3Hasher::new();
         let mut txouts = 0u64;
-        node::storage::Store::for_each_coin_snapshot(self.cs.store_ref().as_ref(), &mut |op, coin| {
-            hasher.visit(op, coin);
-            txouts += 1;
-            Ok(())
-        })
+        node::storage::Store::for_each_coin_snapshot(
+            self.cs.store_ref().as_ref(),
+            &mut |op, coin| {
+                hasher.visit(op, coin);
+                txouts += 1;
+                Ok(())
+            },
+        )
         .map_err(|e| internal(format!("reading the UTXO set: {e}")))?;
         let hash = hasher.finalize();
         let mut fields = Fields::new();
         fields.insert("hash_serialized_3".into(), json!(hex::encode(hash)));
         fields.insert("txouts".into(), json!(txouts));
         Ok(fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A custom-signet chain frames its genesis record with the custom
+    /// signet's message start, as Core does (#1283).
+    ///
+    /// Perturbation: build it with `ChainState::new` and set the challenge
+    /// afterwards, and the record carries the default signet's `0a03cf40`.
+    #[test]
+    fn a_custom_signet_chain_frames_genesis_with_its_own_message_start() {
+        let req = json!({"network": "signet", "options": {"signetchallenge": "51"}});
+        let Ok((chain, _)) = reset(req.as_object().unwrap()) else {
+            panic!("reset refused a custom signet");
+        };
+        let blocks = chain._dir.path().join("blocks");
+        let key = node::storage::flatfile::read_xor_key(&blocks).unwrap();
+        let data = std::fs::read(blocks.join("blk00000.dat")).unwrap();
+        let magic: Vec<u8> = data[..4].iter().zip(key).map(|(b, k)| b ^ k).collect();
+        assert_eq!(magic, chain.cs.p2p_magic().to_bytes());
+        assert_eq!(magic, [0x54, 0xd2, 0x6f, 0xbd]);
     }
 }

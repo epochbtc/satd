@@ -1,8 +1,10 @@
 use bitcoin::hashes::Hash;
-use bitcoin::{Block, Network, Txid, Wtxid};
+use bitcoin::{Block, Txid, Wtxid};
 
-use crate::validation::script::activation_heights;
+use crate::chain::Chain;
+
 use crate::validation::ValidationError;
+use crate::validation::script::activation_heights;
 
 /// Maximum block weight (4 million weight units, per BIP 141).
 const MAX_BLOCK_WEIGHT: usize = 4_000_000;
@@ -62,13 +64,9 @@ pub fn bip34_height_prefix(height: u32) -> Vec<u8> {
 /// rather than reading them from an optional argument is deliberate — the
 /// compiler makes a new caller supply the context instead of silently
 /// inheriting the laxer, context-free behaviour.
-pub fn check_block(
-    block: &Block,
-    network: Network,
-    height: u32,
-) -> Result<(), ValidationError> {
+pub fn check_block(block: &Block, chain: Chain, height: u32) -> Result<(), ValidationError> {
     let txids: Vec<Txid> = block.txdata.iter().map(|tx| tx.compute_txid()).collect();
-    check_block_with_hashes(block, &txids, None, network, height)
+    check_block_with_hashes(block, &txids, None, chain, height)
 }
 
 /// [`check_block`], with each transaction's txid, and optionally its wtxid,
@@ -92,7 +90,7 @@ pub fn check_block_with_hashes(
     block: &Block,
     txids: &[Txid],
     wtxids: Option<&[Wtxid]>,
-    network: Network,
+    chain: Chain,
     height: u32,
 ) -> Result<(), ValidationError> {
     if txids.len() != block.txdata.len() || wtxids.is_some_and(|w| w.len() != block.txdata.len()) {
@@ -176,7 +174,7 @@ pub fn check_block_with_hashes(
     }
 
     // Witness commitment (BIP 141), height-gated as Core gates it.
-    check_witness_rules(block, wtxids, segwit_active_at(network, height))?;
+    check_witness_rules(block, wtxids, segwit_active_at(chain, height))?;
 
     // 2. `ContextualCheckBlock`'s full-weight test rejects `bad-blk-weight`,
     //    and Core runs it AFTER the witness rules above: an attacker who pads
@@ -203,8 +201,8 @@ pub fn check_block_with_hashes(
 /// It exists as a named function because two independent gates now depend on
 /// the same predicate — [`check_block`]'s consensus check and the P2P
 /// [`is_block_mutated`] gate — and they must not be able to drift apart.
-pub fn segwit_active_at(network: Network, height: u32) -> bool {
-    height >= activation_heights(network).segwit
+pub fn segwit_active_at(chain: Chain, height: u32) -> bool {
+    height >= activation_heights(chain).segwit
 }
 
 /// The witness half of Bitcoin Core's `ContextualCheckBlock`, rule for rule.
@@ -286,15 +284,12 @@ fn check_witness_rules(
 
 /// Whether the coinbase carries a BIP 141 witness-commitment output.
 pub fn has_witness_commitment_output(block: &Block) -> bool {
-    block
-        .txdata
-        .first()
-        .is_some_and(|coinbase| {
-            coinbase.output.iter().any(|output| {
-                let script = output.script_pubkey.as_bytes();
-                script.len() >= 38 && script[..6] == WITNESS_COMMITMENT_HEADER
-            })
+    block.txdata.first().is_some_and(|coinbase| {
+        coinbase.output.iter().any(|output| {
+            let script = output.script_pubkey.as_bytes();
+            script.len() >= 38 && script[..6] == WITNESS_COMMITMENT_HEADER
         })
+    })
 }
 
 /// Verify the BIP 141 commitment against a caller-validated 32-byte nonce.
@@ -340,9 +335,13 @@ fn verify_witness_commitment(
     let mut wtxid_hashes: Vec<[u8; 32]> = Vec::new();
     wtxid_hashes.push([0u8; 32]); // coinbase
     for (i, tx) in block.txdata.iter().enumerate().skip(1) {
+        // Core's `GetWitnessHash`, which is the txid for a transaction with
+        // no inputs (`validation::decode::wtxid`). Only an invalid block holds
+        // one, but its commitment must be judged on Core's value: otherwise
+        // a block Core refuses as `bad-txns-vin-empty` reads as mutated.
         let wtxid = match wtxids {
             Some(w) => w[i],
-            None => tx.compute_wtxid(),
+            None => crate::validation::decode::wtxid(tx),
         };
         wtxid_hashes.push(wtxid.to_raw_hash().to_byte_array());
     }
@@ -370,8 +369,10 @@ fn verify_witness_commitment(
 /// itself counted — only a transaction list that already contains the duplicate
 /// (the malleated copy of a valid block) trips it.
 fn merkle_tree_mutated(txids: &[Txid]) -> bool {
-    let mut current: Vec<[u8; 32]> =
-        txids.iter().map(|txid| txid.to_raw_hash().to_byte_array()).collect();
+    let mut current: Vec<[u8; 32]> = txids
+        .iter()
+        .map(|txid| txid.to_raw_hash().to_byte_array())
+        .collect();
     if current.is_empty() {
         return false;
     }
@@ -555,33 +556,33 @@ mod tests {
             [p - 1, p, p + 1].map(|h| h.min(u64::from(u32::MAX)) as u32)
         }));
         for h in heights {
-            let script = bitcoin::script::Builder::new().push_int(i64::from(h)).into_script();
+            let script = bitcoin::script::Builder::new()
+                .push_int(i64::from(h))
+                .into_script();
             assert_eq!(bip34_height_prefix(h), script.as_bytes(), "height {h}");
         }
     }
 
-    use bitcoin::Network;
-
     #[test]
     fn test_regtest_genesis_passes_check() {
-        let genesis = bitcoin::constants::genesis_block(Network::Regtest);
-        assert!(check_block(&genesis, Network::Regtest, 0).is_ok());
+        let genesis = Chain::Regtest.genesis_block();
+        assert!(check_block(&genesis, Chain::Regtest, 0).is_ok());
     }
 
     #[test]
     fn test_mainnet_genesis_passes_check() {
-        let genesis = bitcoin::constants::genesis_block(Network::Bitcoin);
-        assert!(check_block(&genesis, Network::Regtest, 0).is_ok());
+        let genesis = Chain::Main.genesis_block();
+        assert!(check_block(&genesis, Chain::Regtest, 0).is_ok());
     }
 
     /// Core's `feature_block.py` b46: no transactions under an all-zero merkle
     /// root reaches the size limits and is `bad-blk-length`.
     #[test]
     fn test_empty_block_rejected() {
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata.clear();
         block.header.merkle_root = bitcoin::TxMerkleNode::all_zeros();
-        let err = check_block(&block, Network::Regtest, 0).unwrap_err();
+        let err = check_block(&block, Chain::Regtest, 0).unwrap_err();
         assert!(matches!(err, ValidationError::EmptyBlock), "{err:?}");
         assert_eq!(err.to_string(), "bad-blk-length");
         assert!(!err.is_mutation_class());
@@ -597,9 +598,9 @@ mod tests {
     /// comparison and this returns `EmptyBlock`.
     #[test]
     fn an_empty_body_under_a_real_merkle_root_is_a_merkle_mismatch() {
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata.clear();
-        let err = check_block(&block, Network::Regtest, 0).unwrap_err();
+        let err = check_block(&block, Chain::Regtest, 0).unwrap_err();
         assert!(matches!(err, ValidationError::BadMerkleRoot), "{err:?}");
         assert_eq!(err.to_string(), "bad-txnmrklroot");
         assert!(err.is_mutation_class());
@@ -611,9 +612,9 @@ mod tests {
 
     #[test]
     fn test_non_coinbase_first_rejected() {
-        use bitcoin::transaction::Version;
-        use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness, Txid};
         use bitcoin::hashes::Hash as _;
+        use bitcoin::transaction::Version;
+        use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 
         // Build a tx whose first input is NOT a coinbase (has a real previous_output)
         let non_coinbase = Transaction {
@@ -634,12 +635,15 @@ mod tests {
             }],
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![non_coinbase];
         // Fix merkle root so we don't fail on that first
         block.header.merkle_root = block.compute_merkle_root().unwrap();
 
-        assert!(matches!(check_block(&block, Network::Regtest, 0), Err(ValidationError::NoCoinbase)));
+        assert!(matches!(
+            check_block(&block, Chain::Regtest, 0),
+            Err(ValidationError::NoCoinbase)
+        ));
     }
 
     #[test]
@@ -677,24 +681,23 @@ mod tests {
             }],
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase1, coinbase2];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
 
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::MultipleCoinbase)
         ));
     }
 
     #[test]
     fn test_bad_merkle_root_rejected() {
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         // Tamper the merkle root
-        block.header.merkle_root =
-            bitcoin::TxMerkleNode::from_byte_array([0xde; 32]);
+        block.header.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0xde; 32]);
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::BadMerkleRoot)
         ));
     }
@@ -728,21 +731,21 @@ mod tests {
             output: outputs,
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
 
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::OversizedBlock)
         ));
     }
 
     #[test]
     fn test_no_witness_no_commitment_ok() {
+        use bitcoin::hashes::Hash as _;
         use bitcoin::transaction::Version;
         use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-        use bitcoin::hashes::Hash as _;
 
         let coinbase = Transaction {
             version: Version::ONE,
@@ -778,18 +781,18 @@ mod tests {
             }],
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, spending];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
 
-        assert!(check_block(&block, Network::Regtest, 0).is_ok());
+        assert!(check_block(&block, Chain::Regtest, 0).is_ok());
     }
 
     #[test]
     fn test_witness_valid_commitment() {
+        use bitcoin::hashes::Hash as _;
         use bitcoin::transaction::Version;
         use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-        use bitcoin::hashes::Hash as _;
 
         let witness_nonce = [0u8; 32];
 
@@ -857,20 +860,20 @@ mod tests {
             ],
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, spending];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
 
-        assert!(check_block(&block, Network::Regtest, 0).is_ok());
+        assert!(check_block(&block, Chain::Regtest, 0).is_ok());
     }
 
     /// Build a two-tx block whose spending tx carries `witness_bytes` of
     /// witness data, with a valid BIP 141 commitment when `commit` is set.
     /// Stripped size stays tiny either way, so only the full weight moves.
     fn block_with_witness_bytes(witness_bytes: usize, commit: bool) -> Block {
+        use bitcoin::hashes::Hash as _;
         use bitcoin::transaction::Version;
         use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-        use bitcoin::hashes::Hash as _;
 
         let witness_nonce = [0u8; 32];
 
@@ -931,7 +934,7 @@ mod tests {
             output: outputs,
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, spending];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         block
@@ -947,12 +950,34 @@ mod tests {
         assert!(base * 4 <= 4_000_000);
         assert!(block.weight().to_wu() > 4_000_000);
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::OverweightBlock)
         ));
         // Just under the cap with the same shape passes both size checks.
         let ok = block_with_witness_bytes(1_000, true);
-        assert!(check_block(&ok, Network::Regtest, 0).is_ok());
+        assert!(check_block(&ok, Chain::Regtest, 0).is_ok());
+    }
+
+    #[test]
+    fn a_block_of_exactly_max_weight_is_valid_and_one_unit_more_is_not() {
+        // Core's limit is inclusive: `bad-blk-weight` is
+        // `GetBlockWeight(block) > MAX_BLOCK_WEIGHT` (validation.cpp), so a
+        // block weighing exactly 4,000,000 WU is valid, and rejecting it
+        // would split the chain. Past 65,535 witness bytes the push's length
+        // prefix is a fixed 5 bytes, so each extra witness byte adds exactly
+        // one weight unit and the fixed overhead can be measured once.
+        let probe = 3_000_000;
+        let overhead = block_with_witness_bytes(probe, true).weight().to_wu() as usize - probe;
+        let at_limit = block_with_witness_bytes(MAX_BLOCK_WEIGHT - overhead, true);
+        assert_eq!(at_limit.weight().to_wu(), MAX_BLOCK_WEIGHT as u64);
+        assert!(check_block(&at_limit, Chain::Regtest, 0).is_ok());
+
+        let over = block_with_witness_bytes(MAX_BLOCK_WEIGHT - overhead + 1, true);
+        assert_eq!(over.weight().to_wu(), MAX_BLOCK_WEIGHT as u64 + 1);
+        assert!(matches!(
+            check_block(&over, Chain::Regtest, 0),
+            Err(ValidationError::OverweightBlock)
+        ));
     }
 
     #[test]
@@ -963,16 +988,16 @@ mod tests {
         // padding inflates weight without changing the block hash.
         let block = block_with_witness_bytes(4_000_000, false);
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::UnexpectedWitness)
         ));
     }
 
     #[test]
     fn test_witness_missing_commitment() {
+        use bitcoin::hashes::Hash as _;
         use bitcoin::transaction::Version;
         use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-        use bitcoin::hashes::Hash as _;
 
         // Spending tx WITH witness data
         let mut witness = Witness::new();
@@ -1011,7 +1036,7 @@ mod tests {
             }],
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, spending];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
 
@@ -1020,16 +1045,16 @@ mod tests {
         // commitment there is nothing to match against. satd reported the
         // latter until issue #538.
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::UnexpectedWitness)
         ));
     }
 
     #[test]
     fn test_witness_wrong_commitment() {
+        use bitcoin::hashes::Hash as _;
         use bitcoin::transaction::Version;
         use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-        use bitcoin::hashes::Hash as _;
 
         // Spending tx WITH witness data
         let mut witness = Witness::new();
@@ -1080,12 +1105,12 @@ mod tests {
             ],
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, spending];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
 
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::BadWitnessCommitment)
         ));
     }
@@ -1120,14 +1145,14 @@ mod tests {
         // [cb, t1, t2, t2] has the same merkle root as the honest [cb, t1, t2]
         // (the odd-node duplication). check_block must reject bad-txns-duplicate
         // rather than letting the root match and accepting.
-        let coinbase = bitcoin::constants::genesis_block(Network::Regtest).txdata[0].clone();
+        let coinbase = Chain::Regtest.genesis_block().txdata[0].clone();
         let t1 = dummy_spend(0x11);
         let t2 = dummy_spend(0x22);
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, t1, t2.clone(), t2];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         assert!(matches!(
-            check_block(&block, Network::Regtest, 0),
+            check_block(&block, Chain::Regtest, 0),
             Err(ValidationError::BadTxDuplicate)
         ));
     }
@@ -1136,13 +1161,13 @@ mod tests {
     fn test_honest_odd_tx_count_not_mutated() {
         // The honest [cb, t1, t2] (3 txs → odd-node padding at level 0) must NOT
         // be flagged as mutated: the padded duplicate is not a real adjacent pair.
-        let coinbase = bitcoin::constants::genesis_block(Network::Regtest).txdata[0].clone();
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let coinbase = Chain::Regtest.genesis_block().txdata[0].clone();
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, dummy_spend(0x11), dummy_spend(0x22)];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         let txids: Vec<Txid> = block.txdata.iter().map(|tx| tx.compute_txid()).collect();
         assert!(!merkle_tree_mutated(&txids));
-        assert!(check_block(&block, Network::Regtest, 0).is_ok());
+        assert!(check_block(&block, Chain::Regtest, 0).is_ok());
     }
 
     // -- IsBlockMutated (P2P-layer 64-byte / merkle malleation gate) --
@@ -1176,7 +1201,7 @@ mod tests {
     fn sixty_four_byte_tx_without_a_coinbase_is_mutated() {
         // Core confines the 64-byte rule to blocks whose first transaction is
         // not a coinbase, which is exactly this shape.
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![dummy_spend(0x11), tx_of_64_base_bytes()];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         assert!(!block.txdata[0].is_coinbase(), "test setup: no coinbase");
@@ -1204,8 +1229,8 @@ mod tests {
         // applying the rule unconditionally — as satd did — rejected an honest
         // block at ingress and banned its sender 100 points while Core
         // accepted and connected it.
-        let coinbase = bitcoin::constants::genesis_block(Network::Regtest).txdata[0].clone();
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let coinbase = Chain::Regtest.genesis_block().txdata[0].clone();
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, tx_of_64_base_bytes()];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         assert!(!is_block_mutated(&block, true));
@@ -1218,8 +1243,8 @@ mod tests {
         // satd's gate previously tested only malleability, so a block whose
         // transaction list does not match its header reached the processing
         // channel and was rejected a layer later, for fewer ban points.
-        let coinbase = bitcoin::constants::genesis_block(Network::Regtest).txdata[0].clone();
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let coinbase = Chain::Regtest.genesis_block().txdata[0].clone();
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, dummy_spend(0x11)];
         // Deliberately do NOT recompute the merkle root.
         assert!(is_block_mutated(&block, true));
@@ -1228,9 +1253,9 @@ mod tests {
     #[test]
     fn test_is_block_mutated_flags_merkle_mutation() {
         // The CVE-2012-2459 case is also covered by is_block_mutated.
-        let coinbase = bitcoin::constants::genesis_block(Network::Regtest).txdata[0].clone();
+        let coinbase = Chain::Regtest.genesis_block().txdata[0].clone();
         let t2 = dummy_spend(0x22);
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, dummy_spend(0x11), t2.clone(), t2];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         assert!(is_block_mutated(&block, true));
@@ -1239,7 +1264,7 @@ mod tests {
     #[test]
     fn test_honest_block_not_mutated() {
         // The plain regtest genesis block (coinbase only) is not mutated.
-        let block = bitcoin::constants::genesis_block(Network::Regtest);
+        let block = Chain::Regtest.genesis_block();
         assert!(!is_block_mutated(&block, true));
     }
 
@@ -1310,7 +1335,7 @@ mod tests {
             ],
         };
 
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         block.txdata = vec![coinbase, spending];
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         block
@@ -1320,10 +1345,10 @@ mod tests {
     ///
     /// Mainnet's boundary is used rather than regtest's always-on 0 so the
     /// pair also pins the gate against Core's `consensus.SegwitHeight`.
-    const SEGWIT_ON: (Network, u32) = (Network::Bitcoin, 481_824);
-    const SEGWIT_OFF: (Network, u32) = (Network::Bitcoin, 481_823);
+    const SEGWIT_ON: (Chain, u32) = (Chain::Main, 481_824);
+    const SEGWIT_OFF: (Chain, u32) = (Chain::Main, 481_823);
 
-    fn check(block: &Block, ctx: (Network, u32)) -> Result<(), ValidationError> {
+    fn check(block: &Block, ctx: (Chain, u32)) -> Result<(), ValidationError> {
         check_block(block, ctx.0, ctx.1)
     }
 
@@ -1334,7 +1359,10 @@ mod tests {
     #[test]
     fn witness_stripped_block_is_rejected() {
         let block = segwit_block_with_commitment();
-        assert!(check(&block, SEGWIT_ON).is_ok(), "the honest block is valid");
+        assert!(
+            check(&block, SEGWIT_ON).is_ok(),
+            "the honest block is valid"
+        );
 
         let mut stripped = block.clone();
         for tx in &mut stripped.txdata {
@@ -1352,7 +1380,10 @@ mod tests {
         );
         assert_eq!(stripped.header.merkle_root, block.header.merkle_root);
         assert!(
-            stripped.txdata.iter().any(|tx| tx.input.iter().any(|i| i.witness.is_empty())),
+            stripped
+                .txdata
+                .iter()
+                .any(|tx| tx.input.iter().any(|i| i.witness.is_empty())),
             "the fixture must actually be stripped"
         );
 
@@ -1400,8 +1431,7 @@ mod tests {
                  that is what makes it dangerous"
             );
             assert!(
-                bitcoin::consensus::serialize(&forged)
-                    != bitcoin::consensus::serialize(&honest),
+                bitcoin::consensus::serialize(&forged) != bitcoin::consensus::serialize(&honest),
                 "{label}: the fixture must actually change the serialized bytes"
             );
             assert!(
@@ -1419,7 +1449,7 @@ mod tests {
     /// `txdata[1..]` scan was blind (issue #538).
     #[test]
     fn witness_injected_into_a_commitment_less_block_is_rejected() {
-        let mut block = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut block = Chain::Regtest.genesis_block();
         assert!(!has_witness_commitment_output(&block));
         assert!(check(&block, SEGWIT_ON).is_ok());
         let honest_hash = block.block_hash();
@@ -1540,6 +1570,49 @@ mod tests {
         );
     }
 
+    /// A block holding Core's ten-byte transaction with no inputs, its
+    /// commitment over Core's wtxid for it (the txid). Core's
+    /// `IsBlockMutated` passes it and `CheckBlock` refuses it as
+    /// `bad-txns-vin-empty` (#1242); rust-bitcoin's wtxid for it hashes the
+    /// extended form, which would make it a mutated block here.
+    #[test]
+    fn a_commitment_over_an_input_less_transaction_uses_cores_wtxid() {
+        use bitcoin::hashes::Hash as _;
+
+        let empty =
+            crate::validation::decode::deserialize_transaction(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                .expect("Core reads it");
+        let mut block = segwit_block_with_commitment();
+        block.txdata.truncate(1);
+        block.txdata.push(empty.clone());
+        let wtxid_hashes = [
+            [0u8; 32],
+            empty.compute_txid().to_raw_hash().to_byte_array(),
+        ];
+        let witness_root = compute_merkle_root_from_hashes(&wtxid_hashes);
+        let mut preimage = [0u8; 64];
+        preimage[..32].copy_from_slice(&witness_root);
+        let commitment = bitcoin::hashes::sha256d::Hash::hash(&preimage).to_byte_array();
+        let mut script = Vec::with_capacity(38);
+        script.extend_from_slice(&WITNESS_COMMITMENT_HEADER);
+        script.extend_from_slice(&commitment);
+        let last = block.txdata[0].output.len() - 1;
+        block.txdata[0].output[last].script_pubkey = bitcoin::ScriptBuf::from(script);
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+
+        assert!(
+            !is_block_mutated(&block, true),
+            "Core's IsBlockMutated passes it"
+        );
+        assert!(check(&block, SEGWIT_ON).is_ok());
+        assert_eq!(
+            crate::validation::tx::check_transaction(&block.txdata[1])
+                .unwrap_err()
+                .to_string(),
+            "bad-txns-vin-empty"
+        );
+    }
+
     // -- The witness half of IsBlockMutated (issue #543) --
 
     /// The same-hash forgery the P2P gate exists to stop: strip every witness
@@ -1566,7 +1639,10 @@ mod tests {
         // merkle tree and no 64-byte transaction, so the forgery passed and was
         // caught a layer later in store_block for 10 ban points instead of 100.
         let honest = segwit_block_with_commitment();
-        assert!(!is_block_mutated(&honest, true), "the honest block is not mutated");
+        assert!(
+            !is_block_mutated(&honest, true),
+            "the honest block is not mutated"
+        );
         assert!(is_block_mutated(&witness_stripped(&honest), true));
     }
 
@@ -1599,11 +1675,11 @@ mod tests {
         // site changes a verdict — and every integration test and regtest E2E
         // runs where segwit is active from 0, which is precisely why the
         // boundary is pinned here instead.
-        assert!(!segwit_active_at(Network::Bitcoin, 481_823));
-        assert!(segwit_active_at(Network::Bitcoin, 481_824));
-        assert!(!segwit_active_at(Network::Testnet, 834_623));
-        assert!(segwit_active_at(Network::Testnet, 834_624));
-        for network in [Network::Signet, Network::Regtest] {
+        assert!(!segwit_active_at(Chain::Main, 481_823));
+        assert!(segwit_active_at(Chain::Main, 481_824));
+        assert!(!segwit_active_at(Chain::Testnet3, 834_623));
+        assert!(segwit_active_at(Chain::Testnet3, 834_624));
+        for network in [Chain::Signet, Chain::Regtest] {
             assert!(
                 segwit_active_at(network, 0),
                 "{network:?} activates segwit at genesis"
@@ -1620,11 +1696,11 @@ mod tests {
         let honest = segwit_block_with_commitment();
         let stripped = witness_stripped(&honest);
         assert!(
-            is_block_mutated(&stripped, segwit_active_at(Network::Bitcoin, 481_824)),
+            is_block_mutated(&stripped, segwit_active_at(Chain::Main, 481_824)),
             "at the activation height the forgery is caught"
         );
         assert!(
-            !is_block_mutated(&stripped, segwit_active_at(Network::Bitcoin, 481_823)),
+            !is_block_mutated(&stripped, segwit_active_at(Chain::Main, 481_823)),
             "one height lower it is not — so the height must be the block's own"
         );
     }

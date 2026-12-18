@@ -1,9 +1,10 @@
 mod alert;
 mod config;
 mod fast_start;
+mod fd_budget;
+mod logcontrol;
 mod notify;
 mod notifyhooks;
-mod logcontrol;
 mod reload;
 
 #[global_allocator]
@@ -18,6 +19,7 @@ pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:2000\0";
 
 use config::Config;
 use config::ConsensusEngine;
+use node::chain::Chain;
 use node::chain::state::ChainState;
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -75,7 +77,6 @@ impl Drop for ApiRuntimeGuard {
         }
     }
 }
-
 
 /// Print the operator-facing FATAL block for a tip whose ancestry the
 /// chainstate never fully connected. Split out because it is needed twice:
@@ -209,7 +210,7 @@ fn write_rebuild_marker(
     };
     let marker = node::rebuild_marker::RebuildMarker::now(
         kind,
-        env!("CARGO_PKG_VERSION"),
+        node::VERSION,
         node::storage::rocksdb_store::CURRENT_SCHEMA_VERSION,
         prev_tip_height.max(earlier),
     );
@@ -221,6 +222,189 @@ fn write_rebuild_marker(
         );
         auth.cleanup();
         node::shutdown::exit_now(1);
+    }
+}
+
+/// `path` quoted for a POSIX shell, so the printed command can be pasted.
+fn shell_quote(path: &std::path::Path) -> String {
+    let s = path.display().to_string();
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:@,".contains(&b))
+    {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// A custom signet's datadir is `signet_<message start>`, as in Core's
+/// `GetSignetDataDir` (#1271). Earlier releases kept every signet in
+/// `signet/`. When this signet's own directory holds no chainstate yet and
+/// `signet/` does, look at its tip: if its solution satisfies this node's
+/// challenge and not the default one, `signet/` is this signet's chain, and
+/// starting in the new directory would sync it again from genesis. Refuse
+/// instead, with the commands that move it. Nothing is moved or written
+/// here; the chainstate is opened read-only.
+///
+/// A `signet/` holding only genesis, the default signet or another signet is
+/// left alone, and the node starts in its own directory. So does one that
+/// cannot be read, with a warning that names the move.
+fn check_old_signet_datadir(config: &Config, net_datadir: &std::path::Path) {
+    use node::chain::signet_datadir::{SignetDirContents, inspect};
+    use std::path::{Path, PathBuf};
+
+    let Some(challenge) = config.signet_challenge.as_deref() else {
+        return;
+    };
+    let old_name = "signet";
+    let Some(new_name) = net_datadir.file_name().map(|n| n.to_os_string()) else {
+        return;
+    };
+    if config.chain != Chain::Signet
+        || new_name == old_name
+        // A directory left by an aborted start, or made by hand, holds no
+        // chainstate and does not count as this signet's.
+        || net_datadir.join("chainstate").exists()
+    {
+        return;
+    }
+    if !config.datadir.join(old_name).join("chainstate").is_dir() {
+        return;
+    }
+    // The printed commands use canonical paths: they work from any working
+    // directory, and a `-blocksdir` that names the datadir by another
+    // spelling is recognised as the same directory.
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let datadir = canonical(&config.datadir);
+    let blocksdir = config.blocksdir.as_deref().map(canonical);
+    let old_datadir = datadir.join(old_name);
+    let net_datadir = &datadir.join(&new_name);
+    // Where the old directory's blocks can be: under it, or under
+    // `-blocksdir`, which may have been added or dropped since it ran.
+    let old_blocks_root = blocksdir.as_deref().map(|r| r.join(old_name));
+    let mut candidates = vec![old_datadir.join("blocks")];
+    if let Some(root) = &old_blocks_root
+        && !candidates.contains(&root.join("blocks"))
+    {
+        candidates.push(root.join("blocks"));
+    }
+    let contents = inspect(&old_datadir.join("chainstate"), &candidates, challenge);
+
+    // The moves, as commands. A target that already exists (it can only
+    // lack a chainstate, see above) is moved aside first, so `mv` renames
+    // rather than nesting the source inside it.
+    let new_blocks = config::resolve_blocks_dir(
+        blocksdir.as_deref(),
+        &datadir,
+        Chain::Signet,
+        Some(challenge),
+    );
+    let found_blocks = match &contents {
+        SignetDirContents::ThisSignet { blocks_dir, .. } => blocks_dir.clone(),
+        _ => candidates
+            .iter()
+            .rev()
+            .find(|d| d.exists())
+            .cloned()
+            .unwrap_or_else(|| candidates[0].clone()),
+    };
+    let mut commands: Vec<String> = Vec::new();
+    let mv = |commands: &mut Vec<String>, from: &Path, to: &Path| {
+        if to.exists() {
+            // A name nothing holds yet: `mv` into an existing directory
+            // would nest instead of renaming.
+            let aside = (1..)
+                .map(|n| {
+                    let mut a = to.as_os_str().to_os_string();
+                    a.push(if n == 1 {
+                        ".unused".to_string()
+                    } else {
+                        format!(".unused.{n}")
+                    });
+                    PathBuf::from(a)
+                })
+                .find(|a| !a.exists())
+                .expect("an unused name");
+            commands.push(format!("mv {} {}", shell_quote(to), shell_quote(&aside)));
+        }
+        commands.push(format!("mv {} {}", shell_quote(from), shell_quote(to)));
+    };
+    mv(&mut commands, &old_datadir, net_datadir);
+    // Where a path is once the first move has run: a `-blocksdir` inside the
+    // old directory moves with it.
+    let after_first_move = |p: &Path| -> PathBuf {
+        match p.strip_prefix(&old_datadir) {
+            Ok(rel) => net_datadir.join(rel),
+            Err(_) => p.to_path_buf(),
+        }
+    };
+    let blocks_after_first_move = after_first_move(&found_blocks);
+    // Blocks that are nowhere (an unreadable directory) get no command: a
+    // move of a missing path would stop the script halfway.
+    if found_blocks.exists() && blocks_after_first_move != new_blocks {
+        match (&old_blocks_root, blocksdir.as_deref()) {
+            // The usual `-blocksdir` case: its `signet/` subtree is renamed
+            // whole.
+            (Some(old_root), Some(root)) if found_blocks == old_root.join("blocks") => {
+                mv(
+                    &mut commands,
+                    &after_first_move(old_root),
+                    &after_first_move(root).join(&new_name),
+                );
+            }
+            _ => {
+                if let Some(parent) = new_blocks.parent()
+                    && !parent.exists()
+                    && parent != net_datadir
+                {
+                    commands.push(format!("mkdir -p {}", shell_quote(parent)));
+                }
+                mv(&mut commands, &blocks_after_first_move, &new_blocks);
+            }
+        }
+    }
+    let commands: String = commands.iter().map(|c| format!("  {c}\n")).collect();
+
+    match contents {
+        SignetDirContents::ThisSignet { height, hash, .. } => {
+            eprintln!(
+                "Error: a custom signet (-signetchallenge) keeps its data in {}, as in Bitcoin \
+                 Core (bitcoin/bitcoin#34566), but this signet's chain is in {} (its tip, \
+                 block {height} {hash}, carries a solution for this challenge). Stop anything \
+                 else using it, then move it:\n{commands}\
+                 and start again. Nothing was changed.",
+                net_datadir.display(),
+                old_datadir.display(),
+            );
+            node::shutdown::exit_now(1);
+        }
+        SignetDirContents::Genesis | SignetDirContents::DefaultSignet => {
+            tracing::info!(
+                old = %old_datadir.display(),
+                new = %net_datadir.display(),
+                "custom signet: starting in its own datadir; the old signet directory holds no \
+                 chain of this signet and is left as it is"
+            );
+        }
+        SignetDirContents::OtherSignet => {
+            tracing::warn!(
+                old = %old_datadir.display(),
+                new = %net_datadir.display(),
+                "custom signet: starting in its own datadir; the old signet directory holds \
+                 another signet's chain and is left as it is"
+            );
+        }
+        SignetDirContents::Unreadable(e) => {
+            tracing::warn!(
+                old = %old_datadir.display(),
+                new = %net_datadir.display(),
+                error = %e,
+                "custom signet: could not tell which signet the old signet directory holds; \
+                 starting in its own datadir. If it holds this signet's chain, stop satd and \
+                 move it:\n{commands}"
+            );
+        }
     }
 }
 
@@ -284,7 +468,7 @@ fn startup_signals(
     replay_stop_budget: Arc<std::sync::atomic::AtomicU64>,
 ) -> impl std::future::Future<Output = ()> {
     use node::shutdown::StopRequest;
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     let mut sigterm = signal(SignalKind::terminate()).expect("Failed to register SIGTERM handler");
     let mut sigint = signal(SignalKind::interrupt()).expect("Failed to register SIGINT handler");
     async move {
@@ -374,62 +558,69 @@ fn report_ancestry_damage(
     net_datadir: &std::path::Path,
 ) {
     const SHOW: usize = 16;
-        // The two faults are not mutually exclusive — the walk can
-        // classify holes and then hit a broken pointer below them — and
-        // they do not have the same remedy. Report each one that is
-        // present, then give a single remedy, because the stronger fault
-        // dictates it: -reindex-chainstate trusts the block index, so a
-        // broken pointer makes it a multi-hour replay that ends where it
-        // started.
+    // The two faults are not mutually exclusive — the walk can
+    // classify holes and then hit a broken pointer below them — and
+    // they do not have the same remedy. Report each one that is
+    // present, then give a single remedy, because the stronger fault
+    // dictates it: -reindex-chainstate trusts the block index, so a
+    // broken pointer makes it a multi-hour replay that ends where it
+    // started.
+    eprintln!("FATAL: this node's UTXO set does not agree with the chain its tip claims.\n");
+    if let Some(broken) = &audit.broken {
         eprintln!(
-            "FATAL: this node's UTXO set does not agree with the chain its tip claims.\n"
-        );
-        if let Some(broken) = &audit.broken {
-            eprintln!(
-                "  * The tip's ancestry could not be walked: {:?}\n    \
+            "  * The tip's ancestry could not be walked: {:?}\n    \
                  The block index disagrees with itself, so this node cannot establish\n    \
                  which blocks its UTXO set was built from.\n    \
                  Walked {} block(s) down to height {} before stopping.\n",
-                broken, audit.blocks_checked, audit.lowest_height,
-            );
-        }
-        if !audit.holes.is_empty() {
-            eprintln!(
-                "  * The tip stands on {} block(s) that were never connected.\n    \
+            broken, audit.blocks_checked, audit.lowest_height,
+        );
+    }
+    if !audit.holes.is_empty() {
+        eprintln!(
+            "  * The tip stands on {} block(s) that were never connected.\n    \
                  The UTXO set is missing every output those blocks created, so this\n    \
                  node would answer gettxout and every wallet-facing index incorrectly\n    \
                  while reporting a healthy synced tip.\n    \
                  Affected heights: {:?}{}\n",
-                audit.holes.len(),
-                audit.holes.iter().take(SHOW).map(|a| a.height).collect::<Vec<_>>(),
-                if audit.holes.len() > SHOW { " (truncated)" } else { "" },
-            );
-        }
-        if audit.broken.is_some() {
-            eprintln!(
-                "Refusing to start. Rebuild the block index with -reindex.\n\
+            audit.holes.len(),
+            audit
+                .holes
+                .iter()
+                .take(SHOW)
+                .map(|a| a.height)
+                .collect::<Vec<_>>(),
+            if audit.holes.len() > SHOW {
+                " (truncated)"
+            } else {
+                ""
+            },
+        );
+    }
+    if audit.broken.is_some() {
+        eprintln!(
+            "Refusing to start. Rebuild the block index with -reindex.\n\
                  -reindex-chainstate will NOT fix this: it trusts the same block index."
-            );
-        } else {
-            eprintln!("Refusing to start. Rebuild the UTXO set with -reindex-chainstate.");
-        }
-        if prune_mb > 0 {
-            // Every remedy above replays blocks from the flat files, and a
-            // pruned node has deleted them. -reindex-chainstate refuses
-            // outright (its replay plan skips Pruned entries), -reindex
-            // rebuilds a truncated chain from what is left, and the audit
-            // tool cannot read blocks that are gone.
-            eprintln!(
-                "\n\
+        );
+    } else {
+        eprintln!("Refusing to start. Rebuild the UTXO set with -reindex-chainstate.");
+    }
+    if prune_mb > 0 {
+        // Every remedy above replays blocks from the flat files, and a
+        // pruned node has deleted them. -reindex-chainstate refuses
+        // outright (its replay plan skips Pruned entries), -reindex
+        // rebuilds a truncated chain from what is left, and the audit
+        // tool cannot read blocks that are gone.
+        eprintln!(
+            "\n\
                  This node is pruned (-prune={}), so none of the above can replay the\n\
                  missing blocks — their data has been deleted. Fetch the affected\n\
                  heights back from a peer with getblockfrompeer and repair them, or\n\
                  resync from scratch.",
-                prune_mb,
-            );
-        } else {
-            eprintln!(
-                "\n\
+            prune_mb,
+        );
+    } else {
+        eprintln!(
+            "\n\
                  Before reindexing, you can see exactly what disagrees without starting\n\
                  the node — it reads the blocks back and checks them against the UTXO set:\n\
                  \n\
@@ -437,9 +628,9 @@ fn report_ancestry_damage(
                  \n\
                  A small hole may be cheaper to repair with satd-chainstate-repair than to\n\
                  reindex. Both tools require the node to be stopped.",
-                net_datadir.display(),
-            );
-        }
+            net_datadir.display(),
+        );
+    }
 }
 
 /// How long the core runtime is given, once `run` has returned, to finish
@@ -553,7 +744,16 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             node::shutdown::exit_now(1);
         }
     };
-    replay_stop_budget.store(config.max_shutdown_secs, std::sync::atomic::Ordering::Relaxed);
+    // -crawlproxy against -proxy/-onion given as host names: resolved once,
+    // here, never on a SIGHUP reload.
+    if let Err(e) = config.check_crawlproxy_tor_names() {
+        eprintln!("Error: {}", e);
+        node::shutdown::exit_now(1);
+    }
+    replay_stop_budget.store(
+        config.max_shutdown_secs,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     // Install the user agent (built from -uacomment, already validated during
     // config load) before anything can advertise or report it: peers read it
@@ -585,10 +785,15 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         node::validation::pow::set_regtest_bip94().expect("regtest BIP 94 installed twice");
     }
 
+    // Same for `-test=bip54` (regtest only).
+    if config.regtest_bip54 {
+        node::validation::pow::set_regtest_bip54().expect("regtest BIP 54 installed twice");
+    }
+
     // `-mocktime=N`: install the mock clock at startup (regtest only).
     if let Some(t) = config.mocktime
         && t > 0
-        && node::time::clock_is_mockable(config.network)
+        && node::time::clock_is_mockable(config.chain)
     {
         node::time::set_mock_time(Some(t));
     }
@@ -673,12 +878,12 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     }
 
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        network = %config.network,
+        version = node::VERSION,
+        network = %config.chain.network(),
         datadir = %config.datadir.display(),
         rpcport = config.rpcport,
         "satd v{} starting",
-        env!("CARGO_PKG_VERSION")
+        node::VERSION
     );
 
     // Separate, bounded tokio runtime for the remotely-consumed *read*
@@ -734,8 +939,47 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         );
     }
 
+    // File-descriptor budget, Core's `AppInitParameterInteraction`
+    // (`src/init.cpp`): raise the soft limit toward satd's needs plus every
+    // automatic peer, and refuse to start if the hard minimum (fixed needs,
+    // every cap the operator set, a floor for each cap left at its default)
+    // does not fit. Then `-maxconnections` is fitted as Core does, and the
+    // caps left at their defaults share what is left. Done before the
+    // chainstate opens, since RocksDB's table files are part of the need.
+    // `config.maxconnections` keeps the operator's value so a SIGHUP diffs
+    // against what was configured; the peer manager gets the fitted one.
+    let fd_needs = fd_budget::needs(&config);
+    let fd_available =
+        fd_budget::raise_fd_limit(fd_budget::wanted(&fd_needs, config.maxconnections));
+    let fd_plan = match fd_budget::plan(&fd_needs, config.maxconnections, fd_available) {
+        Ok(plan) => plan,
+        Err(e) => {
+            tracing::debug!(needs = ?fd_needs, "file-descriptor budget");
+            eprintln!("Error: {e}");
+            node::shutdown::exit_now(1);
+        }
+    };
+    tracing::debug!(needs = ?fd_needs, "file-descriptor budget");
+    if let Some(note) = &fd_plan.max_connections_note {
+        tracing::warn!("{note}");
+    }
+    for cap in &fd_plan.fitted {
+        tracing::warn!("{}", cap.note());
+    }
+    fd_budget::apply(&mut config, &fd_plan.fitted);
+    let max_connections = fd_plan.max_connections;
+    let fd_budget = fd_plan.budget;
+    tracing::info!(
+        "Using at most {} automatic connections ({} file descriptors available)",
+        max_connections,
+        fd_available
+    );
+
     // Create network-specific data directory
     let net_datadir = config.network_datadir();
+    // A custom signet has a datadir of its own (#1271); one this signet ran
+    // in before, `signet/`, is moved by the operator, never by satd.
+    check_old_signet_datadir(&config, &net_datadir);
     if let Err(e) = std::fs::create_dir_all(&net_datadir) {
         eprintln!(
             "Error creating data directory {}: {}",
@@ -819,9 +1063,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 eprintln!("Error removing a stale rebuild marker: {e}");
                 node::shutdown::exit_now(1);
             }
-            tracing::info!(
-                "Removed a rebuild marker left by a chainstate that no longer exists"
-            );
+            tracing::info!("Removed a rebuild marker left by a chainstate that no longer exists");
         }
         Some(found) => match interrupted_rebuild_action(
             found,
@@ -919,9 +1161,12 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 }
             }
         }
-        Err(e @ node::storage::StoreError::SchemaMismatch { stored: Some(v), expected })
-            if config.upgradechainstate && v > expected =>
-        {
+        Err(
+            e @ node::storage::StoreError::SchemaMismatch {
+                stored: Some(v),
+                expected,
+            },
+        ) if config.upgradechainstate && v > expected => {
             eprintln!(
                 "Error opening chain database: {e}\nThis datadir was written by a newer satd. \
                  -upgradechainstate never downgrades a chainstate; run with \
@@ -934,6 +1179,18 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             node::shutdown::exit_now(1);
         }
     };
+
+    // A datadir from another network is refused here, before
+    // `-reindex-chainstate` (or `-upgradechainstate`) clears its UTXO set
+    // and before a cookie is written into it (#1270). `ChainState::new`
+    // checks again for every other caller. A full `-reindex` wipes the block
+    // index first, as Core's does, so there is nothing to check.
+    if (!reindex || continue_reindex)
+        && let Err(e) = node::chain::state::check_genesis(&raw_store, config.chain)
+    {
+        eprintln!("Error: {e}");
+        node::shutdown::exit_now(1);
+    }
 
     // Beyond this point we're committing to daemon startup. Set up
     // authentication: cookie (always written unless rpcuser is set),
@@ -970,17 +1227,21 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         }
     }
     if let (Some(user), Some(pass)) = (&config.rpcuser, &config.rpcpassword) {
-        credentials.userpass.push(node::rpc::auth::UserPassCredential {
-            username: user.clone(),
-            password: pass.clone(),
-        });
+        credentials
+            .userpass
+            .push(node::rpc::auth::UserPassCredential {
+                username: user.clone(),
+                password: pass.clone(),
+            });
     }
     for entry in &config.rpcauth {
-        credentials.rpcauth.push(node::rpc::auth::RpcAuthCredential {
-            username: entry.username.clone(),
-            salt: entry.salt.clone(),
-            hash: entry.hash.clone(),
-        });
+        credentials
+            .rpcauth
+            .push(node::rpc::auth::RpcAuthCredential {
+                username: entry.username.clone(),
+                salt: entry.salt.clone(),
+                hash: entry.hash.clone(),
+            });
     }
     // Operator-lockout guard: enabling the unified auth layer must never strip
     // the operator's own Core-compatible credential path. In normal flows the
@@ -1015,8 +1276,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 );
                 // Attach the in-process accounting backend so per-token
                 // rate-limit / watch-quota state is tracked and enforced.
-                let store = store
-                    .with_accounting(std::sync::Arc::new(satd_auth::LocalAccounting::new()));
+                let store =
+                    store.with_accounting(std::sync::Arc::new(satd_auth::LocalAccounting::new()));
                 Some(Arc::new(store))
             }
             Err(e) => {
@@ -1179,7 +1440,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // Costs one extra block-index scan (seconds) on a job measured in
         // minutes to hours.
         if let Some((prev_hash, prev_height)) = prev_chainstate_tip {
-            let genesis = bitcoin::constants::genesis_block(config.network).block_hash();
+            let genesis = config.chain.genesis_hash();
             match node::chain::replay_plan::plan_replay_from_block_index(
                 &*store,
                 genesis,
@@ -1241,7 +1502,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         }
     };
     flat_files.set_fast_prune(config.fastprune);
-    if config.allow_test_strip && config.network != bitcoin::Network::Regtest {
+    if config.allow_test_strip && config.chain != Chain::Regtest {
         eprintln!("Error: -allowteststrip is a test option and is only accepted with -regtest");
         auth.cleanup();
         node::shutdown::exit_now(1);
@@ -1261,7 +1522,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     let assumevalid = match config.assumevalid.as_deref() {
         None | Some("") => {
             let av = node::chain::state::default_assumevalid(
-                config.network,
+                config.chain,
                 config.signet_challenge.is_some(),
             );
             match &av {
@@ -1309,7 +1570,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 "Consensus: cpp (single engine, no shadow cross-check). Default 'cpp-shadow' \
                  runs two independent engines and is recommended."
             );
-            Box::new(ConsensusVerifier::new(config.network))
+            Box::new(ConsensusVerifier::new(config.chain))
         }
         ConsensusEngine::Rust => {
             tracing::warn!(
@@ -1319,37 +1580,41 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                  either engine alone forgoes the dual-engine cross-check. Default 'cpp-shadow' \
                  is recommended."
             );
-            Box::new(RustVerifier::new(config.network))
+            Box::new(RustVerifier::new(config.chain))
         }
         ConsensusEngine::RustShadow => {
             tracing::info!("Consensus: rust-shadow (cpp authoritative, rust shadow)");
-            Box::new(ShadowVerifier::new(
-                Box::new(ConsensusVerifier::new(config.network)),
-                Box::new(RustVerifier::new(config.network)),
-                "cpp",
-                "rust",
-                config.shadow_queue_size,
-                config.shadow_workers,
+            Box::new(
+                ShadowVerifier::new(
+                    Box::new(ConsensusVerifier::new(config.chain)),
+                    Box::new(RustVerifier::new(config.chain)),
+                    "cpp",
+                    "rust",
+                    config.shadow_queue_size,
+                    config.shadow_workers,
+                )
+                .with_queue_bytes(config.shadow_queue_mb.saturating_mul(1 << 20)),
             )
-            .with_queue_bytes(config.shadow_queue_mb.saturating_mul(1 << 20)))
         }
         ConsensusEngine::CppShadow => {
             tracing::info!("Consensus: cpp-shadow (rust authoritative, cpp shadow)");
-            Box::new(ShadowVerifier::new(
-                Box::new(RustVerifier::new(config.network)),
-                Box::new(ConsensusVerifier::new(config.network)),
-                "rust",
-                "cpp",
-                config.shadow_queue_size,
-                config.shadow_workers,
+            Box::new(
+                ShadowVerifier::new(
+                    Box::new(RustVerifier::new(config.chain)),
+                    Box::new(ConsensusVerifier::new(config.chain)),
+                    "rust",
+                    "cpp",
+                    config.shadow_queue_size,
+                    config.shadow_workers,
+                )
+                .with_queue_bytes(config.shadow_queue_mb.saturating_mul(1 << 20)),
             )
-            .with_queue_bytes(config.shadow_queue_mb.saturating_mul(1 << 20)))
         }
     };
-    let chain_state = match ChainState::new(
+    let chain_state = match ChainState::new_with_signet_challenge(
         store,
         flat_files,
-        config.network,
+        config.chain,
         verifier,
         assumevalid,
         coincache_mb as u64,
@@ -1377,11 +1642,12 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         node::index::silent_payments::SpIndexConfig {
             enabled: config.silentpaymentindex,
         },
+        // Custom signet (BIP 325): block-solution validation, the custom
+        // P2P magic, and the message start framing block records, genesis
+        // included (#1283).
+        config.signet_challenge.clone(),
     ) {
         Ok(mut cs) => {
-            // Custom signet (BIP 325): enables block-solution validation
-            // and custom P2P magic. Set before sharing the ChainState.
-            cs.set_signet_challenge(config.signet_challenge.clone());
             node::chain::state::ChainState::set_max_tip_age(config.maxtipage);
             cs.set_minimum_chain_work(config.minimumchainwork);
             if config.allow_test_strip {
@@ -1446,13 +1712,15 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 );
             } else if config.restore_opreturns {
                 tracing::info!("-restoreopreturns: no block is stripped, nothing to restore");
-            } else if config.opreturn_prune_peers != node::storage::opreturn_strip::PrunePeers::default() {
+            } else if config.opreturn_prune_peers
+                != node::storage::opreturn_strip::PrunePeers::default()
+            {
                 tracing::warn!(
                     "-pruneopreturnpeers={} is ignored: -pruneopreturn is off and no block is stripped",
                     config.opreturn_prune_peers.as_str()
                 );
             }
-            if cs.network == bitcoin::Network::Signet {
+            if cs.chain == Chain::Signet {
                 tracing::info!(
                     "Signet derived magic (message start): {}",
                     hex::encode(cs.p2p_magic().to_bytes())
@@ -1492,11 +1760,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // resume and the reindex (#884): Core's hook is live for the whole of
     // startup, so a `reindex.halted` or `reindex.short` must fire it too. A
     // warning `ChainState::new` itself recorded is sent on install.
-    if let Some(cmd_template) = config
-        .alert_notify
-        .clone()
-        .filter(|c| !c.trim().is_empty())
-    {
+    if let Some(cmd_template) = config.alert_notify.clone().filter(|c| !c.trim().is_empty()) {
         tracing::warn!(
             "-alertnotify configured; running a command on each new node warning. {}",
             notifyhooks::STREAMING_API_NOTICE
@@ -1677,8 +1941,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 );
             }
             if !audit.holes.is_empty() {
-                let heights: Vec<u32> =
-                    audit.holes.iter().take(SHOW).map(|a| a.height).collect();
+                let heights: Vec<u32> = audit.holes.iter().take(SHOW).map(|a| a.height).collect();
                 tracing::error!(
                     holes = audit.holes.len(),
                     heights = ?heights,
@@ -1793,8 +2056,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // it is `None`; `record()` only enqueues on actual reorgs, so an
             // unconfigured webhook costs one idle task and nothing on the hot
             // path.
-            let shared: reload::SharedWebhook =
-                Arc::new(parking_lot::RwLock::new(reload::webhook_target_from(&config)));
+            let shared: reload::SharedWebhook = Arc::new(parking_lot::RwLock::new(
+                reload::webhook_target_from(&config),
+            ));
             let (tx, rx) = tokio::sync::mpsc::channel::<node::chain::reorg_log::ReorgRecord>(64);
             reorg_log.set_webhook_sender(tx);
             // On the API runtime, not the consensus core: this task does
@@ -2083,9 +2347,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // Core applies `-blockversion` only under `MineBlocksOnDemand()`, which is
     // regtest alone: it exists to test forking scenarios, and honouring it on a
     // live network would signal for deployments the node knows nothing about.
-    node::mining::template::set_block_version_override(
-        if config.network == bitcoin::Network::Regtest { config.blockversion } else { None },
-    );
+    node::mining::template::set_block_version_override(if config.chain == Chain::Regtest {
+        config.blockversion
+    } else {
+        None
+    });
 
     // Core's `nBytesPerSigOp`, process-wide, before anything is priced.
     node::mempool::policy::set_bytes_per_sigop(config.bytespersigop);
@@ -2171,10 +2437,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(node::chain::events::ChainEvent::BlockConnected {
-                        height,
-                        ..
-                    }) => {
+                    Ok(node::chain::events::ChainEvent::BlockConnected { height, .. }) => {
                         if height >= target_height {
                             if stop_tx.send_if_modified(|stop| !std::mem::replace(stop, true)) {
                                 tracing::info!(
@@ -2215,11 +2478,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // detached spawn-per-block — so an IBD/`-reindex` replay (thousands of
     // blocks/sec from disk) can't fork-bomb the host. See `notifyhooks` for
     // the full rationale. An empty/blank command is treated as unset.
-    if let Some(cmd_template) = config
-        .block_notify
-        .clone()
-        .filter(|c| !c.trim().is_empty())
-    {
+    if let Some(cmd_template) = config.block_notify.clone().filter(|c| !c.trim().is_empty()) {
         tracing::warn!(
             "-blocknotify configured; running a command on each new best block. {}",
             notifyhooks::STREAMING_API_NOTICE
@@ -2339,7 +2598,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         let max = config.stream_prefix_max_bits.clamp(1, 32) as u8;
         let min = config.stream_prefix_min_bits.clamp(1, 32) as u8;
         let min = min.min(max);
-        if (min as u32, max as u32) != (config.stream_prefix_min_bits, config.stream_prefix_max_bits)
+        if (min as u32, max as u32)
+            != (config.stream_prefix_min_bits, config.stream_prefix_max_bits)
         {
             tracing::warn!(
                 target: "events",
@@ -2361,6 +2621,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // constructed later, for the RPC server). Capturing the post-bind
     // address means an OS-assigned `:0` port surfaces concretely.
     let mut events_grpc_bound: Option<String> = None;
+    let mut events_grpc_local_bound: Vec<String> = Vec::new();
     let mut streamws_bound: Option<String> = None;
     if let Some(bind) = config.events_grpc_bind.as_deref() {
         match satd_events::GrpcEventSink::bind(
@@ -2402,27 +2663,45 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // `Config::load` already validated that the cert and key are set
             // together and that mTLS implies a client CA, so a present cert is
             // sufficient to build the params here.
-            config.events_grpc_tls_cert.as_ref().map(|cert| satd_events::GrpcTlsParams {
-                cert_path: cert.clone(),
-                key_path: config
-                    .events_grpc_tls_key
-                    .clone()
-                    .expect("config validated cert+key are set together"),
-                mtls_enabled: config.events_grpc_mtls,
-                mtls_client_ca: config.events_grpc_mtls_client_ca.clone(),
-                mtls_client_allow: config.events_grpc_mtls_client_allow.clone(),
-                handshake_timeout: std::time::Duration::from_secs(
-                    config.events_grpc_tls_handshake_timeout,
-                ),
-            }),
+            config
+                .events_grpc_tls_cert
+                .as_ref()
+                .map(|cert| satd_events::GrpcTlsParams {
+                    cert_path: cert.clone(),
+                    key_path: config
+                        .events_grpc_tls_key
+                        .clone()
+                        .expect("config validated cert+key are set together"),
+                    mtls_enabled: config.events_grpc_mtls,
+                    mtls_client_ca: config.events_grpc_mtls_client_ca.clone(),
+                    mtls_client_allow: config.events_grpc_mtls_client_allow.clone(),
+                    handshake_timeout: std::time::Duration::from_secs(
+                        config.events_grpc_tls_handshake_timeout,
+                    ),
+                }),
         )
         .await
         {
-            Ok(sink) => {
+            Ok(mut sink) => {
                 events_grpc_bound = sink.local_addr().ok().map(|a| a.to_string());
+                // `--events-grpc-local-bind`: plain loopback listeners beside
+                // the main one, same service, auth and caps. `Config::load`
+                // already refused a non-loopback, repeated or colliding bind;
+                // `bind_local` refuses off-loopback again on its own.
+                for local in &config.events_grpc_local_binds {
+                    match sink.bind_local(local).await {
+                        Ok(addr) => events_grpc_local_bound.push(addr.to_string()),
+                        Err(e) => {
+                            tracing::error!("events gRPC local listener: {e}");
+                            auth.cleanup();
+                            node::shutdown::exit_now(1);
+                        }
+                    }
+                }
                 tracing::info!(
                     target: "events",
                     bind,
+                    local_binds = ?events_grpc_local_bound,
                     allow_remote = config.events_grpc_allow_remote,
                     tls = config.events_grpc_tls_cert.is_some(),
                     mtls = config.events_grpc_mtls,
@@ -2501,7 +2780,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 mempool.set_emit_raw_tx(false);
             }
             Err(e) => {
-                tracing::error!("Bitcoin Core ZMQ bind task failed: {e}; ZMQ notifications are disabled");
+                tracing::error!(
+                    "Bitcoin Core ZMQ bind task failed: {e}; ZMQ notifications are disabled"
+                );
                 mempool.set_emit_raw_tx(false);
             }
         }
@@ -2620,6 +2901,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             node::index::address::AddressIndexConfig {
                 enabled: config.addressindex,
                 max_subscriptions: config.addrindexsubscriptions,
+                max_full_recompute: config.addrindexmaxfullrecompute,
+                full_recompute_budget_ms: config.addrindexfullrecomputebudget,
                 max_history_entries: config.address_history_cap(),
                 ..Default::default()
             },
@@ -2638,15 +2921,14 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // fire even with the operator opting in via `--peerblockfilters=1`.
     let filter_index_store: std::sync::Arc<dyn node::storage::Store> =
         chain_state.store_ref().clone();
-    let filter_index: std::sync::Arc<dyn node_filter_index::FilterIndex> = std::sync::Arc::new(
-        node::index::filter::RocksFilterIndex::new(
+    let filter_index: std::sync::Arc<dyn node_filter_index::FilterIndex> =
+        std::sync::Arc::new(node::index::filter::RocksFilterIndex::new(
             filter_index_store,
             node_filter_index::FilterIndexConfig {
                 enabled: config.blockfilterindex,
                 peer_serve: config.peerblockfilters,
             },
-        ),
-    );
+        ));
 
     {
         let task_index = mempool_addr_index.clone();
@@ -2713,10 +2995,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         chain_state.clone(),
         mempool.clone(),
         fee_estimator.clone(),
-        config.network,
         shutdown_rx.clone(),
         config.prune,
-        config.maxconnections,
+        max_connections,
         config.maxinboundperip,
         config.bantime,
         config.proxy.clone(),
@@ -2728,9 +3009,14 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // Given here, not set afterwards: the constructor starts the IBD
         // connector, which on a restart with blocks already stored ahead of
         // the tip is connecting before this call returns.
-        config.stopatheight.map(|height| (height, shutdown_tx.clone())),
+        config
+            .stopatheight
+            .map(|height| (height, shutdown_tx.clone())),
     );
 
+    // A headers sync that finds the clock far behind the chain asks for a
+    // clean shutdown on this, where Core aborts.
+    peer_manager.set_shutdown_sender(shutdown_tx.clone());
     // Bitcoin Core's `-timeout` bounds the version/verack handshake.
     // `config.timeout` is already normalised to milliseconds.
     peer_manager.set_connect_timeout_ms(config.timeout);
@@ -2738,7 +3024,14 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     peer_manager.set_prune_manual(config.prune_manual);
     // Per-connection SOCKS credential randomization (Tor stream isolation).
     peer_manager.set_proxy_randomize(config.proxyrandomize);
+    // -privatebroadcast: set before any submission surface starts, so no
+    // local transaction is ever announced in the clear.
+    if config.privatebroadcast {
+        peer_manager.enable_private_broadcast();
+    }
     peer_manager.set_dns_enabled(config.dns);
+    // -inboundrelaypercent: the share of inbound slots tx-relaying peers hold.
+    peer_manager.set_inbound_relay_percent(config.inboundrelaypercent);
 
     // -blocksonly: suppress P2P transaction relay.
     peer_manager.set_blocksonly(config.blocksonly);
@@ -2773,6 +3066,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         match node::net::asmap::AsMap::load(asmap_path) {
             Ok(map) => {
                 let map = std::sync::Arc::new(map);
+                peer_manager.set_asmap(map.clone());
                 peer_manager.set_addrman_group_fn(Box::new(move |ip| map.group_key(ip)));
                 tracing::info!(path = %asmap_path.display(), "Loaded asmap for ASN-based peer bucketing");
             }
@@ -2784,9 +3078,35 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         }
     }
 
+    // -countryfile: read the country file into memory once. A file that
+    // does not parse as a MaxMind DB is fatal, as a bad asmap is (the config
+    // layer already verified the path exists).
+    if let Some(ref country_path) = config.countryfile {
+        match node::net::country::CountryMap::load(country_path) {
+            Ok(map) => {
+                tracing::info!(
+                    path = %country_path.display(),
+                    database_type = map.database_type(),
+                    build_epoch = map.build_epoch(),
+                    "Loaded the country file for the crawl's and the survey's per-country totals"
+                );
+                peer_manager.set_country_map(std::sync::Arc::new(map));
+            }
+            Err(e) => {
+                eprintln!("Error loading the country file: {e}");
+                auth.cleanup();
+                node::shutdown::exit_now(1);
+            }
+        }
+    }
+
     // Load the persistent address book (peers.dat), which the automatic
     // dials draw from, so we don't have to re-bootstrap from DNS seeds on
-    // every restart.
+    // every restart. `-test=addrman` makes the book deterministic first, as
+    // Core builds its addrman deterministic before reading the file.
+    if config.test_addrman {
+        peer_manager.set_addrman_deterministic();
+    }
     peer_manager.load_addrman(&net_datadir.join("peers.dat"));
 
     // `-connect` (any form) means: dial these and nothing else. Recorded on
@@ -2798,6 +3118,110 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // first (#1150). Read before RPC answers, as Core reads them before its
     // warmup ends: the file is gone by the time a client can see the node.
     peer_manager.load_anchors(&net_datadir.join(node::net::anchors::ANCHORS_FILE));
+
+    // `-maxoutboundfullrelay` and the alt-slots (#1355). Both default to
+    // the outbound selection Core makes: 8 full-relay peers, none set
+    // aside.
+    peer_manager.set_max_outbound_full_relay(config.maxoutboundfullrelay);
+    peer_manager.set_alt_slots(config.alt_slot_config());
+    for w in
+        node::net::altslots::outbound_limit_warnings(config.maxoutboundfullrelay, config.altslots)
+    {
+        tracing::warn!("{w}");
+    }
+    if config.altslots > 0 {
+        tracing::info!(
+            slots = config.altslots,
+            rules = %config.alt_slot_config().rules.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" "),
+            ua_trust = %config.altuatrust,
+            "Alt-slots enabled"
+        );
+    }
+
+    // `-peerflagpolicy` (#1356). Under `observe`, the default, the flags
+    // change nothing and the inbound eviction is Core's.
+    peer_manager.set_flag_policy(config.flag_policy());
+    if config.flag_policy() == node::net::flags::FlagPolicy::Evict {
+        tracing::info!(
+            "Peer flag policy evict: inbound peers flagged C, S or F are evicted first when an inbound slot is needed"
+        );
+    }
+
+    // The crawl, off unless asked for: its book, then its loop, which waits
+    // for the node to leave initial block download. Enabled before the
+    // survey, which it supersedes.
+    if config.crawl {
+        let crawl_config = config.crawl_config(Some(&net_datadir));
+        let limits = crawl_config.limits;
+        if limits.clearnet == 0 && limits.tor == 0 {
+            tracing::warn!(
+                "The crawl is off: the file-descriptor limit leaves no room for a crawl session"
+            );
+        } else if let Err(e) = peer_manager.enable_crawl(crawl_config) {
+            tracing::warn!("The crawl is off: {e}");
+        } else {
+            peer_manager.spawn_crawl();
+            if config.crawlproxy.is_some() {
+                // The proxy's address stays out of the log line: the line
+                // is about whose address the crawl shows.
+                tracing::warn!(
+                    "Crawl enabled: its IPv4 and IPv6 dials, tens of thousands of addresses, leave through the crawl \
+                     proxy (-crawlproxy), from the proxy host's address; other operators' monitors will record that \
+                     address as a crawler, and its hosting provider may receive abuse reports. With the proxy down \
+                     no clearnet dial is made. Onion dials go through -onion/-proxy as before."
+                );
+            } else {
+                let from = match config.crawlbind.as_slice() {
+                    [] => "this host's IP address".to_string(),
+                    binds => binds
+                        .iter()
+                        .map(|ip| ip.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                };
+                tracing::warn!(
+                    "Crawl enabled: it will dial tens of thousands of addresses from {from}; other operators' monitors \
+                     will record that address as a crawler, and hosting providers may receive abuse reports. A dedicated \
+                     host, -crawlproxy, or -crawlbind keeps the node's own address out of it."
+                );
+            }
+            if config.peersurvey {
+                tracing::info!(
+                    "-peersurvey is superseded by -crawl: the survey opens no connection"
+                );
+            }
+        }
+    }
+    // `fingerprintnode` with the crawl off: a run that dials as the crawl
+    // would (its proxy, its networks), with nothing recorded.
+    if !peer_manager.crawl_enabled()
+        && let Err(e) = peer_manager.enable_fingerprint(config.crawl_config(None))
+    {
+        tracing::warn!("fingerprintnode is off: {e}");
+    }
+
+    // The network survey (#1353), off unless asked for or turned on by
+    // `-altslots` (D26), whose trials draw on it: its store, then its loop,
+    // whose first connection waits one interval.
+    if config.peersurvey {
+        peer_manager.enable_survey(node::net::manager::SurveyConfig {
+            interval: std::time::Duration::from_secs(config.peersurveyinterval),
+            probes: config.peersurveyprobes,
+            path: Some(net_datadir.join(node::net::survey::SURVEY_FILE)),
+            country_min_k: config.crawlexportmink,
+        });
+        peer_manager.spawn_survey();
+        tracing::info!(
+            interval_secs = config.peersurveyinterval,
+            probes = config.peersurveyprobes,
+            "Network survey enabled{}",
+            if config.peersurvey_implied {
+                " for the alt-slots (-peersurvey=0 turns it off)"
+            } else {
+                ""
+            }
+        );
+    }
 
     // Load the persistent ban list (banlist.json). A file that cannot be read
     // or parsed is recreated, as Core's `BanMan::LoadBanlist` does — never a
@@ -2917,7 +3341,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     _ = task_shutdown.changed() => break,
                     ev = rx.recv() => match ev {
                         Ok(node::chain::events::ChainEvent::BlockConnected { hash, .. }) => {
-                            pm.announce_block(hash);
+                            pm.block_connected(hash);
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -2978,7 +3402,10 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // password is set, so -listenonion works without a torrc
         // HashedControlPassword.
         node::net::tor::HiddenService {
-            control: config.torcontrol.clone().unwrap_or_else(|| "127.0.0.1:9051".to_string()),
+            control: config
+                .torcontrol
+                .clone()
+                .unwrap_or_else(|| "127.0.0.1:9051".to_string()),
             password: config.torpassword.clone(),
             virtual_port: config.port,
             target,
@@ -3006,12 +3433,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         None => None,
     };
 
-    // Stop the startup RPC server and start the real one on the same port
-    startup_handle.stop().expect("Failed to stop startup RPC");
-    // Give the port a moment to be released
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    let bind_addrs: Vec<SocketAddr> = rpc_binds.clone();
+    // Stop the startup RPC server and hand its listening sockets, still
+    // bound, to the full one (#1503): a connection made in between waits in
+    // the listen queue for the full server rather than being reset or
+    // refused.
+    let rpc_handed_over = startup_handle.hand_off().await;
 
     let effective_config_view = config.effective_view();
 
@@ -3211,9 +3637,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             "sp-index backfill cursor restored from metadata"
         );
     }
-    let sp_backfill_handle = std::sync::Arc::new(node::index::silent_payments::BackfillHandle::new(
-        sp_initial_cursor,
-    ));
+    let sp_backfill_handle = std::sync::Arc::new(
+        node::index::silent_payments::BackfillHandle::new(sp_initial_cursor),
+    );
 
     let (sp_backfill_cmd_tx, sp_backfill_cmd_rx) =
         tokio::sync::mpsc::channel::<node::index::silent_payments::BackfillCommand>(1);
@@ -3282,10 +3708,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     };
 
     let recent_window_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let recent_window_thread = {
-        let chain = chain_state.clone();
-        let cancel = recent_window_cancel.clone();
-        std::thread::Builder::new()
+    let recent_window_thread =
+        {
+            let chain = chain_state.clone();
+            let cancel = recent_window_cancel.clone();
+            std::thread::Builder::new()
             .name("utxo-recent-window".into())
             .spawn(move || match node::storage::build_recent_window_with_retries(
                 || chain.build_recent_window(&cancel),
@@ -3316,7 +3743,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 );
             })
             .ok()
-    };
+        };
     {
         let cancel = recent_window_cancel.clone();
         let mut shutdown = shutdown_rx.clone();
@@ -3344,6 +3771,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     if let Some(addr) = events_grpc_bound {
         listener_status.set_events_grpc(addr);
     }
+    if !events_grpc_local_bound.is_empty() {
+        listener_status.set_events_grpc_local(events_grpc_local_bound);
+    }
     if let Some(addr) = streamws_bound {
         listener_status.set_streamws(addr);
     }
@@ -3369,9 +3799,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 mtls_enabled: config.rpc_mtls,
                 mtls_client_ca: config.rpc_mtls_client_ca.clone(),
                 mtls_client_allow: config.rpc_mtls_client_allow.clone(),
-                handshake_timeout: std::time::Duration::from_secs(
-                    config.rpc_tls_handshake_timeout,
-                ),
+                handshake_timeout: std::time::Duration::from_secs(config.rpc_tls_handshake_timeout),
                 // Socket-level connection cap. Derived from the single
                 // source of truth (`RPC_MAX_CONNECTIONS`) so the plain-HTTP
                 // and TLS surfaces provably share one number rather than two
@@ -3413,9 +3841,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 mtls_enabled: config.rpc_readonly_mtls,
                 mtls_client_ca: config.rpc_readonly_mtls_client_ca.clone(),
                 mtls_client_allow: config.rpc_readonly_mtls_client_allow.clone(),
-                handshake_timeout: std::time::Duration::from_secs(
-                    config.rpc_tls_handshake_timeout,
-                ),
+                handshake_timeout: std::time::Duration::from_secs(config.rpc_tls_handshake_timeout),
                 max_connections: node::rpc::server::RPC_MAX_CONNECTIONS as usize,
             }),
             Err(e) => {
@@ -3462,7 +3888,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         let opened = if config.napstorerecover {
             node::nap::Publisher::open_recovering(path, &*chain_state).map(|(p, aside)| {
                 if let Some((aside, why)) = aside {
-                    let moved: Vec<String> = aside.iter().map(|p| p.display().to_string()).collect();
+                    let moved: Vec<String> =
+                        aside.iter().map(|p| p.display().to_string()).collect();
                     tracing::warn!(
                         target: "nap",
                         "NAP: the attestation store did not read back ({why}); moved it to {} \
@@ -3506,9 +3933,16 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // collecting. The set is rebuilt by collection, so a file that does not
     // read back is moved aside rather than refusing to start.
     let nap_aggregator = if config.napaggregator {
-        let path = net_datadir.join("nap").join("aggregate").join("aggregate.dat");
+        let path = net_datadir
+            .join("nap")
+            .join("aggregate")
+            .join("aggregate.dat");
         let max = config.napaggregatormax;
-        let aggregate = match node::nap::aggregate::Aggregate::open_with_max(path.clone(), &*chain_state, max) {
+        let aggregate = match node::nap::aggregate::Aggregate::open_with_max(
+            path.clone(),
+            &*chain_state,
+            max,
+        ) {
             Ok(a) => a,
             Err(why) => {
                 let secs = std::time::SystemTime::now()
@@ -3517,7 +3951,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 let mut aside = path.clone().into_os_string();
                 aside.push(format!(".bad-{secs}"));
                 if let Err(e) = std::fs::rename(&path, &aside) {
-                    eprintln!("Error loading the NAP aggregate ({why}); moving it aside failed: {e}");
+                    eprintln!(
+                        "Error loading the NAP aggregate ({why}); moving it aside failed: {e}"
+                    );
                     auth.cleanup();
                     node::shutdown::exit_now(1);
                 }
@@ -3536,8 +3972,21 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 }
             }
         };
-        let collector = Arc::new(node::nap::collect::Collector::new(aggregate));
-        tracing::info!(target: "nap", held = collector.aggregate().len(), "NAP aggregator enabled");
+        // A node that also publishes counts what its own store holds, from
+        // before RPC serves: no pull brings a node its own attestations.
+        let mut collector = node::nap::collect::Collector::new(aggregate);
+        if let Some(publisher) = &nap {
+            collector = collector.with_own_store(publisher.clone());
+        }
+        let collector = Arc::new(collector);
+        let own = collector.sync_own(&*chain_state);
+        tracing::info!(
+            target: "nap",
+            held = collector.aggregate().len(),
+            own_added = own.added,
+            own_removed = own.removed,
+            "NAP aggregator enabled"
+        );
         let puller = Arc::new(node::nap::pull::Puller::new(collector.clone()));
         tokio::spawn(node::nap::chain::follow_tip_aggregate(
             collector,
@@ -3560,7 +4009,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // load cannot starve. A scalable read-only RPC listener on the API
     // runtime is a planned follow-up.
     let server_handle = match node::rpc::server::start(
-        bind_addrs.clone(),
+        rpc_handed_over,
         allowip,
         rpc_tls,
         auth.clone(),
@@ -3629,7 +4078,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             })
         },
         nap,
-        nap_aggregator,
+        nap_aggregator.clone(),
     )
     .await
     {
@@ -3642,7 +4091,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     };
 
     tracing::info!(
-        binds = ?bind_addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        binds = ?rpc_binds.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
         "RPC server listening"
     );
     // Core's end-of-init line, which tooling waits for.
@@ -3724,7 +4173,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         let (path, magic) = &fee_history_file;
         match fee_estimator.history().write().load(path, *magic) {
             Ok(0) => {}
-            Ok(n) => tracing::info!(target: "fees", blocks = n, "Loaded fee history from {}", path.display()),
+            Ok(n) => {
+                tracing::info!(target: "fees", blocks = n, "Loaded fee history from {}", path.display())
+            }
             Err(e) => tracing::warn!(
                 target: "fees",
                 file = %path.display(),
@@ -3751,19 +4202,23 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // path as the detectors. The background full check runs on the API
     // runtime, off the consensus core, and does nothing until a template is
     // queued for it.
-    chain_state.template_validity().install_alert_sink(node::mining::validity::AlertSink {
-        warnings: chain_state.warnings().clone(),
-        publisher: event_publisher.clone(),
-        health: health_state.clone(),
-    });
+    chain_state
+        .template_validity()
+        .install_alert_sink(node::mining::validity::AlertSink {
+            warnings: chain_state.warnings().clone(),
+            publisher: event_publisher.clone(),
+            health: health_state.clone(),
+        });
     // AssumeUTXO background validation (catch-up stalled, handoff failing,
     // snapshot proven invalid) reports through the same path. Anything it
     // raised before this point is sent out now.
-    chain_state.background_alerts().install_sink(node::health::AlertSink {
-        warnings: chain_state.warnings().clone(),
-        publisher: event_publisher.clone(),
-        health: health_state.clone(),
-    });
+    chain_state
+        .background_alerts()
+        .install_sink(node::health::AlertSink {
+            warnings: chain_state.warnings().clone(),
+            publisher: event_publisher.clone(),
+            health: health_state.clone(),
+        });
     {
         let _api_guard = api_handle.enter();
         chain_state.template_validity().install_full_checker(
@@ -3815,7 +4270,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             peer_manager: peer_manager.clone(),
             fee_estimator: fee_estimator.clone(),
             start_time: std::time::Instant::now(),
-            network: config.network,
+            network: config.chain.network(),
             effective_config: config.effective_view(),
             mempool_history: mempool_history.clone(),
             addr_enabled: config.addressindex,
@@ -3825,6 +4280,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             health: health_state.clone(),
             webhooks: Some(webhook_metrics.clone()),
             shutdown: Some(shutdown_rx.clone()),
+            nap_aggregator: nap_aggregator.clone(),
         });
 
         // `--mcp` only enables the feature; `--mcpport` provides the transport.
@@ -3841,15 +4297,15 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // Operator input: report it, never abort on a stack trace. An
             // unbracketed IPv6 literal is the common way to get here
             // (`-mcpbind=::1` joins to `::1:<port>`, which is not an address).
-            let mcp_bind: SocketAddr = match crate::config::parse_p2p_bind(&config.mcp_bind, mcp_port)
-            {
-                Ok(a) => a,
-                Err(e) => {
-                    eprintln!("Error: -mcpbind/-mcpport: {e}");
-                    auth.cleanup();
-                    node::shutdown::exit_now(1);
-                }
-            };
+            let mcp_bind: SocketAddr =
+                match crate::config::parse_p2p_bind(&config.mcp_bind, mcp_port) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("Error: -mcpbind/-mcpport: {e}");
+                        auth.cleanup();
+                        node::shutdown::exit_now(1);
+                    }
+                };
             let tls_configured = config.mcp_tls_cert.is_some() && config.mcp_tls_key.is_some();
             // Safety guard: MCP exposes block-connecting tools. A non-loopback
             // bind is refused unless the operator opted into authenticated
@@ -3951,9 +4407,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             chain_state: chain_state.clone(),
             mempool: mempool.clone(),
             peer_manager: peer_manager.clone(),
-            network: config.network,
+            chain: config.chain,
             start_time: std::time::Instant::now(),
-            version: env!("CARGO_PKG_VERSION"),
+            version: node::VERSION,
             addr_subs: Some(address_index_concrete.subscription_registry()),
             addr_enabled: config.addressindex,
             sp_enabled: config.silentpaymentindex,
@@ -3978,6 +4434,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 ))
             }),
             listeners: Some(listener_status.clone()),
+            tokens: token_store.clone(),
         };
         // The TLS listener is set up before the plain one is spawned, and
         // every failure in it is fatal: an operator who asked for a
@@ -4031,6 +4488,13 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             });
         }
     }
+
+    // One broadcast limit shared by Electrum and Esplora, so a client
+    // cannot double its budget by using both.
+    let broadcast_limiter = node::client_limits::BroadcastLimiter::new(
+        config.broadcast_rate_limit,
+        config.broadcast_rate_limit_total,
+    );
 
     // Start the Esplora REST server if enabled. Refuses to bind when
     // `--addressindex=0` so operators don't end up with an HTTP
@@ -4147,21 +4611,23 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     None
                 },
                 max_history_entries: config.address_history_cap(),
+                proxy_protocol: config.esplora_proxy_protocol,
+                rate_limit: config.esplora_rate_limit,
+                max_inflight_per_client: config.esplora_max_inflight_per_client,
+                max_sse_per_client: config.esplora_max_sse_per_client,
+                proxy_bind_auth: config.esplora_proxy_auth,
+                proxy_bind_rate_limit: config.esplora_proxy_bind_rate_limit,
+                proxy_bind_max_inflight_per_client: config
+                    .esplora_proxy_bind_max_inflight_per_client,
+                proxy_bind_max_sse_per_client: config.esplora_proxy_bind_max_sse_per_client,
+                broadcast_limiter: broadcast_limiter.clone(),
             };
             // Semaphore sized for SSE only — distinct from the request
             // concurrency layer which doesn't bound long-lived streams
             // (review M2). `0` means "no cap"; we still use a sized-1
             // semaphore + add_permits so try_acquire never fails in
             // that mode.
-            let sse_cap = if config.esplora_sse_max_conns == 0 {
-                let s = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-                s.add_permits(usize::MAX >> 8);
-                s
-            } else {
-                std::sync::Arc::new(tokio::sync::Semaphore::new(node::http_serve::clamp_cap(
-                    config.esplora_sse_max_conns,
-                )))
-            };
+            let sse_cap = esplora_sse_semaphore(config.esplora_sse_max_conns);
             let state = esplora_handlers::EsploraState {
                 chain: chain_state.clone(),
                 mempool: mempool.clone(),
@@ -4177,7 +4643,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     }),
                 )),
                 fee_estimator: fee_estimator.clone(),
-                network: config.network,
+                network: config.chain.network(),
                 config: Arc::new(esplora_cfg),
                 sse_semaphore: sse_cap,
                 work_permits: esplora_handlers::work_permits_for(config.esplora_max_conns),
@@ -4185,7 +4651,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // Auth/CORS/prefix validation surfaces here. A misconfigured
             // auth scheme is a user-visible exit, not a silent fall-back
             // to no-auth (review H1, L2).
-            let router = match esplora_handlers::build_router(state) {
+            let routers = match esplora_handlers::build_routers(state) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: esplora startup failed: {e}");
@@ -4204,6 +4670,27 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     node::shutdown::exit_now(1);
                 }
             };
+            // `-esploraproxybind` listeners, validated as loopback
+            // `addr:port` values at config load.
+            let mut proxy_listeners = Vec::with_capacity(config.esplora_proxy_binds.len());
+            for raw in &config.esplora_proxy_binds {
+                let addr: SocketAddr = match raw.parse() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("Error: invalid -esploraproxybind {raw:?}: {e}");
+                        auth.cleanup();
+                        node::shutdown::exit_now(1);
+                    }
+                };
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => proxy_listeners.push(l),
+                    Err(e) => {
+                        eprintln!("Error: esplora PROXY listener could not bind to {addr}: {e}");
+                        auth.cleanup();
+                        node::shutdown::exit_now(1);
+                    }
+                }
+            }
             // TLS listener (optional). Same pattern as Electrum:
             // load the cert/key + bind the TLS port synchronously so
             // a misconfigured TLS surface is a startup-fatal error
@@ -4229,9 +4716,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     let tls_bind: SocketAddr = match addr_str.parse() {
                         Ok(v) => v,
                         Err(e) => {
-                            eprintln!(
-                                "Error: invalid --esploratlsbind {addr_str:?}: {e}"
-                            );
+                            eprintln!("Error: invalid --esploratlsbind {addr_str:?}: {e}");
                             auth.cleanup();
                             node::shutdown::exit_now(1);
                         }
@@ -4259,17 +4744,16 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                             node::shutdown::exit_now(1);
                         }
                     };
-                    let tls_listener =
-                        match tokio::net::TcpListener::bind(tls_bind).await {
-                            Ok(l) => l,
-                            Err(e) => {
-                                eprintln!(
-                                    "Error: esplora TLS listener could not bind to {tls_bind}: {e}"
-                                );
-                                auth.cleanup();
-                                node::shutdown::exit_now(1);
-                            }
-                        };
+                    let tls_listener = match tokio::net::TcpListener::bind(tls_bind).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!(
+                                "Error: esplora TLS listener could not bind to {tls_bind}: {e}"
+                            );
+                            auth.cleanup();
+                            node::shutdown::exit_now(1);
+                        }
+                    };
                     Some((tls_bind, tls_listener, acceptor))
                 }
             };
@@ -4283,12 +4767,21 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| bind.to_string());
+            let reported_proxy_binds: Vec<String> = proxy_listeners
+                .iter()
+                .filter_map(|l| l.local_addr().ok().map(|a| a.to_string()))
+                .collect();
             tracing::info!(
                 bind = %reported_bind,
                 tls_bind = ?tls_setup.as_ref().map(|(a, _, _)| *a),
+                proxy_binds = ?reported_proxy_binds,
+                proxy_auth = ?config.esplora_proxy_auth,
                 "Esplora REST listening"
             );
             listener_status.set_esplora(reported_bind);
+            if !reported_proxy_binds.is_empty() {
+                listener_status.set_esplora_proxy(reported_proxy_binds);
+            }
             // One `--esploramaxsockets` cap shared by both listeners: the
             // limits are cloned into each, and a clone draws on the same
             // pool. Both close a keep-alive connection that idles for longer
@@ -4303,12 +4796,25 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // The plain and TLS arms share the same `router` (axum's
             // Router is Clone-cheap). They observe the same shutdown
             // watch, so SIGTERM stops both surfaces.
+            let esplora_conn = node::http_serve::ConnOptions {
+                proxy_protocol: config.esplora_proxy_protocol,
+            };
             api_handle.spawn(esplora_handlers::serve_plain(
                 listener,
-                router.clone(),
+                routers.main.clone(),
                 esplora_limits.clone(),
+                esplora_conn,
                 shutdown_rx.clone(),
             ));
+            // The PROXY listeners draw on the same socket cap.
+            for proxy_listener in proxy_listeners {
+                api_handle.spawn(esplora_handlers::serve_proxy(
+                    proxy_listener,
+                    routers.proxy.clone(),
+                    esplora_limits.clone(),
+                    shutdown_rx.clone(),
+                ));
+            }
             if let Some((_tls_bind, tls_listener, acceptor)) = tls_setup {
                 let allow = esplora_handlers::ClientAllowList::new(
                     config.esplora_mtls_client_allow.iter().cloned(),
@@ -4319,8 +4825,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     tls_handshake_timeout,
                     config.esplora_mtls,
                     allow,
-                    router.clone(),
+                    routers.main.clone(),
                     esplora_limits,
+                    esplora_conn,
                     shutdown_rx.clone(),
                 ));
             }
@@ -4370,17 +4877,29 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // than panicking (review H3). The plain-bind value comes from
         // an unvalidated CLI/config string — `.expect()` would surface
         // an operator typo as a SIGABRT instead of a friendly message.
-        let electrum_bind: SocketAddr = match config.electrum_bind.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!(
-                    "Error: invalid --electrumbind {:?}: {e}",
-                    config.electrum_bind
-                );
-                auth.cleanup();
-                node::shutdown::exit_now(1);
-            }
+        let electrum_bind: Option<SocketAddr> = match config.electrum_bind.as_deref() {
+            None => None,
+            Some(raw) => match raw.parse() {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    eprintln!("Error: invalid --electrumbind {raw:?}: {e}");
+                    auth.cleanup();
+                    node::shutdown::exit_now(1);
+                }
+            },
         };
+        // Validated as loopback `addr:port` values at config load.
+        let mut electrum_proxy_binds = Vec::with_capacity(config.electrum_proxy_binds.len());
+        for raw in &config.electrum_proxy_binds {
+            match raw.parse::<SocketAddr>() {
+                Ok(a) => electrum_proxy_binds.push(a),
+                Err(e) => {
+                    eprintln!("Error: invalid --electrumproxybind {raw:?}: {e}");
+                    auth.cleanup();
+                    node::shutdown::exit_now(1);
+                }
+            }
+        }
         let electrum_tls_bind = match config
             .electrum_tls_bind
             .as_ref()
@@ -4408,11 +4927,22 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             max_history_entries: config.address_history_cap(),
             max_headers_per_request: electrum_proto::config::MAX_HEADERS_PER_REQUEST,
             max_conns: config.electrum_max_conns,
+            max_conns_per_ip: config.electrum_max_conns_per_ip,
             max_subs_per_conn: config.electrum_max_subs_per_conn,
             request_timeout: std::time::Duration::from_secs(config.electrum_request_timeout),
+            idle_timeout: (config.electrum_idle_timeout > 0)
+                .then(|| std::time::Duration::from_secs(config.electrum_idle_timeout)),
             max_batch_requests: config.electrum_max_batch_requests,
+            max_reply_bytes: config.electrum_max_reply_bytes,
             max_broadcast_package_txs: config.electrum_max_broadcast_package_txs,
             fee_histogram_ttl: std::time::Duration::from_secs(config.electrum_fee_histogram_ttl),
+            proxy_protocol: config.electrum_proxy_protocol,
+            rate_limit: config.electrum_rate_limit,
+            max_subs_per_client: config.electrum_max_subs_per_client,
+            proxy_binds: electrum_proxy_binds,
+            proxy_bind_rate_limit: config.electrum_proxy_bind_rate_limit,
+            proxy_bind_max_subs_per_client: config.electrum_proxy_bind_max_subs_per_client,
+            broadcast_limiter: broadcast_limiter.clone(),
         };
         // The registry of subscribed scripthashes is server-wide and shared
         // with Esplora's SSE streams. Say so when fewer connections than
@@ -4463,7 +4993,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // `blockchain.tweaks.subscribe` refuse in-band.
             sp_index: sp_tweak_source.clone(),
             electrum_extras,
-            network: config.network,
+            network: config.chain.network(),
             config: std::sync::Arc::new(electrum_cfg.clone()),
             fee_histogram_cache: std::sync::Arc::new(
                 electrum_proto::handlers::mempool::FeeHistogramCache::new(
@@ -4486,21 +5016,38 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // the configured value if `local_addr()` errors (rare; mostly
         // for parity with the old behaviour if the listener somehow
         // doesn't know its own address).
-        let reported_electrum_bind = server
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| electrum_bind.to_string());
+        let reported_electrum_bind = electrum_bind.map(|cfg| {
+            server
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| cfg.to_string())
+        });
+        let reported_electrum_proxy_binds: Vec<String> = server
+            .local_proxy_addrs()
+            .map(|addrs| addrs.iter().map(ToString::to_string).collect())
+            .unwrap_or_default();
         let reported_electrum_tls_bind = match (server.local_tls_addr(), electrum_tls_bind) {
             (Some(Ok(a)), _) => Some(a.to_string()),
             (Some(Err(_)), Some(cfg)) => Some(cfg.to_string()),
             (None, _) | (Some(Err(_)), None) => None,
         };
         tracing::info!(
-            bind = %reported_electrum_bind,
+            bind = ?reported_electrum_bind,
             tls_bind = ?reported_electrum_tls_bind,
+            proxy_binds = ?reported_electrum_proxy_binds,
             "Electrum server listening"
         );
-        listener_status.set_electrum(reported_electrum_bind);
+        if reported_electrum_bind.is_none() {
+            tracing::info!(
+                "Electrum: no plain listener (-electrumproxybind given without -electrumbind)"
+            );
+        }
+        if let Some(bind) = reported_electrum_bind {
+            listener_status.set_electrum(bind);
+        }
+        if !reported_electrum_proxy_binds.is_empty() {
+            listener_status.set_electrum_proxy(reported_electrum_proxy_binds);
+        }
         if let Some(tls_bind) = reported_electrum_tls_bind {
             listener_status.set_electrum_tls(tls_bind);
         }
@@ -4526,15 +5073,18 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             .stratum_tls_bind
             .as_deref()
             .map(|raw| parse_bind("stratumtlsbind", raw));
-        let stratum_v2 = config.stratum_v2_bind.as_deref().map(|raw| node::stratum::V2Config {
-            bind: parse_bind("stratumv2bind", raw),
-            key_path: config
-                .stratum_v2_key
-                .clone()
-                .unwrap_or_else(|| config.network_datadir().join("stratum_v2.key")),
-            max_channels: config.stratum_v2_max_channels,
-            job_declaration: config.stratum_v2_jd,
-        });
+        let stratum_v2 = config
+            .stratum_v2_bind
+            .as_deref()
+            .map(|raw| node::stratum::V2Config {
+                bind: parse_bind("stratumv2bind", raw),
+                key_path: config
+                    .stratum_v2_key
+                    .clone()
+                    .unwrap_or_else(|| config.network_datadir().join("stratum_v2.key")),
+                max_channels: config.stratum_v2_max_channels,
+                job_declaration: config.stratum_v2_jd,
+            });
         // Validated against the network when the config loaded.
         let fallback_address = config.stratum_address.as_deref().map(|a| {
             a.parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
@@ -4555,7 +5105,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             );
         }
         let stratum_cfg = node::stratum::StratumConfig {
-            network: config.network,
+            chain: config.chain,
             bind: stratum_bind,
             tls_bind: stratum_tls_bind,
             tls_cert: config.stratum_tls_cert.clone(),
@@ -4566,7 +5116,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             fallback_address,
             initial_difficulty: config
                 .stratum_difficulty
-                .unwrap_or_else(|| node::stratum::default_initial_difficulty(config.network)),
+                .unwrap_or_else(|| node::stratum::default_initial_difficulty(config.chain)),
             max_conns: config.stratum_max_conns,
             vardiff: Default::default(),
             v2: stratum_v2,
@@ -4722,6 +5272,15 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     peer_manager.set_reachable(config.reachable);
     peer_manager.set_onion_disabled(config.noonion);
+    // -privatebroadcast (enabled at construction, above): the connection
+    // loop and the retry timer start here. `Config::load` has refused the
+    // option where onion is unreachable or with -connect.
+    if config.privatebroadcast {
+        peer_manager.spawn_private_broadcast();
+        tracing::info!(
+            "Private broadcast of locally submitted transactions is on (-privatebroadcast)"
+        );
+    }
 
     // Connect to configured peers (and register for auto-reconnect).
     //
@@ -4783,7 +5342,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // opens every `-seednode` (`AddAddrFetch`; its `ConnectNode` hands
         // the name to the proxy). Core uses none under -connect.
         if config.proxy.is_some() {
-            for (host, port) in node::net::dns::operator_seed_names(&config.seednode, config.network) {
+            for (host, port) in node::net::dns::operator_seed_names(&config.seednode, config.chain)
+            {
                 if config.automatic_outbound {
                     peer_manager.add_addr_fetch(host, port);
                 } else {
@@ -4797,7 +5357,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         }
         let seed_addrs = node::net::dns::resolve_operator_seeds(
             &config.seednode,
-            config.network,
+            config.chain,
             config.proxy.as_deref(),
         )
         .await;
@@ -4827,7 +5387,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     }
     if dns_seeding {
         let pm = peer_manager.clone();
-        let network = config.network;
+        let chain = config.chain;
         let proxy = config.proxy.clone();
         let signet_seeds = config.signet_seed_nodes.clone();
         let force = config.forcednsseed;
@@ -4837,7 +5397,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // `ThreadDNSAddressSeed` with a name proxy (#994). The built-in
         // .onion seeds are added as well.
         let fetch = if proxy.is_some() {
-            node::net::dns::proxied_seed_names(network, &signet_seeds)
+            node::net::dns::proxied_seed_names(chain, &signet_seeds)
         } else {
             Vec::new()
         };
@@ -4851,7 +5411,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 force,
                 node::net::seeding::SeedTimings::CORE,
                 || async move {
-                    node::net::dns::resolve_seeds_with(network, proxy.as_deref(), &signet_seeds).await
+                    node::net::dns::resolve_seeds_with(chain, proxy.as_deref(), &signet_seeds).await
                 },
                 fetch,
                 shutdown,
@@ -4861,9 +5421,10 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     }
     if config.fixedseeds && config.automatic_outbound {
         let pm = peer_manager.clone();
-        let fixed = node::net::dns::fixed_seeds_for_network(config.network);
+        let fixed = node::net::dns::fixed_seeds_for_network(config.chain);
         // Core adds them at once only when nothing else can fill the book.
-        let other_sources = dns_seeding || !config.seednode.is_empty() || !config.addnode.is_empty();
+        let other_sources =
+            dns_seeding || !config.seednode.is_empty() || !config.addnode.is_empty();
         let shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             node::net::seeding::fixed_seed(
@@ -4908,7 +5469,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         ) {
             Ok(stats) => {
                 mempool_file_read = stats.file_read;
-                if stats.accepted > 0 || stats.skipped > 0 || stats.expired > 0 || stats.deltas > 0 {
+                if stats.accepted > 0 || stats.skipped > 0 || stats.expired > 0 || stats.deltas > 0
+                {
                     tracing::info!(
                         accepted = stats.accepted,
                         skipped = stats.skipped,
@@ -4961,7 +5523,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     // Spawn adaptive-dbcache controller if --dbcache=auto was requested.
     // It resizes the RocksDB block cache and the CoinCache clean LRU every
-    // 30 seconds based on /proc/meminfo MemAvailable.
+    // 30 seconds based on /proc/meminfo MemAvailable, clamped to the
+    // process's memory cgroup headroom.
     if config.dbcache_mode.is_auto() {
         let max_bytes = config.dbcache as u64 * 1_000_000;
         let cs = chain_state.clone();
@@ -4969,7 +5532,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         node::adaptive_cache::spawn_adaptive_cache(cs, max_bytes, rx);
         tracing::info!(
             max_mb = config.dbcache,
-            "Adaptive dbcache enabled — cap set to max budget, adjusted from /proc/meminfo"
+            "Adaptive dbcache enabled — cap set to max budget, adjusted from host and cgroup memory"
         );
     }
 
@@ -5087,6 +5650,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         token_store: token_store.clone(),
         alert_thresholds: alert_thresholds.clone(),
         alert_reloader: alert_reloader.clone(),
+        fd_budget,
+        fd_fitted: fd_plan.fitted.clone(),
     };
     loop {
         tokio::select! {
@@ -5207,9 +5772,12 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         .filter(|c| !c.trim().is_empty())
     {
         let hook_bound = (shutdown_deadline / 2).max(std::time::Duration::from_secs(1));
-        if tokio::time::timeout(hook_bound, notifyhooks::run_once("shutdownnotify", &cmd, None))
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            hook_bound,
+            notifyhooks::run_once("shutdownnotify", &cmd, None),
+        )
+        .await
+        .is_err()
         {
             tracing::warn!(
                 "shutdownnotify command did not finish within its share of the shutdown \
@@ -5237,7 +5805,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         budget_secs = rpc_budget.as_secs(),
         "Shutdown: waiting for running RPC calls to finish"
     );
-    let rpc_drained = tokio::time::timeout(rpc_budget, server_handle.stopped()).await.is_ok();
+    let rpc_drained = tokio::time::timeout(rpc_budget, server_handle.stopped())
+        .await
+        .is_ok();
     if rpc_drained {
         tracing::info!("RPC server stopped");
     } else {
@@ -5276,7 +5846,10 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             .unwrap_or(false)
     };
     if connector_stopped {
-        tracing::info!(tip_height = chain_state.tip_height(), "Block connector stopped");
+        tracing::info!(
+            tip_height = chain_state.tip_height(),
+            "Block connector stopped"
+        );
     } else {
         tracing::warn!(
             waited_secs = connector_budget.as_secs(),
@@ -5410,8 +5983,17 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     // The block-relay-only peers held now, for the next start to dial first
     // (#1150). Core writes them with the address book, in `StopNodes`, and
-    // only there: a node that crashes, or is killed, leaves no anchors.
-    peer_manager.dump_anchors(&net_datadir.join(node::net::anchors::ANCHORS_FILE));
+    // only there: a node that crashes, or is killed, leaves no anchors. Nor
+    // does one whose flush failed, as with the mempool dump above.
+    if flushed_ok {
+        peer_manager.dump_anchors(&net_datadir.join(node::net::anchors::ANCHORS_FILE));
+    }
+
+    // The network survey's records (#1353), when it ran.
+    peer_manager.dump_survey();
+
+    // The crawl's book, when it ran.
+    peer_manager.dump_crawl();
 
     // Core dumps the ban list in `~BanMan()`. Every mutator flushes inline, so
     // the only state that can still be pending here is a re-armed dirty flag
@@ -5541,9 +6123,10 @@ async fn start_metrics_startup(
     let tls = match config.metrics_tls_bind.as_ref() {
         None => None,
         Some(addr_str) => {
-            let (Some(cert), Some(key)) =
-                (config.metrics_tls_cert.as_ref(), config.metrics_tls_key.as_ref())
-            else {
+            let (Some(cert), Some(key)) = (
+                config.metrics_tls_cert.as_ref(),
+                config.metrics_tls_key.as_ref(),
+            ) else {
                 eprintln!("Error: --metricstlsbind requires --metricstlscert AND --metricstlskey");
                 auth.cleanup();
                 node::shutdown::exit_now(1);
@@ -5580,8 +6163,8 @@ async fn start_metrics_startup(
 
     let status = Arc::new(node::metrics::StartupStatus {
         progress: progress.clone(),
-        version: env!("CARGO_PKG_VERSION"),
-        network: config.network,
+        version: node::VERSION,
+        chain: config.chain,
         status_page: config.statuspage,
     });
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
@@ -5628,27 +6211,21 @@ async fn start_metrics_startup(
     })
 }
 
-/// Composite handle returned by `start_startup_rpc` — one handle per
-/// `--rpcbind` value. `.stop()` fires every handle (ignoring already-
-/// stopped errors so a half-stopped state never propagates).
+/// Composite handle returned by `start_startup_rpc` — one listener per
+/// `--rpcbind` value, each handed to the full server when the node is up.
 pub struct StartupRpcHandle {
-    handles: Vec<jsonrpsee::server::ServerHandle>,
+    surfaces: Vec<node::rpc::server::PlainSurface>,
 }
 
 impl StartupRpcHandle {
-    pub fn stop(&self) -> Result<(), jsonrpsee::server::AlreadyStoppedError> {
-        let mut first_err = None;
-        for h in &self.handles {
-            if let Err(e) = h.stop()
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
+    /// Stop every startup listener and return its bind with the socket still
+    /// bound, for the full server to accept on.
+    pub async fn hand_off(self) -> Vec<node::rpc::server::RpcBind> {
+        let mut binds = Vec::with_capacity(self.surfaces.len());
+        for surface in self.surfaces {
+            binds.push(surface.hand_off().await);
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        binds
     }
 }
 
@@ -5703,10 +6280,10 @@ async fn start_startup_rpc(
     // The startup RPC honors the same admission budget as the full server,
     // so an operator's `-rpcthreads` / `-rpcworkqueue` applies during IBD too.
     let admission = node::rpc::admission::AdmissionState::new(rpc_threads, rpc_workqueue);
-    let mut handles = Vec::with_capacity(bind_addrs.len());
+    let mut surfaces = Vec::with_capacity(bind_addrs.len());
     for bind_addr in &bind_addrs {
-        let handle = node::rpc::server::spawn_plain_surface(
-            *bind_addr,
+        let surface = node::rpc::server::spawn_plain_surface(
+            node::rpc::server::RpcBind::from(*bind_addr),
             server_cfg.clone(),
             auth.clone(),
             allowip.clone(),
@@ -5732,9 +6309,9 @@ async fn start_startup_rpc(
             eprintln!("Failed to start startup RPC server on {bind_addr}: {e}");
             node::shutdown::exit_now(1);
         });
-        handles.push(handle);
+        surfaces.push(surface);
     }
-    StartupRpcHandle { handles }
+    StartupRpcHandle { surfaces }
 }
 
 /// Reload all TLS surfaces' leaf certificates from their configured paths, in
@@ -6189,6 +6766,36 @@ async fn persist_sp_failed_with_cleanup(
     }
 }
 
+/// The Esplora SSE stream semaphore: `-esplorasseconns`, clamped to
+/// [`node::http_serve::CAP_CEILING`] since tokio's `Semaphore::new` panics
+/// above `usize::MAX >> 3`. `0` means no cap: a semaphore with
+/// `usize::MAX >> 8` permits, so `try_acquire` never fails.
+fn esplora_sse_semaphore(max: usize) -> std::sync::Arc<tokio::sync::Semaphore> {
+    if max == 0 {
+        let s = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        s.add_permits(usize::MAX >> 8);
+        s
+    } else {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(node::http_serve::clamp_cap(
+            max,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod esplora_sse_semaphore_tests {
+    /// Every cap option accepts any `usize`; the largest is clamped, not
+    /// handed to tokio.
+    #[test]
+    fn an_oversized_sse_cap_is_clamped_not_panicking() {
+        let sem = super::esplora_sse_semaphore(usize::MAX);
+        assert_eq!(sem.available_permits(), node::http_serve::CAP_CEILING);
+        assert_eq!(super::esplora_sse_semaphore(5).available_permits(), 5);
+        assert!(
+            super::esplora_sse_semaphore(0).available_permits() > node::http_serve::CAP_CEILING
+        );
+    }
+}
 
 #[cfg(test)]
 mod startup_tests {
@@ -6235,7 +6842,7 @@ mod startup_tests {
 
 #[cfg(test)]
 mod interrupted_rebuild_tests {
-    use super::{describe_ago, interrupted_rebuild_action, InterruptedRebuild};
+    use super::{InterruptedRebuild, describe_ago, interrupted_rebuild_action};
     use node::rebuild_marker::{Found, RebuildKind, RebuildMarker};
 
     const NOW: u64 = 1_790_000_000;
@@ -6253,7 +6860,11 @@ mod interrupted_rebuild_tests {
 
     fn resumable(found: Found, schema: u32) -> Found {
         match found {
-            Found::Marker(m) => Found::Marker(RebuildMarker { resumable: true, schema, ..m }),
+            Found::Marker(m) => Found::Marker(RebuildMarker {
+                resumable: true,
+                schema,
+                ..m
+            }),
             other => other,
         }
     }
@@ -6276,7 +6887,10 @@ mod interrupted_rebuild_tests {
             }
             other => panic!("a plain start must refuse, got {other:?}"),
         }
-        assert_eq!(act(&m, false, false, true), InterruptedRebuild::RestartChainstateRebuild);
+        assert_eq!(
+            act(&m, false, false, true),
+            InterruptedRebuild::RestartChainstateRebuild
+        );
         assert_eq!(act(&m, false, true, false), InterruptedRebuild::Proceed);
         assert_eq!(act(&m, false, true, true), InterruptedRebuild::Proceed);
         assert_eq!(act(&m, true, false, false), InterruptedRebuild::Proceed);
@@ -6324,8 +6938,14 @@ mod interrupted_rebuild_tests {
     #[test]
     fn an_unreadable_marker_needs_an_explicit_flag() {
         let m = Found::Unreadable("expected value".into());
-        assert!(matches!(act(&m, false, false, false), InterruptedRebuild::Refuse(_)));
-        assert!(matches!(act(&m, false, false, true), InterruptedRebuild::Refuse(_)));
+        assert!(matches!(
+            act(&m, false, false, false),
+            InterruptedRebuild::Refuse(_)
+        ));
+        assert!(matches!(
+            act(&m, false, false, true),
+            InterruptedRebuild::Refuse(_)
+        ));
         assert_eq!(act(&m, false, true, false), InterruptedRebuild::Proceed);
         assert_eq!(act(&m, true, false, false), InterruptedRebuild::Proceed);
     }
@@ -6355,7 +6975,10 @@ mod interrupted_rebuild_tests {
             Some(900_000),
             "the shutdown marker outlives a deleted chain database"
         );
-        assert_eq!(floor(Some(970_000), Some(&unfinished), Some(969_000)), Some(970_000));
+        assert_eq!(
+            floor(Some(970_000), Some(&unfinished), Some(969_000)),
+            Some(970_000)
+        );
         let unreadable = Found::Unreadable("expected value".into());
         assert_eq!(floor(Some(5), Some(&unreadable), None), Some(5));
     }
@@ -6368,12 +6991,7 @@ mod interrupted_rebuild_tests {
     fn a_pruned_node_has_no_reindex_floor() {
         let unfinished = marker(RebuildKind::Full);
         assert_eq!(
-            super::reindex_coverage_floor(
-                Some(970_000),
-                Some(&unfinished),
-                Some(970_000),
-                true
-            ),
+            super::reindex_coverage_floor(Some(970_000), Some(&unfinished), Some(970_000), true),
             None
         );
     }
@@ -6525,7 +7143,10 @@ mod exit_path_tests {
             for (at, open) in code.match_indices(&format!("{module}{{")) {
                 let list = &code[at + open.len()..];
                 let list = &list[..list.find('}').unwrap_or(list.len())];
-                if list.split(',').any(|item| item == "exit" || item.starts_with("exitas")) {
+                if list
+                    .split(',')
+                    .any(|item| item == "exit" || item.starts_with("exitas"))
+                {
                     lines.push(line_of[at]);
                 }
             }
@@ -6581,7 +7202,9 @@ mod exit_path_tests {
             assert!(libc_exit_lines(src).is_empty(), "flagged {src:?}");
         }
         assert_eq!(
-            libc_exit_lines("/* one\ntwo */\nlet s = \"a\nb\";\nuse std::process::{\n    exit,\n};"),
+            libc_exit_lines(
+                "/* one\ntwo */\nlet s = \"a\nb\";\nuse std::process::{\n    exit,\n};"
+            ),
             vec![5],
             "a hit is reported on its first line"
         );
@@ -6618,8 +7241,15 @@ mod exit_path_tests {
                 }
             }
         }
-        assert!(calls.is_empty(), "exit through node::shutdown::exit_now instead: {calls:?}");
-        assert_eq!(marked.len(), 1, "only the exit_now tests' control may exit(): {marked:?}");
+        assert!(
+            calls.is_empty(),
+            "exit through node::shutdown::exit_now instead: {calls:?}"
+        );
+        assert_eq!(
+            marked.len(),
+            1,
+            "only the exit_now tests' control may exit(): {marked:?}"
+        );
     }
 
     /// A panic that unwound out of `main` would end the process through

@@ -27,7 +27,6 @@ use bitcoin::hashes::Hash;
 use serde_json::{Value, json};
 
 use crate::chain::state::ChainState;
-use crate::storage::Store;
 use crate::index::address::{
     BackfillCommand, BackfillError, BackfillHandle, cursor::BackfillState, preflight_disk,
     render_status,
@@ -35,6 +34,7 @@ use crate::index::address::{
 #[cfg(feature = "block-filter-index")]
 use crate::index::filter;
 use crate::index::silent_payments;
+use crate::storage::Store;
 
 /// Which Core index flags the node was started with.
 ///
@@ -254,10 +254,7 @@ pub fn get_index_info(
     // The JSON key stays `outpoint_spend` — it is public, and it names
     // the capability rather than the column family behind it.
     let mut outpoint_spend = serde_json::Map::new();
-    outpoint_spend.insert(
-        "complete".into(),
-        json!(chain.store_ref().spent_complete()),
-    );
+    outpoint_spend.insert("complete".into(), json!(chain.store_ref().spent_complete()));
     address.insert("outpoint_spend".into(), Value::Object(outpoint_spend));
 
     let mut top = serde_json::Map::new();
@@ -344,7 +341,7 @@ pub fn get_index_info(
             sp_backfill.map(|h| h.as_ref()),
             sp_index_enabled,
             sp_complete,
-            silent_payments::walk_start(chain.network),
+            silent_payments::walk_start(chain.chain),
         );
         let mut spi = serde_json::Map::new();
         // `enabled` is the runtime config bit on its own, reported
@@ -978,7 +975,7 @@ fn sp_start_fresh(
     // marker means "no holes below the tip", which is trivially true when
     // there are no eligible blocks. A later block connect above activation
     // is handled by the live emit path (which keeps the index whole).
-    let walk_start = silent_payments::walk_start(chain.network);
+    let walk_start = silent_payments::walk_start(chain.chain);
     if tip_height < walk_start {
         h.reset_flags();
         h.start(store.as_ref(), tip_height, tip_hash.to_byte_array())
@@ -1053,7 +1050,11 @@ fn map_sp_backfill_err(e: silent_payments::BackfillError) -> (i32, String) {
 /// - `RPC_MISC_ERROR` (-1) "Index is not enabled for filtertype basic" when
 ///   the index is off, whether or not the block is known;
 /// - `RPC_INVALID_ADDRESS_OR_KEY` (-5) "Block not found" for an unknown hash;
-/// - then the filter lookup's own errors.
+/// - then, when there is no filter, Core's "Filter not found." refusals
+///   ([`filter_not_found`]).
+///
+/// A block that a reorg took off the active chain keeps its filter under its
+/// hash, as in Core, so it is still answered.
 #[cfg(feature = "block-filter-index")]
 pub fn get_block_filter(
     chain: &Arc<ChainState>,
@@ -1080,59 +1081,75 @@ pub fn get_block_filter(
     let entry = chain
         .get_block_index(&block_hash)
         .ok_or_else(|| (-5, "Block not found".to_string()))?;
-    let height = entry.height;
+    // Core's `IsValid(BLOCK_VALID_SCRIPTS)`: connected at some point, which
+    // a reorg does not undo and pruning keeps.
+    let block_was_connected = matches!(
+        entry.status,
+        crate::storage::blockindex::BlockStatus::Valid
+            | crate::storage::blockindex::BlockStatus::Pruned
+    );
 
-    // Active-chain check (review 2026-05-04 H2): the filter index is
-    // height-keyed, so resolving a stale/fork/header-only block hash
-    // through `get_block_index` and then reading by height would
-    // return the active block's filter under the wrong hash. Reject
-    // any hash that isn't the active chain at its claimed height.
-    match chain.get_block_hash_by_height(height) {
-        Some(active) if active == block_hash => {}
-        _ => {
-            return Err((
-                -5,
-                "filter not found for non-active block".to_string(),
+    // The block's own rows, by height while it is on the active chain and by
+    // hash once a reorg has taken it off (Core's hash index): any block that
+    // was ever connected while the index ran has a filter.
+    let (filter_bytes, header_bytes) = match crate::index::filter::lookups::block_filter(
+        chain,
+        idx.as_ref(),
+        filter_type,
+        &block_hash,
+        entry.height,
+    ) {
+        Ok(Some(rows)) => rows,
+        Ok(None) | Err(node_filter_index::IndexError::Incomplete) => {
+            // A block off the active chain with no hash row was disconnected
+            // before satd kept those rows (0.8.0) or while the index was off.
+            // The index is not corrupt; it never had the row (#1502).
+            let on_active_chain = chain.active_chain_contains(&block_hash, entry.height);
+            return Err(filter_not_found(
+                block_was_connected && on_active_chain,
+                idx.is_complete(),
             ));
         }
-    }
-
-    let filter_bytes = idx
-        .filter_at(filter_type, height)
-        .map_err(map_filter_index_err)?;
-    let header_bytes = idx
-        .header_at(filter_type, height)
-        .map_err(map_filter_index_err)?;
-
-    // Re-check the active-chain mapping after the index reads to
-    // prevent a concurrent reorg from interleaving a filter from one
-    // block with the active-chain hash of another. If the height
-    // mapping changed under us, surface as not-found rather than
-    // returning stale data.
-    match chain.get_block_hash_by_height(height) {
-        Some(active) if active == block_hash => {}
-        _ => {
-            return Err((
-                -5,
-                "filter not found: concurrent reorg displaced the requested block"
-                    .to_string(),
-            ));
-        }
-    }
-
+        Err(e) => return Err(map_filter_index_err(e)),
+    };
     // Header byte order (review 2026-05-04 M2): Bitcoin Core's RPC
     // convention for uint256-shaped fields is the display/reversed
     // hex encoding, which is what `FilterHeader::to_string()` /
     // `Display` produces. Returning `hex::encode(header_bytes)`
     // would emit the internal/wire byte order (reversed relative to
     // Core).
-    let header_display =
-        bitcoin::bip158::FilterHeader::from_byte_array(header_bytes).to_string();
+    let header_display = bitcoin::bip158::FilterHeader::from_byte_array(header_bytes).to_string();
 
     Ok(json!({
         "filter": hex::encode(filter_bytes),
         "header": header_display,
     }))
+}
+
+/// Core's `getblockfilter` refusal when the lookup finds no filter
+/// (`src/rpc/blockchain.cpp`): a block never connected (or, in satd, one off
+/// the active chain whose filter was never kept under its hash), an index
+/// still catching up, and otherwise an index that lost a row.
+#[cfg(feature = "block-filter-index")]
+fn filter_not_found(block_was_connected: bool, index_ready: bool) -> (i32, String) {
+    if !block_was_connected {
+        (
+            -5,
+            "Filter not found. Block was not connected to active chain.".to_string(),
+        )
+    } else if !index_ready {
+        (
+            -1,
+            "Filter not found. Block filters are still in the process of being indexed."
+                .to_string(),
+        )
+    } else {
+        (
+            -32603,
+            "Filter not found. This error is unexpected and indicates index corruption."
+                .to_string(),
+        )
+    }
 }
 
 /// Core's refusal when no index runs for the requested filter type. `basic`

@@ -167,6 +167,11 @@ COPY . .
 # leaves the cooked dependency layer below untouched: that one is still
 # cached and reused.
 ARG STRIP_BINARIES=1
+# The commit a development (`-pre`) build reports in its version
+# (`0.8.0-pre-abcd123`): `.git` is not in the build context, so build.rs
+# cannot ask git. Empty, the version carries no commit; a release version
+# never does.
+ARG SATD_BUILD_COMMIT=
 RUN cargo build --release --locked --bin satd --bin sat-cli --bin sat-tui \
     && install -Dm755 target/release/satd /out/satd \
     && install -Dm755 target/release/sat-cli /out/sat-cli \

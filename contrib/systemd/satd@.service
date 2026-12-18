@@ -19,7 +19,7 @@
 #      `SATD_NETWORK=mainnet` in /etc/default/satd@bench).
 #   2. Otherwise, the instance name `%i` is used as the network.
 # In either case the network value must be one of `mainnet`, `signet`,
-# `testnet`, `testnet3`, `testnet4`, `regtest`. Unknown values fail
+# `testnet`, `testnet3`, `testnet4`, `testnet5`, `regtest`. Unknown values fail
 # fast at start — silently defaulting a typo (`satd@singet`) to
 # mainnet would be operationally dangerous.
 #
@@ -66,8 +66,9 @@ ExecStart=/bin/sh -c '\
     signet)                  net_flag="--signet" ;; \
     testnet|testnet3)        net_flag="--testnet" ;; \
     testnet4)                net_flag="--testnet4" ;; \
+    testnet5)                net_flag="--testnet5" ;; \
     regtest)                 net_flag="--regtest" ;; \
-    *) echo "satd@%i: refusing to start: unknown network \"$net\". Set SATD_NETWORK to one of mainnet,signet,testnet,testnet4,regtest in /etc/default/satd@%i, or rename the instance to a recognized network." >&2; exit 64 ;; \
+    *) echo "satd@%i: refusing to start: unknown network \"$net\". Set SATD_NETWORK to one of mainnet,signet,testnet,testnet4,testnet5,regtest in /etc/default/satd@%i, or rename the instance to a recognized network." >&2; exit 64 ;; \
   esac; \
   exec /usr/local/bin/satd --datadir="${SATD_DATADIR}" $net_flag $SATD_OPTS \
 '

@@ -1,14 +1,16 @@
 pub mod context;
+pub mod profile;
 pub mod tools;
 
 pub use context::McpContext;
+pub use profile::McpProfile;
 
 use context::McpContext as Ctx;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use rmcp::schemars;
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -17,6 +19,11 @@ use std::sync::Arc;
 pub struct SatdMcpServer {
     ctx: Arc<Ctx>,
     tool_router: ToolRouter<Self>,
+    /// Bearer tokens are required (`-mcpauth`): every request must arrive
+    /// tagged with the [`McpProfile`] its token was granted, and one that
+    /// is not is refused every tool. Without `-mcpauth` an untagged request
+    /// is the loopback operator and gets [`McpProfile::Full`].
+    auth_required: bool,
 }
 
 // --- Parameter structs for tools that take arguments ---
@@ -25,7 +32,9 @@ pub struct SatdMcpServer {
 struct GetBlockParams {
     #[schemars(description = "Block hash (hex) or height (number)")]
     identifier: String,
-    #[schemars(description = "Output verbosity: 'summary' (header+txids, default), 'full' (decoded txs), 'raw' (hex)")]
+    #[schemars(
+        description = "Output verbosity: 'summary' (header+txids, default), 'full' (decoded txs), 'raw' (hex)"
+    )]
     verbosity: Option<String>,
 }
 
@@ -167,9 +176,13 @@ struct SendTransactionParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct PsbtWorkflowParams {
-    #[schemars(description = "PSBT action: 'create', 'decode', 'analyze', 'combine', 'finalize', 'update', 'convert', 'join'")]
+    #[schemars(
+        description = "PSBT action: 'create', 'decode', 'analyze', 'combine', 'finalize', 'update', 'convert', 'join'"
+    )]
     action: String,
-    #[schemars(description = "Action-specific parameters (psbt, inputs, outputs, psbts, extract, hex_tx, permit_sigdata, descriptors)")]
+    #[schemars(
+        description = "Action-specific parameters (psbt, inputs, outputs, psbts, extract, hex_tx, permit_sigdata, descriptors)"
+    )]
     params: Option<Value>,
 }
 
@@ -219,32 +232,66 @@ struct GetReorgHistoryParams {
     since_secs: Option<u64>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ListNapAggregateParams {
+    #[schemars(
+        description = "Start after this outpoint (\"txid:vout\"): the previous page's next.outpoint. Pass with after_key, or neither for the first page"
+    )]
+    after_outpoint: Option<String>,
+    #[schemars(
+        description = "Start after this key at after_outpoint: the previous page's next.key"
+    )]
+    after_key: Option<String>,
+    #[schemars(description = "Attestations per page (default: 100, max: 1000)")]
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct GetPeerBehaviorParams {
+    #[schemars(
+        description = "One peer's id (from get_peer_info); every connected peer if omitted"
+    )]
+    peer_id: Option<u64>,
+}
+
 // --- Tool router: register all tools ---
 
 #[tool_router]
 impl SatdMcpServer {
     // === Node Status ===
 
-    #[tool(description = "Get comprehensive node status including chain height, sync progress, mempool summary, peer count, difficulty, and uptime. This is the first tool to call when assessing node health.")]
+    #[tool(
+        description = "Get comprehensive node status including chain height, sync progress, mempool summary, peer count, difficulty, and uptime. This is the first tool to call when assessing node health."
+    )]
     fn get_node_status(&self) -> String {
         tools::node_status::get_node_status(&self.ctx)
     }
 
-    #[tool(description = "Get system resource usage: memory (RSS), UTXO cache statistics, and database info.")]
+    #[tool(
+        description = "Get system resource usage: memory (RSS), UTXO cache statistics, and database info."
+    )]
     fn get_system_info(&self) -> String {
         tools::node_status::get_system_info(&self.ctx)
     }
 
-    #[tool(description = "Get OP_RETURN pruning status (getopreturnpruneinfo): whether -pruneopreturn is on, its depth and size threshold, how many blocks, transactions and outputs are stripped, bytes zeroed and freed, the strip worker's state, and the block files' apparent and allocated size.")]
+    #[tool(
+        description = "Get OP_RETURN pruning status (getopreturnpruneinfo): whether -pruneopreturn is on, its depth and size threshold, how many blocks, transactions and outputs are stripped, bytes zeroed and freed, the strip worker's state, and the block files' apparent and allocated size."
+    )]
     fn get_opreturn_prune_info(&self) -> String {
         tools::node_status::get_opreturn_prune_info(&self.ctx)
     }
 
     // === Blockchain Queries ===
 
-    #[tool(description = "Retrieve a block by hash or height. Verbosity: 'summary' (header + txid list, default), 'full' (decoded transactions), 'raw' (hex-encoded block).")]
+    #[tool(
+        description = "Retrieve a block by hash or height. Verbosity: 'summary' (header + txid list, default), 'full' (decoded transactions), 'raw' (hex-encoded block)."
+    )]
     fn get_block(&self, Parameters(p): Parameters<GetBlockParams>) -> String {
-        tools::blockchain::get_block(&self.ctx, &p.identifier, p.verbosity.as_deref().unwrap_or("summary"))
+        tools::blockchain::get_block(
+            &self.ctx,
+            &p.identifier,
+            p.verbosity.as_deref().unwrap_or("summary"),
+        )
     }
 
     #[tool(description = "Retrieve a block header by hash or height.")]
@@ -252,46 +299,65 @@ impl SatdMcpServer {
         tools::blockchain::get_block_header(&self.ctx, &p.identifier, p.raw.unwrap_or(false))
     }
 
-    #[tool(description = "Get detailed statistics for a block: fee rates, sizes, transaction counts, UTXO changes, SegWit usage.")]
+    #[tool(
+        description = "Get detailed statistics for a block: fee rates, sizes, transaction counts, UTXO changes, SegWit usage."
+    )]
     fn get_block_stats(&self, Parameters(p): Parameters<GetBlockStatsParams>) -> String {
         tools::blockchain::get_block_stats(&self.ctx, &p.identifier)
     }
 
-    #[tool(description = "Get chain analysis: active/fork tips, transaction rate over a block window, and current difficulty.")]
+    #[tool(
+        description = "Get chain analysis: active/fork tips, transaction rate over a block window, and current difficulty."
+    )]
     fn get_chain_info(&self, Parameters(p): Parameters<GetChainInfoParams>) -> String {
         tools::blockchain::get_chain_info(&self.ctx, p.window.unwrap_or(30))
     }
 
-    #[tool(description = "Retrieve headers for a contiguous range of blocks. Maximum 100 blocks per call. Useful for analyzing chain segments.")]
+    #[tool(
+        description = "Retrieve headers for a contiguous range of blocks. Maximum 100 blocks per call. Useful for analyzing chain segments."
+    )]
     fn search_block_range(&self, Parameters(p): Parameters<SearchBlockRangeParams>) -> String {
         tools::blockchain::search_block_range(&self.ctx, p.start_height, p.end_height)
     }
 
     // === Transaction Queries ===
 
-    #[tool(description = "Look up a transaction by txid. Searches both the blockchain and mempool. Optionally provide a block hash hint for faster lookup.")]
+    #[tool(
+        description = "Look up a transaction by txid. Searches both the blockchain and mempool. Optionally provide a block hash hint for faster lookup."
+    )]
     fn get_transaction(&self, Parameters(p): Parameters<GetTransactionParams>) -> String {
         tools::transactions::get_transaction(&self.ctx, &p.txid, p.blockhash.as_deref())
     }
 
-    #[tool(description = "Decode a hex-encoded raw transaction into JSON with all inputs, outputs, and witness data.")]
-    fn decode_raw_transaction(&self, Parameters(p): Parameters<DecodeRawTransactionParams>) -> String {
+    #[tool(
+        description = "Decode a hex-encoded raw transaction into JSON with all inputs, outputs, and witness data."
+    )]
+    fn decode_raw_transaction(
+        &self,
+        Parameters(p): Parameters<DecodeRawTransactionParams>,
+    ) -> String {
         tools::transactions::decode_raw_transaction(&self.ctx, &p.hex_tx)
     }
 
-    #[tool(description = "Decode a hex-encoded script into human-readable opcodes, type classification, and addresses.")]
+    #[tool(
+        description = "Decode a hex-encoded script into human-readable opcodes, type classification, and addresses."
+    )]
     fn decode_script(&self, Parameters(p): Parameters<DecodeScriptParams>) -> String {
         tools::transactions::decode_script(&self.ctx, &p.hex_script)
     }
 
     // === Mempool ===
 
-    #[tool(description = "Get mempool overview: size, byte usage, fee rate distribution histogram (buckets: 0-1, 1-2, 2-5, 5-10, 10-20, 20-50, 50+ sat/vB), and policy settings.")]
+    #[tool(
+        description = "Get mempool overview: size, byte usage, fee rate distribution histogram (buckets: 0-1, 1-2, 2-5, 5-10, 10-20, 20-50, 50+ sat/vB), and policy settings."
+    )]
     fn get_mempool_overview(&self) -> String {
         tools::mempool::get_mempool_overview(&self.ctx)
     }
 
-    #[tool(description = "List mempool transactions with sorting and filtering. Returns txid, fee, fee rate, size, and time for each entry.")]
+    #[tool(
+        description = "List mempool transactions with sorting and filtering. Returns txid, fee, fee rate, size, and time for each entry."
+    )]
     fn list_mempool_transactions(&self, Parameters(p): Parameters<ListMempoolTxParams>) -> String {
         tools::mempool::list_mempool_transactions(
             &self.ctx,
@@ -301,24 +367,32 @@ impl SatdMcpServer {
         )
     }
 
-    #[tool(description = "Get detailed info about a mempool transaction, optionally including its ancestor and descendant dependency chains.")]
+    #[tool(
+        description = "Get detailed info about a mempool transaction, optionally including its ancestor and descendant dependency chains."
+    )]
     fn get_mempool_entry(&self, Parameters(p): Parameters<GetMempoolEntryParams>) -> String {
         tools::mempool::get_mempool_entry(&self.ctx, &p.txid, p.include_relatives.unwrap_or(false))
     }
 
     // === Transaction-filtering policy (design §10) ===
 
-    #[tool(description = "Get transaction-filtering policy info: ruleset path/sha256/version, per-rule match counters since load, fuel-backstop count, and quarantine-class totals. Returns {\"loaded\": false} when no ruleset is active.")]
+    #[tool(
+        description = "Get transaction-filtering policy info: ruleset path/sha256/version, per-rule match counters since load, fuel-backstop count, and quarantine-class totals. Returns {\"loaded\": false} when no ruleset is active."
+    )]
     fn get_policy_info(&self) -> String {
         tools::policy::get_policy_info(&self.ctx)
     }
 
-    #[tool(description = "Get quarantine-class statistics: per-rule rollup (count, bytes, fee-rate span), confirmed-anyway count (quarantined txs later mined), and the foregone-fees estimate (sat). The comparison surface for tuning policy posture.")]
+    #[tool(
+        description = "Get quarantine-class statistics: per-rule rollup (count, bytes, fee-rate span), confirmed-anyway count (quarantined txs later mined), and the foregone-fees estimate (sat). The comparison surface for tuning policy posture."
+    )]
     fn get_quarantine_info(&self) -> String {
         tools::policy::get_quarantine_info(&self.ctx)
     }
 
-    #[tool(description = "List quarantined transactions (the policy hold class), newest-first, optionally filtered to one rule. Each entry: txid, rule, scope (relay/template), entry time, vsize, fee, fee rate.")]
+    #[tool(
+        description = "List quarantined transactions (the policy hold class), newest-first, optionally filtered to one rule. Each entry: txid, rule, scope (relay/template), entry time, vsize, fee, fee rate."
+    )]
     fn list_quarantine(&self, Parameters(p): Parameters<ListQuarantineParams>) -> String {
         tools::policy::list_quarantine(
             &self.ctx,
@@ -328,14 +402,18 @@ impl SatdMcpServer {
         )
     }
 
-    #[tool(description = "Get detail for a single quarantined transaction (the getmempoolentry analogue for the quarantine class): rule, scope, time, vsize/weight, fee, fee rate, and in-mempool parents.")]
+    #[tool(
+        description = "Get detail for a single quarantined transaction (the getmempoolentry analogue for the quarantine class): rule, scope, time, vsize/weight, fee, fee rate, and in-mempool parents."
+    )]
     fn get_quarantine_entry(&self, Parameters(p): Parameters<GetQuarantineEntryParams>) -> String {
         tools::policy::get_quarantine_entry(&self.ctx, &p.txid)
     }
 
     // === Fee Estimation ===
 
-    #[tool(description = "Estimate fee rates for multiple confirmation targets at once. Returns rates in both BTC/kvB and sat/vB. Default targets: 1, 3, 6, 12, 25 blocks.")]
+    #[tool(
+        description = "Estimate fee rates for multiple confirmation targets at once. Returns rates in both BTC/kvB and sat/vB. Default targets: 1, 3, 6, 12, 25 blocks."
+    )]
     fn estimate_fee(&self, Parameters(p): Parameters<EstimateFeeParams>) -> String {
         let targets = p.targets.unwrap_or_else(|| vec![1, 3, 6, 12, 25]);
         tools::fees::estimate_fee(&self.ctx, &targets)
@@ -343,12 +421,16 @@ impl SatdMcpServer {
 
     // === Network/Peers ===
 
-    #[tool(description = "Get information about connected peers. Summary mode (default) gives a compact overview; full mode includes all protocol details.")]
+    #[tool(
+        description = "Get information about connected peers. Summary mode (default) gives a compact overview; full mode includes all protocol details."
+    )]
     fn get_peer_info(&self, Parameters(p): Parameters<GetPeerInfoParams>) -> String {
         tools::network::get_peer_info(&self.ctx, p.summary.unwrap_or(true))
     }
 
-    #[tool(description = "Manage peer connections: disconnect, ban, or unban a peer by address (host:port).")]
+    #[tool(
+        description = "Manage peer connections: disconnect, ban, or unban a peer by address (host:port)."
+    )]
     fn manage_peer(&self, Parameters(p): Parameters<ManagePeerParams>) -> String {
         tools::network::manage_peer(&self.ctx, &p.action, &p.address)
     }
@@ -360,12 +442,16 @@ impl SatdMcpServer {
 
     // === Transaction Construction ===
 
-    #[tool(description = "Create an unsigned raw transaction from specified inputs and outputs. Amounts in BTC.")]
+    #[tool(
+        description = "Create an unsigned raw transaction from specified inputs and outputs. Amounts in BTC."
+    )]
     fn create_transaction(&self, Parameters(p): Parameters<CreateTransactionParams>) -> String {
         tools::construction::create_transaction(&self.ctx, &p.inputs, &p.outputs, p.locktime)
     }
 
-    #[tool(description = "Sign a raw transaction with provided private keys (WIF format). Returns the signed hex and completion status.")]
+    #[tool(
+        description = "Sign a raw transaction with provided private keys (WIF format). Returns the signed hex and completion status."
+    )]
     fn sign_transaction(&self, Parameters(p): Parameters<SignTransactionParams>) -> String {
         tools::construction::sign_transaction(
             &self.ctx,
@@ -376,59 +462,79 @@ impl SatdMcpServer {
         )
     }
 
-    #[tool(description = "Broadcast a signed raw transaction to the network. Returns the transaction ID on success.")]
+    #[tool(
+        description = "Broadcast a signed raw transaction to the network. Returns the transaction ID on success."
+    )]
     fn send_transaction(&self, Parameters(p): Parameters<SendTransactionParams>) -> String {
         tools::construction::send_transaction(&self.ctx, &p.hex_tx, p.allow_quarantined)
     }
 
-    #[tool(description = "Perform PSBT (Partially Signed Bitcoin Transaction) operations. Actions: 'create' (new PSBT from inputs/outputs), 'decode' (show PSBT contents), 'analyze' (check what signatures are needed), 'combine' (merge partial signatures), 'finalize' (complete for broadcast), 'update' (add UTXO info), 'convert' (raw tx to PSBT), 'join' (merge independent PSBTs). Both PSBT version 0 and version 2 (BIP 370) are accepted, including the BIP 375 silent payment fields; a version 2 PSBT decodes to a different JSON shape, and a version 2 PSBT is always answered with a version 2 PSBT.")]
+    #[tool(
+        description = "Perform PSBT (Partially Signed Bitcoin Transaction) operations. Actions: 'create' (new PSBT from inputs/outputs), 'decode' (show PSBT contents), 'analyze' (check what signatures are needed), 'combine' (merge partial signatures), 'finalize' (complete for broadcast), 'update' (add UTXO info), 'convert' (raw tx to PSBT), 'join' (merge independent PSBTs). Both PSBT version 0 and version 2 (BIP 370) are accepted, including the BIP 375 silent payment fields; a version 2 PSBT decodes to a different JSON shape, and a version 2 PSBT is always answered with a version 2 PSBT."
+    )]
     fn psbt_workflow(&self, Parameters(p): Parameters<PsbtWorkflowParams>) -> String {
         tools::construction::psbt_workflow(
             &self.ctx,
             &p.action,
-            p.params.as_ref().unwrap_or(&Value::Object(Default::default())),
+            p.params
+                .as_ref()
+                .unwrap_or(&Value::Object(Default::default())),
         )
     }
 
     // === Mining ===
 
-    #[tool(description = "Get current mining information: difficulty, network hashrate, chain height.")]
+    #[tool(
+        description = "Get current mining information: difficulty, network hashrate, chain height."
+    )]
     fn get_mining_info(&self) -> String {
         tools::mining::get_mining_info(&self.ctx)
     }
 
-    #[tool(description = "Mine blocks to an address (regtest only). Returns array of new block hashes.")]
-    fn generate_blocks(&self, Parameters(p): Parameters<GenerateBlocksParams>) -> String {
-        tools::mining::generate_blocks(&self.ctx, p.count, &p.address)
+    #[tool(
+        description = "Mine blocks to an address (regtest only). Returns array of new block hashes."
+    )]
+    async fn generate_blocks(&self, Parameters(p): Parameters<GenerateBlocksParams>) -> String {
+        tools::mining::generate_blocks(&self.ctx, p.count, &p.address).await
     }
 
-    #[tool(description = "Get a block template for mining. Returns template with transactions, previous block hash, target, and coinbase details.")]
-    fn get_block_template(&self) -> String {
-        tools::mining::get_block_template(&self.ctx)
+    #[tool(
+        description = "Get a block template for mining. Returns template with transactions, previous block hash, target, and coinbase details."
+    )]
+    async fn get_block_template(&self) -> String {
+        tools::mining::get_block_template(&self.ctx).await
     }
 
     // === UTXO ===
 
-    #[tool(description = "Look up a single unspent transaction output by txid and output index. Returns value, script, confirmations, and coinbase status. Returns null if spent.")]
+    #[tool(
+        description = "Look up a single unspent transaction output by txid and output index. Returns value, script, confirmations, and coinbase status. Returns null if spent."
+    )]
     fn get_utxo(&self, Parameters(p): Parameters<GetUtxoParams>) -> String {
         tools::utxo::get_utxo(&self.ctx, &p.txid, p.vout)
     }
 
-    #[tool(description = "Get UTXO set statistics: total unspent outputs, total value, and best block.")]
+    #[tool(
+        description = "Get UTXO set statistics: total unspent outputs, total value, and best block."
+    )]
     fn get_utxo_set_stats(&self) -> String {
         tools::utxo::get_utxo_set_stats(&self.ctx)
     }
 
     // === Address ===
 
-    #[tool(description = "Validate a Bitcoin address and return its type (P2PKH, P2SH, P2WPKH, P2WSH, P2TR), script hex, and witness info.")]
+    #[tool(
+        description = "Validate a Bitcoin address and return its type (P2PKH, P2SH, P2WPKH, P2WSH, P2TR), script hex, and witness info."
+    )]
     fn validate_address(&self, Parameters(p): Parameters<ValidateAddressParams>) -> String {
         tools::address::validate_address(&p.address, self.ctx.network)
     }
 
     // === Operator Ergonomics (PRs #59-#67) ===
 
-    #[tool(description = "Return detailed info for multiple mempool transactions at once. Missing entries are returned as null in the response map.")]
+    #[tool(
+        description = "Return detailed info for multiple mempool transactions at once. Missing entries are returned as null in the response map."
+    )]
     fn get_mempool_entries_bulk(
         &self,
         Parameters(p): Parameters<GetMempoolEntriesBulkParams>,
@@ -436,45 +542,100 @@ impl SatdMcpServer {
         tools::mempool::get_mempool_entries_bulk(&self.ctx, &p.txids)
     }
 
-    #[tool(description = "Return time-windowed mempool snapshots (size, bytes, fee-rate histogram). Useful for tracking mempool state over ~40 minutes of history.")]
+    #[tool(
+        description = "Return time-windowed mempool snapshots (size, bytes, fee-rate histogram). Useful for tracking mempool state over ~40 minutes of history."
+    )]
     fn get_mempool_history(&self, Parameters(p): Parameters<GetMempoolHistoryParams>) -> String {
         tools::mempool::get_mempool_history(&self.ctx, p.since_secs.unwrap_or(3_600))
     }
 
-    #[tool(description = "Return the most recent mempool events (enter, leave_confirmed, leave_evicted, leave_replaced). Snapshot-style; for live streaming use the subscribemempool JSON-RPC subscription.")]
+    #[tool(
+        description = "Return the most recent mempool events (enter, leave_confirmed, leave_evicted, leave_replaced). Snapshot-style; for live streaming use the subscribemempool JSON-RPC subscription."
+    )]
     fn subscribe_mempool_snapshot(
         &self,
         Parameters(p): Parameters<SubscribeMempoolSnapshotParams>,
     ) -> String {
-        tools::mempool::subscribe_mempool_snapshot(
-            &self.ctx,
-            p.limit.unwrap_or(50) as usize,
-        )
+        tools::mempool::subscribe_mempool_snapshot(&self.ctx, p.limit.unwrap_or(50) as usize)
     }
 
-    #[tool(description = "Return the effective node configuration post-merge of CLI flags, profile, and config file. Passwords and cookies are redacted.")]
+    #[tool(
+        description = "Return the effective node configuration post-merge of CLI flags, profile, and config file. Passwords and cookies are redacted."
+    )]
     fn get_config(&self) -> String {
         tools::ergonomics::get_config(&self.ctx)
     }
 
-    #[tool(description = "Return persisted reorg events — depth, fork height, disconnected/reconnected block hashes. Default window: 24 hours.")]
+    #[tool(
+        description = "Return persisted reorg events — depth, fork height, disconnected/reconnected block hashes. Default window: 24 hours."
+    )]
     fn get_reorg_history(&self, Parameters(p): Parameters<GetReorgHistoryParams>) -> String {
         tools::ergonomics::get_reorg_history(&self.ctx, p.since_secs.unwrap_or(86_400))
     }
 
-    #[tool(description = "Render the current Prometheus metrics snapshot as text — useful for ad-hoc inspection without scraping the /metrics HTTP endpoint.")]
+    #[tool(
+        description = "Render the current Prometheus metrics snapshot as text — useful for ad-hoc inspection without scraping the /metrics HTTP endpoint."
+    )]
     fn get_metrics_snapshot(&self) -> String {
         tools::ergonomics::get_metrics_snapshot(&self.ctx)
     }
 
-    #[tool(description = "Liveness check: returns 'ok' plus uptime if the process is running. Mirrors the /healthz HTTP endpoint.")]
+    #[tool(
+        description = "Liveness check: returns 'ok' plus uptime if the process is running. Mirrors the /healthz HTTP endpoint."
+    )]
     fn get_health(&self) -> String {
         tools::ergonomics::get_health(&self.ctx)
     }
 
-    #[tool(description = "Readiness check: returns true once the node is within a few blocks of the header tip. Mirrors the /readyz HTTP endpoint.")]
+    #[tool(
+        description = "Readiness check: returns true once the node is within a few blocks of the header tip. Mirrors the /readyz HTTP endpoint."
+    )]
     fn get_readiness(&self) -> String {
         tools::ergonomics::get_readiness(&self.ctx)
+    }
+
+    // === Network survey and crawl ===
+
+    #[tool(
+        description = "What the network looks like, from the node's crawl (-crawl): its state and limits, and the reachable nodes it found counted by software family, network, protocol (v2 transport), AS and country. Counts only, no addresses. Off unless the node runs -crawl."
+    )]
+    fn get_crawl_info(&self) -> String {
+        tools::network::get_crawl_info(&self.ctx)
+    }
+
+    #[tool(
+        description = "The node's passive network survey (-peersurvey): the addresses it surveyed counted by software family, claimed and fake families, nodes that closed early, v2 transport and top AS. Aggregate only, no addresses. Off unless the node runs -peersurvey."
+    )]
+    fn get_peer_survey(&self) -> String {
+        tools::network::get_peer_survey(&self.ctx)
+    }
+
+    #[tool(
+        description = "Each connected peer's behaviour record: connection type, session length, user agent, software fingerprint, misbehaviour flags with their evidence, and traffic counters. No addresses. Param: peer_id for one peer."
+    )]
+    fn get_peer_behavior(&self, Parameters(p): Parameters<GetPeerBehaviorParams>) -> String {
+        tools::network::get_peer_behavior(&self.ctx, p.peer_id)
+    }
+
+    // === NAP (node attestation protocol) ===
+
+    #[tool(
+        description = "What coin holders say: the NAP aggregator's report at the tip. For each key, every value attested with the coin weight behind it, its share of the attesting weight and of the coin supply, how concentrated that weight is in the largest coins, and how old the coins are. Needs -napaggregator=1."
+    )]
+    async fn get_nap_report(&self) -> String {
+        tools::nap::get_nap_report(&self.ctx).await
+    }
+
+    #[tool(
+        description = "List the NAP attestations that count at the tip, one per (outpoint, key), ordered by outpoint and key, a page at a time: outpoint, key, value, anchor and the coin's amount. Pass the previous page's next as after_outpoint and after_key to continue; next is null on the last page. Needs -napaggregator=1."
+    )]
+    fn list_nap_aggregate(&self, Parameters(p): Parameters<ListNapAggregateParams>) -> String {
+        tools::nap::list_nap_aggregate(
+            &self.ctx,
+            p.after_outpoint.as_deref(),
+            p.after_key.as_deref(),
+            p.limit,
+        )
     }
 }
 
@@ -484,28 +645,145 @@ impl SatdMcpServer {
 impl ServerHandler for SatdMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("satd-mcp", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("satd-mcp", node::VERSION))
             .with_instructions(
                 "MCP server for satd, a Bitcoin Core-compatible node. \
                  Provides tools for querying blockchain state, mempool, peers, fees, \
                  constructing transactions (including PSBTs), and managing the node.",
             )
     }
+
+    /// The tools this request's token may see. A tool its profile leaves
+    /// out is not listed.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let profile = self.profile_of(&context);
+        let tools = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|t| profile.is_some_and(|p| p.allows(&t.name)))
+            .collect();
+        // Cache hints as the generated handler gives them, but scoped to the
+        // session: two tokens on one server see different lists.
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Private),
+        })
+    }
+
+    /// Call a tool the request's token may use. Any other name is answered
+    /// as the router answers a name no tool has, so a token cannot tell a
+    /// withheld tool from a missing one.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let allowed = self
+            .profile_of(&context)
+            .is_some_and(|p| p.allows(&request.name));
+        if !allowed {
+            return Err(rmcp::ErrorData::invalid_params("tool not found", None));
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
 }
 
 impl SatdMcpServer {
-    /// Create a new MCP server with the given context.
-    pub fn new(ctx: Arc<Ctx>) -> Self {
+    /// Create a new MCP server with the given context. `auth_required` is
+    /// `-mcpauth`: see the field of that name.
+    pub fn new(ctx: Arc<Ctx>, auth_required: bool) -> Self {
         Self {
             ctx,
             tool_router: Self::tool_router(),
+            auth_required,
         }
+    }
+
+    /// The profile the request's token was granted, read from the tag the
+    /// HTTP layer puts on the request ([`serve_http`]). `None` refuses
+    /// every tool.
+    fn profile_of(
+        &self,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Option<McpProfile> {
+        let tagged = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<McpProfile>())
+            .copied();
+        McpProfile::resolve(tagged, self.auth_required)
     }
 
     /// List all registered tools (for testing / introspection).
     pub fn list_tools_from_router(&self) -> Vec<rmcp::model::Tool> {
         self.tool_router.list_all()
     }
+}
+
+/// A fresh regtest context for unit tests, and the directory it keeps its
+/// block files in (dropped with it).
+#[cfg(test)]
+pub(crate) fn test_ctx() -> (Arc<Ctx>, tempfile::TempDir) {
+    use bitcoin::Network;
+    let dir = tempfile::TempDir::new().unwrap();
+    let flat_files =
+        node::storage::flatfile::FlatFileManager::new(&dir.path().join("blocks")).unwrap();
+    let chain_state = Arc::new(
+        node::chain::state::ChainState::new(
+            Box::new(node::storage::db::InMemoryStore::new()),
+            flat_files,
+            node::chain::Chain::Regtest,
+            Box::new(node::validation::script::NoopVerifier),
+            node::chain::state::AssumeValid::Disabled,
+            450,
+            4,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let mempool = Arc::new(node::mempool::pool::Mempool::new(1_000_000, 0));
+    let fee_estimator = Arc::new(node::mempool::fee::FeeEstimator::new());
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let peer_manager = node::net::manager::PeerManager::new(
+        chain_state.clone(),
+        mempool.clone(),
+        fee_estimator.clone(),
+        shutdown_rx,
+    );
+    let ctx = Ctx {
+        chain_state,
+        mempool,
+        peer_manager,
+        fee_estimator,
+        start_time: std::time::Instant::now(),
+        network: Network::Regtest,
+        effective_config: serde_json::json!({"network": "regtest"}),
+        mempool_history: None,
+        addr_enabled: false,
+        sp_enabled: false,
+        filter_enabled: false,
+        addr_subs: None,
+        health: None,
+        webhooks: None,
+        shutdown: None,
+        nap_aggregator: None,
+    };
+    (Arc::new(ctx), dir)
 }
 
 // --- Public API ---
@@ -519,37 +797,45 @@ fn mcp_now_unix() -> i64 {
 }
 
 enum McpOutcome {
-    Authorized,
+    Authorized(McpProfile),
     Unauthorized,
     RateLimited { retry_after_secs: u32 },
 }
 
 /// Evaluate an MCP request: require an `Authorization: Bearer <token>` resolving
-/// to a principal that holds `mcp:*`, then charge its rate limit.
+/// to a principal that holds `mcp:*` or `mcp:read`, then charge its rate
+/// limit. The profile it was granted rides on the request to the tools.
 fn mcp_evaluate(headers: &hyper::HeaderMap, store: &satd_auth::TokenStore) -> McpOutcome {
     let Some(hdr) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return McpOutcome::Unauthorized;
     };
     let mut scratch = String::new();
     let principal = match satd_auth::Credential::from_authorization(hdr, &mut scratch) {
-        Some(satd_auth::Credential::Bearer { token }) => store.resolve(token, mcp_now_unix()),
+        Some(satd_auth::Credential::Bearer { token }) => store
+            .resolve(token, mcp_now_unix())
+            .map(|p| p.on_surface(satd_auth::Surface::Mcp)),
         _ => None,
     };
-    match principal {
-        Some(p) if p.has(satd_auth::Capability::McpAll) => match p.check_rate() {
-            satd_auth::RateDecision::Allow => McpOutcome::Authorized,
-            satd_auth::RateDecision::Throttle { retry_after_secs } => {
-                McpOutcome::RateLimited { retry_after_secs }
-            }
-        },
-        _ => McpOutcome::Unauthorized,
+    let Some((principal, profile)) =
+        principal.and_then(|p| McpProfile::of(&p).map(|profile| (p, profile)))
+    else {
+        return McpOutcome::Unauthorized;
+    };
+    match principal.check_rate() {
+        satd_auth::RateDecision::Allow => McpOutcome::Authorized(profile),
+        satd_auth::RateDecision::Throttle { retry_after_secs } => {
+            McpOutcome::RateLimited { retry_after_secs }
+        }
     }
 }
 
 type McpBody = http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>;
 
-fn mcp_status_response(status: u16, header: Option<(&str, String)>, msg: &'static [u8])
--> hyper::Response<McpBody> {
+fn mcp_status_response(
+    status: u16,
+    header: Option<(&str, String)>,
+    msg: &'static [u8],
+) -> hyper::Response<McpBody> {
     use http_body_util::{BodyExt, Full};
     let body = Full::new(bytes::Bytes::from_static(msg)).boxed();
     let mut builder = hyper::Response::builder().status(status);
@@ -562,7 +848,7 @@ fn mcp_status_response(status: u16, header: Option<(&str, String)>, msg: &'stati
 /// Max concurrent MCP connections. Mirrors the RPC TLS surface's connection cap
 /// (`node/src/rpc/server.rs`) so a connection / TLS-handshake flood can't spawn
 /// unbounded tasks on the consensus runtime MCP shares.
-const MCP_MAX_CONNECTIONS: usize = 128;
+pub const MCP_MAX_CONNECTIONS: usize = 128;
 
 /// Serve one MCP connection to completion, draining gracefully if the process
 /// shuts down mid-request. `header_read_timeout` bounds how long the client may
@@ -579,7 +865,8 @@ async fn serve_mcp_conn<I, S, B>(
             hyper::Request<hyper::body::Incoming>,
             Response = hyper::Response<B>,
             Error = std::convert::Infallible,
-        > + Send + 'static,
+        > + Send
+        + 'static,
     S::Future: Send + 'static,
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
@@ -669,7 +956,9 @@ fn allowed_hosts(extra: &[String]) -> Vec<String> {
 ///
 /// When `auth` is `Some` (operator set `-mcpauth`, which requires `authfile`),
 /// every request must present an `Authorization: Bearer <token>` resolving to a
-/// principal with the `mcp:*` capability; otherwise it is answered with 401.
+/// principal with `mcp:*` or `mcp:read`; otherwise it is answered with 401.
+/// An `mcp:read` token sees and calls only the read-only tools
+/// ([`profile`]).
 /// `auth = None` is the loopback-trust default. The caller is responsible for
 /// refusing a non-loopback bind unless auth is enabled.
 ///
@@ -690,8 +979,7 @@ pub async fn serve_http(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use rmcp::transport::streamable_http_server::{
-        StreamableHttpServerConfig, StreamableHttpService,
-        session::local::LocalSessionManager,
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -708,11 +996,10 @@ pub async fn serve_http(
     }
 
     let session_manager = std::sync::Arc::new(LocalSessionManager::default());
+    let auth_required = auth.is_some();
 
     let mcp_service = StreamableHttpService::new(
-        move || {
-            Ok(SatdMcpServer::new(ctx.clone()))
-        },
+        move || Ok(SatdMcpServer::new(ctx.clone(), auth_required)),
         session_manager,
         config,
     );
@@ -786,13 +1073,20 @@ pub async fn serve_http(
                                 stream,
                                 Some(node::http_serve::WRITE_STALL_TIMEOUT),
                             );
-                            let svc = hyper::service::service_fn(move |req| {
+                            let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                                 let svc = svc.clone();
                                 let conn_auth = conn_auth.clone();
                                 async move {
+                                    // A tag a client put on the request could
+                                    // not get here (extensions are not on the
+                                    // wire), but clear it so only the one
+                                    // below can exist.
+                                    req.extensions_mut().remove::<McpProfile>();
                                     if let Some(store) = &conn_auth {
                                         match mcp_evaluate(req.headers(), store) {
-                                            McpOutcome::Authorized => {}
+                                            McpOutcome::Authorized(profile) => {
+                                                req.extensions_mut().insert(profile);
+                                            }
                                             McpOutcome::Unauthorized => {
                                                 return Ok::<_, std::convert::Infallible>(
                                                     mcp_status_response(
@@ -911,16 +1205,14 @@ mod conn_tests {
     /// connection task panics and no response is ever written.
     #[tokio::test]
     async fn serve_mcp_conn_serves_a_request_without_panicking() {
-        let svc = hyper::service::service_fn(
-            |_req: hyper::Request<hyper::body::Incoming>| async {
-                Ok::<_, std::convert::Infallible>(
-                    hyper::Response::builder()
-                        .status(204)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            },
-        );
+        let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+            Ok::<_, std::convert::Infallible>(
+                hyper::Response::builder()
+                    .status(204)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+        });
 
         let (client, server) = tokio::io::duplex(4096);
         let server_io = hyper_util::rt::TokioIo::new(server);
@@ -985,7 +1277,13 @@ mod conn_tests {
         // rmcp, so carrying them would only make the logged list misleading.
         assert_eq!(
             hosts,
-            ["localhost", "127.0.0.1", "::1", "padded.example", "node.example"]
+            [
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "padded.example",
+                "node.example"
+            ]
         );
     }
 }

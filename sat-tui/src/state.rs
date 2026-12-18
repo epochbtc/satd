@@ -151,8 +151,11 @@ impl QuarantineView {
     /// A rule holding nothing still gets a row, with its match count, so a
     /// rule that never fires is visible as such.
     pub fn rule_rows(&self) -> Vec<QuarantineRuleRow> {
-        let held: &[QuarantineRuleStat] =
-            self.held.as_ref().map(|h| h.per_rule.as_slice()).unwrap_or(&[]);
+        let held: &[QuarantineRuleStat] = self
+            .held
+            .as_ref()
+            .map(|h| h.per_rule.as_slice())
+            .unwrap_or(&[]);
         let mut rows: Vec<QuarantineRuleRow> = self
             .rules
             .iter()
@@ -170,7 +173,10 @@ impl QuarantineView {
             .collect();
         for s in held {
             if !self.rules.iter().any(|(name, _)| name == &s.name) {
-                rows.push(QuarantineRuleRow { stat: s.clone(), matched: None });
+                rows.push(QuarantineRuleRow {
+                    stat: s.clone(),
+                    matched: None,
+                });
             }
         }
         rows.sort_by(|a, b| {
@@ -218,8 +224,14 @@ pub enum WarningSeverity {
 /// 4-tier fee summary derived from estimatefees (mempool.space convention).
 #[derive(Debug, Clone, Default)]
 pub struct FeeSummary {
-    /// sat/vB for the 1-block target.
+    /// sat/vB for the 1-block target (the default: the next block
+    /// template's 75% point).
     pub high: Option<f64>,
+    /// sat/vB for the 1-block target under `conservative`: the next block
+    /// template's median, or the recent-blocks estimate when that is
+    /// higher; close to mempool.space's "high priority". `None` when the
+    /// node gave none.
+    pub high_median: Option<f64>,
     /// sat/vB for the 3-block target.
     pub medium: Option<f64>,
     /// sat/vB for the 6-block target.
@@ -228,6 +240,19 @@ pub struct FeeSummary {
     pub none: Option<f64>,
     pub confidence: Option<String>,
     pub mode: Option<String>,
+}
+
+impl FeeSummary {
+    /// The High tier as text: `5.0 / 6.0` (default / median) when the
+    /// node gave the median, the default alone otherwise, `-` with neither.
+    pub fn high_text(&self) -> String {
+        match (self.high, self.high_median) {
+            (Some(h), Some(m)) => format!("{h:.1} / {m:.1}"),
+            (Some(h), None) => format!("{h:.1}"),
+            (None, Some(m)) => format!("- / {m:.1}"),
+            (None, None) => "-".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -256,7 +281,8 @@ impl IbdBitmap {
         }
         let bitmap_b64 = v.get("bitmap")?.as_str()?;
         let bitmap = BASE64.decode(bitmap_b64).ok()?;
-        let peer_stats = v.get("peer_download_stats")?
+        let peer_stats = v
+            .get("peer_download_stats")?
             .as_array()?
             .iter()
             .filter_map(|p| {
@@ -319,14 +345,20 @@ impl OpReturnProgress {
         let o = v.get("opreturn_prune")?;
         let u = |v: &serde_json::Value, k: &str| v.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
         Some(OpReturnProgress {
-            worker: o.get("worker").and_then(|w| w.as_str()).unwrap_or("").to_string(),
+            worker: o
+                .get("worker")
+                .and_then(|w| w.as_str())
+                .unwrap_or("")
+                .to_string(),
             blocks: u(o, "blocks"),
             scan: match (
                 o.get("examined_below_height").and_then(|n| n.as_u64()),
                 o.get("depth").and_then(|n| n.as_u64()),
                 v.get("blocks").and_then(|n| n.as_u64()),
             ) {
-                (Some(examined), Some(depth), Some(tip)) => Some((examined, tip.saturating_sub(depth.saturating_add(2)))),
+                (Some(examined), Some(depth), Some(tip)) => {
+                    Some((examined, tip.saturating_sub(depth.saturating_add(2))))
+                }
                 _ => None,
             },
             restore: o.get("restore").map(|r| RestoreView {
@@ -337,7 +369,9 @@ impl OpReturnProgress {
                     .and_then(|x| x.as_f64())
                     .filter(|x| x.is_finite())
                     .map(|x| x.clamp(0.0, 1.0)),
-                estimated_remaining_seconds: r.get("estimated_remaining_seconds").and_then(|s| s.as_u64()),
+                estimated_remaining_seconds: r
+                    .get("estimated_remaining_seconds")
+                    .and_then(|s| s.as_u64()),
                 peers: u(r, "peers"),
             }),
         })
@@ -523,7 +557,7 @@ impl ServerStatus {
         Self {
             addressindex: parse_addressindex(v.get("addressindex")),
             esplora: parse_listener_view(v.get("esplora")),
-            electrum: parse_listener_view(v.get("electrum")),
+            electrum: electrum_view(v),
             electrum_tls: parse_listener_view(v.get("electrum_tls")),
         }
     }
@@ -534,19 +568,50 @@ fn parse_addressindex(v: Option<&serde_json::Value>) -> ListenerView<AddressInde
         Some(v) if !v.is_null() => v,
         _ => return ListenerView::Unknown,
     };
-    match (v.get("enabled").and_then(|x| x.as_bool()), v.get("complete").and_then(|x| x.as_bool())) {
-        (Some(enabled), Some(complete)) => ListenerView::Bound(AddressIndexStatus { enabled, complete }),
+    match (
+        v.get("enabled").and_then(|x| x.as_bool()),
+        v.get("complete").and_then(|x| x.as_bool()),
+    ) {
+        (Some(enabled), Some(complete)) => {
+            ListenerView::Bound(AddressIndexStatus { enabled, complete })
+        }
         _ => ListenerView::Unknown,
     }
 }
 
+/// The plain Electrum listener, or, when only PROXY listeners serve
+/// Electrum (`-electrumproxybind` without `-electrumbind`), the first of
+/// those marked `(proxy)`, so a serving Electrum never shows as off.
+fn electrum_view(v: &serde_json::Value) -> ListenerView<ListenerStatus> {
+    let plain = parse_listener_view(v.get("electrum"));
+    if !matches!(plain, ListenerView::NotBound) {
+        return plain;
+    }
+    let first_proxy = v
+        .get("electrum_proxy")
+        .and_then(|p| p.get("binds"))
+        .and_then(|b| b.as_array())
+        .and_then(|b| b.first())
+        .and_then(|b| b.as_str());
+    match first_proxy {
+        Some(bind) => ListenerView::Bound(ListenerStatus {
+            bind: format!("{bind} (proxy)"),
+        }),
+        None => plain,
+    }
+}
+
 fn parse_listener_view(v: Option<&serde_json::Value>) -> ListenerView<ListenerStatus> {
-    let Some(v) = v else { return ListenerView::Unknown };
+    let Some(v) = v else {
+        return ListenerView::Unknown;
+    };
     if v.is_null() {
         return ListenerView::NotBound;
     }
     match v.get("bind").and_then(|b| b.as_str()) {
-        Some(bind) => ListenerView::Bound(ListenerStatus { bind: bind.to_string() }),
+        Some(bind) => ListenerView::Bound(ListenerStatus {
+            bind: bind.to_string(),
+        }),
         // Object present but no usable bind — treat as unknown rather
         // than guessing at "off."
         None => ListenerView::Unknown,
@@ -560,13 +625,22 @@ impl BackfillProgress {
         Some(BackfillProgress {
             state,
             pass: bf.get("pass").and_then(|p| p.as_u64()).unwrap_or(0) as u8,
-            cursor_height: bf.get("cursor_height").and_then(|h| h.as_u64()).unwrap_or(0) as u32,
-            snapshot_height: bf.get("snapshot_height").and_then(|h| h.as_u64()).unwrap_or(0) as u32,
+            cursor_height: bf
+                .get("cursor_height")
+                .and_then(|h| h.as_u64())
+                .unwrap_or(0) as u32,
+            snapshot_height: bf
+                .get("snapshot_height")
+                .and_then(|h| h.as_u64())
+                .unwrap_or(0) as u32,
             estimated_remaining_seconds: bf
                 .get("estimated_remaining_seconds")
                 .and_then(|s| s.as_u64())
                 .unwrap_or(0),
-            last_error: bf.get("last_error").and_then(|s| s.as_str()).map(str::to_string),
+            last_error: bf
+                .get("last_error")
+                .and_then(|s| s.as_str())
+                .map(str::to_string),
         })
     }
 
@@ -717,6 +791,25 @@ pub struct AppState {
     /// Selected value row in the NAP view, over [`crate::nap::Report::value_rows`].
     pub selected_nap_row: usize,
 
+    /// Each connected peer's behaviour from `getpeerbehavior`, by id.
+    /// `None` until the node answers, and for good on a node that does not
+    /// serve the method: every behaviour surface is hidden while `None`.
+    pub peer_behavior: Option<crate::behavior::BehaviorMap>,
+    /// `f`: the peers tables show only flagged peers.
+    pub flagged_only: bool,
+    /// The peer whose detail overlay is open (`Enter`), by id.
+    pub peer_detail: Option<u64>,
+    /// The network survey's aggregate from `getpeersurvey`. `None` while
+    /// the survey is off, on a node that does not serve the method, and
+    /// where the node refuses it: the Chain view's survey row is hidden
+    /// while `None`.
+    pub peer_survey: Option<crate::survey::Survey>,
+    /// The network crawl's state and counts from `getcrawlinfo`. `None`
+    /// while the crawl is off, on a node that does not serve the method,
+    /// and where the node refuses it: the Chain view's crawl row is hidden
+    /// while `None`.
+    pub crawl: Option<crate::crawl::Crawl>,
+
     // Internal tracking
     prev_blocks: u32,
     prev_headers: u32,
@@ -794,13 +887,24 @@ pub struct StartupStatus {
 impl StartupStatus {
     pub fn from_json(v: &serde_json::Value) -> Self {
         Self {
-            phase: v.get("phase").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-            message: v.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+            phase: v
+                .get("phase")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string(),
+            message: v
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string(),
             current: v.get("current").and_then(|n| n.as_u64()).unwrap_or(0),
             total: v.get("total").and_then(|n| n.as_u64()).unwrap_or(0),
             stop_height: v.get("stop_height").and_then(|n| n.as_u64()),
             elapsed_secs: v.get("elapsed_secs").and_then(|n| n.as_u64()).unwrap_or(0),
-            total_elapsed_secs: v.get("total_elapsed_secs").and_then(|n| n.as_u64()).unwrap_or(0),
+            total_elapsed_secs: v
+                .get("total_elapsed_secs")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0),
             rate: v.get("rate").and_then(|n| n.as_f64()),
             eta_secs: v.get("eta_secs").and_then(|n| n.as_u64()),
         }
@@ -940,6 +1044,11 @@ impl AppState {
             nap_publisher: crate::nap::Half::Unknown,
             nap_report: crate::nap::Half::Unknown,
             selected_nap_row: 0,
+            peer_behavior: None,
+            flagged_only: false,
+            peer_detail: None,
+            peer_survey: None,
+            crawl: None,
 
             prev_blocks: 0,
             prev_headers: 0,
@@ -994,14 +1103,28 @@ impl AppState {
     /// Update from getblockchaininfo response.
     pub fn update_chain_info(&mut self, v: &serde_json::Value) {
         self.loaded.chain_info = true;
-        self.chain_name = v.get("chain").and_then(|c| c.as_str()).unwrap_or("").to_string();
+        self.chain_name = v
+            .get("chain")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
         let new_blocks = v.get("blocks").and_then(|b| b.as_u64()).unwrap_or(0) as u32;
         let new_headers = v.get("headers").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
-        self.best_block_hash = v.get("bestblockhash").and_then(|h| h.as_str()).unwrap_or("").to_string();
+        self.best_block_hash = v
+            .get("bestblockhash")
+            .and_then(|h| h.as_str())
+            .unwrap_or("")
+            .to_string();
         self.difficulty = v.get("difficulty").and_then(|d| d.as_f64()).unwrap_or(0.0);
         self.chain_time = v.get("time").and_then(|t| t.as_u64()).unwrap_or(0);
-        self.is_ibd = v.get("initialblockdownload").and_then(|b| b.as_bool()).unwrap_or(false);
-        self.verification_progress = v.get("verificationprogress").and_then(|p| p.as_f64()).unwrap_or(0.0);
+        self.is_ibd = v
+            .get("initialblockdownload")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        self.verification_progress = v
+            .get("verificationprogress")
+            .and_then(|p| p.as_f64())
+            .unwrap_or(0.0);
         self.opreturn = OpReturnProgress::from_json(v);
         if let Some(s) = v.get("chainwork").and_then(|c| c.as_str()) {
             self.chainwork_hex = s.to_string();
@@ -1031,7 +1154,8 @@ impl AppState {
                 if self.ibd_bitmap.is_none() {
                     let target = self.network_height.max(new_headers);
                     if self.blocks_per_sec > 0.01 && target > new_blocks {
-                        self.eta_secs = Some(((target - new_blocks) as f64 / self.blocks_per_sec) as u64);
+                        self.eta_secs =
+                            Some(((target - new_blocks) as f64 / self.blocks_per_sec) as u64);
                     } else {
                         self.eta_secs = None;
                     }
@@ -1055,7 +1179,11 @@ impl AppState {
 
         // Auto-detect mode
         if self.force_mode.is_none() {
-            self.mode = if self.is_ibd { ViewMode::Ibd } else { ViewMode::Steady };
+            self.mode = if self.is_ibd {
+                ViewMode::Ibd
+            } else {
+                ViewMode::Steady
+            };
         }
     }
 
@@ -1064,7 +1192,8 @@ impl AppState {
         self.loaded.peers = true;
         if let Some(arr) = v.as_array() {
             // Track max peer height (true network chain tip)
-            let max_height = arr.iter()
+            let max_height = arr
+                .iter()
                 .filter_map(|p| p.get("startingheight").and_then(|h| h.as_u64()))
                 .max()
                 .unwrap_or(0) as u32;
@@ -1073,6 +1202,7 @@ impl AppState {
             }
 
             self.peers = arr.clone();
+            self.clamp_peer_selection();
         }
     }
 
@@ -1081,7 +1211,10 @@ impl AppState {
         self.loaded.mempool = true;
         self.mempool_size = v.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
         self.mempool_bytes = v.get("bytes").and_then(|b| b.as_u64()).unwrap_or(0);
-        self.mempool_min_fee = v.get("mempoolminfee").and_then(|f| f.as_f64()).unwrap_or(0.0);
+        self.mempool_min_fee = v
+            .get("mempoolminfee")
+            .and_then(|f| f.as_f64())
+            .unwrap_or(0.0);
     }
 
     /// Update from getconnectioncount response.
@@ -1112,7 +1245,8 @@ impl AppState {
                     // Download rate (blocks downloaded / sec) from total peer blocks_received
                     let total_dl: u64 = bm.peer_stats.iter().map(|s| s.blocks_received).sum();
                     if self.prev_total_downloaded > 0 {
-                        let raw_dl = total_dl.saturating_sub(self.prev_total_downloaded) as f64 / dt;
+                        let raw_dl =
+                            total_dl.saturating_sub(self.prev_total_downloaded) as f64 / dt;
                         self.dl_blocks_per_sec = 0.2 * raw_dl + 0.8 * self.dl_blocks_per_sec;
                         self.dl_history.push_back(self.dl_blocks_per_sec);
                         if self.dl_history.len() > HISTORY_CAP {
@@ -1169,12 +1303,16 @@ impl AppState {
     ///   High = target 1, Medium = target 3, Low = target 6, None = economy.
     pub fn update_fee_estimates(&mut self, v: &serde_json::Value) {
         self.loaded.fee_estimates = true;
-        let sat_per_vb = v.get("sat_per_vb").and_then(|b| b.as_bool()).unwrap_or(false);
+        let sat_per_vb = v
+            .get("sat_per_vb")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
 
         let parse_rate = |raw: &serde_json::Value| -> Option<f64> {
             // Values may be strings (new default units=btc path annotates them)
             // or numbers. Accept either.
-            let n = raw.as_f64()
+            let n = raw
+                .as_f64()
                 .or_else(|| raw.as_str().and_then(|s| s.parse().ok()))?;
             if sat_per_vb {
                 Some(n)
@@ -1200,13 +1338,19 @@ impl AppState {
         let (low, _) = tier("6");
         let none = v.get("economy_feerate").and_then(parse_rate);
 
+        let high_median = v.get(crate::rpc::HIGH_MEDIAN_KEY).and_then(parse_rate);
+
         self.fees = FeeSummary {
             high,
+            high_median,
             medium,
             low,
             none,
             confidence: high_conf,
-            mode: v.get("mode").and_then(|m| m.as_str()).map(|s| s.to_string()),
+            mode: v
+                .get("mode")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string()),
         };
     }
 
@@ -1215,7 +1359,8 @@ impl AppState {
         self.loaded.utxo = true;
         self.utxo_count = v.get("txouts").and_then(|t| t.as_u64());
         self.utxo_total_amount = v.get("total_amount").and_then(|a| a.as_f64());
-        self.utxo_age_dist = v.get("utxo_age_distribution")
+        self.utxo_age_dist = v
+            .get("utxo_age_distribution")
             .and_then(|d| d.get("counts"))
             .and_then(|c| c.as_array())
             .and_then(|arr| {
@@ -1282,7 +1427,7 @@ impl AppState {
     /// The two can legitimately differ (a TUI talking to an older/newer node).
     pub fn version_line(&self) -> String {
         let srv = self.server_version.as_deref().unwrap_or("?");
-        format!(" srv v{} · tui v{} ", srv, env!("CARGO_PKG_VERSION"))
+        format!(" srv v{} · tui v{} ", srv, env!("SATD_VERSION"))
     }
 
     /// Update the mempool size distribution + top-N from a `getmempoolsummary`
@@ -1396,7 +1541,9 @@ impl AppState {
     /// Update from `getquarantineinfo`. Ignored while no policy is loaded:
     /// `getpolicyinfo` decides whether the panel exists.
     pub fn update_quarantine_info(&mut self, v: &serde_json::Value) {
-        let Some(view) = self.quarantine.as_mut() else { return };
+        let Some(view) = self.quarantine.as_mut() else {
+            return;
+        };
         let u = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
         let per_rule = v
             .get("rules")
@@ -1487,9 +1634,16 @@ impl AppState {
         self.loaded.system = true;
         self.rss_bytes = v.get("rss_bytes").and_then(|r| r.as_u64());
         self.thread_count = v.get("threads").and_then(|t| t.as_u64()).map(|t| t as u32);
-        self.cache_dirty = v.get("cache_dirty").and_then(|c| c.as_u64()).map(|c| c as u32);
-        self.cache_clean = v.get("cache_clean").and_then(|c| c.as_u64()).map(|c| c as usize);
-        self.last_shutdown = v.get("last_shutdown")
+        self.cache_dirty = v
+            .get("cache_dirty")
+            .and_then(|c| c.as_u64())
+            .map(|c| c as u32);
+        self.cache_clean = v
+            .get("cache_clean")
+            .and_then(|c| c.as_u64())
+            .map(|c| c as usize);
+        self.last_shutdown = v
+            .get("last_shutdown")
             .and_then(|s| s.as_str())
             .map(|s| s.to_string());
     }
@@ -1508,11 +1662,13 @@ impl AppState {
                     fork_height: r.get("fork_height")?.as_u64()? as u32,
                     old_tip: r.get("old_tip")?.as_str()?.to_string(),
                     new_tip: r.get("new_tip")?.as_str()?.to_string(),
-                    disconnected_len: r.get("disconnected")
+                    disconnected_len: r
+                        .get("disconnected")
                         .and_then(|a| a.as_array())
                         .map(|a| a.len())
                         .unwrap_or(0),
-                    reconnected_len: r.get("reconnected")
+                    reconnected_len: r
+                        .get("reconnected")
                         .and_then(|a| a.as_array())
                         .map(|a| a.len())
                         .unwrap_or(0),
@@ -1520,7 +1676,8 @@ impl AppState {
             })
             .collect();
         // Most-recent first for display.
-        self.reorg_history.sort_by(|a, b| b.ts_unix_secs.cmp(&a.ts_unix_secs));
+        self.reorg_history
+            .sort_by(|a, b| b.ts_unix_secs.cmp(&a.ts_unix_secs));
     }
 
     /// Cache the difficulty-epoch start anchor (height + header.time).
@@ -1753,10 +1910,161 @@ impl AppState {
     pub fn toggle_mode(&mut self, mode: ViewMode) {
         if self.force_mode == Some(mode) {
             self.force_mode = None;
-            self.mode = if self.is_ibd { ViewMode::Ibd } else { ViewMode::Steady };
+            self.mode = if self.is_ibd {
+                ViewMode::Ibd
+            } else {
+                ViewMode::Steady
+            };
         } else {
             self.force_mode = Some(mode);
             self.mode = mode;
+        }
+    }
+
+    /// Apply one poll of `getpeerbehavior`. A node that does not serve the
+    /// method hides every behaviour surface, and its filter and overlay go
+    /// with them; any other failure keeps the last answer and is shown in
+    /// the title bar like any other method's.
+    pub fn update_peer_behavior(&mut self, poll: crate::behavior::Poll) {
+        use crate::behavior::Poll;
+        match poll {
+            Poll::Answered(map) => {
+                self.rpc_failures.remove("getpeerbehavior");
+                self.peer_behavior = Some(map);
+            }
+            Poll::NotServed => {
+                self.rpc_failures.remove("getpeerbehavior");
+                self.peer_behavior = None;
+                self.flagged_only = false;
+                self.peer_detail = None;
+            }
+            Poll::Failed(msg) => {
+                self.rpc_failures.insert("getpeerbehavior", msg);
+            }
+        }
+        self.clamp_peer_selection();
+    }
+
+    /// Apply one poll of `getpeersurvey`. Off, not served or refused hides
+    /// the survey row without a failure; any other failure keeps the last
+    /// answer and is shown in the title bar like any other method's.
+    pub fn update_peer_survey(&mut self, poll: crate::survey::Poll) {
+        use crate::survey::Poll;
+        match poll {
+            Poll::On(s) => {
+                self.rpc_failures.remove("getpeersurvey");
+                self.peer_survey = Some(*s);
+            }
+            Poll::Hidden => {
+                self.rpc_failures.remove("getpeersurvey");
+                self.peer_survey = None;
+            }
+            Poll::Failed(msg) => {
+                self.rpc_failures.insert("getpeersurvey", msg);
+            }
+        }
+    }
+
+    /// Apply one poll of `getcrawlinfo`, as [`Self::update_peer_survey`]
+    /// applies `getpeersurvey`'s.
+    pub fn update_crawl(&mut self, poll: crate::crawl::Poll) {
+        use crate::crawl::Poll;
+        match poll {
+            Poll::On(c) => {
+                self.rpc_failures.remove("getcrawlinfo");
+                self.crawl = Some(*c);
+            }
+            Poll::Hidden => {
+                self.rpc_failures.remove("getcrawlinfo");
+                self.crawl = None;
+            }
+            Poll::Failed(msg) => {
+                self.rpc_failures.insert("getcrawlinfo", msg);
+            }
+        }
+    }
+
+    /// A peer's behaviour, while the node serves it.
+    pub fn behavior_for(&self, id: u64) -> Option<&crate::behavior::PeerBehavior> {
+        self.peer_behavior.as_ref()?.get(&id)
+    }
+
+    /// Whether the flag filter is in force: on, and the node serves
+    /// behaviour data.
+    pub fn flag_filter_active(&self) -> bool {
+        self.flagged_only && self.peer_behavior.is_some()
+    }
+
+    /// The rows of the peers tables: every peer, or with the `f` filter on
+    /// only the flagged ones.
+    pub fn visible_peers(&self) -> Vec<&serde_json::Value> {
+        if !self.flag_filter_active() {
+            return self.peers.iter().collect();
+        }
+        self.peers
+            .iter()
+            .filter(|p| {
+                let id = p.get("id").and_then(|i| i.as_u64());
+                id.and_then(|id| self.behavior_for(id))
+                    .is_some_and(|b| b.is_flagged())
+            })
+            .collect()
+    }
+
+    fn clamp_peer_selection(&mut self) {
+        let n = self.visible_peers().len();
+        if self.selected_peer >= n {
+            self.selected_peer = n.saturating_sub(1);
+        }
+    }
+
+    /// Move the highlighted peer row by one.
+    pub fn move_peer_selection(&mut self, delta: isize) {
+        let n = self.visible_peers().len();
+        let next = self.selected_peer.saturating_add_signed(delta);
+        if next < n {
+            self.selected_peer = next;
+        }
+    }
+
+    /// Whether a peers table is on screen: the node is answering and the
+    /// active view has one.
+    fn peers_view(&self) -> bool {
+        self.connected && matches!(self.active_mode(), ViewMode::Ibd | ViewMode::Steady)
+    }
+
+    /// `f`: toggle the flagged-peers filter. Does nothing without behaviour
+    /// data or outside the views with a peers table.
+    pub fn toggle_flag_filter(&mut self) {
+        if self.peer_behavior.is_none() || !self.peers_view() {
+            return;
+        }
+        self.flagged_only = !self.flagged_only;
+        self.selected_peer = 0;
+    }
+
+    /// `Enter`: open the detail overlay on the highlighted peer. Does
+    /// nothing without behaviour data or outside the views with a peers
+    /// table.
+    pub fn open_peer_detail(&mut self) {
+        if self.peer_behavior.is_none() || !self.peers_view() {
+            return;
+        }
+        self.peer_detail = self
+            .visible_peers()
+            .get(self.selected_peer)
+            .and_then(|p| p.get("id"))
+            .and_then(|i| i.as_u64());
+    }
+
+    /// The peer detail overlay to draw: open, and with a peers table on
+    /// screen. A node that stops serving behaviour data closes it
+    /// ([`Self::update_peer_behavior`]).
+    pub fn shown_peer_detail(&self) -> Option<u64> {
+        if self.peers_view() {
+            self.peer_detail
+        } else {
+            None
         }
     }
 
@@ -1784,13 +2092,23 @@ impl AppState {
 
     /// Apply one `listnapattestations` poll.
     pub fn update_nap_publisher(&mut self, poll: crate::nap::Poll<Vec<crate::nap::Published>>) {
-        Self::apply_nap(&mut self.rpc_failures, "listnapattestations", &mut self.nap_publisher, poll);
+        Self::apply_nap(
+            &mut self.rpc_failures,
+            "listnapattestations",
+            &mut self.nap_publisher,
+            poll,
+        );
         self.leave_nap_view_if_off();
     }
 
     /// Apply one `getnapreport` poll.
     pub fn update_nap_report(&mut self, poll: crate::nap::Poll<crate::nap::Report>) {
-        Self::apply_nap(&mut self.rpc_failures, "getnapreport", &mut self.nap_report, poll);
+        Self::apply_nap(
+            &mut self.rpc_failures,
+            "getnapreport",
+            &mut self.nap_report,
+            poll,
+        );
         let rows = match &self.nap_report {
             crate::nap::Half::On(r) => r.value_rows().len(),
             _ => 0,
@@ -1851,7 +2169,9 @@ impl AppState {
 
     /// Move the NAP view's value selection by `delta` rows.
     pub fn move_nap_selection(&mut self, delta: isize) {
-        let crate::nap::Half::On(r) = &self.nap_report else { return };
+        let crate::nap::Half::On(r) = &self.nap_report else {
+            return;
+        };
         let last = r.value_rows().len().saturating_sub(1);
         self.selected_nap_row = self.selected_nap_row.saturating_add_signed(delta).min(last);
     }
@@ -2015,6 +2335,27 @@ mod tests {
         assert_eq!(st.fees.confidence.as_deref(), Some("high"));
         assert_eq!(st.fees.mode.as_deref(), Some("blend"));
         assert!(st.loaded.fee_estimates);
+    }
+
+    #[test]
+    fn update_fee_estimates_reads_the_median_beside_the_default() {
+        let mut v = json!({
+            "targets": { "1": {"feerate": 0.00005016, "confidence": "high"} },
+            "economy_feerate": 0.0000012,
+            "mode": "blend",
+        });
+        v[crate::rpc::HIGH_MEDIAN_KEY] = json!(0.00006);
+        let mut st = AppState::new();
+        st.update_fee_estimates(&v);
+        assert_eq!(st.fees.high.map(|r| (r * 100.0).round()), Some(502.0));
+        assert_eq!(st.fees.high_median, Some(6.0));
+        assert_eq!(st.fees.high_text(), "5.0 / 6.0");
+        // Without it, the default alone.
+        let mut st = AppState::new();
+        st.update_fee_estimates(&json!({"targets": {"1": {"feerate": 0.00005}}}));
+        assert_eq!(st.fees.high_median, None);
+        assert_eq!(st.fees.high_text(), "5.0");
+        assert_eq!(FeeSummary::default().high_text(), "-");
     }
 
     #[test]
@@ -2225,7 +2566,9 @@ mod tests {
 
     #[test]
     fn update_utxo_info_reads_the_exact_flag_and_tolerates_its_absence() {
-        let counts = json!([391947, 0, 997122, 2014141, 9811843, 10483379, 70283989, 71216488]);
+        let counts = json!([
+            391947, 0, 997122, 2014141, 9811843, 10483379, 70283989, 71216488
+        ]);
         let mut st = AppState::new();
         st.update_utxo_info(&json!({
             "txouts": 165_198_909u64,
@@ -2290,11 +2633,21 @@ mod tests {
             {"name": "bulk", "action": "quarantine", "matched": 7, "scope": {"relay": true, "template": true}},
             {"name": "friends", "action": "allow", "matched": 3},
         ])));
-        let q = st.quarantine.as_ref().expect("a loaded ruleset shows the panel");
+        let q = st
+            .quarantine
+            .as_ref()
+            .expect("a loaded ruleset shows the panel");
         assert_eq!((q.version, q.rules_count, q.fuel_exhausted), (1, 3, 2));
         assert_eq!((q.count, q.bytes, q.budget_bytes), (5, 1_500, 300_000_000));
-        assert_eq!(q.relay_withholding, 1, "one rule matching two shapes is one rule");
-        assert_eq!(q.rules, vec![("bulk".to_string(), 7)], "allow rules hold nothing and are left out");
+        assert_eq!(
+            q.relay_withholding, 1,
+            "one rule matching two shapes is one rule"
+        );
+        assert_eq!(
+            q.rules,
+            vec![("bulk".to_string(), 7)],
+            "allow rules hold nothing and are left out"
+        );
         assert!(q.held.is_none());
 
         // Removing the ruleset takes the panel away again.
@@ -2311,19 +2664,30 @@ mod tests {
         });
         let mut st = AppState::new();
         st.update_quarantine_info(&held);
-        assert!(st.quarantine.is_none(), "getpolicyinfo, not the rollup, creates the panel");
+        assert!(
+            st.quarantine.is_none(),
+            "getpolicyinfo, not the rollup, creates the panel"
+        );
 
-        st.update_policy_info(&policy_info(json!([{"name": "bulk", "action": "quarantine", "matched": 7}])));
+        st.update_policy_info(&policy_info(
+            json!([{"name": "bulk", "action": "quarantine", "matched": 7}]),
+        ));
         st.update_quarantine_info(&held);
         let q = st.quarantine.as_ref().unwrap();
-        assert_eq!((q.count, q.bytes), (6, 2_000), "the later reading of the totals wins");
+        assert_eq!(
+            (q.count, q.bytes),
+            (6, 2_000),
+            "the later reading of the totals wins"
+        );
         let h = q.held.as_ref().unwrap();
         assert_eq!((h.confirmed_anyway, h.foregone_fees_sat), (4, 12_345));
         assert_eq!(h.per_rule[0].max_fee_rate, 25_500);
 
         // The next policy poll keeps the rollup rather than blanking the
         // table until the rollup's own poll lands.
-        st.update_policy_info(&policy_info(json!([{"name": "bulk", "action": "quarantine", "matched": 8}])));
+        st.update_policy_info(&policy_info(
+            json!([{"name": "bulk", "action": "quarantine", "matched": 8}]),
+        ));
         assert!(st.quarantine.as_ref().unwrap().held.is_some());
     }
 
@@ -2348,11 +2712,19 @@ mod tests {
         let order: Vec<&str> = rows.iter().map(|r| r.stat.name.as_str()).collect();
         assert_eq!(
             order,
-            ["busy", "(infectious: quarantined ancestor)", "small", "idle"],
+            [
+                "busy",
+                "(infectious: quarantined ancestor)",
+                "small",
+                "idle"
+            ],
             "largest holding first; a rule holding nothing still gets a row",
         );
         assert_eq!(rows[0].matched, Some(50));
-        assert_eq!(rows[1].matched, None, "not a rule in the ruleset, so no counter");
+        assert_eq!(
+            rows[1].matched, None,
+            "not a rule in the ruleset, so no counter"
+        );
         assert_eq!(rows[3].stat.count, 0);
         assert_eq!(rows[3].matched, Some(0));
     }
@@ -2521,8 +2893,10 @@ mod tests {
     #[test]
     fn chain_work_bits_from_known_hex() {
         // 2^20 = 0x100000 → 20 bits exactly.
-        let v = chain_work_bits_from_hex("0000000000000000000000000000000000000000000000000000000000100000")
-            .expect("bits");
+        let v = chain_work_bits_from_hex(
+            "0000000000000000000000000000000000000000000000000000000000100000",
+        )
+        .expect("bits");
         assert!((v - 20.0).abs() < 1e-6, "got {}", v);
 
         // 2^256 - 1 max chainwork ≈ 256 bits.
@@ -2565,7 +2939,12 @@ mod tests {
 
         // Forward: next-epoch subsidy = 1.5625, supply at next ≈ supply + 3.125 * (210000 - 945000%210000).
         let forward = st.forward_annual_inflation().expect("forward");
-        assert!(forward < realized, "forward {} should be < realized {}", forward, realized);
+        assert!(
+            forward < realized,
+            "forward {} should be < realized {}",
+            forward,
+            realized
+        );
         assert!(forward > 0.0);
     }
 
@@ -2599,6 +2978,205 @@ mod tests {
         assert_eq!(total, 8); // unchanged — empty was filtered out
     }
 
+    /// A steady-state view with four peers from `getpeerinfo` and their
+    /// behaviour (ids 3 F, 7 C, 9 ST, 11 none).
+    fn behaviour_state() -> AppState {
+        let mut st = AppState::new();
+        st.connected = true;
+        st.force_mode = Some(ViewMode::Steady);
+        st.peers = [3, 7, 9, 11]
+            .iter()
+            .map(|id| json!({"id": id, "subver": "/Satoshi:27.0.0/", "transport_protocol_type": "v2"}))
+            .collect();
+        st.update_peer_behavior(crate::behavior::classify(Ok(
+            crate::behavior::tests::reply(),
+        )));
+        st
+    }
+
+    fn mnf() -> crate::behavior::Poll {
+        crate::behavior::classify(Err(crate::rpc::RpcError::Rpc {
+            code: crate::rpc::JSONRPC_METHOD_NOT_FOUND,
+            message: "Method not found".into(),
+        }))
+    }
+
+    fn visible_ids(st: &AppState) -> Vec<u64> {
+        st.visible_peers()
+            .iter()
+            .filter_map(|p| p["id"].as_u64())
+            .collect()
+    }
+
+    #[test]
+    fn flag_filter_shows_only_flagged_peers() {
+        let mut st = behaviour_state();
+        assert_eq!(visible_ids(&st), [3, 7, 9, 11]);
+        st.selected_peer = 3;
+        st.toggle_flag_filter();
+        assert!(st.flag_filter_active());
+        assert_eq!(visible_ids(&st), [3, 7, 9], "peer 11 has no flag");
+        assert_eq!(st.selected_peer, 0, "the selection restarts at the top");
+        st.move_peer_selection(1);
+        st.move_peer_selection(1);
+        st.move_peer_selection(1);
+        assert_eq!(
+            st.selected_peer, 2,
+            "the selection stays inside the filtered rows"
+        );
+        st.toggle_flag_filter();
+        assert_eq!(visible_ids(&st), [3, 7, 9, 11]);
+
+        // Outside the peers views `f` does nothing.
+        st.force_mode = Some(ViewMode::Mempool);
+        st.toggle_flag_filter();
+        assert!(!st.flagged_only);
+    }
+
+    #[test]
+    fn enter_opens_the_detail_of_the_highlighted_peer() {
+        let mut st = behaviour_state();
+        st.toggle_flag_filter();
+        st.move_peer_selection(1);
+        st.open_peer_detail();
+        assert_eq!(
+            st.shown_peer_detail(),
+            Some(7),
+            "the second flagged row is peer 7"
+        );
+        // Another view hides it; coming back shows it again.
+        st.force_mode = Some(ViewMode::Chain);
+        assert_eq!(st.shown_peer_detail(), None);
+        st.force_mode = Some(ViewMode::Steady);
+        assert_eq!(st.shown_peer_detail(), Some(7));
+
+        // While the node is unreachable no peers table is drawn: the
+        // overlay is not shown (so `q` quits), and `Enter` and `f` do
+        // nothing. It comes back with the connection.
+        st.connected = false;
+        assert_eq!(st.shown_peer_detail(), None);
+        st.peer_detail = None;
+        st.open_peer_detail();
+        st.toggle_flag_filter();
+        assert_eq!(st.peer_detail, None);
+        assert!(st.flagged_only, "the filter set before is untouched");
+        st.connected = true;
+        st.open_peer_detail();
+        assert!(st.shown_peer_detail().is_some());
+    }
+
+    /// A node without `getpeerbehavior` answers "method not found": the
+    /// filter, the overlay and every behaviour surface go, and nothing is
+    /// recorded as failing. Any other failure keeps the last answer.
+    #[test]
+    fn method_not_found_hides_peer_behaviour() {
+        let mut st = behaviour_state();
+        st.toggle_flag_filter();
+        st.open_peer_detail();
+        assert!(st.shown_peer_detail().is_some());
+
+        st.update_peer_behavior(crate::behavior::Poll::Failed("timed out".into()));
+        assert!(
+            st.peer_behavior.is_some(),
+            "a failure keeps the last answer"
+        );
+        assert!(st.rpc_failures.contains_key("getpeerbehavior"));
+
+        st.update_peer_behavior(mnf());
+        assert!(st.peer_behavior.is_none());
+        assert!(!st.rpc_failures.contains_key("getpeerbehavior"));
+        assert!(!st.flag_filter_active());
+        assert_eq!(st.shown_peer_detail(), None);
+        assert_eq!(visible_ids(&st), [3, 7, 9, 11]);
+
+        // With no data, `f` and `Enter` do nothing.
+        st.toggle_flag_filter();
+        st.open_peer_detail();
+        assert!(!st.flagged_only);
+        assert_eq!(st.peer_detail, None);
+
+        // A node that never served it: same, from the start.
+        let mut fresh = AppState::new();
+        fresh.connected = true;
+        fresh.force_mode = Some(ViewMode::Steady);
+        fresh.peers = vec![json!({"id": 1})];
+        fresh.update_peer_behavior(mnf());
+        fresh.open_peer_detail();
+        assert_eq!(fresh.shown_peer_detail(), None);
+    }
+
+    /// The survey row's data: an answer from a node running the survey is
+    /// kept; the survey off, a node without the method and a refusal all
+    /// clear it with nothing recorded as failing; any other failure keeps
+    /// the last answer and shows.
+    #[test]
+    fn survey_poll_shows_or_hides_the_row() {
+        use crate::survey::{classify, tests::reply};
+        let mut st = AppState::new();
+        st.update_peer_survey(classify(Ok(reply())));
+        assert_eq!(st.peer_survey.as_ref().map(|s| s.addresses), Some(1204));
+
+        st.update_peer_survey(crate::survey::Poll::Failed("timed out".into()));
+        assert!(st.peer_survey.is_some(), "a failure keeps the last answer");
+        assert!(st.rpc_failures.contains_key("getpeersurvey"));
+
+        let mut off = reply();
+        off["enabled"] = json!(false);
+        st.update_peer_survey(classify(Ok(off)));
+        assert!(st.peer_survey.is_none(), "survey off");
+        assert!(!st.rpc_failures.contains_key("getpeersurvey"));
+
+        for code in [
+            crate::rpc::JSONRPC_METHOD_NOT_FOUND,
+            crate::survey::READONLY_REJECT_CODE,
+            crate::survey::CAPABILITY_DENIED_CODE,
+        ] {
+            st.update_peer_survey(classify(Ok(reply())));
+            st.update_peer_survey(classify(Err(crate::rpc::RpcError::Rpc {
+                code,
+                message: "no".into(),
+            })));
+            assert!(st.peer_survey.is_none(), "{code}");
+            assert!(st.rpc_failures.is_empty(), "{code}: not an error");
+        }
+    }
+
+    /// The crawl row's data, as the survey row's: kept while the crawl is
+    /// on; the crawl off, a node without the method and a refusal clear it
+    /// with nothing failing; any other failure keeps the last answer.
+    #[test]
+    fn crawl_poll_shows_or_hides_the_row() {
+        use crate::crawl::{
+            classify,
+            tests::{off_reply, reply},
+        };
+        let mut st = AppState::new();
+        st.update_crawl(classify(Ok(reply())));
+        assert_eq!(st.crawl.as_ref().map(|c| c.reachable), Some(21000));
+
+        st.update_crawl(crate::crawl::Poll::Failed("timed out".into()));
+        assert!(st.crawl.is_some(), "a failure keeps the last answer");
+        assert!(st.rpc_failures.contains_key("getcrawlinfo"));
+
+        st.update_crawl(classify(Ok(off_reply())));
+        assert!(st.crawl.is_none(), "crawl off");
+        assert!(!st.rpc_failures.contains_key("getcrawlinfo"));
+
+        for code in [
+            crate::rpc::JSONRPC_METHOD_NOT_FOUND,
+            crate::survey::READONLY_REJECT_CODE,
+            crate::survey::CAPABILITY_DENIED_CODE,
+        ] {
+            st.update_crawl(classify(Ok(reply())));
+            st.update_crawl(classify(Err(crate::rpc::RpcError::Rpc {
+                code,
+                message: "no".into(),
+            })));
+            assert!(st.crawl.is_none(), "{code}");
+            assert!(st.rpc_failures.is_empty(), "{code}: not an error");
+        }
+    }
+
     #[test]
     fn subver_distribution_no_peers() {
         let st = AppState::new();
@@ -2617,7 +3195,11 @@ mod tests {
 
     #[test]
     fn opreturn_progress_parses_a_restore_and_is_absent_otherwise() {
-        assert_eq!(OpReturnProgress::from_json(&json!({"blocks": 5})), None, "a node that never stripped");
+        assert_eq!(
+            OpReturnProgress::from_json(&json!({"blocks": 5})),
+            None,
+            "a node that never stripped"
+        );
         let v = json!({"opreturn_prune": {
             "worker": "restoring", "blocks": 40,
             "restore": {"total_blocks": 123, "remaining_blocks": 40, "progress_ratio": 0.675,
@@ -2627,16 +3209,40 @@ mod tests {
         assert_eq!(p.worker, "restoring");
         let r = p.restore.expect("restore");
         assert_eq!((r.total_blocks, r.remaining_blocks, r.peers), (123, 40, 3));
-        assert_eq!((r.progress_ratio, r.estimated_remaining_seconds), (Some(0.675), Some(240)));
-        let stripping = OpReturnProgress::from_json(&json!({"opreturn_prune": {"worker": "running", "blocks": 7}})).unwrap();
-        assert_eq!((stripping.blocks, stripping.restore, stripping.scan), (7, None, None));
+        assert_eq!(
+            (r.progress_ratio, r.estimated_remaining_seconds),
+            (Some(0.675), Some(240))
+        );
+        let stripping = OpReturnProgress::from_json(
+            &json!({"opreturn_prune": {"worker": "running", "blocks": 7}}),
+        )
+        .unwrap();
+        assert_eq!(
+            (stripping.blocks, stripping.restore, stripping.scan),
+            (7, None, None)
+        );
         let scanning = json!({"blocks": 973_593, "opreturn_prune": {
             "worker": "running", "blocks": 4, "depth": 288, "examined_below_height": 262_640}});
-        assert_eq!(OpReturnProgress::from_json(&scanning).unwrap().scan, Some((262_640, 973_303)), "the daemon's target");
+        assert_eq!(
+            OpReturnProgress::from_json(&scanning).unwrap().scan,
+            Some((262_640, 973_303)),
+            "the daemon's target"
+        );
         let hostile_depth = json!({"blocks": 10, "opreturn_prune": {"depth": u64::MAX, "examined_below_height": 0}});
-        assert_eq!(OpReturnProgress::from_json(&hostile_depth).unwrap().scan, Some((0, 0)), "no overflow");
+        assert_eq!(
+            OpReturnProgress::from_json(&hostile_depth).unwrap().scan,
+            Some((0, 0)),
+            "no overflow"
+        );
         let hostile = json!({"opreturn_prune": {"restore": {"progress_ratio": 7.5}}});
-        assert_eq!(OpReturnProgress::from_json(&hostile).unwrap().restore.unwrap().progress_ratio, Some(1.0));
+        assert_eq!(
+            OpReturnProgress::from_json(&hostile)
+                .unwrap()
+                .restore
+                .unwrap()
+                .progress_ratio,
+            Some(1.0)
+        );
     }
 
     #[test]
@@ -2941,7 +3547,10 @@ mod tests {
             }}
         });
         let bf = BackfillProgress::from_json(&v).unwrap();
-        assert_eq!(bf.last_error.as_deref(), Some("snapshot tip no longer on active chain"));
+        assert_eq!(
+            bf.last_error.as_deref(),
+            Some("snapshot tip no longer on active chain")
+        );
         assert!(bf.is_visible());
     }
 
@@ -2991,6 +3600,25 @@ mod tests {
         assert!(matches!(s.electrum_tls, ListenerView::NotBound));
         let ai = unwrap_bound(&s.addressindex);
         assert!(!ai.enabled);
+    }
+
+    #[test]
+    fn server_status_proxy_only_electrum_is_bound() {
+        let v = json!({
+            "esplora": { "bind": "127.0.0.1:3000" },
+            "electrum": null,
+            "electrum_proxy": { "binds": ["127.0.0.1:50010", "127.0.0.1:50011"] },
+            "electrum_tls": null,
+        });
+        let s = ServerStatus::from_json(&v);
+        assert_eq!(unwrap_bound(&s.electrum).bind, "127.0.0.1:50010 (proxy)");
+        // A plain listener still wins.
+        let v = json!({
+            "electrum": { "bind": "127.0.0.1:50001" },
+            "electrum_proxy": { "binds": ["127.0.0.1:50010"] },
+        });
+        let s = ServerStatus::from_json(&v);
+        assert_eq!(unwrap_bound(&s.electrum).bind, "127.0.0.1:50001");
     }
 
     #[test]

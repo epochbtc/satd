@@ -15,11 +15,12 @@ use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::pow::CompactTarget;
 use bitcoin::script::{Builder, PushBytesBuf};
 use bitcoin::{
-    Amount, Block, BlockHash, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-    TxMerkleNode, TxOut, Witness,
+    Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
+    TxOut, Witness,
 };
 
-use crate::mining::template::{BlockTemplate, compute_witness_commitment};
+use crate::chain::Chain;
+use crate::mining::template::{BlockTemplate, coinbase_lock, compute_witness_commitment};
 use crate::storage::blockindex::target_from_compact;
 
 /// Bytes of the coinbase scriptSig after the extranonce hole.
@@ -53,6 +54,15 @@ pub struct Work {
     /// `cur_time`.
     pub min_difficulty_after: Option<u32>,
     pub coinbase_value: u64,
+    /// The coinbase `nLockTime` and input `nSequence` a block at `height`
+    /// needs ([`coinbase_lock`]): BIP 54's on testnet5 and regtest under
+    /// `-test=bip54`, `0` and final elsewhere.
+    pub coinbase_lock_time: u32,
+    pub coinbase_sequence: u32,
+    /// Whether BIP 54 holds for the block, so a coinbase a miner builds
+    /// itself (Job Declaration) must carry the two values above and must
+    /// not be 64 bytes without its witness.
+    pub bip54: bool,
     /// Sum of the included transactions' fees.
     pub fees: u64,
     pub witness_commitment: [u8; 32],
@@ -65,7 +75,7 @@ pub struct Work {
 
 impl Work {
     /// Build from a template. `prev_time` is the parent block's timestamp.
-    pub fn new(template: BlockTemplate, network: Network, prev_time: u32) -> Self {
+    pub fn new(template: BlockTemplate, chain: Chain, prev_time: u32) -> Self {
         let witness_commitment = compute_witness_commitment(&template.transactions);
         let fees = template.transactions.iter().map(|t| t.fee).sum();
         let txdata: Vec<Transaction> = template.transactions.into_iter().map(|t| t.tx).collect();
@@ -73,12 +83,18 @@ impl Work {
             .iter()
             .map(|tx| tx.compute_txid().to_raw_hash().to_byte_array())
             .collect();
-        let testnet = matches!(network, Network::Testnet | Network::Testnet4);
+        // Regtest mines at the minimum difficulty throughout; testnet5 has
+        // no minimum-difficulty exception (BIP 95).
+        let testnet = match chain {
+            Chain::Testnet3 | Chain::Testnet4 => true,
+            Chain::Main | Chain::Testnet5 | Chain::Signet | Chain::Regtest => false,
+        };
         let min_difficulty_after = (testnet
             && !template
                 .height
                 .is_multiple_of(crate::validation::pow::RETARGET_INTERVAL))
         .then(|| prev_time.saturating_add(20 * 60));
+        let (coinbase_lock_time, coinbase_sequence) = coinbase_lock(chain, template.height);
         Self {
             id: 0,
             height: template.height,
@@ -90,6 +106,9 @@ impl Work {
             min_time: template.min_time,
             min_difficulty_after,
             coinbase_value: template.coinbase_value,
+            coinbase_lock_time,
+            coinbase_sequence,
+            bip54: crate::validation::pow::bip54_active_at(chain, template.height),
             fees,
             witness_commitment,
             merkle_branch: merkle_branch(&txids),
@@ -125,7 +144,9 @@ pub fn merkle_branch(txids: &[[u8; 32]]) -> Vec<[u8; 32]> {
 
 /// Fold a coinbase txid up a merkle branch to the merkle root.
 pub fn merkle_root_from_branch(coinbase_txid: [u8; 32], branch: &[[u8; 32]]) -> [u8; 32] {
-    branch.iter().fold(coinbase_txid, |acc, sibling| hash_pair(&acc, sibling))
+    branch
+        .iter()
+        .fold(coinbase_txid, |acc, sibling| hash_pair(&acc, sibling))
 }
 
 fn hash_pair(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
@@ -177,7 +198,9 @@ impl ActiveTemplate {
         // as a script. The height push is exactly what `connect_block` expects
         // at the start of the scriptSig (`push_int`, as the built-in miner
         // uses).
-        let height_push = Builder::new().push_int(i64::from(work.height)).into_script();
+        let height_push = Builder::new()
+            .push_int(i64::from(work.height))
+            .into_script();
         let hole = PushBytesBuf::try_from(vec![0u8; extranonce_len]).expect("≤ 32 bytes");
         let tag = PushBytesBuf::try_from(COINBASE_TAG.to_vec()).expect("short tag");
         let script_sig = Builder::from(height_push.to_bytes())
@@ -198,13 +221,15 @@ impl ActiveTemplate {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::from_bytes(commitment),
         });
+        // The witness commitment output keeps the coinbase well above BIP
+        // 54's 64 bytes, whatever the payout script.
         let coinbase = Transaction {
             version: bitcoin::transaction::Version(2),
-            lock_time: bitcoin::absolute::LockTime::ZERO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(work.coinbase_lock_time),
             input: vec![TxIn {
                 previous_output: OutPoint::null(),
                 script_sig,
-                sequence: Sequence::MAX,
+                sequence: Sequence(work.coinbase_sequence),
                 witness: Witness::new(),
             }],
             output,
@@ -242,7 +267,14 @@ impl ActiveTemplate {
         coinbase_suffix: Vec<u8>,
         extranonce_len: usize,
     ) -> Self {
-        Self { job_id, work, payout_script, coinbase_prefix, coinbase_suffix, extranonce_len }
+        Self {
+            job_id,
+            work,
+            payout_script,
+            coinbase_prefix,
+            coinbase_suffix,
+            extranonce_len,
+        }
     }
 
     /// The coinbase txid for a given extranonce.
@@ -277,8 +309,9 @@ impl ActiveTemplate {
 
     /// The full coinbase, including the witness reserved value.
     pub fn reassemble_coinbase(&self, extranonce: &[u8]) -> Transaction {
-        let mut bytes =
-            Vec::with_capacity(self.coinbase_prefix.len() + extranonce.len() + self.coinbase_suffix.len());
+        let mut bytes = Vec::with_capacity(
+            self.coinbase_prefix.len() + extranonce.len() + self.coinbase_suffix.len(),
+        );
         bytes.extend_from_slice(&self.coinbase_prefix);
         bytes.extend_from_slice(extranonce);
         bytes.extend_from_slice(&self.coinbase_suffix);
@@ -289,11 +322,20 @@ impl ActiveTemplate {
     }
 
     /// The complete block for a solution.
-    pub fn reconstruct_block(&self, extranonce: &[u8], ntime: u32, nonce: u32, version: i32) -> Block {
+    pub fn reconstruct_block(
+        &self,
+        extranonce: &[u8],
+        ntime: u32,
+        nonce: u32,
+        version: i32,
+    ) -> Block {
         let mut txdata = Vec::with_capacity(self.work.txdata.len() + 1);
         txdata.push(self.reassemble_coinbase(extranonce));
         txdata.extend(self.work.txdata.iter().cloned());
-        Block { header: self.header(extranonce, ntime, nonce, version), txdata }
+        Block {
+            header: self.header(extranonce, ntime, nonce, version),
+            txdata,
+        }
     }
 }
 
@@ -333,11 +375,16 @@ pub(crate) mod tests {
             cur_time: 1_700_000_000,
             min_time: 1_699_999_000,
             transactions: (0..n)
-                .map(|i| TemplateTx { tx: tx(i as u8 + 1), fee: 100, weight: 400, sigop_cost: 0 })
+                .map(|i| TemplateTx {
+                    tx: tx(i as u8 + 1),
+                    fee: 100,
+                    weight: 400,
+                    sigop_cost: 0,
+                })
                 .collect(),
             coinbase_value: 50 * 100_000_000 + 100 * n as u64,
         };
-        Arc::new(Work::new(template, Network::Regtest, 1_699_999_900))
+        Arc::new(Work::new(template, Chain::Regtest, 1_699_999_900))
     }
 
     fn payout() -> ScriptBuf {
@@ -388,7 +435,8 @@ pub(crate) mod tests {
         template.height = 0x7fff_ffff;
         let work = Arc::new(template);
         for payout in payouts {
-            let job = ActiveTemplate::build(work.clone(), 1, payout.clone(), MAX_EXTRANONCE_LEN).unwrap();
+            let job =
+                ActiveTemplate::build(work.clone(), 1, payout.clone(), MAX_EXTRANONCE_LEN).unwrap();
             let coinbase = job.reassemble_coinbase(&[0xae; MAX_EXTRANONCE_LEN]);
             let weight = coinbase.weight().to_wu() as usize;
             assert!(weight <= COINBASE_WEIGHT_RESERVE, "{payout}: {weight} WU");
@@ -398,11 +446,20 @@ pub(crate) mod tests {
                 &[],
                 crate::validation::sigops::SigOpFlags::P2shWitness,
             );
-            assert!(sigops <= COINBASE_SIGOPS_RESERVE, "{payout}: {sigops} sigop cost");
+            assert!(
+                sigops <= COINBASE_SIGOPS_RESERVE,
+                "{payout}: {sigops} sigop cost"
+            );
             if payout.is_p2pkh() {
-                assert_eq!(sigops, 4, "the P2PKH payout's OP_CHECKSIG counts, and nothing else");
+                assert_eq!(
+                    sigops, 4,
+                    "the P2PKH payout's OP_CHECKSIG counts, and nothing else"
+                );
             } else {
-                assert_eq!(sigops, 0, "{payout}: the extranonce is pushed data, never opcodes");
+                assert_eq!(
+                    sigops, 0,
+                    "{payout}: the extranonce is pushed data, never opcodes"
+                );
             }
         }
     }

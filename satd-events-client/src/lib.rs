@@ -105,6 +105,13 @@
 //! refuses every endpoint in a build without `tls`. The raw wire types are
 //! re-exported under [`proto`] for low-level use.
 //!
+//! ## Tor and other SOCKS5 proxies (default-on `socks` feature)
+//!
+//! [`socks5_proxy`](StreamClientBuilder::socks5_proxy) opens every connection
+//! through a SOCKS5 proxy that resolves the host name itself, such as Tor's
+//! SOCKS port (`127.0.0.1:9050`), which reaches a node behind an onion
+//! service.
+//!
 //! ## Stability & versioning
 //!
 //! The crate version is the satd version it shipped with, and follows
@@ -140,22 +147,24 @@ mod event;
 mod prefix;
 mod resilience;
 mod resilient_watch;
+#[cfg(feature = "socks")]
+mod socks;
 
 pub use client::{
     AutoClose, Categories, EventStream, MAX_SP_LABELS_PER_TARGET, MAX_SP_TARGETS_PER_CONNECTION,
     SilentPaymentTarget, StreamClient, StreamClientBuilder, SubscribeOptions, WatchHandle,
 };
 pub use error::StreamError;
-pub use event::{
-    display_hex, Cursor, CursorRejectReason, DescriptorMatch, Event, EvictReason, Outpoint,
-    PrefixMatch, RejectedDescriptor, RescanRejectReason, ScriptPrefix, SpentPrevout, StatusKind,
-    StatusSeverity, StatusState, TaprootOutput, TweakEntry, WatchAddKind, WatchAddRejectReason,
-    WatchAddRejected, WatchSetRejectReason,
-};
 /// Parse a raw wire txid into a typed [`bitcoin::Txid`]. Requires the `bitcoin`
 /// feature.
 #[cfg(feature = "bitcoin")]
 pub use event::parse_txid;
+pub use event::{
+    Cursor, CursorRejectReason, DescriptorMatch, Event, EvictReason, Outpoint, PrefixMatch,
+    RejectedDescriptor, RescanRejectReason, ScriptPrefix, SpentPrevout, StatusKind, StatusSeverity,
+    StatusState, TaprootOutput, TweakEntry, WatchAddKind, WatchAddRejectReason, WatchAddRejected,
+    WatchSetRejectReason, display_hex,
+};
 pub use resilience::{
     Backoff, CursorStore, FileCursorStore, LagPolicy, NoopCursorStore, ResilientConfig,
     ResilientSubscription,
@@ -166,9 +175,7 @@ pub use resilient_watch::{
 
 #[cfg(feature = "bitcoin")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bitcoin")))]
-pub use prefix::{
-    prefix_of, scripthash_of, FundingHit, PrefixHits, PrefixWatcher, SpendingHit,
-};
+pub use prefix::{FundingHit, PrefixHits, PrefixWatcher, SpendingHit, prefix_of, scripthash_of};
 
 /// The generated `satd.events.v1` wire types, for low-level control-message
 /// construction until typed helpers cover every case.

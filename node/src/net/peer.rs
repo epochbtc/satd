@@ -1,5 +1,5 @@
-use bitcoin::p2p::message_network::VersionMessage;
 use bitcoin::p2p::ServiceFlags;
+use bitcoin::p2p::message_network::VersionMessage;
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::SystemTime;
@@ -142,6 +142,30 @@ pub enum ConnType {
     /// transactions or addresses. Not a Bitcoin Core type, so `addconnection`
     /// cannot open one.
     NapPull,
+    /// A network-survey connection (`-peersurvey`): the handshake a
+    /// full-relay outbound runs, a few seconds of listening and, under
+    /// `-peersurveyprobes`, a few probes, then closed. It takes no slot of
+    /// any budget, never reaches `getpeerinfo`, and carries no blocks,
+    /// transactions or addresses. Not a Bitcoin Core type, so
+    /// `addconnection` cannot open one.
+    Survey,
+    /// A crawl session (`-crawl`): a declared crawler's `version`
+    /// (services 0, relay off), the handshake, a few seconds of listening
+    /// and, on a discovery session, one `getaddr` and the probes, then
+    /// closed. The crawl runs it on a connection of its own, never in the
+    /// node's peer table: it takes no slot of any budget, never reaches
+    /// `getpeerinfo`, and carries no blocks, transactions or addresses. Not
+    /// a Bitcoin Core type, so `addconnection` cannot open one.
+    Crawl,
+    /// A private broadcast connection, Bitcoin Core's `PRIVATE_BROADCAST`
+    /// (PR #29415): dialled through Tor to hand one locally submitted
+    /// transaction to one random peer, then closed. It sends a blank
+    /// `version`, `verack`, one `inv`, the transaction and a `ping`, and
+    /// nothing else; it takes no slot of any budget (`-maxconnections`, the
+    /// outbound grants, network groups), and at most
+    /// [`crate::net::private_broadcast::MAX_CONNECTIONS`] are open at once.
+    /// Core opens one only of its own accord, so `addconnection` cannot.
+    PrivateBroadcast,
 }
 
 impl ConnType {
@@ -156,6 +180,9 @@ impl ConnType {
             ConnType::AddrFetch => "addr-fetch",
             ConnType::Feeler => "feeler",
             ConnType::NapPull => "nap-pull",
+            ConnType::Survey => "survey",
+            ConnType::Crawl => "crawl",
+            ConnType::PrivateBroadcast => "private-broadcast",
         }
     }
 
@@ -175,14 +202,41 @@ impl ConnType {
     /// Whether we ask this peer to relay transactions to us — the `fRelay`
     /// flag in the `version` we send. Core clears it for block-relay-only and
     /// feeler connections (`CNode::IsBlockOnlyConn() || IsFeelerConn()`).
+    /// A survey connection sets it as a full-relay outbound does, so that its
+    /// `version` is a full-relay one's.
+    /// A crawl connection clears it: the connection closes in seconds. A
+    /// private broadcast connection clears it, as Core's blank `version`
+    /// does.
     pub fn wants_tx_relay(self) -> bool {
-        !matches!(self, ConnType::BlockRelay | ConnType::Feeler | ConnType::NapPull)
+        !matches!(
+            self,
+            ConnType::BlockRelay
+                | ConnType::Feeler
+                | ConnType::NapPull
+                | ConnType::Crawl
+                | ConnType::PrivateBroadcast
+        )
     }
 
     /// Whether we relay addresses over this connection. Core sets up a peer's
     /// address-relay state for everything except block-relay-only.
     pub fn relays_addrs(self) -> bool {
-        !matches!(self, ConnType::BlockRelay | ConnType::NapPull)
+        !matches!(
+            self,
+            ConnType::BlockRelay
+                | ConnType::NapPull
+                | ConnType::Survey
+                | ConnType::Crawl
+                | ConnType::PrivateBroadcast
+        )
+    }
+
+    /// A connection that only measures the network: the survey's and the
+    /// crawl's. Neither is one of the node's peers: both are outside every
+    /// connection budget and left out of `getpeerinfo`,
+    /// `getconnectioncount` and `getpeerbehavior`.
+    pub fn is_measurement(self) -> bool {
+        matches!(self, ConnType::Survey | ConnType::Crawl)
     }
 }
 
@@ -247,6 +301,20 @@ pub struct PeerInfo {
     /// indexed: Core's `pindexBestKnownBlock`, the bound on what the peer
     /// can be asked to serve.
     pub best_known_height: Option<u32>,
+    /// The most-work block this peer has announced that we have indexed,
+    /// Core's `pindexBestKnownBlock` itself (`UpdateBlockAvailability`). A
+    /// block on its chain is not announced back to the peer
+    /// (`PeerHasHeader`).
+    pub best_known_block: Option<bitcoin::BlockHash>,
+    /// The last block this peer announced by `inv` before we had its header:
+    /// Core's `hashLastUnknownBlock`, promoted to
+    /// [`Self::best_known_block`] once the header is indexed.
+    pub last_unknown_block: Option<bitcoin::BlockHash>,
+    /// The height a low-work headers sync with this peer has reached in its
+    /// PRESYNC phase, or -1 when none is in progress: Core's
+    /// `CNodeStateStats::presync_height`, `getpeerinfo`'s
+    /// `presynced_headers`.
+    pub presync_height: i64,
     /// The nonce of the `version` we sent on this outbound connection, so an
     /// inbound `version` carrying it can be recognised as ourselves.
     pub local_nonce: Option<u64>,
@@ -289,6 +357,9 @@ pub struct PeerInfo {
     /// lazily, on the first addr-related message the peer sends, so a peer
     /// that never participates in addr relay is never counted as doing so.
     pub addr_relay_enabled: bool,
+    /// What the peer is known to have and what is queued for it: Core's
+    /// `m_addr_known`, `m_addrs_to_send` and `m_next_addr_send`.
+    pub addr_relay: crate::net::addr_relay::AddrRelay,
     /// The rate limit on the addresses this peer announces, and its
     /// `getpeerinfo` counters: Core's address token bucket.
     pub addr_rate: crate::net::addr_rate::AddrTokenBucket,
@@ -316,9 +387,16 @@ pub struct PeerInfo {
     /// is the one Tor dialled from, usually loopback, and says nothing about
     /// the peer.
     pub inbound_onion: bool,
+    /// An inbound peer whose address was discouraged when it connected:
+    /// evicted before the others (Core's `CNode::m_prefer_evict`).
+    pub prefer_evict: bool,
     /// The peer has sent a `getaddr` this connection. Core answers one per
     /// connection (`m_getaddr_recvd`).
     pub getaddr_recvd: bool,
+    /// The last block of a `getblocks` answer that stopped at its 500-block
+    /// limit (Core's `m_continuation_block`): when the peer asks for it, an
+    /// `inv` of the tip follows, so a getblocks-driven client asks again.
+    pub continuation_block: Option<bitcoin::BlockHash>,
     /// The local socket address this connection is bound to
     /// (`getsockname()`), behind `getpeerinfo`'s `addrbind`. `None` until the
     /// socket exists, and for onion peers, whose local end belongs to the
@@ -336,6 +414,25 @@ pub struct PeerInfo {
     /// at least our tip's work: Core's `m_chain_sync.m_protect`. Such a peer
     /// is never disconnected as a surplus outbound peer.
     pub chain_sync_protect: bool,
+    /// The peer's `version` asked for transaction relay on a link that
+    /// carries it: Core's `CNode::m_relays_txs`, set before our `verack`.
+    /// What the inbound transaction-relay cap counts
+    /// (`PeerManager::evict_tx_peer_if_full`).
+    pub tx_relay_requested: bool,
+    /// The peer's `version` offered every service we want from a peer:
+    /// Core's `CNode::m_has_all_wanted_services`, an inbound eviction
+    /// protection.
+    pub has_all_wanted_services: bool,
+    /// What the peer has done on the wire, in fixed-size counters. Recorded
+    /// only; see [`crate::net::behavior`].
+    pub behavior: crate::net::behavior::PeerBehavior,
+    /// The last fingerprint and behaviour flags judged from `behavior`; see
+    /// [`crate::net::flags`].
+    pub flags: crate::net::flags::PeerFlags,
+    /// What this outbound full-relay peer is to the alt-slots
+    /// (`-altslots`); `None` for an ordinary one. Its connection type stays
+    /// `outbound-full-relay` either way.
+    pub alt: Option<crate::net::altslots::AltRole>,
 }
 
 /// Render a per-message-type byte tally as `getpeerinfo` reports it.
@@ -365,6 +462,9 @@ impl PeerInfo {
             services: ServiceFlags::NONE,
             best_height: -1,
             best_known_height: None,
+            best_known_block: None,
+            last_unknown_block: None,
+            presync_height: -1,
             local_nonce: None,
             user_agent: String::new(),
             ban_score: 0,
@@ -377,21 +477,30 @@ impl PeerInfo {
             wants_addrv2: false,
             wtxid_relay: false,
             addr_relay_enabled: false,
+            addr_relay: Default::default(),
             addr_rate: crate::net::addr_rate::AddrTokenBucket::new(crate::time::now_micros()),
             fee_filter: 0,
-            conn_time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(crate::time::now_secs()),
+            conn_time: std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(crate::time::now_secs()),
             permissions: crate::net::permissions::NetPermissions::NONE,
             bind_addr: None,
             onion_host: None,
             addr_name: None,
             inbound_onion: false,
+            prefer_evict: false,
             getaddr_recvd: false,
+            continuation_block: None,
             conn_type: match direction {
                 Direction::Inbound => ConnType::Inbound,
                 Direction::Outbound => ConnType::OutboundFullRelay,
             },
             last_block_announcement: 0,
             chain_sync_protect: false,
+            tx_relay_requested: false,
+            has_all_wanted_services: false,
+            behavior: Default::default(),
+            flags: Default::default(),
+            alt: None,
         }
     }
 
@@ -415,13 +524,13 @@ impl PeerInfo {
     }
 
     /// Update peer info after receiving their version message.
-    pub fn set_version(&mut self, mut version: VersionMessage) {
+    ///
+    /// The user agent is already Core's `cleanSubVer`: the handshake
+    /// sanitized it as it took the message
+    /// ([`crate::net::limits::accept_version`]).
+    pub fn set_version(&mut self, version: VersionMessage) {
         self.services = version.services;
         self.best_height = version.start_height;
-        // Core keeps the user agent only as `SanitizeString(strSubVer)`
-        // (`cleanSubVer`): it is logged and reported in `getpeerinfo.subver`,
-        // and the raw string can carry line breaks and escape sequences.
-        version.user_agent = crate::net::limits::sanitize_string(&version.user_agent);
         self.user_agent = version.user_agent.clone();
         // The peer's own `fRelay` is kept on the stored `version` message;
         // `relays_txs()` is the answer to "do *we* relay to them", which
@@ -435,7 +544,10 @@ impl PeerInfo {
     /// collect addresses and dropped straight afterwards. Nor does satd use
     /// a NAP pull connection for them.
     pub fn serves_blocks(&self) -> bool {
-        !matches!(self.conn_type, ConnType::AddrFetch | ConnType::NapPull)
+        !matches!(
+            self.conn_type,
+            ConnType::AddrFetch | ConnType::NapPull | ConnType::PrivateBroadcast
+        )
     }
 
     /// Whether the peer's services say it can serve blocks at all: Core's
@@ -449,7 +561,8 @@ impl PeerInfo {
     /// (`net_processing.cpp:1159-1163`), NODE_NETWORK_LIMITED without
     /// NODE_NETWORK.
     pub fn is_limited(&self) -> bool {
-        !self.services.has(ServiceFlags::NETWORK) && self.services.has(ServiceFlags::NETWORK_LIMITED)
+        !self.services.has(ServiceFlags::NETWORK)
+            && self.services.has(ServiceFlags::NETWORK_LIMITED)
     }
 
     /// Whether to ask this peer only for recent blocks: a limited peer
@@ -584,7 +697,7 @@ impl PeerInfo {
             "network": network,
             "transport_protocol_type": self.transport.as_str(),
             "startingheight": self.best_height,
-            "presynced_headers": -1,
+            "presynced_headers": self.presync_height,
             "synced_headers": -1,
             "synced_blocks": -1,
             // Core's `NetPermissions::ToStrings` of the flags actually
@@ -840,7 +953,13 @@ mod rpc_json_tests {
         // faithful rendering of the flags word.
         assert_eq!(
             names,
-            ["NETWORK", "WITNESS", "NETWORK_LIMITED", "INTACT_BLOCKS", "UNKNOWN[2^40]"],
+            [
+                "NETWORK",
+                "WITNESS",
+                "NETWORK_LIMITED",
+                "INTACT_BLOCKS",
+                "UNKNOWN[2^40]"
+            ],
             "{v}"
         );
     }
@@ -870,7 +989,10 @@ mod rpc_json_tests {
     /// Core emits only non-zero entries.
     #[test]
     fn per_message_counters_omit_zero_entries() {
-        let v = peer_json(Some("127.0.0.1:1"), &[("ping", 32), ("pong", 32), ("ping", 32)]);
+        let v = peer_json(
+            Some("127.0.0.1:1"),
+            &[("ping", 32), ("pong", 32), ("ping", 32)],
+        );
         let sent = v["bytessent_per_msg"].as_object().unwrap();
         assert_eq!(sent.len(), 2, "only the types actually sent: {sent:?}");
         assert_eq!(sent["ping"], 64);
@@ -882,6 +1004,7 @@ mod rpc_json_tests {
 #[cfg(test)]
 mod default_port_tests {
     use super::*;
+    use crate::chain::Chain;
 
     /// `-connect`/`-addnode` entries with no port take the *network's* port.
     /// This is the whole of change #1 in #690: reverting the call sites to a
@@ -889,19 +1012,20 @@ mod default_port_tests {
     #[test]
     fn a_portless_entry_takes_the_networks_default() {
         for (network, port) in [
-            (bitcoin::Network::Bitcoin, 8333u16),
-            (bitcoin::Network::Testnet, 18333),
-            (bitcoin::Network::Testnet4, 48333),
-            (bitcoin::Network::Signet, 38333),
-            (bitcoin::Network::Regtest, 18444),
+            (Chain::Main, 8333u16),
+            (Chain::Testnet3, 18333),
+            (Chain::Testnet4, 48333),
+            (Chain::Testnet5, 18353),
+            (Chain::Signet, 38333),
+            (Chain::Regtest, 18444),
         ] {
-            assert_eq!(default_p2p_port(network), port, "{network}");
+            assert_eq!(default_p2p_port(network), port, "{network:?}");
             let addr = PeerAddr::parse_with_default_port("1.2.3.4", port)
-                .unwrap_or_else(|e| panic!("{network}: {e}"));
-            assert_eq!(addr.to_string(), format!("1.2.3.4:{port}"), "{network}");
+                .unwrap_or_else(|e| panic!("{network:?}: {e}"));
+            assert_eq!(addr.to_string(), format!("1.2.3.4:{port}"), "{network:?}");
             // An explicit port always wins over the network default.
             let addr = PeerAddr::parse_with_default_port("1.2.3.4:1234", port).unwrap();
-            assert_eq!(addr.to_string(), "1.2.3.4:1234", "{network}");
+            assert_eq!(addr.to_string(), "1.2.3.4:1234", "{network:?}");
         }
     }
 
@@ -967,12 +1091,6 @@ mod onion_addr_tests {
 }
 
 /// Default P2P port for each network, matching Bitcoin Core's chainparams.
-pub fn default_p2p_port(network: bitcoin::Network) -> u16 {
-    match network {
-        bitcoin::Network::Bitcoin => 8333,
-        bitcoin::Network::Testnet => 18333,
-        bitcoin::Network::Testnet4 => 48333,
-        bitcoin::Network::Signet => 38333,
-        bitcoin::Network::Regtest => 18444,
-    }
+pub fn default_p2p_port(chain: crate::chain::Chain) -> u16 {
+    chain.default_p2p_port()
 }

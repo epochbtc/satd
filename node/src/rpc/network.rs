@@ -2,7 +2,7 @@ use crate::chain::state::ChainState;
 use crate::net::manager::PeerManager;
 use crate::net::peer::PeerId;
 use bitcoin::BlockHash;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Bitcoin Core's `RPC_MISC_ERROR`, the code Core's own `getblockfrompeer`
 /// uses for every one of its rejections.
@@ -85,10 +85,7 @@ pub fn get_block_from_peer(
             ));
         }
         crate::storage::blockindex::BlockStatus::Invalid => {
-            return Err((
-                RPC_MISC_ERROR,
-                "Block is marked invalid".to_string(),
-            ));
+            return Err((RPC_MISC_ERROR, "Block is marked invalid".to_string()));
         }
         _ => {}
     }
@@ -115,7 +112,6 @@ pub fn get_block_from_peer(
     Ok(json!({}))
 }
 
-
 /// Build the `getnetworkinfo` response with live connection data.
 pub fn get_network_info(
     peer_manager: &PeerManager,
@@ -129,8 +125,14 @@ pub fn get_network_info(
         (bitcoin::p2p::ServiceFlags::NETWORK, "NETWORK"),
         (bitcoin::p2p::ServiceFlags::BLOOM, "BLOOM"),
         (bitcoin::p2p::ServiceFlags::WITNESS, "WITNESS"),
-        (bitcoin::p2p::ServiceFlags::COMPACT_FILTERS, "COMPACT_FILTERS"),
-        (bitcoin::p2p::ServiceFlags::NETWORK_LIMITED, "NETWORK_LIMITED"),
+        (
+            bitcoin::p2p::ServiceFlags::COMPACT_FILTERS,
+            "COMPACT_FILTERS",
+        ),
+        (
+            bitcoin::p2p::ServiceFlags::NETWORK_LIMITED,
+            "NETWORK_LIMITED",
+        ),
         (bitcoin::p2p::ServiceFlags::P2P_V2, "P2P_V2"),
         (crate::net::peer::node_intact_blocks(), "INTACT_BLOCKS"),
         (crate::nap::p2p::node_nap(), "NAP"),
@@ -142,7 +144,10 @@ pub fn get_network_info(
 
     let connections = peer_manager.connection_count();
     let connections_in = peer_manager.inbound_count();
-    let connections_out = peer_manager.outbound_count();
+    // Core counts every outbound node, a private broadcast connection's
+    // included (`GetNodeCount`).
+    let connections_out =
+        peer_manager.outbound_count() + peer_manager.private_broadcast_peer_count();
     let randomize = peer_manager.proxy_randomize();
     let clearnet_proxy = peer_manager.proxy_addr().unwrap_or_default();
     let onion_proxy = peer_manager.onion_proxy_addr().unwrap_or_default();
@@ -159,8 +164,18 @@ pub fn get_network_info(
     let networks: Vec<Value> = {
         use crate::net::reachable::Network;
         [
-            ("ipv4", Network::Ipv4, clearnet_proxy.clone(), clearnet_randomize),
-            ("ipv6", Network::Ipv6, clearnet_proxy.clone(), clearnet_randomize),
+            (
+                "ipv4",
+                Network::Ipv4,
+                clearnet_proxy.clone(),
+                clearnet_randomize,
+            ),
+            (
+                "ipv6",
+                Network::Ipv6,
+                clearnet_proxy.clone(),
+                clearnet_randomize,
+            ),
             ("onion", Network::Onion, onion_proxy, onion_randomize),
             ("i2p", Network::I2p, String::new(), false),
             ("cjdns", Network::Cjdns, clearnet_proxy, clearnet_randomize),
@@ -181,21 +196,21 @@ pub fn get_network_info(
     let local_addresses: Vec<Value> = peer_manager
         .local_addresses()
         .into_iter()
-        .map(|(address, port, score)| {
-            json!({ "address": address, "port": port, "score": score })
-        })
+        .map(|(address, port, score)| json!({ "address": address, "port": port, "score": score }))
         .collect();
 
     let unit = crate::rpc::amounts::default_unit();
     let mut response = json!({
-        // Advertises Bitcoin Core wire-protocol vintage (Core v28).
-        // Distinct from `subversion`, which carries satd's own
-        // implementation version. Clients use `version` to gate
-        // legacy compatibility adapters — `bitcoincore-rpc`
-        // pre-`getblockchaininfo` switches softfork shape on
-        // `version < 190000`, so anything advertising sub-0.19 here
-        // breaks every Core-compat client.
-        "version": 280000,
+        // The Bitcoin Core release whose RPC surface satd serves (v32),
+        // distinct from `subversion`, which carries satd's own version.
+        // Clients gate on it: Bark's captaind and Eclair refuse below
+        // 310000 (captaind reads Core v31's `chunkweight` and
+        // `fees.chunk`), Bark's client below 290000, and
+        // `bitcoincore-rpc` switches the softfork shape on
+        // `version < 190000`. It may rise only once the RPCs a client
+        // switches on at the new value answer in that release's shape;
+        // the script engine's version does not set it.
+        "version": 320000,
         "subversion": crate::user_agent(),
         "protocolversion": 70016,
         // The flags this node actually advertises, from the same call the
@@ -257,7 +272,14 @@ mod tests {
     /// wired to it. No peers are connected, which is what the tests below
     /// want: every assertion here is about the checks that run *before* a
     /// peer is chosen.
-    fn fixture(n: u32) -> (Arc<ChainState>, Arc<PeerManager>, Vec<bitcoin::Block>, std::path::PathBuf) {
+    fn fixture(
+        n: u32,
+    ) -> (
+        Arc<ChainState>,
+        Arc<PeerManager>,
+        Vec<bitcoin::Block>,
+        std::path::PathBuf,
+    ) {
         let (cs, dir) = make_chain_state();
         let cs = Arc::new(cs);
         let genesis = bitcoin::constants::genesis_block(Network::Regtest);
@@ -276,7 +298,6 @@ mod tests {
             cs.clone(),
             Arc::new(Mempool::new(1_000_000, 0)),
             Arc::new(FeeEstimator::new()),
-            Network::Regtest,
             shutdown_rx,
         );
         (cs, pm, blocks, dir)
@@ -377,8 +398,7 @@ mod tests {
             .unwrap();
         cs.resync_block_append_pos().unwrap();
 
-        let (code, msg) =
-            get_block_from_peer(&cs, &pm, &hash.to_string(), Some(4242)).unwrap_err();
+        let (code, msg) = get_block_from_peer(&cs, &pm, &hash.to_string(), Some(4242)).unwrap_err();
         assert_eq!(code, RPC_MISC_ERROR);
         // Core's exact wording, so a Core-derived client's assertion holds.
         assert_eq!(msg, "Peer does not exist");

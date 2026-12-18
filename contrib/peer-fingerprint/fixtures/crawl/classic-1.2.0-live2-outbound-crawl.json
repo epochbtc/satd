@@ -1,0 +1,271 @@
+{
+  "capture_format": 1,
+  "shape": "crawl",
+  "label": "classic-1.2.0-live2-outbound-crawl",
+  "implementation": "classic",
+  "implementation_version": "1.2.0",
+  "network": "main",
+  "connection": "outbound",
+  "peer_state": null,
+  "recorder": {
+    "getaddr_wait_s": 90.0,
+    "greeting": "crawl",
+    "passive_wait_s": 10.0,
+    "probe_wait_s": 5.0,
+    "protocol_version": 70016,
+    "relay": false,
+    "services": 0,
+    "start_height": 978269,
+    "user_agent": "/satd:0.8.0-pre(crawler)/"
+  },
+  "transport": "v1",
+  "v2_attempted": true,
+  "v2_failure": {
+    "after_ms": null,
+    "bytes_returned": 0,
+    "error": null,
+    "kind": null
+  },
+  "v2_transport": null,
+  "version": {
+    "protocol_version": 70012,
+    "relay": true,
+    "services": 21,
+    "services_hex": "0000000000000015",
+    "start_height": 978269,
+    "timestamp_skew_s": -11,
+    "trailing_bytes": null,
+    "user_agent": "/Classic:1.2.0(EB3.7)/"
+  },
+  "commands": [
+    "version",
+    "verack",
+    "ping",
+    "addr"
+  ],
+  "getaddr": {
+    "count": 1000,
+    "delay_ms": 7217,
+    "kind": "addr",
+    "lists_itself": false,
+    "networks": {
+      "ipv4": 827,
+      "ipv6": 173
+    },
+    "ntime_age_s": {
+      "future": 0,
+      "max": 2588711,
+      "median": 531859,
+      "min": 8851,
+      "spread": 2579860
+    },
+    "services_hex": {
+      "10000c08": 17,
+      "10000c09": 13,
+      "10000c49": 6,
+      "14000c0c": 1,
+      "18000c09": 3,
+      "18000c0d": 1,
+      "18000c49": 3,
+      "18000c4d": 4,
+      "1c000c4d": 5,
+      "1c000c6d": 1,
+      "1c09": 1,
+      "24000c49": 1,
+      "2400ffff": 1,
+      "2c000c4d": 2,
+      "2c000c6d": 1,
+      "2c000c7d": 1,
+      "2c00bdff": 1,
+      "3c000c4d": 2,
+      "3c000c7d": 4,
+      "4000c08": 4,
+      "4000c09": 1,
+      "4000c0c": 8,
+      "4000c0d": 12,
+      "4000c49": 7,
+      "4000c4d": 9,
+      "408": 18,
+      "409": 51,
+      "40c": 1,
+      "40d": 20,
+      "42d": 1,
+      "449": 4,
+      "44d": 1,
+      "8000409": 1,
+      "800040d": 1,
+      "8000c08": 2,
+      "8000c09": 7,
+      "8000c0c": 1,
+      "8000c0d": 2,
+      "8000c49": 26,
+      "8000c4d": 20,
+      "8000c5d": 1,
+      "8000c7d": 2,
+      "800ffff": 1,
+      "a000c09": 1,
+      "c000c0d": 1,
+      "c000c49": 1,
+      "c000c4d": 23,
+      "c000c6d": 1,
+      "c000c7d": 3,
+      "c08": 171,
+      "c09": 272,
+      "c0d": 22,
+      "c2d": 3,
+      "c48": 13,
+      "c49": 203,
+      "c4d": 12,
+      "c6d": 1,
+      "d0801ffff": 1,
+      "ffffffffffffffff": 3
+    }
+  },
+  "addr_after_getaddr": [
+    {
+      "count": 1000,
+      "delay_ms": 7217,
+      "kind": "addr",
+      "phase": "getaddr"
+    }
+  ],
+  "received": [
+    {
+      "command": "version",
+      "fields": {
+        "protocol_version": 70012,
+        "relay": true,
+        "services": 21,
+        "services_hex": "0000000000000015",
+        "start_height": 978269,
+        "timestamp_skew_s": -11,
+        "trailing_bytes": null,
+        "user_agent": "/Classic:1.2.0(EB3.7)/"
+      },
+      "len": 132,
+      "phase": "handshake",
+      "t_ms": 182
+    },
+    {
+      "command": "verack",
+      "len": 24,
+      "phase": "handshake",
+      "t_ms": 182
+    },
+    {
+      "command": "ping",
+      "len": 32,
+      "phase": "passive",
+      "t_ms": 204
+    },
+    {
+      "command": "addr",
+      "len": 55,
+      "phase": "passive",
+      "t_ms": 204
+    },
+    {
+      "command": "addr",
+      "len": 30027,
+      "phase": "getaddr",
+      "t_ms": 7421
+    },
+    {
+      "command": "notfound",
+      "len": 61,
+      "phase": "probe",
+      "t_ms": 7601
+    },
+    {
+      "command": "pong",
+      "len": 32,
+      "phase": "probe",
+      "t_ms": 7778
+    },
+    {
+      "command": "headers",
+      "len": 106,
+      "phase": "probe",
+      "t_ms": 9960
+    }
+  ],
+  "sent": [
+    {
+      "command": "version",
+      "phase": "handshake",
+      "t_ms": 0
+    },
+    {
+      "command": "verack",
+      "phase": "handshake",
+      "t_ms": 182
+    },
+    {
+      "command": "pong",
+      "phase": "passive",
+      "t_ms": 204
+    },
+    {
+      "command": "getaddr",
+      "phase": "getaddr",
+      "t_ms": 204
+    },
+    {
+      "command": "getdata",
+      "phase": "probe",
+      "t_ms": 7422
+    },
+    {
+      "command": "ping",
+      "phase": "probe",
+      "t_ms": 7601
+    },
+    {
+      "command": "unknown",
+      "phase": "probe",
+      "t_ms": 7778
+    },
+    {
+      "command": "getheaders",
+      "phase": "probe",
+      "t_ms": 9780
+    }
+  ],
+  "probes": [
+    {
+      "answered": true,
+      "command": "ping",
+      "disconnected": false,
+      "latency_ms": 176,
+      "probe": "ping"
+    },
+    {
+      "answered": true,
+      "command": "getheaders",
+      "disconnected": false,
+      "probe": "getheaders",
+      "reply_fields": {
+        "count": 1
+      }
+    },
+    {
+      "answered": true,
+      "command": "getdata",
+      "disconnected": false,
+      "probe": "getdata_unknown_tx",
+      "reply_fields": {
+        "count": 1
+      }
+    },
+    {
+      "answered": false,
+      "command": "unknown",
+      "disconnected": false,
+      "probe": "unknown_message"
+    }
+  ],
+  "closed_by_peer": null,
+  "error": null,
+  "session": 1,
+  "live": true
+}

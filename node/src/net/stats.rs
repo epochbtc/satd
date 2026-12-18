@@ -33,7 +33,11 @@ pub const MSG_TYPE_OTHER: &str = "*other*";
 /// never make satd allocate a new map key, which is the memory-DoS Core
 /// guards against by only counting message types it knows.
 fn msg_key(cmd: &'static str) -> &'static str {
-    if cmd == "unknown" { MSG_TYPE_OTHER } else { cmd }
+    if cmd == "unknown" {
+        MSG_TYPE_OTHER
+    } else {
+        cmd
+    }
 }
 
 /// Current wall-clock time as unix seconds (0 on a pre-epoch clock).
@@ -116,6 +120,34 @@ pub struct PeerStats {
     /// Unix seconds when we last received a transaction from this peer (0 = never).
     last_transaction: AtomicU64,
     totals: Arc<NetTotals>,
+    /// Every message sent and received, in order: kept only by a
+    /// connection made with [`PeerStats::recording`] (`fingerprintnode`),
+    /// at most [`MAX_RECORDED_MESSAGES`].
+    timeline: Option<Mutex<Timeline>>,
+}
+
+/// The most messages a recorded connection keeps: a fingerprint session
+/// exchanges a few dozen, so this only bounds a peer that floods.
+pub const MAX_RECORDED_MESSAGES: usize = 1000;
+
+/// One message on a recorded connection: when, in which phase of the
+/// session, which way, its type and its on-wire size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireEvent {
+    /// Milliseconds since the timeline started ([`PeerStats::restart_timeline`]).
+    pub t_ms: u64,
+    /// The phase the session was in ([`PeerStats::set_phase`]).
+    pub phase: &'static str,
+    pub sent: bool,
+    pub command: &'static str,
+    pub len: usize,
+}
+
+#[derive(Debug)]
+struct Timeline {
+    start: std::time::Instant,
+    phase: &'static str,
+    events: Vec<WireEvent>,
 }
 
 impl PeerStats {
@@ -135,7 +167,77 @@ impl PeerStats {
             last_block: AtomicU64::new(0),
             last_transaction: AtomicU64::new(0),
             totals,
+            timeline: None,
         })
+    }
+
+    /// As [`PeerStats::new`], also keeping every message sent and received
+    /// in order ([`PeerStats::timeline`]).
+    pub fn recording(totals: Arc<NetTotals>) -> Arc<Self> {
+        let mut stats = Arc::into_inner(Self::new(totals)).expect("just made");
+        stats.timeline = Some(Mutex::new(Timeline {
+            start: std::time::Instant::now(),
+            phase: "handshake",
+            events: Vec::new(),
+        }));
+        Arc::new(stats)
+    }
+
+    /// The messages a recording connection sent and received, in order;
+    /// empty for any other.
+    pub fn timeline(&self) -> Vec<WireEvent> {
+        self.timeline
+            .as_ref()
+            .and_then(|t| t.lock().ok().map(|t| t.events.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Start the timeline again from now, with nothing in it: `t_ms` 0 is
+    /// then this moment (a capture's is its connection's first message).
+    pub fn restart_timeline(&self) {
+        if let Some(t) = &self.timeline
+            && let Ok(mut t) = t.lock()
+        {
+            t.start = std::time::Instant::now();
+            t.events.clear();
+        }
+    }
+
+    /// The phase later messages are recorded under (`handshake` until
+    /// set).
+    pub fn set_phase(&self, phase: &'static str) {
+        if let Some(t) = &self.timeline
+            && let Ok(mut t) = t.lock()
+        {
+            t.phase = phase;
+        }
+    }
+
+    /// The milliseconds since the timeline started and the phase now:
+    /// `None` for counters that keep no timeline.
+    pub fn timeline_now(&self) -> Option<(u64, &'static str)> {
+        let t = self.timeline.as_ref()?.lock().ok()?;
+        Some((Self::ms_since(t.start), t.phase))
+    }
+
+    fn ms_since(start: std::time::Instant) -> u64 {
+        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn note(&self, sent: bool, command: &'static str, len: usize) {
+        if let Some(t) = &self.timeline
+            && let Ok(mut t) = t.lock()
+            && t.events.len() < MAX_RECORDED_MESSAGES
+        {
+            let (t_ms, phase) = (Self::ms_since(t.start), t.phase);
+            t.events.push(WireEvent {
+                t_ms,
+                phase,
+                sent,
+                command,
+                len,
+            });
+        }
     }
 
     /// Record that this peer is being dropped for an unanswered ping.
@@ -165,8 +267,13 @@ impl PeerStats {
     pub fn discount_recv(&self, n: usize) {
         let n = n as u64;
         let sub = |v: u64| Some(v.saturating_sub(n));
-        let _ = self.bytes_recv.fetch_update(Ordering::Relaxed, Ordering::Relaxed, sub);
-        let _ = self.totals.bytes_recv.fetch_update(Ordering::Relaxed, Ordering::Relaxed, sub);
+        let _ = self
+            .bytes_recv
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, sub);
+        let _ = self
+            .totals
+            .bytes_recv
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, sub);
     }
 
     pub fn bytes_sent(&self) -> u64 {
@@ -222,6 +329,7 @@ impl PeerStats {
         if let Ok(mut m) = self.per_msg_sent.lock() {
             *m.entry(msg_key(cmd)).or_insert(0) += n as u64;
         }
+        self.note(true, cmd, n);
     }
 
     /// Attribute `n` already-counted received bytes to a message type.
@@ -229,16 +337,23 @@ impl PeerStats {
         if let Ok(mut m) = self.per_msg_recv.lock() {
             *m.entry(msg_key(cmd)).or_insert(0) += n as u64;
         }
+        self.note(false, cmd, n);
     }
 
     /// Snapshot of `bytessent_per_msg`.
     pub fn bytes_sent_per_msg(&self) -> BTreeMap<&'static str, u64> {
-        self.per_msg_sent.lock().map(|m| m.clone()).unwrap_or_default()
+        self.per_msg_sent
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     /// Snapshot of `bytesrecv_per_msg`.
     pub fn bytes_recv_per_msg(&self) -> BTreeMap<&'static str, u64> {
-        self.per_msg_recv.lock().map(|m| m.clone()).unwrap_or_default()
+        self.per_msg_recv
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     /// Note that a keepalive ping carrying `nonce` has just gone out.
@@ -312,7 +427,10 @@ impl PeerStats {
     pub fn ping_due(&self, interval: std::time::Duration) -> bool {
         !self.ping_outstanding()
             && now_micros()
-                > self.ping_sent_us.load(Ordering::Relaxed).saturating_add(interval.as_micros() as u64)
+                > self
+                    .ping_sent_us
+                    .load(Ordering::Relaxed)
+                    .saturating_add(interval.as_micros() as u64)
     }
 
     /// Whether a ping is still awaiting its pong.
@@ -329,6 +447,12 @@ impl PeerStats {
     }
 
     /// Best round trip seen in seconds, or `None` if never measured.
+    /// Best round trip in microseconds, `u64::MAX` when none was measured:
+    /// the inbound eviction's `m_min_ping_time`.
+    pub fn min_ping_us(&self) -> u64 {
+        self.min_ping_us.load(Ordering::Relaxed)
+    }
+
     pub fn min_ping_secs(&self) -> Option<f64> {
         match self.min_ping_us.load(Ordering::Relaxed) {
             u64::MAX => None,
@@ -371,7 +495,9 @@ mod tests {
     #[test]
     fn a_matching_pong_records_a_round_trip() {
         // Timed on the node clock, which another test may mock meanwhile.
-        let _clock = crate::time::CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = crate::time::CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let s = PeerStats::new(NetTotals::new());
         assert_eq!(s.ping_time_secs(), None, "nothing measured yet");
         assert_eq!(s.min_ping_secs(), None);
@@ -397,7 +523,9 @@ mod tests {
     #[test]
     fn a_wrong_or_repeated_nonce_cannot_write_a_ping_time() {
         // Timed on the node clock, which another test may mock meanwhile.
-        let _clock = crate::time::CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = crate::time::CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let s = PeerStats::new(NetTotals::new());
         // Unsolicited pong, before any ping went out.
         assert!(!s.pong_received(7));
@@ -419,7 +547,9 @@ mod tests {
     #[test]
     fn a_pong_carrying_nonce_zero_finishes_the_ping_without_timing_it() {
         // Timed on the node clock, which another test may mock meanwhile.
-        let _clock = crate::time::CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = crate::time::CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::time::Duration;
         let s = PeerStats::new(NetTotals::new());
 
@@ -443,7 +573,9 @@ mod tests {
     #[test]
     fn only_an_unanswered_ping_can_time_out() {
         // Timed on the node clock, which another test may mock meanwhile.
-        let _clock = crate::time::CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = crate::time::CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::time::Duration;
         let s = PeerStats::new(NetTotals::new());
 
@@ -476,7 +608,9 @@ mod tests {
     #[test]
     fn minping_keeps_the_best_round_trip_not_the_last() {
         // Timed on the node clock, which another test may mock meanwhile.
-        let _clock = crate::time::CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = crate::time::CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let s = PeerStats::new(NetTotals::new());
         s.ping_sent(1);
         assert!(s.pong_received(1));
@@ -551,15 +685,25 @@ mod tests {
         a.attribute_recv(MSG_TYPE_OTHER, 5);
         a.attribute_recv("ping", 32);
         let recv = a.bytes_recv_per_msg();
-        assert_eq!(recv.get(MSG_TYPE_OTHER), Some(&105), "both fold into one key");
-        assert_eq!(recv.get("unknown"), None, "\"unknown\" is not a key Core emits");
+        assert_eq!(
+            recv.get(MSG_TYPE_OTHER),
+            Some(&105),
+            "both fold into one key"
+        );
+        assert_eq!(
+            recv.get("unknown"),
+            None,
+            "\"unknown\" is not a key Core emits"
+        );
         assert_eq!(recv.len(), 2);
     }
 
     #[test]
     fn records_stamp_last_activity() {
         // Timed on the node clock, which another test may mock meanwhile.
-        let _clock = crate::time::CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = crate::time::CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let a = PeerStats::new(NetTotals::new());
         assert_eq!(a.last_send(), 0);
         assert_eq!(a.last_recv(), 0);
@@ -567,5 +711,49 @@ mod tests {
         a.record_recv(1);
         assert!(a.last_send() > 0);
         assert!(a.last_recv() > 0);
+    }
+
+    /// Counters made with `recording` keep every attributed message in
+    /// order, up to the cap; plain counters keep none.
+    #[test]
+    fn recording_counters_keep_each_message_in_order() {
+        let plain = PeerStats::new(NetTotals::new());
+        plain.attribute_sent("version", 126);
+        assert!(plain.timeline().is_empty());
+
+        let rec = PeerStats::recording(NetTotals::new());
+        rec.attribute_sent("version", 126);
+        rec.attribute_recv("version", 102);
+        rec.attribute_recv("verack", 24);
+        let got: Vec<(bool, &str, usize)> = rec
+            .timeline()
+            .iter()
+            .map(|e| (e.sent, e.command, e.len))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (true, "version", 126),
+                (false, "version", 102),
+                (false, "verack", 24)
+            ]
+        );
+        let t: Vec<u64> = rec.timeline().iter().map(|e| e.t_ms).collect();
+        assert!(t.windows(2).all(|w| w[0] <= w[1]), "{t:?}");
+        assert!(rec.timeline().iter().all(|e| e.phase == "handshake"));
+        // A restart empties it; later messages carry the phase set.
+        rec.restart_timeline();
+        assert!(rec.timeline().is_empty());
+        rec.set_phase("passive");
+        rec.attribute_recv("ping", 32);
+        assert_eq!(rec.timeline()[0].phase, "passive");
+        assert_eq!(rec.timeline_now().map(|(_, p)| p), Some("passive"));
+        assert_eq!(plain.timeline_now(), None);
+        // The tallies are kept as before.
+        assert_eq!(rec.bytes_recv_per_msg().get("verack"), Some(&24));
+        for _ in 0..MAX_RECORDED_MESSAGES {
+            rec.attribute_recv("inv", 61);
+        }
+        assert_eq!(rec.timeline().len(), MAX_RECORDED_MESSAGES);
     }
 }

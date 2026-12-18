@@ -51,8 +51,8 @@ pub const CHAIN_TIP_HEADER: HeaderName = HeaderName::from_static("x-bitcoin-chai
 pub const CHAIN_TIP_HEIGHT_HEADER: HeaderName =
     HeaderName::from_static("x-bitcoin-chain-tip-height");
 
-pub use node::chain::pin::{CHAIN_VIEW_MOVED, Pin, VIEW_ATTEMPTS, VIEW_WAIT};
 use node::chain::pin::asof_pin;
+pub use node::chain::pin::{CHAIN_VIEW_MOVED, Pin, VIEW_ATTEMPTS, VIEW_WAIT};
 
 /// Whether a pinned route takes `?asof=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,7 +211,10 @@ mod tests {
     use crate::test_support::{extend_tip, regtest_state};
 
     /// A router whose one route runs `handler` behind [`stamp_chain_tip`].
-    fn stamped(state: EsploraState, handler: impl Fn(&ChainState) + Clone + Send + Sync + 'static) -> Router {
+    fn stamped(
+        state: EsploraState,
+        handler: impl Fn(&ChainState) + Clone + Send + Sync + 'static,
+    ) -> Router {
         let chain = state.chain.clone();
         Router::new()
             .route(
@@ -257,7 +260,10 @@ mod tests {
         .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(tip.to_string().as_str()));
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(tip.to_string().as_str())
+        );
         assert_eq!(header(&resp, &CHAIN_TIP_HEIGHT_HEADER), Some("1"));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
@@ -279,9 +285,16 @@ mod tests {
         .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "an extension does not rerun");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "an extension does not rerun"
+        );
         assert_eq!(state.chain.tip_height(), 3);
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(start.to_string().as_str()));
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(start.to_string().as_str())
+        );
         assert_eq!(header(&resp, &CHAIN_TIP_HEIGHT_HEADER), Some("1"));
     }
 
@@ -303,8 +316,15 @@ mod tests {
         .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(runs.load(Ordering::SeqCst), 2, "the first run was discarded");
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(one.to_string().as_str()));
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the first run was discarded"
+        );
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(one.to_string().as_str())
+        );
         assert_eq!(header(&resp, &CHAIN_TIP_HEIGHT_HEADER), Some("1"));
     }
 
@@ -333,7 +353,10 @@ mod tests {
                 stamp_chain_tip,
             ));
         let resp = call(router).await;
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(tip.to_string().as_str()));
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(tip.to_string().as_str())
+        );
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], format!("{tip} 1").as_bytes());
     }
@@ -359,6 +382,89 @@ mod tests {
         assert!(header(&resp, &CHAIN_TIP_HEADER).is_none());
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], CHAIN_VIEW_MOVED.as_bytes());
+    }
+
+    /// A reorg takes a spend out of the chain, and so out of the spend
+    /// index, before it offers the spend back to the mempool. While it does,
+    /// the spent coin must not be served as unspent: pinned routes are 503
+    /// until the spend is in the mempool, and then say so (#1418).
+    #[tokio::test]
+    async fn a_reorged_out_spend_is_not_served_unspent_while_it_returns_to_the_mempool() {
+        use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut};
+
+        use crate::test_support::{anyone_can_spend, anyone_can_spend_witness, spendable_block};
+
+        let (state, _dir) = regtest_state();
+        let chain = state.chain.clone();
+        chain.set_mempool(state.mempool.clone());
+        let first = spendable_block(chain.tip_hash(), 1, 0, Vec::new());
+        chain.accept_block(&first).unwrap();
+        for salt in 0..100 {
+            extend_tip(&chain, salt);
+        }
+        let coin = OutPoint {
+            txid: first.txdata[0].compute_txid(),
+            vout: 0,
+        };
+        let spend = Transaction {
+            version: bitcoin::transaction::Version(2),
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: coin,
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: anyone_can_spend_witness(),
+            }],
+            output: vec![TxOut {
+                value: first.txdata[0].output[0].value - Amount::from_sat(10_000),
+                script_pubkey: anyone_can_spend(),
+            }],
+        };
+        let (tip, height) = chain.tip_snapshot();
+        let spending = spendable_block(tip, height + 1, 0, vec![spend.clone()]);
+        chain.accept_block(&spending).unwrap();
+        assert_eq!(chain.tip_hash(), spending.block_hash());
+
+        let router = crate::build_router(state.clone()).unwrap();
+        let address =
+            bitcoin::Address::from_script(&anyone_can_spend(), bitcoin::Network::Regtest).unwrap();
+        let outspend = format!("/tx/{}/outspend/0", coin.txid);
+        let utxo = format!("/address/{address}/utxo");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        chain.set_reorg_readd_hook(Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        })));
+        let reorging = chain.clone();
+        let invalidated = spending.block_hash();
+        let reorg = std::thread::spawn(move || reorging.invalidate_block(invalidated));
+        entered_rx.recv().unwrap();
+
+        // Held in the re-add: the spend is out of the chain and not yet in
+        // the mempool.
+        assert!(state.mempool.get(&spend.compute_txid()).is_none());
+        for path in [&outspend, &utxo] {
+            let resp = get_path(&router, path).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], CHAIN_VIEW_MOVED.as_bytes(), "{path}");
+        }
+
+        release_tx.send(()).unwrap();
+        reorg.join().unwrap().unwrap();
+        chain.set_reorg_readd_hook(None);
+
+        assert!(state.mempool.get(&spend.compute_txid()).is_some());
+        let resp = get_path(&router, &outspend).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(got["spent"], true, "{got}");
+        assert_eq!(got["txid"], spend.compute_txid().to_string(), "{got}");
+        assert_eq!(got["status"]["confirmed"], false, "{got}");
     }
 
     async fn get_path(router: &Router, path: &str) -> Response {
@@ -394,21 +500,35 @@ mod tests {
 
         let resp = get_path(&pins, &format!("/probe?asof={one}")).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(one.to_string().as_str()));
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(one.to_string().as_str())
+        );
         assert_eq!(header(&resp, &CHAIN_TIP_HEIGHT_HEADER), Some("1"));
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], format!("{one} 1 false").as_bytes());
 
         // The key is decoded as a form decodes it.
         let resp = get_path(&pins, &format!("/probe?%61sof={one}")).await;
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(one.to_string().as_str()));
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(one.to_string().as_str())
+        );
 
         let resp = get_path(&pins, "/probe?other=1").await;
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-        assert_eq!(&body[..], format!("{two} 2 true").as_bytes(), "no asof: the live tip");
+        assert_eq!(
+            &body[..],
+            format!("{two} 2 true").as_bytes(),
+            "no asof: the live tip"
+        );
 
         // A side block at height 1, not on the best chain.
-        let side = crate::test_support::regtest_block(state.chain.get_block_hash_by_height(0).unwrap(), 1, 7);
+        let side = crate::test_support::regtest_block(
+            state.chain.get_block_hash_by_height(0).unwrap(),
+            1,
+            7,
+        );
         let _ = state.chain.accept_block(&side);
         let zero = BlockHash::all_zeros();
         for query in [
@@ -426,10 +546,22 @@ mod tests {
         // Through the real router: a pinned route that does not take asof,
         // and an unpinned one, are 404.
         let router = crate::build_router(state).unwrap();
-        for path in [format!("/tx/{zero}?asof={one}"), format!("/mempool?asof={one}")] {
-            assert_eq!(get_path(&router, &path).await.status(), StatusCode::NOT_FOUND, "{path}");
+        for path in [
+            format!("/tx/{zero}?asof={one}"),
+            format!("/mempool?asof={one}"),
+        ] {
+            assert_eq!(
+                get_path(&router, &path).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
         }
-        assert_eq!(get_path(&router, &format!("/blocks/tip/hash?asof={one}")).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            get_path(&router, &format!("/blocks/tip/hash?asof={one}"))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         assert_eq!(get_path(&router, "/mempool").await.status(), StatusCode::OK);
     }
 
@@ -480,11 +612,18 @@ mod tests {
 
         let resp = router
             .clone()
-            .oneshot(Request::get("/blocks/tip/hash").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/blocks/tip/hash")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(tip.to_string().as_str()));
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(tip.to_string().as_str())
+        );
         assert_eq!(header(&resp, &CHAIN_TIP_HEIGHT_HEADER), Some("1"));
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], tip.to_string().as_bytes());
@@ -493,11 +632,59 @@ mod tests {
         let missing = "00".repeat(32);
         let resp = router
             .clone()
-            .oneshot(Request::get(format!("/tx/{missing}/status")).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(format!("/tx/{missing}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        assert_eq!(header(&resp, &CHAIN_TIP_HEADER), Some(tip.to_string().as_str()));
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(tip.to_string().as_str())
+        );
+
+        // An unknown txid's status is unconfirmed, as other Esplora servers
+        // answer it; as of a block it is unknown.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/tx/{missing}/status"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(tip.to_string().as_str())
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], br#"{"confirmed":false}"#);
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/tx/{missing}/status?asof={tip}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        for route in ["hex", "raw", "outspends", "merkle-proof"] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/tx/{missing}/{route}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route}");
+        }
 
         for path in ["/mempool", "/fee-estimates"] {
             let resp = router
@@ -506,7 +693,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
-            assert!(header(&resp, &CHAIN_TIP_HEADER).is_none(), "{path} is not a chain read");
+            assert!(
+                header(&resp, &CHAIN_TIP_HEADER).is_none(),
+                "{path} is not a chain read"
+            );
         }
     }
 }

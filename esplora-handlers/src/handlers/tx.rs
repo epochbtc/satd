@@ -10,8 +10,8 @@
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::{Extension, Json};
 use axum::http::{HeaderValue, Response};
+use axum::{Extension, Json};
 use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::{Address, Block, BlockHash, Network, Script, Transaction, Txid};
 use node::storage::Store;
@@ -63,15 +63,13 @@ pub async fn tx_status(
             },
             None => unconfirmed_status(),
         }))
-    } else if pin.mempool && lookup_mempool(&state, &txid).is_some() {
-        // As of a block (`?asof=`), a transaction only in the mempool is
-        // unknown.
-        Ok(Json(TxStatusJson {
-            confirmed: false,
-            block_height: None,
-            block_hash: None,
-            block_time: None,
-        }))
+    } else if pin.mempool {
+        // In the mempool, or not known at all: unconfirmed either way, as
+        // Blockstream's electrs and mempool.space answer for any txid they do
+        // not know (`esplora-client`'s `get_tx_status` treats a 404 as an
+        // error). As of a block (`?asof=`), a transaction only in the mempool
+        // is unknown, and so is any other txid not confirmed by then: 404.
+        Ok(Json(unconfirmed_status()))
     } else {
         Err(EsploraError::NotFound)
     }
@@ -127,15 +125,24 @@ pub async fn tx_broadcast(
     body: String,
 ) -> EsploraResult<String> {
     require_submit(&state, principal.as_deref())?;
-    let bytes = hex::decode(body.trim())
-        .map_err(|e| EsploraError::BadRequest(format!("bad hex: {e}")))?;
-    let tx: Transaction = deserialize(&bytes)
-        .map_err(|e| EsploraError::BadRequest(format!("decode: {e}")))?;
+    let bytes =
+        hex::decode(body.trim()).map_err(|e| EsploraError::BadRequest(format!("bad hex: {e}")))?;
+    let tx: Transaction =
+        deserialize(&bytes).map_err(|e| EsploraError::BadRequest(format!("decode: {e}")))?;
+    // `sendrawtransaction`'s default `maxburnamount` and `maxfeerate`, which
+    // upstream Esplora's `POST /tx` gets by forwarding to Core with the
+    // defaults. Refused as a mempool reject.
+    node::rpc::rawtx::broadcast_default_checks(&state.chain, &state.mempool, &tx)
+        .map_err(|(_code, msg)| EsploraError::BadRequest(format!("mempool reject: {msg}")))?;
     // Accept + announce in one step so the tx actually propagates — a bare
     // mempool accept leaves it sitting on this node, unannounced.
     let txid = state
         .tx_broadcaster
-        .submit_and_announce(tx, node::mempool::pool::TxSource::Esplora, q.allowquarantined)
+        .submit_and_announce(
+            tx,
+            node::mempool::pool::TxSource::Esplora,
+            q.allowquarantined,
+        )
         .map_err(|e| EsploraError::BadRequest(format!("mempool reject: {e}")))?;
     Ok(txid.to_string())
 }
@@ -156,14 +163,13 @@ fn require_submit(state: &EsploraState, principal: Option<&Principal>) -> Esplor
         }
         return Ok(());
     };
-    p.require(Capability::RpcSubmit).map_err(|d| {
-        EsploraError::Forbidden(format!("token lacks the {} capability", d.0))
-    })
+    p.require(Capability::RpcSubmit)
+        .map_err(|d| EsploraError::Forbidden(format!("token lacks the {} capability", d.0)))
 }
 
 // ── JSON shapes ──
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TxStatusJson {
     pub confirmed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,6 +250,13 @@ pub struct TxJson {
     /// from "we can't tell" (review L4). `Some(0)` for coinbase txs.
     pub fee: Option<u64>,
     pub status: TxStatusJson,
+    /// The transaction's BIP 141 sigop cost, as Bitcoin Core's
+    /// `GetTransactionSigOpCost` counts it (see [`sigop_cost`]). Not in
+    /// upstream Esplora; rbitcoin's Esplora serves it under this name.
+    /// For an OP_RETURN-stripped transaction it is counted over the
+    /// stored scripts, so it leaves out any sigop opcodes a stripped
+    /// script held outside its pushes (none in a standard one).
+    pub sigops: u64,
     /// satd extension, present (and `true`) only on a transaction whose
     /// OP_RETURN payloads were stripped from this node's block files.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -251,7 +264,8 @@ pub struct TxJson {
 }
 
 /// The body of a 404 for a stripped transaction's bytes.
-pub(crate) const TX_DATA_STRIPPED: &str = "transaction data not available (OP_RETURN data stripped)";
+pub(crate) const TX_DATA_STRIPPED: &str =
+    "transaction data not available (OP_RETURN data stripped)";
 
 /// A transaction as stored. For one in an OP_RETURN-stripped block, `tx` is
 /// the filled form: its size, weight, inputs and output values are the
@@ -269,11 +283,19 @@ impl StoredTx {
     pub(crate) fn take(mut stored: StoredBlock, i: usize) -> Self {
         let txid = stored.txid(i);
         let stripped = stored.tx_is_stripped(i).then(|| stored.stripped_outputs(i));
-        Self { tx: stored.block.txdata.swap_remove(i), txid, stripped }
+        Self {
+            tx: stored.block.txdata.swap_remove(i),
+            txid,
+            stripped,
+        }
     }
 
     fn as_view(&self) -> TxView<'_> {
-        TxView { tx: &self.tx, txid: self.txid, stripped: self.stripped.as_deref() }
+        TxView {
+            tx: &self.tx,
+            txid: self.txid,
+            stripped: self.stripped.as_deref(),
+        }
     }
 
     /// The transaction, if its bytes are its own; a 404 naming the strip
@@ -296,7 +318,11 @@ pub(crate) struct TxView<'a> {
 
 impl<'a> TxView<'a> {
     fn intact(tx: &'a Transaction) -> Self {
-        Self { tx, txid: tx.compute_txid(), stripped: None }
+        Self {
+            tx,
+            txid: tx.compute_txid(),
+            stripped: None,
+        }
     }
 }
 
@@ -327,12 +353,11 @@ fn lookup_confirmed(
         Some(h) => h,
         None => return Ok(None),
     };
-    let block = state
-        .chain
-        .get_stored_block(&block_hash)
-        .ok_or_else(|| EsploraError::Internal(format!(
+    let block = state.chain.get_stored_block(&block_hash).ok_or_else(|| {
+        EsploraError::Internal(format!(
             "txindex points at {block_hash} but block data is missing"
-        )))?;
+        ))
+    })?;
     let entry = state.chain.get_block_index(&block_hash).ok_or_else(|| {
         EsploraError::Internal(format!(
             "txindex points at {block_hash} but block index entry is missing"
@@ -403,7 +428,11 @@ fn lookup_any(state: &EsploraState, txid: &Txid) -> EsploraResult<StoredTx> {
         return Ok(tx);
     }
     if let Some(tx) = lookup_mempool(state, txid) {
-        return Ok(StoredTx { tx, txid: *txid, stripped: None });
+        return Ok(StoredTx {
+            tx,
+            txid: *txid,
+            stripped: None,
+        });
     }
     Err(EsploraError::NotFound)
 }
@@ -416,10 +445,7 @@ fn lookup_any(state: &EsploraState, txid: &Txid) -> EsploraResult<StoredTx> {
 ///    the prev tx, and return its `output[vout]`. Required for
 ///    confirmed inputs.
 /// 3. The mempool — for child-of-mempool inputs.
-fn resolve_prev_output(
-    state: &EsploraState,
-    prev: &bitcoin::OutPoint,
-) -> Option<bitcoin::TxOut> {
+fn resolve_prev_output(state: &EsploraState, prev: &bitcoin::OutPoint) -> Option<bitcoin::TxOut> {
     if let Some(coin) = state.chain.get_coin(prev) {
         return Some(bitcoin::TxOut {
             value: bitcoin::Amount::from_sat(coin.amount),
@@ -467,22 +493,26 @@ fn build_tx_json(
     let mut vin = Vec::with_capacity(tx.input.len());
     let mut sum_inputs: u64 = 0;
     let mut have_all_prevouts = true;
+    // The output each input spends, for the sigop cost.
+    let mut spent: Vec<Option<bitcoin::TxOut>> = Vec::with_capacity(tx.input.len());
     for input in &tx.input {
         let is_coinbase = input.previous_output.is_null();
-        let prevout = if is_coinbase {
+        let spent_output = if is_coinbase {
             None
         } else {
-            match resolve_prev_output(state, &input.previous_output) {
-                Some(out) => {
-                    sum_inputs += out.value.to_sat();
-                    Some(prevout_json(&out, state.network))
-                }
-                None => {
-                    have_all_prevouts = false;
-                    None
-                }
+            resolve_prev_output(state, &input.previous_output)
+        };
+        let prevout = match &spent_output {
+            Some(out) => {
+                sum_inputs += out.value.to_sat();
+                Some(prevout_json(out, state.network))
+            }
+            None => {
+                have_all_prevouts &= is_coinbase;
+                None
             }
         };
+        spent.push(spent_output);
         let witness: Vec<String> = input.witness.iter().map(hex::encode).collect();
         vin.push(VinJson {
             // Always emit txid/vout from the outpoint. For coinbase the
@@ -506,8 +536,15 @@ fn build_tx_json(
         .iter()
         .enumerate()
         .map(|(n, out)| {
-            let stripped_size = stripped.iter().find(|(v, _)| *v as usize == n).map(|(_, len)| *len);
-            let spk = if stripped_size.is_some() { bare.as_script() } else { out.script_pubkey.as_script() };
+            let stripped_size = stripped
+                .iter()
+                .find(|(v, _)| *v as usize == n)
+                .map(|(_, len)| *len);
+            let spk = if stripped_size.is_some() {
+                bare.as_script()
+            } else {
+                out.script_pubkey.as_script()
+            };
             VoutJson {
                 scriptpubkey: hex::encode(spk.as_bytes()),
                 scriptpubkey_asm: spk.to_asm_string(),
@@ -553,8 +590,42 @@ fn build_tx_json(
         weight: tx.weight().to_wu() as u32,
         fee,
         status,
+        // A stripped output's script is zero-filled past its `OP_RETURN`,
+        // which counts no sigops. Pushed data never counted, so this is the
+        // original cost unless the script held bare sigop opcodes, which a
+        // standard `OP_RETURN` output cannot.
+        sigops: sigop_cost(tx, &spent),
         opreturn_stripped: view.stripped.is_some(),
     })
+}
+
+/// The `sigops` field: Bitcoin Core's `GetTransactionSigOpCost` under the
+/// P2SH and witness rules, from the counter block validation and the mempool
+/// use. Legacy sigops (every scriptSig and output script, a multisig opcode
+/// counting 20) cost 4 each, the sigops of a P2SH redeem script 4 each, and
+/// those of a witness program (1 for P2WPKH, the witness script's for P2WSH,
+/// either under P2SH too) 1 each. A taproot spend costs nothing.
+///
+/// `spent` holds the output each input spends. An input whose output could
+/// not be found adds no P2SH or witness sigops, as in rbitcoin's Esplora:
+/// the cost is then a lower bound, and the transaction's `fee` is `null`.
+/// A coinbase costs its legacy sigops.
+fn sigop_cost(tx: &Transaction, spent: &[Option<bitcoin::TxOut>]) -> u64 {
+    // An empty script is neither P2SH nor a witness program.
+    let prevouts: Vec<bitcoin::TxOut> = spent
+        .iter()
+        .map(|out| {
+            out.clone().unwrap_or(bitcoin::TxOut {
+                value: bitcoin::Amount::ZERO,
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            })
+        })
+        .collect();
+    node::validation::sigops::transaction_sigop_cost(
+        tx,
+        &prevouts,
+        node::validation::sigops::SigOpFlags::P2shWitness,
+    )
 }
 
 fn prevout_json(out: &bitcoin::TxOut, network: Network) -> PrevOutJson {
@@ -592,7 +663,9 @@ fn script_type_str(spk: &Script) -> &'static str {
 }
 
 fn derive_address(spk: &Script, network: Network) -> Option<String> {
-    Address::from_script(spk, network).ok().map(|a| a.to_string())
+    Address::from_script(spk, network)
+        .ok()
+        .map(|a| a.to_string())
 }
 
 /// Used by `block::block_txs[_page]` so the page handler doesn't
@@ -646,37 +719,35 @@ pub fn build_confirmed_tx_json(
         .store_ref()
         .get_tx_location(txid)
         .ok_or(EsploraError::NotFound)?;
-    let block = state
-        .chain
-        .get_stored_block(&block_hash)
-        .ok_or_else(|| {
-            EsploraError::Internal(format!(
-                "txindex points at {block_hash} but block data is missing"
-            ))
-        })?;
-    let entry = state
-        .chain
-        .get_block_index(&block_hash)
-        .ok_or_else(|| {
-            EsploraError::Internal(format!(
-                "txindex points at {block_hash} but block index entry is missing"
-            ))
-        })?;
+    let block = state.chain.get_stored_block(&block_hash).ok_or_else(|| {
+        EsploraError::Internal(format!(
+            "txindex points at {block_hash} but block data is missing"
+        ))
+    })?;
+    let entry = state.chain.get_block_index(&block_hash).ok_or_else(|| {
+        EsploraError::Internal(format!(
+            "txindex points at {block_hash} but block index entry is missing"
+        ))
+    })?;
     let i = position_in(&block, txid).ok_or_else(|| {
         EsploraError::Internal(format!(
             "txindex points at {block_hash} but tx {txid} not present in block"
         ))
     })?;
-    build_block_tx_json(state, &block, i, block_hash, entry.height, entry.header.time)
+    build_block_tx_json(
+        state,
+        &block,
+        i,
+        block_hash,
+        entry.height,
+        entry.header.time,
+    )
 }
 
 /// Build a JSON for an unconfirmed mempool tx. `status.confirmed` is
 /// `false` and the block fields are absent. Used by the address-history
 /// mempool-tx page.
-pub fn build_mempool_tx_json(
-    state: &EsploraState,
-    tx: &Transaction,
-) -> EsploraResult<TxJson> {
+pub fn build_mempool_tx_json(state: &EsploraState, tx: &Transaction) -> EsploraResult<TxJson> {
     build_tx_json(state, &TxView::intact(tx), None)
 }
 
@@ -686,3 +757,7 @@ fn _block_unused(_: Block) {}
 #[cfg(test)]
 #[path = "tx_esplorapaging_tests.rs"]
 mod esplorapaging_tests;
+
+#[cfg(test)]
+#[path = "tx_sigops_tests.rs"]
+mod sigops_tests;

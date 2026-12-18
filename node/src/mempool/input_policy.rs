@@ -7,13 +7,14 @@
 
 use bitcoin::{Script, Transaction, TxOut};
 
-use crate::validation::sigops::{p2sh_sigop_count, script_sigop_count};
+use crate::validation::sigops::{script_sigop_count, within_bip54_sigop_limit};
 
 /// Core's `MAX_P2SH_SIGOPS`: signature checks a P2SH redeem script may hold.
 pub const MAX_P2SH_SIGOPS: u64 = 15;
 /// Core's `MAX_TX_LEGACY_SIGOPS` (BIP 54): non-witness signature checks
-/// across a transaction's inputs, counted in the spent outputs too.
-pub const MAX_TX_LEGACY_SIGOPS: u64 = 2_500;
+/// across a transaction's inputs, counted in the spent outputs too. The
+/// consensus constant, which policy applies on every network.
+pub const MAX_TX_LEGACY_SIGOPS: u64 = crate::validation::sigops::MAX_TX_BIP54_SIGOPS;
 /// Core's `MAX_STANDARD_TX_SIGOPS_COST`: a fifth of the block's sigop budget.
 pub const MAX_STANDARD_TX_SIGOPS_COST: u64 = 16_000;
 /// Core's `MAX_STANDARD_P2WSH_STACK_ITEMS`.
@@ -180,11 +181,17 @@ fn match_multisig(spk: &Script) -> bool {
     if b.last() != Some(&0xae) {
         return false;
     }
-    let Some((op, data, mut pc)) = get_op(b, 0) else { return false };
-    let Some(required) = script_number(op, data, 1, MAX_PUBKEYS_PER_MULTISIG) else { return false };
+    let Some((op, data, mut pc)) = get_op(b, 0) else {
+        return false;
+    };
+    let Some(required) = script_number(op, data, 1, MAX_PUBKEYS_PER_MULTISIG) else {
+        return false;
+    };
     let mut keys = 0i64;
     let (op, data) = loop {
-        let Some((op, data, next)) = get_op(b, pc) else { return false };
+        let Some((op, data, next)) = get_op(b, pc) else {
+            return false;
+        };
         pc = next;
         if !valid_pubkey_size(data) {
             break (op, data);
@@ -210,21 +217,6 @@ fn script_sig_stack(script_sig: &Script) -> Result<Vec<Vec<u8>>, consensus::erro
     Ok(stack)
 }
 
-/// BIP 54's limit as Core's `CheckSigopsBIP54` applies it: the accurate
-/// count of each input's scriptSig and of the output it spends (with the
-/// redeem script, for P2SH), summed over the inputs.
-fn within_legacy_sigop_limit(tx: &Transaction, prevouts: &[TxOut]) -> bool {
-    let mut sigops = 0u64;
-    for (input, prev) in tx.input.iter().zip(prevouts) {
-        sigops += script_sigop_count(&input.script_sig, true);
-        sigops += p2sh_sigop_count(&prev.script_pubkey, &input.script_sig);
-        if sigops > MAX_TX_LEGACY_SIGOPS {
-            return false;
-        }
-    }
-    true
-}
-
 /// Core's `ValidateInputsStandardness`. `Err` carries Core's debug message
 /// for the `bad-txns-nonstandard-inputs` rejection. `prevouts` are the
 /// outputs `tx` spends, in input order.
@@ -232,7 +224,9 @@ pub fn validate_inputs_standardness(tx: &Transaction, prevouts: &[TxOut]) -> Res
     if tx.is_coinbase() {
         return Ok(());
     }
-    if !within_legacy_sigop_limit(tx, prevouts) {
+    // BIP 54's limit, counted by the consensus code that enforces it where
+    // BIP 54 is active (Core's `CheckSigopsBIP54`); policy everywhere.
+    if !within_bip54_sigop_limit(tx, prevouts.iter().map(|p| p.script_pubkey.as_script())) {
         return Err("non-witness sigops exceed bip54 limit".to_string());
     }
     for (i, (input, prev)) in tx.input.iter().zip(prevouts).enumerate() {
@@ -277,8 +271,12 @@ pub fn is_witness_standard(tx: &Transaction, prevouts: &[TxOut]) -> bool {
         let mut program_script = prev.script_pubkey.clone();
         let mut p2sh = false;
         if prev.script_pubkey.is_p2sh() {
-            let Ok(stack) = script_sig_stack(&input.script_sig) else { return false };
-            let Some(redeem) = stack.last() else { return false };
+            let Ok(stack) = script_sig_stack(&input.script_sig) else {
+                return false;
+            };
+            let Some(redeem) = stack.last() else {
+                return false;
+            };
             program_script = bitcoin::ScriptBuf::from_bytes(redeem.clone());
             p2sh = true;
         }
@@ -292,7 +290,9 @@ pub fn is_witness_standard(tx: &Transaction, prevouts: &[TxOut]) -> bool {
             let (script, items) = witness.split_last().expect("not empty");
             if script.len() > MAX_STANDARD_P2WSH_SCRIPT_SIZE
                 || items.len() > MAX_STANDARD_P2WSH_STACK_ITEMS
-                || items.iter().any(|item| item.len() > MAX_STANDARD_P2WSH_STACK_ITEM_SIZE)
+                || items
+                    .iter()
+                    .any(|item| item.len() > MAX_STANDARD_P2WSH_STACK_ITEM_SIZE)
             {
                 return false;
             }
@@ -308,9 +308,13 @@ pub fn is_witness_standard(tx: &Transaction, prevouts: &[TxOut]) -> bool {
                 let (control, rest) = stack.split_last().expect("two items");
                 let (_script, items) = rest.split_last().expect("one item");
                 stack = items;
-                let Some(&leaf) = control.first() else { return false };
+                let Some(&leaf) = control.first() else {
+                    return false;
+                };
                 if leaf & TAPROOT_LEAF_MASK == TAPROOT_LEAF_TAPSCRIPT
-                    && stack.iter().any(|item| item.len() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE)
+                    && stack
+                        .iter()
+                        .any(|item| item.len() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE)
                 {
                     return false;
                 }

@@ -1,6 +1,5 @@
 use bitcoin::{Block, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -8,13 +7,13 @@ use tokio::sync::broadcast;
 use crate::chain::state::ChainState;
 use crate::mempool::clusters;
 use crate::mempool::events::{EvictReason, MempoolEvent, QuarantineEvent};
-use crate::mempool::policy::{self, MAX_STANDARD_TX_WEIGHT};
+use crate::mempool::policy::{self, MAX_STANDARD_TX_WEIGHT, MIN_STANDARD_TX_NONWITNESS_SIZE};
 use crate::mempool::policy_engine::{self, PolicyCtx};
 use crate::mempool::truc::{self, TrucView};
 use crate::validation::script::ScriptVerifier;
 use crate::validation::tx::check_transaction;
-use node_index::keys::{scripthash_of, Scripthash};
-use node_sp_index::{compute_tweak, TweakEntry};
+use node_index::keys::{Scripthash, scripthash_of};
+use node_sp_index::{TweakEntry, compute_tweak};
 
 #[cfg(test)]
 #[path = "pool_esplorapaging_tests.rs"]
@@ -82,6 +81,11 @@ fn now_unix_secs() -> u64 {
 
 /// The modified fee as Core keeps it (`CTxMemPoolEntry::m_modified_fee`):
 /// signed and unclamped, for the RPC rollups that report it.
+/// The chunks one RPC call has already computed, by txid, so a verbose
+/// view linearizes each cluster once ([`Mempool::get_entry_verbose_cached`]).
+#[derive(Default)]
+pub struct ChunkCache(HashMap<Txid, crate::mempool::feefrac::FeeFrac>);
+
 fn signed_modified_fee(base_fee: u64, delta: i64) -> i64 {
     (base_fee as i64).saturating_add(delta)
 }
@@ -169,6 +173,25 @@ pub enum MempoolError {
     PolicyScript(String, Option<String>),
     #[error("bad-txns-in-belowout")]
     BadAmounts,
+    /// BIP 54 (testnet5, regtest under `-test=bip54`): a transaction of
+    /// exactly 64 bytes without its witness can never be in a block. Core
+    /// #35793's `PreChecks` reason; consensus, so `-acceptnonstdtxn` does not
+    /// lift it.
+    #[error("txn-size-64")]
+    Bip54Size64,
+    /// Fewer than [`MIN_STANDARD_TX_NONWITNESS_SIZE`] bytes without the
+    /// witness: Core's `tx-size-small` (`TX_NOT_STANDARD`), which keeps a
+    /// transaction from passing for an inner node of a block's merkle tree
+    /// (CVE-2017-12842). Core checks it in `PreChecks` outside
+    /// `require_standard`, so `-acceptnonstdtxn` does not lift it.
+    #[error("tx-size-small")]
+    TxSizeSmall,
+    /// BIP 54: more than 2,500 potentially executed legacy sigops over the
+    /// inputs. Core #35793's `CheckTxInputs` reason; consensus, as
+    /// [`Self::Bip54Size64`]. Other chains count the same limit as policy
+    /// (`bad-txns-nonstandard-inputs`).
+    #[error("bad-txns-legacy-sigops")]
+    Bip54LegacySigops,
     #[error("bad-txns-premature-spend-of-coinbase")]
     PrematureCoinbaseSpend,
     /// The transaction's absolute locktime is not satisfied for the next
@@ -250,6 +273,17 @@ pub enum MempoolError {
     /// the reason (`validation.cpp`, `ReplacementChecks`).
     #[error("{0} (including sibling eviction)")]
     SiblingEviction(Box<MempoolError>),
+    /// Not a verdict about the transaction: `-privatebroadcast` is on and no
+    /// private network is reachable, so the submission is refused rather
+    /// than announced in the clear. Core's `sendrawtransaction` text, with
+    /// `RPC_MISC_ERROR`.
+    #[error("{}", crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE)]
+    PrivateBroadcastUnreachable,
+    /// Not a verdict about the transaction: the private broadcast queue
+    /// holds its cap. Core v32.1's `PRIVATE_BROADCAST_FULL`, with
+    /// `RPC_LIMIT_EXCEEDED`.
+    #[error("Private broadcast queue is full")]
+    PrivateBroadcastFull,
 }
 
 impl MempoolError {
@@ -282,6 +316,9 @@ impl MempoolError {
             // Everything else is an "invalid or rejected" verdict, which
             // Core funnels through `MEMPOOL_REJECTED` -> `-26`.
             Self::BadAmounts
+            | Self::Bip54Size64
+            | Self::TxSizeSmall
+            | Self::Bip54LegacySigops
             | Self::Script(..)
             | Self::PolicyScript(..)
             | Self::DecodeFailed
@@ -311,6 +348,8 @@ impl MempoolError {
             | Self::ReplacementDisallowed
             | Self::TooLongMempoolChain => -26,
             Self::SiblingEviction(inner) => inner.rpc_code(),
+            Self::PrivateBroadcastUnreachable => -1,
+            Self::PrivateBroadcastFull => -37,
         }
     }
 
@@ -343,6 +382,9 @@ impl MempoolError {
                 format!("mempool-script-verify-flag-failed ({s})")
             }
             MempoolError::BadAmounts => "bad-txns-in-belowout".to_string(),
+            MempoolError::Bip54Size64 => "txn-size-64".to_string(),
+            MempoolError::TxSizeSmall => "tx-size-small".to_string(),
+            MempoolError::Bip54LegacySigops => "bad-txns-legacy-sigops".to_string(),
             MempoolError::PrematureCoinbaseSpend => {
                 "bad-txns-premature-spend-of-coinbase".to_string()
             }
@@ -358,12 +400,8 @@ impl MempoolError {
             MempoolError::NonStandardWitness => "bad-witness-nonstandard".to_string(),
             MempoolError::TooManySigops(_) => "bad-txns-too-many-sigops".to_string(),
             MempoolError::InsufficientReplacementFee(..) => "insufficient fee".to_string(),
-            MempoolError::SpendsConflictingTx(..) => {
-                "bad-txns-spends-conflicting-tx".to_string()
-            }
-            MempoolError::TooManyReplacements(..) => {
-                "too many potential replacements".to_string()
-            }
+            MempoolError::SpendsConflictingTx(..) => "bad-txns-spends-conflicting-tx".to_string(),
+            MempoolError::TooManyReplacements(..) => "too many potential replacements".to_string(),
             // Core: `state.Invalid(TX_RECONSIDERABLE, "replacement-failed",
             // err_string)` — the diagram explanation is the *detail*.
             MempoolError::DoesNotImproveFeerateDiagram(..) => "replacement-failed".to_string(),
@@ -380,6 +418,10 @@ impl MempoolError {
             MempoolError::Quarantined(rule) => {
                 format!("txn-policy-quarantined: held by policy rule '{rule}'")
             }
+            MempoolError::PrivateBroadcastUnreachable => {
+                crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE.to_string()
+            }
+            MempoolError::PrivateBroadcastFull => "Private broadcast queue is full".to_string(),
         }
     }
 
@@ -388,15 +430,11 @@ impl MempoolError {
     /// when the short reason is sufficient (no extra detail).
     pub fn reject_details(&self) -> Option<String> {
         match self {
-            MempoolError::InsufficientReplacementFee(_, _, _, detail) => {
-                Some(detail.clone())
-            }
+            MempoolError::InsufficientReplacementFee(_, _, _, detail) => Some(detail.clone()),
             MempoolError::SpendsConflictingTx(detail) => Some(detail.clone()),
             MempoolError::TooManyReplacements(detail) => Some(detail.clone()),
             MempoolError::DoesNotImproveFeerateDiagram(detail) => Some(detail.clone()),
-            MempoolError::EphemeralDustFee => {
-                Some("tx with dust output must be 0-fee".to_string())
-            }
+            MempoolError::EphemeralDustFee => Some("tx with dust output must be 0-fee".to_string()),
             MempoolError::MissingEphemeralSpends(detail) => Some(detail.clone()),
             MempoolError::TrucViolation(detail) => Some(detail.clone()),
             // The replacement details open with their reason; this one's
@@ -409,6 +447,12 @@ impl MempoolError {
                 }
             }),
             MempoolError::NonStandardInputs(detail) => Some(detail.clone()),
+            // Core #35793's debug strings.
+            MempoolError::Bip54Size64 => Some(
+                "Transactions with a witness-stripped size of exactly 64 bytes are invalid."
+                    .to_string(),
+            ),
+            MempoolError::Bip54LegacySigops => Some("too many legacy sigops (BIP54)".to_string()),
             MempoolError::TooManySigops(cost) => Some(cost.to_string()),
             // Core: `strprintf("%d < %d", package_fee, min_relay_fee)`.
             MempoolError::InsufficientFee(fee, required) => Some(format!("{fee} < {required}")),
@@ -429,7 +473,12 @@ impl MempoolError {
         let reason = self.reject_reason();
         match self.reject_details() {
             None => reason,
-            Some(detail) if matches!(self, MempoolError::Script(..) | MempoolError::PolicyScript(..)) => {
+            Some(detail)
+                if matches!(
+                    self,
+                    MempoolError::Script(..) | MempoolError::PolicyScript(..)
+                ) =>
+            {
                 format!("{reason}, {detail}")
             }
             Some(detail) if detail.starts_with(&reason) => detail,
@@ -625,7 +674,10 @@ pub enum ActingOutpointView {
     /// spend. The pool trails the chain (a block is committed before
     /// `remove_for_block` takes what it confirmed or conflicted), so the
     /// answer holds at a tip only while each of these is a coin there.
-    Created { output: Option<TxOut>, rests_on: Vec<OutPoint> },
+    Created {
+        output: Option<TxOut>,
+        rests_on: Vec<OutPoint>,
+    },
     /// No acting transaction spends or creates it.
     NotInPool,
 }
@@ -663,6 +715,12 @@ pub struct MempoolInfo {
     pub max_data_carrier_size: usize,
     /// Whether bare multisig outputs are relayed (`-permitbaremultisig`).
     pub permit_bare_multisig: bool,
+    /// `-limitclustercount`: the most transactions one cluster may hold
+    /// (`getmempoolinfo.limitclustercount`).
+    pub limit_cluster_count: usize,
+    /// `-limitclustersize` in virtual bytes, as Core reports it
+    /// (`getmempoolinfo.limitclustersize`); the option itself is in kvB.
+    pub limit_cluster_size: u64,
 }
 
 /// Outcome of a ruleset re-placement pass ([`Mempool::reapply_policy`], §8).
@@ -702,6 +760,7 @@ struct StdEnter {
     fee_rate: u64,
     time: u64,
     raw_tx: Option<Arc<Transaction>>,
+    prev_amounts: Option<Arc<[u64]>>,
 }
 
 /// Load metadata for the currently-installed ruleset — the source of
@@ -898,13 +957,20 @@ struct SummaryRollup {
     ancestorfees: i64,
 }
 
+/// A map keyed by peer-chosen hashes (txids, wtxids, outpoints), hashed
+/// with SipHash under keys drawn at random for this process: Core's
+/// `SaltedTxidHasher` and `SaltedOutpointHasher`. A double-SHA256 is
+/// uniform only for whoever did not choose it; an unkeyed hasher (the
+/// `FxHash` this replaced) lets a sender grind txids or outpoints that
+/// collide in its buckets and turn each lookup into a walk (#1434).
+type SaltedMap<K, V> = HashMap<K, V>;
+
 struct MempoolInner {
-    // Keyed by already-uniform double-SHA256 hashes (Txid / OutPoint), so these
-    // use a fast hasher (`FxHashMap`) rather than the default SipHash: hashing a
-    // hash again for DoS resistance buys nothing here and showed up as a real
-    // cost in mempool graph traversals. See `get_descendants` / `collect_children`.
+    // Keyed by txids, wtxids and outpoints, which whoever builds the
+    // transaction chooses and can grind, so every map here is a
+    // [`SaltedMap`]: Core's `SaltedTxidHasher` / `SaltedOutpointHasher`.
     entries: EntryMap,
-    spends: FxHashMap<OutPoint, Txid>,
+    spends: SaltedMap<OutPoint, Txid>,
     /// Fee deltas from `prioritisetransaction` for txs not yet in the mempool.
     /// Core stores priority deltas regardless of whether the tx is resident;
     /// when the tx is later accepted the delta applies. Entries are moved into
@@ -939,7 +1005,7 @@ struct MempoolInner {
     /// txids not (yet) in the pool, matching Bitcoin Core's `mapDeltas`.
     /// When a tx enters the pool any pre-existing delta here is applied to its
     /// `MempoolEntry::fee_delta`; the entry remains so subsequent calls stack.
-    fee_deltas: FxHashMap<Txid, i64>,
+    fee_deltas: SaltedMap<Txid, i64>,
     /// Core's `m_sequence_number`: starts at 1 and goes up by one for every
     /// transaction added or removed, for any reason. `getrawmempool` reports
     /// it so a client can line a snapshot up with a notification stream.
@@ -1016,8 +1082,8 @@ impl RollingMinFee {
 /// a wtxid and the two maps are always the same size.
 #[derive(Default)]
 struct EntryMap {
-    by_txid: FxHashMap<Txid, MempoolEntry>,
-    by_wtxid: FxHashMap<Wtxid, Txid>,
+    by_txid: SaltedMap<Txid, MempoolEntry>,
+    by_wtxid: SaltedMap<Wtxid, Txid>,
     /// No entry's `time` is below this. Insertion lowers it, an in-place edit
     /// resets it to 0 (the edit may have moved a `time`), and only the expiry
     /// pass raises it, to the exact minimum it has just seen. It lets that
@@ -1031,26 +1097,34 @@ impl EntryMap {
     /// Insert or replace the entry for `txid`. A replaced entry with another
     /// witness gives up its wtxid.
     fn insert(&mut self, txid: Txid, entry: MempoolEntry) -> Option<MempoolEntry> {
-        let wtxid = entry.tx.compute_wtxid();
+        let wtxid = crate::validation::decode::wtxid(&entry.tx);
         self.time_floor = self.time_floor.min(entry.time);
         let old = self.by_txid.insert(txid, entry);
         if let Some(old) = &old {
             self.unindex(txid, old);
         }
         self.by_wtxid.insert(wtxid, txid);
-        debug_assert_eq!(self.by_wtxid.len(), self.by_txid.len(), "two entries share a wtxid");
+        debug_assert_eq!(
+            self.by_wtxid.len(),
+            self.by_txid.len(),
+            "two entries share a wtxid"
+        );
         old
     }
 
     fn remove(&mut self, txid: &Txid) -> Option<MempoolEntry> {
         let entry = self.by_txid.remove(txid)?;
         self.unindex(*txid, &entry);
-        debug_assert_eq!(self.by_wtxid.len(), self.by_txid.len(), "an entry left its wtxid behind");
+        debug_assert_eq!(
+            self.by_wtxid.len(),
+            self.by_txid.len(),
+            "an entry left its wtxid behind"
+        );
         Some(entry)
     }
 
     fn unindex(&mut self, txid: Txid, entry: &MempoolEntry) {
-        let wtxid = entry.tx.compute_wtxid();
+        let wtxid = crate::validation::decode::wtxid(&entry.tx);
         if self.by_wtxid.get(&wtxid) == Some(&txid) {
             self.by_wtxid.remove(&wtxid);
         }
@@ -1093,7 +1167,10 @@ impl EntryMap {
         if !self.by_txid.contains_key(txid) {
             return Ok(());
         }
-        if self.by_wtxid.contains_key(&tx.compute_wtxid()) {
+        if self
+            .by_wtxid
+            .contains_key(&crate::validation::decode::wtxid(tx))
+        {
             Err(MempoolError::AlreadyExists)
         } else {
             Err(MempoolError::SameNonWitnessData)
@@ -1110,7 +1187,7 @@ impl EntryMap {
 }
 
 impl std::ops::Deref for EntryMap {
-    type Target = FxHashMap<Txid, MempoolEntry>;
+    type Target = SaltedMap<Txid, MempoolEntry>;
 
     fn deref(&self) -> &Self::Target {
         &self.by_txid
@@ -1140,7 +1217,9 @@ impl TrucView for MempoolInner {
         let mut seen: HashSet<Txid> = HashSet::from([*txid]);
         let mut queue = vec![*txid];
         while let Some(current) = queue.pop() {
-            let Some(entry) = self.entries.get(&current) else { continue };
+            let Some(entry) = self.entries.get(&current) else {
+                continue;
+            };
             for input in &entry.tx.input {
                 let parent = input.previous_output.txid;
                 if self.entries.contains_key(&parent) && seen.insert(parent) {
@@ -1159,7 +1238,9 @@ impl TrucView for MempoolInner {
         let mut seen: HashSet<Txid> = HashSet::new();
         let mut queue = vec![*txid];
         while let Some(current) = queue.pop() {
-            let Some(entry) = self.entries.get(&current) else { continue };
+            let Some(entry) = self.entries.get(&current) else {
+                continue;
+            };
             for input in &entry.tx.input {
                 let parent = input.previous_output.txid;
                 if parent == *ancestor && self.entries.contains_key(&parent) {
@@ -1511,7 +1592,10 @@ where
     // Core reports a single oversized transaction against the per-transaction
     // limit instead, which is the more specific message.
     if pkg.len() > 1 {
-        let total: u64 = pkg.iter().map(|p| p.tx().weight().to_wu()).sum();
+        let total: u64 = pkg
+            .iter()
+            .map(|p| crate::validation::decode::weight(p.tx()).to_wu())
+            .sum();
         if total > MAX_PACKAGE_WEIGHT {
             return Err("package-too-large");
         }
@@ -1529,8 +1613,7 @@ where
     // or a nonexistent coin.
     for p in pkg {
         later.remove(&p.txid());
-        if p
-            .tx()
+        if p.tx()
             .input
             .iter()
             .any(|i| later.contains(&i.previous_output.txid))
@@ -1540,17 +1623,55 @@ where
     }
 
     // Two members spending one outpoint would otherwise both be accepted and
-    // leave the mempool holding a double spend.
+    // leave the mempool holding a double spend. A member with no inputs is
+    // inconsistent too, as in Core's `IsConsistentPackage`: consistency is
+    // judged by inputs, and no unconfirmed transaction may lack them.
+    //
+    // Each member's inputs are compared against earlier members only, then
+    // added as one batch, as Core's `IsConsistentPackage` does
+    // (`src/policy/packages.cpp`, v32.1). A member spending one outpoint
+    // twice itself is not a package conflict: it reaches the per-transaction
+    // checks, which refuse it as `bad-txns-inputs-duplicate`
+    // (`CheckTransaction`).
     let mut spent: HashSet<bitcoin::OutPoint> = HashSet::new();
     for p in pkg {
-        for input in &p.tx().input {
-            if !spent.insert(input.previous_output) {
-                return Err("conflict-in-package");
-            }
+        let inputs = &p.tx().input;
+        if inputs.is_empty() {
+            return Err("conflict-in-package");
         }
+        if inputs.iter().any(|i| spent.contains(&i.previous_output)) {
+            return Err("conflict-in-package");
+        }
+        spent.extend(inputs.iter().map(|i| i.previous_output));
     }
 
     Ok(())
+}
+
+/// Core's `IsChildWithParentsTree` (`src/policy/packages.cpp`): the package is
+/// one child and its direct parents, and no parent spends another parent.
+///
+/// The package is expected to be sorted, so the child is last.
+pub fn is_child_with_parents_tree(txs: &[bitcoin::Transaction]) -> bool {
+    if txs.len() < 2 {
+        return false;
+    }
+    let (parents, child) = txs.split_at(txs.len() - 1);
+    let child = &child[0];
+    let child_inputs: std::collections::HashSet<bitcoin::Txid> =
+        child.input.iter().map(|i| i.previous_output.txid).collect();
+    // Every other member must be a parent of the child…
+    let parent_txids: std::collections::HashSet<bitcoin::Txid> =
+        parents.iter().map(|t| t.compute_txid()).collect();
+    if !parent_txids.iter().all(|t| child_inputs.contains(t)) {
+        return false;
+    }
+    // …and no parent may spend another.
+    parents.iter().all(|p| {
+        !p.input
+            .iter()
+            .any(|i| parent_txids.contains(&i.previous_output.txid))
+    })
 }
 
 /// What `submitpackage` needs to answer with: Core's `package_msg`, one
@@ -1567,6 +1688,36 @@ pub struct PackageResult {
     /// wtxid, for the P2P package relay to record as Core's
     /// `ProcessPackageResult` records each member's state.
     pub member_errors: HashMap<Wtxid, MempoolError>,
+}
+
+impl PackageResult {
+    /// `submitpackage`'s answer: `package_msg`, `tx-results` and
+    /// `replaced-transactions`.
+    pub fn submitpackage_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "package_msg": self.package_msg,
+            "tx-results": self.tx_results,
+            // Core emits this unconditionally, empty when nothing was
+            // replaced; a client that reads it had to guess.
+            "replaced-transactions": self
+                .replaced
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// The txids of the members this call newly admitted: no `error`, and no
+    /// `other-wtxid` (a same-txid transaction already in the pool). These are
+    /// the ones to announce to peers.
+    pub fn newly_accepted(&self) -> Vec<Txid> {
+        self.tx_results
+            .values()
+            .filter(|entry| entry.get("error").is_none() && entry.get("other-wtxid").is_none())
+            .filter_map(|entry| entry.get("txid").and_then(|v| v.as_str()))
+            .filter_map(|txid| txid.parse().ok())
+            .collect()
+    }
 }
 
 /// A package member's refusal: the text `submitpackage` reports for it, and
@@ -1728,6 +1879,8 @@ struct AcceptedMember {
     txid: Txid,
     weight: u64,
     vsize: usize,
+    /// The BIP 141 vsize, with no sigop adjustment (`vsize_bip141`).
+    vsize_bip141: u64,
     fee: u64,
     modified_fee: u64,
     admission: Admission,
@@ -1748,6 +1901,7 @@ impl AcceptedMember {
             txid,
             weight,
             vsize: policy::weight_to_vsize(weight) as usize,
+            vsize_bip141: policy::weight_to_vsize(entry.weight as u64),
             fee: entry.fee,
             modified_fee: modified_fee(entry.fee, entry.fee_delta),
             admission,
@@ -1796,11 +1950,11 @@ impl Mempool {
         Self {
             inner: RwLock::new(MempoolInner {
                 entries: EntryMap::default(),
-                spends: FxHashMap::default(),
+                spends: SaltedMap::default(),
                 total_bytes: 0,
                 quarantine_bytes: 0,
                 unbroadcast: HashMap::new(),
-                fee_deltas: FxHashMap::default(),
+                fee_deltas: SaltedMap::default(),
                 sequence: 1,
                 rolling: Mutex::new(RollingMinFee::default()),
             }),
@@ -1845,7 +1999,8 @@ impl Mempool {
     /// mempool is loaded from disk, when a `-zmqpubrawtx` publisher is
     /// configured; every other node leaves it off and pays nothing.
     pub fn set_emit_raw_tx(&self, on: bool) {
-        self.emit_raw_tx.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.emit_raw_tx
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The transaction to put on an `Enter` event: a copy of `tx` while
@@ -1871,7 +2026,10 @@ impl Mempool {
     /// whether to retain full resolved prevout scripts for the unconfirmed SP
     /// matcher. Lock-free single atomic load in the common (cold) case.
     fn sp_gate_hot(&self) -> bool {
-        self.sp_gate.load().load(std::sync::atomic::Ordering::Acquire) > 0
+        self.sp_gate
+            .load()
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
     }
 
     /// Install the shared mempool-tweak firehose gate (Tier 1.5). Wired once at
@@ -1897,7 +2055,11 @@ impl Mempool {
     /// the mempool and carried one (admitted while a tweak gate was hot). Backs
     /// [`crate::events::publisher::MempoolTweakSource`] for the firehose bridge.
     pub fn cached_sp_tweak(&self, txid: &Txid) -> Option<TweakEntry> {
-        self.inner.read().entries.get(txid).and_then(|e| e.sp_tweak.clone())
+        self.inner
+            .read()
+            .entries
+            .get(txid)
+            .and_then(|e| e.sp_tweak.clone())
     }
 
     /// The [`SpendRecord`] for `tx`, whose inputs spend `prev_outputs` (input
@@ -1936,26 +2098,39 @@ impl Mempool {
             prev_outputs,
             crate::validation::sigops::SigOpFlags::P2shWitness,
         );
-        let prev_scripthashes: Vec<Scripthash> =
-            prev_outputs.iter().map(|o| scripthash_of(&o.script_pubkey)).collect();
+        let prev_scripthashes: Vec<Scripthash> = prev_outputs
+            .iter()
+            .map(|o| scripthash_of(&o.script_pubkey))
+            .collect();
         let prev_amounts: Vec<u64> = if prevout_meta.retains_amount() {
             prev_outputs.iter().map(|o| o.value.to_sat()).collect()
         } else {
             Vec::new()
         };
         let prev_scripts: Vec<ScriptBuf> = if prevout_meta.retains_script() {
-            prev_outputs.iter().map(|o| o.script_pubkey.clone()).collect()
+            prev_outputs
+                .iter()
+                .map(|o| o.script_pubkey.clone())
+                .collect()
         } else {
             Vec::new()
         };
         let sp_tweak: Option<TweakEntry> = if self.sp_gate_hot() || self.mempool_tweaks_hot() {
-            let spks: Vec<ScriptBuf> =
-                prev_outputs.iter().map(|o| o.script_pubkey.clone()).collect();
+            let spks: Vec<ScriptBuf> = prev_outputs
+                .iter()
+                .map(|o| o.script_pubkey.clone())
+                .collect();
             compute_tweak(tx, &spks)
         } else {
             None
         };
-        SpendRecord { sigop_cost, prev_scripthashes, prev_amounts, prev_scripts, sp_tweak }
+        SpendRecord {
+            sigop_cost,
+            prev_scripthashes,
+            prev_amounts,
+            prev_scripts,
+            sp_tweak,
+        }
     }
 
     /// Whether the operator authorized emitting full prevout `scriptPubKey`s to
@@ -2049,7 +2224,11 @@ impl Mempool {
     fn emit_evicted(&self, evicted: &[(Txid, QuarantineScope, u64)], reason: EvictReason) {
         for (txid, scope, seq) in evicted {
             if scope.is_acting() {
-                self.emit(MempoolEvent::LeaveEvicted { txid: *txid, reason, mempool_sequence: *seq });
+                self.emit(MempoolEvent::LeaveEvicted {
+                    txid: *txid,
+                    reason,
+                    mempool_sequence: *seq,
+                });
             }
         }
     }
@@ -2110,14 +2289,21 @@ impl Mempool {
     /// below the active tip and is ignored on the next start.
     pub const HEALTH_FLUSH_INTERVAL_SECS: u64 = 60;
 
-    pub(crate) fn record_block_health(&self, hash: bitcoin::BlockHash, stats: crate::mempool::health::MinedBlockStats) {
+    pub(crate) fn record_block_health(
+        &self,
+        hash: bitcoin::BlockHash,
+        stats: crate::mempool::health::MinedBlockStats,
+    ) {
         let job = {
             let mut health = self.health.lock();
             health.record(hash, stats);
             let now = crate::time::now_secs();
-            let last = self.health_flushed.load(std::sync::atomic::Ordering::Relaxed);
+            let last = self
+                .health_flushed
+                .load(std::sync::atomic::Ordering::Relaxed);
             if now >= last + Self::HEALTH_FLUSH_INTERVAL_SECS {
-                self.health_flushed.store(now, std::sync::atomic::Ordering::Relaxed);
+                self.health_flushed
+                    .store(now, std::sync::atomic::Ordering::Relaxed);
                 health.flush_job()
             } else {
                 None
@@ -2173,7 +2359,12 @@ impl Mempool {
                 .entries
                 .get(txid)
                 .filter(|e| e.scope.assists_template())
-                .map(|e| (crate::mempool::estimate::entry_own_rate(e), e.adjusted_weight()))
+                .map(|e| {
+                    (
+                        crate::mempool::estimate::entry_own_rate(e),
+                        e.adjusted_weight(),
+                    )
+                })
         });
     }
 
@@ -2184,7 +2375,7 @@ impl Mempool {
     }
 
     /// The floor every fee estimate is clamped to (sat/kvB): the rolling
-    /// minimum, the relay floor and 1 sat/vB, whichever is highest. See
+    /// minimum or the relay floor, whichever is higher. See
     /// [`crate::mempool::estimate::estimate_floor_sat_per_kvb`].
     pub fn fee_estimate_floor(&self) -> u64 {
         crate::mempool::estimate::estimate_floor_sat_per_kvb(self.min_fee(), self.min_fee_rate())
@@ -2350,10 +2541,7 @@ impl Mempool {
     /// error is returned for the caller to log — never a partial apply (I7).
     /// The caller drives re-placement ([`Self::reapply_policy`]) and promotion
     /// announcements when this returns [`PolicyReloadKind::Changed`].
-    pub fn reload_policy_file(
-        &self,
-        path: &std::path::Path,
-    ) -> Result<PolicyReloadKind, String> {
+    pub fn reload_policy_file(&self, path: &std::path::Path) -> Result<PolicyReloadKind, String> {
         let (ruleset, load) = match policy_engine::load_policy_file(path) {
             Ok(v) => v,
             Err(e) => {
@@ -2523,11 +2711,7 @@ impl Mempool {
             .entries
             .iter()
             .filter(|(_, e)| !e.scope.is_acting())
-            .filter(|(_, e)| {
-                rule.is_none_or(|want| {
-                    e.quarantine_rule.as_deref() == Some(want)
-                })
-            })
+            .filter(|(_, e)| rule.is_none_or(|want| e.quarantine_rule.as_deref() == Some(want)))
             .map(|(txid, e)| QuarantineListEntry {
                 // Use the map key — recomputing the txid per entry re-hashes the
                 // whole transaction for no reason.
@@ -2564,13 +2748,12 @@ impl Mempool {
             return None;
         }
         let mut seen: HashSet<Txid> = HashSet::new();
-        let depends: Vec<Txid> = e
-            .tx
-            .input
-            .iter()
-            .map(|i| i.previous_output.txid)
-            .filter(|p| inner.entries.contains_key(p) && seen.insert(*p))
-            .collect();
+        let depends: Vec<Txid> =
+            e.tx.input
+                .iter()
+                .map(|i| i.previous_output.txid)
+                .filter(|p| inner.entries.contains_key(p) && seen.insert(*p))
+                .collect();
         Some(QuarantineEntryDetail {
             txid: *txid,
             rule: e
@@ -2594,7 +2777,7 @@ impl Mempool {
     /// sweep (impossible without a cycle) is appended so nothing is dropped.
     /// Used by [`Self::reapply_policy`] so a parent's recomputed scope is visible
     /// when its child is re-evaluated (§7 infectious propagation).
-    fn topological_order(entries: &FxHashMap<Txid, MempoolEntry>) -> Vec<Txid> {
+    fn topological_order(entries: &SaltedMap<Txid, MempoolEntry>) -> Vec<Txid> {
         // Direct in-mempool parents (deduped) and the reverse child edges.
         let mut parents: HashMap<Txid, HashSet<Txid>> = HashMap::with_capacity(entries.len());
         let mut children: HashMap<Txid, Vec<Txid>> = HashMap::new();
@@ -2666,7 +2849,7 @@ impl Mempool {
         let ruleset = self.policy.load_full();
         let policy_active = ruleset.as_ref().map(|r| !r.is_empty()).unwrap_or(false);
         let tip_height = chain_state.tip_height();
-        let network = chain_state.network;
+        let chain = chain_state.chain;
 
         let mut promoted: Vec<Txid> = Vec::new();
         // (txid, new scope, responsible rule) — for the Demoted event.
@@ -2695,13 +2878,17 @@ impl Mempool {
                 .map(|(t, _)| *t)
                 .collect();
             let order = Self::topological_order(&inner.entries);
+            // The spent output values of each tx held before the reload, in
+            // input order: an `Enter` for one it promotes carries them, as
+            // admission's does, for the address index.
+            let mut held_amounts: HashMap<Txid, Arc<[u64]>> = HashMap::new();
 
             for txid in order {
-                let (tx, fee, fee_rate, weight, source, old_scope) =
-                    match inner.entries.get(&txid) {
-                        Some(e) => (e.tx.clone(), e.fee, e.fee_rate, e.weight, e.source, e.scope),
-                        None => continue,
-                    };
+                let (tx, fee, fee_rate, weight, source, old_scope) = match inner.entries.get(&txid)
+                {
+                    Some(e) => (e.tx.clone(), e.fee, e.fee_rate, e.weight, e.source, e.scope),
+                    None => continue,
+                };
 
                 // Re-resolve prevouts (confirmed coins or in-mempool parents),
                 // exactly as admission does, and note the direct in-mempool
@@ -2751,18 +2938,34 @@ impl Mempool {
                     );
                     continue;
                 }
+                if !prior_visible.contains(&txid) {
+                    held_amounts.insert(
+                        txid,
+                        prev_outputs.iter().map(|o| o.value.to_sat()).collect(),
+                    );
+                }
 
                 // Own scope from the verdict.
                 let (own_scope, own_rule): (QuarantineScope, Option<String>) = if policy_active {
                     let rs = ruleset.as_ref().expect("policy_active ⇒ Some");
                     let ctx = PolicyCtx {
-                        network,
+                        chain,
                         height: tip_height,
                         mempool_bytes: inner.total_bytes,
                     };
                     match policy_engine::evaluate(
-                        rs, &tx, &txid, &prev_outputs, &prev_is_coinbase, fee, fee_rate, weight,
-                        &cfg, ctx, source, false,
+                        rs,
+                        &tx,
+                        &txid,
+                        &prev_outputs,
+                        &prev_is_coinbase,
+                        fee,
+                        fee_rate,
+                        weight,
+                        &cfg,
+                        ctx,
+                        source,
+                        false,
                     ) {
                         satd_policy::Verdict::Allow { .. } | satd_policy::Verdict::Pass => {
                             (QuarantineScope::acting(), None)
@@ -2841,11 +3044,21 @@ impl Mempool {
             // that overflowed, only the overflow amount.
             if inner.acting_bytes() > cfg.max_size_bytes {
                 let over = inner.acting_bytes() - cfg.max_size_bytes;
-                evicted.extend(Self::evict_lowest_fee_entries(&mut inner, over, false, cfg.incremental_relay_fee));
+                evicted.extend(Self::evict_lowest_fee_entries(
+                    &mut inner,
+                    over,
+                    false,
+                    cfg.incremental_relay_fee,
+                ));
             }
             if inner.quarantine_bytes > cfg.quarantine_max_bytes {
                 let over = inner.quarantine_bytes - cfg.quarantine_max_bytes;
-                evicted.extend(Self::evict_lowest_fee_entries(&mut inner, over, true, cfg.incremental_relay_fee));
+                evicted.extend(Self::evict_lowest_fee_entries(
+                    &mut inner,
+                    over,
+                    true,
+                    cfg.incremental_relay_fee,
+                ));
             }
 
             // Net visibility diff for the standard (acting-only) surfaces,
@@ -2877,6 +3090,7 @@ impl Mempool {
                         fee_rate: e.fee_rate,
                         time: e.time,
                         raw_tx: self.raw_tx_for_event(&e.tx),
+                        prev_amounts: held_amounts.remove(txid),
                     });
                 }
             }
@@ -2916,7 +3130,10 @@ impl Mempool {
 
         let now = crate::time::now_secs();
         for txid in &promoted {
-            self.emit_quarantine(QuarantineEvent::Promoted { txid: *txid, time: now });
+            self.emit_quarantine(QuarantineEvent::Promoted {
+                txid: *txid,
+                time: now,
+            });
         }
         for (txid, scope, rule) in &demoted {
             self.emit_quarantine(QuarantineEvent::Demoted {
@@ -2950,6 +3167,7 @@ impl Mempool {
                 time: e.time,
                 mempool_sequence: seq,
                 raw_tx: e.raw_tx,
+                prev_amounts: e.prev_amounts,
             });
             seq += 1;
         }
@@ -2983,9 +3201,54 @@ impl Mempool {
     /// standardness path (an `allow` rule may forgive these) and the eager path
     /// share one definition and can never drift. Consensus rules are **not** here
     /// — those are never exemptable (§6.2 floor).
+    /// The witness-stripped size floor, in Core's `PreChecks` order (#35793):
+    /// exactly 64 bytes is BIP 54's consensus `txn-size-64` where the chain
+    /// enforces it (testnet5, regtest under `-test=bip54`); anything under
+    /// [`MIN_STANDARD_TX_NONWITNESS_SIZE`] is otherwise `tx-size-small` on
+    /// every chain. Neither is lifted by `-acceptnonstdtxn` or forgiven by
+    /// an `allow` rule.
+    fn check_nonwitness_size(
+        tx: &Transaction,
+        chain: crate::chain::Chain,
+    ) -> Result<(), MempoolError> {
+        let stripped = tx.base_size();
+        if crate::validation::pow::enforces_bip54(chain)
+            && stripped == crate::chain::connect::BIP54_INVALID_TX_NONWITNESS_SIZE
+        {
+            return Err(MempoolError::Bip54Size64);
+        }
+        if stripped < MIN_STANDARD_TX_NONWITNESS_SIZE {
+            return Err(MempoolError::TxSizeSmall);
+        }
+        Ok(())
+    }
+
+    /// BIP 54's legacy sigop limit where the chain enforces it, as consensus
+    /// (Core #35793's `CheckTxInputs`, right after the inputs resolve).
+    /// Elsewhere the same count stays policy, in
+    /// [`Self::check_spend_standardness`].
+    fn check_bip54_sigops(
+        tx: &Transaction,
+        prev_outputs: &[TxOut],
+        chain: crate::chain::Chain,
+    ) -> Result<(), MempoolError> {
+        if crate::validation::pow::enforces_bip54(chain)
+            && !crate::validation::sigops::within_bip54_sigop_limit(
+                tx,
+                prev_outputs.iter().map(|p| p.script_pubkey.as_script()),
+            )
+        {
+            return Err(MempoolError::Bip54LegacySigops);
+        }
+        Ok(())
+    }
+
     /// Core's `ValidateInputsStandardness` then `IsWitnessStandard`, over the
     /// outputs `tx` spends.
-    fn check_spend_standardness(tx: &Transaction, prev_outputs: &[TxOut]) -> Result<(), MempoolError> {
+    fn check_spend_standardness(
+        tx: &Transaction,
+        prev_outputs: &[TxOut],
+    ) -> Result<(), MempoolError> {
         super::input_policy::validate_inputs_standardness(tx, prev_outputs)
             .map_err(MempoolError::NonStandardInputs)?;
         if tx.input.iter().any(|i| !i.witness.is_empty())
@@ -3014,6 +3277,31 @@ impl Mempool {
         Ok(())
     }
 
+    /// Core's `CheckFinalTxAtTip`: `IsFinalTx(tx, tip_height + 1, tip MTP)`.
+    /// Final iff the locktime is zero, the locktime is *strictly* below the
+    /// cutoff — the next block's height for height locktimes, the tip's MTP
+    /// for time locktimes (BIP 113 semantics, which the policy layer applies
+    /// unconditionally as Core does) — or every input's sequence is
+    /// SEQUENCE_FINAL.
+    fn is_final_at_next_block(tx: &Transaction, chain_state: &ChainState) -> bool {
+        let next_height = chain_state.tip_height() + 1;
+        let locktime = tx.lock_time.to_consensus_u32();
+        if locktime == 0
+            || tx
+                .input
+                .iter()
+                .all(|i| i.sequence == bitcoin::Sequence::MAX)
+        {
+            return true;
+        }
+        let cutoff = if locktime < 500_000_000 {
+            next_height
+        } else {
+            chain_state.get_median_time_past(next_height)
+        };
+        locktime < cutoff
+    }
+
     fn check_standardness(
         tx: &Transaction,
         cfg: &MempoolConfig,
@@ -3033,7 +3321,35 @@ impl Mempool {
             return Err(MempoolError::Validation("tx-size".to_string()));
         }
 
-        // Dust output check. Core's `IsStandardTx` (`src/policy/policy.cpp`)
+        // Output scripts, in output order, as Core's `IsStandardTx`
+        // (`src/policy/policy.cpp`): a script `Solver` calls NONSTANDARD is
+        // `scriptpubkey`; a NULL_DATA output spends from one datacarrier byte
+        // budget shared by every NULL_DATA output in the transaction
+        // (`-datacarriersize`, 0 under `-datacarrier=0`), so a transaction may
+        // carry several OP_RETURN outputs as long as their scripts fit
+        // together (Core v30); a bare multisig under `-permitbaremultisig=0`
+        // is `bare-multisig`. The first failing output decides the reason.
+        let mut datacarrier_bytes_left = if cfg.data_carrier {
+            cfg.data_carrier_size
+        } else {
+            0
+        };
+        for output in &tx.output {
+            let spk = &output.script_pubkey;
+            if !policy::is_standard_output_script(spk, true) {
+                return Err(MempoolError::Validation("scriptpubkey".to_string()));
+            }
+            if policy::is_null_data(spk) {
+                if spk.len() > datacarrier_bytes_left {
+                    return Err(MempoolError::NonStandardOpReturn);
+                }
+                datacarrier_bytes_left -= spk.len();
+            } else if !cfg.permit_bare_multisig && policy::is_standard_bare_multisig(spk) {
+                return Err(MempoolError::Validation("bare-multisig".to_string()));
+            }
+        }
+
+        // Dust output check, after the outputs as in Core. Core's `IsStandardTx` (`src/policy/policy.cpp`)
         // permits up to `MAX_DUST_OUTPUTS_PER_TX` dust outputs — one — so that
         // a zero-fee ephemeral-dust parent stays standard; the zero-fee
         // requirement on that one output is `PreCheckEphemeralTx`'s job, and
@@ -3046,35 +3362,6 @@ impl Mempool {
         // and no output is dust, which is exactly how Core switches it off.
         if Self::count_dust_outputs(tx, cfg.dust_relay_fee) > policy::MAX_DUST_OUTPUTS_PER_TX {
             return Err(MempoolError::Dust);
-        }
-
-        // OP_RETURN limits (configurable via -datacarrier and -datacarriersize).
-        if !cfg.data_carrier {
-            for output in &tx.output {
-                if output.script_pubkey.is_op_return() {
-                    return Err(MempoolError::NonStandardOpReturn);
-                }
-            }
-        } else {
-            let mut op_return_count = 0;
-            for output in &tx.output {
-                if output.script_pubkey.is_op_return() {
-                    op_return_count += 1;
-                    if op_return_count > 1 {
-                        return Err(MempoolError::NonStandardOpReturn);
-                    }
-                    if output.script_pubkey.len() > cfg.data_carrier_size {
-                        return Err(MempoolError::NonStandardOpReturn);
-                    }
-                }
-            }
-        }
-
-        // Non-standard output scripts.
-        for output in &tx.output {
-            if !policy::is_standard_output_script(&output.script_pubkey, cfg.permit_bare_multisig) {
-                return Err(MempoolError::Validation("scriptpubkey".to_string()));
-            }
         }
 
         Ok(())
@@ -3115,13 +3402,16 @@ impl Mempool {
     /// Run `f` over every entry, under one read lock and without copying
     /// any: for callers that need a handful of entries, or something derived
     /// from all of them. `f` must not call back into the mempool.
-    pub fn with_entries<R>(&self, f: impl FnOnce(&FxHashMap<Txid, MempoolEntry>) -> R) -> R {
+    pub fn with_entries<R>(&self, f: impl FnOnce(&SaltedMap<Txid, MempoolEntry>) -> R) -> R {
         f(&self.inner.read().entries)
     }
 
     /// [`Self::with_entries`] without waiting: `None` when a writer holds the
     /// pool, for a caller that would rather skip the work than stall.
-    pub fn try_with_entries<R>(&self, f: impl FnOnce(&FxHashMap<Txid, MempoolEntry>) -> R) -> Option<R> {
+    pub fn try_with_entries<R>(
+        &self,
+        f: impl FnOnce(&SaltedMap<Txid, MempoolEntry>) -> R,
+    ) -> Option<R> {
         self.inner.try_read().map(|inner| f(&inner.entries))
     }
 
@@ -3182,7 +3472,8 @@ impl Mempool {
         let mut returned: HashSet<Txid> = HashSet::new();
         let mut order = Vec::new();
         for tx in txs {
-            match self.accept_reorged_with(tx.clone(), chain_state, script_verifier, &mut returned) {
+            match self.accept_reorged_with(tx.clone(), chain_state, script_verifier, &mut returned)
+            {
                 Ok(txid) => order.push(txid),
                 Err(e) => tracing::debug!(
                     txid = %tx.compute_txid(),
@@ -3204,7 +3495,11 @@ impl Mempool {
         returned: &mut HashSet<Txid>,
     ) -> Result<Txid, MempoolError> {
         let _admission = self.admission.lock();
-        let mut pkg = PackageAdmit { skip_truc: true, reorg_returned: Some(std::mem::take(returned)), ..Default::default() };
+        let mut pkg = PackageAdmit {
+            skip_truc: true,
+            reorg_returned: Some(std::mem::take(returned)),
+            ..Default::default()
+        };
         let result = self.accept_transaction_led(
             tx,
             chain_state,
@@ -3324,41 +3619,14 @@ impl Mempool {
 
         // Must not be coinbase
         if tx.is_coinbase() {
-            return Err(MempoolError::Validation(
-                "coinbase not accepted in mempool".to_string(),
-            ));
-        }
-
-        // Absolute finality with next-block semantics (#588; Core:
-        // `CheckFinalTxAtTip` → `IsFinalTx(tx, tip_height + 1, tip MTP)`).
-        // A transaction the next block cannot legally include would flow
-        // straight into `getblocktemplate` and mine an invalid block.
-        // Final iff the locktime is zero, the locktime is *strictly* below
-        // the cutoff — the next block's height for height locktimes, the
-        // tip's MTP for time locktimes (BIP 113 semantics, which the
-        // policy layer applies unconditionally as Core does) — or every
-        // input's sequence is SEQUENCE_FINAL.
-        let next_height = chain_state.tip_height() + 1;
-        let locktime = tx.lock_time.to_consensus_u32();
-        if locktime > 0
-            && !tx
-                .input
-                .iter()
-                .all(|i| i.sequence == bitcoin::Sequence::MAX)
-        {
-            let cutoff = if locktime < 500_000_000 {
-                next_height
-            } else {
-                chain_state.get_median_time_past(next_height)
-            };
-            if locktime >= cutoff {
-                return Err(MempoolError::NonFinal);
-            }
+            // Core's `PreChecks`: `coinbase`, `TX_CONSENSUS`.
+            return Err(MempoolError::Validation("coinbase".to_string()));
         }
 
         // BIP 68 gate for the per-input checks during resolution below.
         // The version comparison is unsigned, as in Core's
         // `static_cast<uint32_t>(tx.nVersion) >= 2`.
+        let next_height = chain_state.tip_height() + 1;
         let bip68_enforced = (tx.version.0 as u32) >= 2;
         let tip_mtp = chain_state.get_median_time_past(next_height);
 
@@ -3388,6 +3656,18 @@ impl Mempool {
             } else {
                 return Err(e);
             }
+        }
+        // After `IsStandardTx`, as Core's `PreChecks`; never forgiven.
+        Self::check_nonwitness_size(&tx, chain_state.chain)?;
+
+        // Absolute finality with next-block semantics (#588; Core:
+        // `CheckFinalTxAtTip` → `IsFinalTx(tx, tip_height + 1, tip MTP)`),
+        // after standardness as in Core's `PreChecks`, so a transaction that
+        // is both non-standard and non-final reports the standardness reason.
+        // A transaction the next block cannot legally include would flow
+        // straight into `getblocktemplate` and mine an invalid block.
+        if !Self::is_final_at_next_block(&tx, chain_state) {
+            return Err(MempoolError::NonFinal);
         }
 
         let tx_size = bitcoin::consensus::serialize(&tx).len();
@@ -3436,15 +3716,15 @@ impl Mempool {
                 continue;
             }
             let sweeps_all = dust_indices.iter().all(|&di| {
-                tx.input.iter().any(|i| {
-                    i.previous_output.txid == parent_txid && i.previous_output.vout == di
-                })
+                tx.input
+                    .iter()
+                    .any(|i| i.previous_output.txid == parent_txid && i.previous_output.vout == di)
             });
             if !sweeps_all {
                 return Err(MempoolError::MissingEphemeralSpends(format!(
                     "missing-ephemeral-spends, tx {txid} (wtxid={}) did not spend parent's \
                      ephemeral dust",
-                    tx.compute_wtxid()
+                    crate::validation::decode::wtxid(&tx)
                 )));
             }
         }
@@ -3528,6 +3808,7 @@ impl Mempool {
 
             return Err(MempoolError::MissingInputs);
         }
+        Self::check_bip54_sigops(&tx, &prev_outputs, chain_state.chain)?;
 
         // Before `ancestors` becomes the transitive set: the TRUC rules read
         // the direct parents.
@@ -3614,16 +3895,21 @@ impl Mempool {
 
         // Apply any deferred standardness error now that the fee rate check
         // has passed.
-        if !has_allow
-            && let Some(e) = deferred_nonstd.take()
-        {
+        if !has_allow && let Some(e) = deferred_nonstd.take() {
             return Err(e);
         }
 
         // TRUC, then RBF, as Core's `PreChecks` ends and `ReplacementChecks`
         // follows: a sibling the TRUC rules offer for eviction is replaced
         // under the same rules as a conflict.
-        let sibling = Self::truc_admission(&inner, &tx, adj_weight, &mempool_parents, &mut conflicts, pkg)?;
+        let sibling = Self::truc_admission(
+            &inner,
+            &tx,
+            adj_weight,
+            &mempool_parents,
+            &mut conflicts,
+            pkg,
+        )?;
         let mut evicted: HashSet<Txid> = HashSet::new();
         if !conflicts.is_empty() && pkg.package_rbf {
             evicted = Self::rbf_conflict_set(&inner, &conflicts, usize::MAX)
@@ -3632,17 +3918,15 @@ impl Mempool {
         } else if !conflicts.is_empty() {
             let new_fee = modified_fee(fee, fee_delta);
             evicted = Self::rbf_check(
-                &inner,
-                &cfg,
-                &tx,
-                &txid,
-                adj_weight,
-                new_fee,
-                &conflicts,
-                &ancestors,
-                sibling,
+                &inner, &cfg, &tx, &txid, adj_weight, new_fee, &conflicts, &ancestors, sibling,
             )
-            .map_err(|e| if sibling.is_some() { e.including_sibling_eviction() } else { e })?;
+            .map_err(|e| {
+                if sibling.is_some() {
+                    e.including_sibling_eviction()
+                } else {
+                    e
+                }
+            })?;
         }
         // A transaction a reorg returns is held to them too: Core runs
         // `CheckMemPoolPolicyLimits` whatever `bypass_limits` says. The
@@ -3650,7 +3934,14 @@ impl Mempool {
         // cluster yet, as they are not in Core's, whose `TxGraph` links
         // them after the reorg; `trim_reorged_clusters` then cuts back a
         // cluster that comes out past the limits.
-        Self::check_cluster_limits(&inner, &cfg, &mempool_parents, adj_weight, &evicted, pkg.reorg_returned.as_ref())?;
+        Self::check_cluster_limits(
+            &inner,
+            &cfg,
+            &mempool_parents,
+            adj_weight,
+            &evicted,
+            pkg.reorg_returned.as_ref(),
+        )?;
 
         // ── DSL evaluation (§7 step 6) ──────────────────────────────────────
         // The single policy eval point: after the DoS floor (fee / RBF / ancestor
@@ -3668,7 +3959,7 @@ impl Mempool {
                 .as_ref()
                 .expect("policy_active is set only when the ruleset is Some");
             let ctx = PolicyCtx {
-                network: chain_state.network,
+                chain: chain_state.chain,
                 height: tip_height,
                 mempool_bytes: inner.total_bytes,
             };
@@ -3761,12 +4052,9 @@ impl Mempool {
         // the displaced acting tx). Acting submissions may still replace either
         // class; acting takes priority over a conflicting held tx.
         if scope.is_quarantined()
-            && conflicts.iter().any(|c| {
-                inner
-                    .entries
-                    .get(c)
-                    .is_some_and(|e| e.scope.is_acting())
-            })
+            && conflicts
+                .iter()
+                .any(|c| inner.entries.get(c).is_some_and(|e| e.scope.is_acting()))
         {
             return Err(MempoolError::ConflictingSpend);
         }
@@ -3849,15 +4137,22 @@ impl Mempool {
         // relayer is penalised, from a merely non-standard one, at no cost
         // beyond the two passes an accepted transaction takes anyway.
         // Use tip_height + 1 since the tx will be mined in the next block
-        if let Err(e) = script_verifier.verify_transaction_unnamed(&tx, &prev_outputs, tip_height + 1) {
+        let at = crate::validation::script::ScriptContext::unmined(tip_height + 1);
+        if let Err(e) = script_verifier.verify_transaction_unnamed(&tx, &prev_outputs, at) {
             // Naming the script error can mean running the second engine over
             // the input. Nothing has changed in the pool, so release it first.
             drop(inner);
-            let e = script_verifier.name_failure(&tx, &prev_outputs, tip_height + 1, e);
-            return Err(MempoolError::Script(e.reason().to_string(), e.core_debug_string(&tx)));
+            let e = script_verifier.name_failure(&tx, &prev_outputs, at, e);
+            return Err(MempoolError::Script(
+                e.reason().to_string(),
+                e.core_debug_string(&tx),
+            ));
         }
         if let Err(e) = script_verifier.verify_policy(&tx, &prev_outputs) {
-            return Err(MempoolError::PolicyScript(e.reason().to_string(), e.core_debug_string(&tx)));
+            return Err(MempoolError::PolicyScript(
+                e.reason().to_string(),
+                e.core_debug_string(&tx),
+            ));
         }
 
         let mut evicted_full_pool: Vec<(Txid, QuarantineScope, u64)> = Vec::new();
@@ -3920,7 +4215,8 @@ impl Mempool {
                 }
                 tracing::info!(%evict_txid, "RBF: evicted conflicting transaction");
                 if pkg.hold_events {
-                    pkg.evicted_entries.push((*evict_txid, evict_entry.clone(), unbroadcast));
+                    pkg.evicted_entries
+                        .push((*evict_txid, evict_entry.clone(), unbroadcast));
                 }
                 replaced_txs.push(evict_entry.tx);
                 pkg.replaced.push(*evict_txid);
@@ -3936,14 +4232,28 @@ impl Mempool {
         }
 
         // Sigop cost and prevout metadata, the same for every admission path.
-        let SpendRecord { sigop_cost, prev_scripthashes, prev_amounts, prev_scripts, sp_tweak } =
-            self.spend_record(cfg.prevout_meta, &tx, &prev_outputs);
+        let SpendRecord {
+            sigop_cost,
+            prev_scripthashes,
+            prev_amounts,
+            prev_scripts,
+            sp_tweak,
+        } = self.spend_record(cfg.prevout_meta, &tx, &prev_outputs);
 
         let vsize_u64 = policy::weight_to_vsize(adj_weight);
         // Apply any pre-set `prioritisetransaction` delta for this txid.
         let preset_delta = inner.fee_deltas.get(&txid).copied().unwrap_or(0);
         // A quarantined admission emits no `Enter`, so it needs no copy.
-        let raw_tx = if scope.is_quarantined() { None } else { self.raw_tx_for_event(&tx) };
+        let raw_tx = if scope.is_quarantined() {
+            None
+        } else {
+            self.raw_tx_for_event(&tx)
+        };
+        // The spent output values for the `Enter`, which the address index
+        // takes them from (#1459); `prev_amounts` above keeps them on the
+        // entry only under `streamprevoutmeta`.
+        let enter_amounts: Option<Arc<[u64]>> = (!scope.is_quarantined())
+            .then(|| prev_outputs.iter().map(|o| o.value.to_sat()).collect());
         // The number this insert takes (`account_insert` below). A
         // transaction a reorg returns takes 0, as with Core's
         // `bypass_limits`: it was in a block, so a peer may fetch it before
@@ -4045,6 +4355,7 @@ impl Mempool {
                 time: now,
                 mempool_sequence,
                 raw_tx,
+                prev_amounts: enter_amounts,
             };
             if hold {
                 pkg.held.push(enter);
@@ -4376,7 +4687,16 @@ impl Mempool {
     /// The graph [`clusters`] works on: `txids` (sorted here, so the
     /// result does not depend on the caller's order), each with its parents
     /// among them.
-    fn cluster_graph(inner: &MempoolInner, mut txids: Vec<Txid>) -> clusters::Graph {
+    fn cluster_graph(inner: &MempoolInner, txids: Vec<Txid>) -> clusters::Graph {
+        Self::cluster_graph_with(inner, txids, |e| modified_fee(e.fee, e.fee_delta) as i64)
+    }
+
+    /// [`Self::cluster_graph`], each transaction's fee given by `fee`.
+    fn cluster_graph_with(
+        inner: &MempoolInner,
+        mut txids: Vec<Txid>,
+        fee: impl Fn(&MempoolEntry) -> i64,
+    ) -> clusters::Graph {
         txids.sort_unstable();
         let index: HashMap<Txid, usize> = txids.iter().enumerate().map(|(i, t)| (*t, i)).collect();
         let mut ff = Vec::with_capacity(txids.len());
@@ -4384,11 +4704,14 @@ impl Mempool {
         for txid in &txids {
             let e = &inner.entries[txid];
             ff.push(crate::mempool::feefrac::FeeFrac::new(
-                modified_fee(e.fee, e.fee_delta) as i64,
+                fee(e),
                 e.adjusted_weight() as i64,
             ));
             let mut mine: Vec<usize> =
-                e.tx.input.iter().filter_map(|i| index.get(&i.previous_output.txid).copied()).collect();
+                e.tx.input
+                    .iter()
+                    .filter_map(|i| index.get(&i.previous_output.txid).copied())
+                    .collect();
             mine.sort_unstable();
             mine.dedup();
             parents.push(mine);
@@ -4401,15 +4724,127 @@ impl Mempool {
     /// the map instead gave an order that changed whenever a reorg put the
     /// same transactions back.
     fn acting_mining_order(inner: &MempoolInner) -> Vec<Txid> {
-        let acting: Vec<Txid> =
-            inner.entries.iter().filter(|(_, v)| v.scope.is_acting()).map(|(k, _)| *k).collect();
+        let acting: Vec<Txid> = inner
+            .entries
+            .iter()
+            .filter(|(_, v)| v.scope.is_acting())
+            .map(|(k, _)| *k)
+            .collect();
         let g = Self::cluster_graph(inner, acting);
-        clusters::mining_order(&g).into_iter().map(|i| g.txids[i]).collect()
+        clusters::mining_order(&g)
+            .into_iter()
+            .map(|i| g.txids[i])
+            .collect()
     }
 
     /// [`Self::acting_mining_order`], for `getrawmempool`.
     pub fn acting_txids_in_mining_order(&self) -> Vec<Txid> {
         Self::acting_mining_order(&self.inner.read())
+    }
+
+    /// The fee and sigop-adjusted weight of the chunk `txid` is mined in
+    /// ([`clusters::chunk_feerates`]), for `getmempoolentry`'s
+    /// `fees.chunk` and `chunkweight`. The cluster is every acting
+    /// transaction `txid` reaches through spends either way. Fees are
+    /// modified fees, signed as Core's `GetModifiedFee` is: Core v32.1
+    /// reports a chunk a negative `prioritisetransaction` delta drags below
+    /// zero with its negative fee, and the chunk then takes in descendants
+    /// a clamped zero would leave out. `None` if `txid` is not an acting
+    /// entry.
+    ///
+    /// One linearization answers for the whole cluster, so every member's
+    /// chunk goes into `cache`, and a later member of the same call is
+    /// answered from it: the verbose views ask once per entry, and would
+    /// otherwise linearize a cluster once per member.
+    fn chunk_feerate(
+        inner: &MempoolInner,
+        txid: &Txid,
+        cache: &mut ChunkCache,
+    ) -> Option<crate::mempool::feefrac::FeeFrac> {
+        let acting = |t: &Txid| inner.entries.get(t).is_some_and(|e| e.scope.is_acting());
+        if !acting(txid) {
+            return None;
+        }
+        if let Some(ff) = cache.0.get(txid) {
+            return Some(*ff);
+        }
+        let g = Self::signed_cluster_graph(inner, txid);
+        let chunks = clusters::chunk_feerates(&g);
+        cache
+            .0
+            .extend(g.txids.iter().copied().zip(chunks.iter().copied()));
+        Some(cache.0[txid])
+    }
+
+    /// The cluster of the acting transaction `txid`: every acting
+    /// transaction it reaches through spends either way, with modified
+    /// fees signed as Core's `GetModifiedFee` is (see
+    /// [`Self::chunk_feerate`]).
+    fn signed_cluster_graph(inner: &MempoolInner, txid: &Txid) -> clusters::Graph {
+        let acting = |t: &Txid| inner.entries.get(t).is_some_and(|e| e.scope.is_acting());
+        let mut cluster: HashSet<Txid> = HashSet::from([*txid]);
+        let mut queue = vec![*txid];
+        let mut buf: Vec<Txid> = Vec::new();
+        while let Some(current) = queue.pop() {
+            buf.clear();
+            Self::collect_children(inner, &current, &mut buf);
+            buf.extend(
+                inner.entries[&current]
+                    .tx
+                    .input
+                    .iter()
+                    .map(|i| i.previous_output.txid),
+            );
+            for next in buf.drain(..) {
+                if acting(&next) && cluster.insert(next) {
+                    queue.push(next);
+                }
+            }
+        }
+        Self::cluster_graph_with(inner, cluster.into_iter().collect(), |e| {
+            signed_modified_fee(e.fee, e.fee_delta)
+        })
+    }
+
+    /// Core's `getmempoolcluster`: the cluster of the acting transaction
+    /// `txid` as its chunks, in linearization order, each with its
+    /// transactions and its summed modified fee and sigop-adjusted weight
+    /// ([`clusters::cluster_chunks`]). Fees are signed, as for the chunk
+    /// fields of `getmempoolentry`. `None` if `txid` is not an acting
+    /// entry: a quarantined transaction is as invisible here as in
+    /// `getmempoolentry`.
+    pub fn mempool_cluster(
+        &self,
+        txid: &Txid,
+    ) -> Option<Vec<(Vec<Txid>, crate::mempool::feefrac::FeeFrac)>> {
+        let inner = self.inner.read();
+        if !inner.entries.get(txid).is_some_and(|e| e.scope.is_acting()) {
+            return None;
+        }
+        let g = Self::signed_cluster_graph(&inner, txid);
+        Some(
+            clusters::cluster_chunks(&g)
+                .into_iter()
+                .map(|(txs, ff)| (txs.into_iter().map(|i| g.txids[i]).collect(), ff))
+                .collect(),
+        )
+    }
+
+    /// Core's `getmempoolfeeratediagram` (`CTxMemPool::GetFeerateDiagram`):
+    /// the cumulative modified fee and sigop-adjusted weight after each
+    /// chunk of the acting mempool, in mining order, from zero
+    /// ([`clusters::feerate_diagram`]). Fees are signed, as Core's are.
+    pub fn feerate_diagram(&self) -> Vec<crate::mempool::feefrac::FeeFrac> {
+        let inner = self.inner.read();
+        let acting: Vec<Txid> = inner
+            .entries
+            .iter()
+            .filter(|(_, v)| v.scope.is_acting())
+            .map(|(k, _)| *k)
+            .collect();
+        let g =
+            Self::cluster_graph_with(&inner, acting, |e| signed_modified_fee(e.fee, e.fee_delta));
+        clusters::feerate_diagram(&g)
     }
 
     /// Core's trim after a reorg (`UpdateTransactionsFromBlock`, then
@@ -4423,19 +4858,31 @@ impl Mempool {
     pub fn trim_reorged_clusters(&self, returned: &[Txid]) {
         let (max_count, max_weight) = {
             let cfg = self.config.read();
-            (cfg.max_cluster_count, cfg.max_cluster_vsize.saturating_mul(4))
+            (
+                cfg.max_cluster_count,
+                cfg.max_cluster_vsize.saturating_mul(4),
+            )
         };
         let evicted = {
             let mut inner = self.inner.write();
             // The clusters the returned transactions are in.
             let mut region: HashSet<Txid> = HashSet::new();
-            let mut queue: Vec<Txid> =
-                returned.iter().filter(|t| inner.entries.contains_key(*t) && region.insert(**t)).copied().collect();
+            let mut queue: Vec<Txid> = returned
+                .iter()
+                .filter(|t| inner.entries.contains_key(*t) && region.insert(**t))
+                .copied()
+                .collect();
             let mut buf: Vec<Txid> = Vec::new();
             while let Some(current) = queue.pop() {
                 buf.clear();
                 Self::collect_children(&inner, &current, &mut buf);
-                buf.extend(inner.entries[&current].tx.input.iter().map(|i| i.previous_output.txid));
+                buf.extend(
+                    inner.entries[&current]
+                        .tx
+                        .input
+                        .iter()
+                        .map(|i| i.previous_output.txid),
+                );
                 for next in buf.drain(..) {
                     if inner.entries.contains_key(&next) && region.insert(next) {
                         queue.push(next);
@@ -4448,8 +4895,10 @@ impl Mempool {
             let g = Self::cluster_graph(&inner, region.into_iter().collect());
             let returned: HashSet<&Txid> = returned.iter().collect();
             let is_returned: Vec<bool> = g.txids.iter().map(|t| returned.contains(t)).collect();
-            let mut doomed: Vec<Txid> =
-                clusters::trim(&g, &is_returned, max_count, max_weight).into_iter().map(|i| g.txids[i]).collect();
+            let mut doomed: Vec<Txid> = clusters::trim(&g, &is_returned, max_count, max_weight)
+                .into_iter()
+                .map(|i| g.txids[i])
+                .collect();
             doomed.sort_unstable();
             if !doomed.is_empty() {
                 tracing::info!(
@@ -4462,7 +4911,11 @@ impl Mempool {
             evicted
         };
         for (txid, seq) in evicted {
-            self.emit(MempoolEvent::LeaveEvicted { txid, reason: EvictReason::Reorg, mempool_sequence: seq });
+            self.emit(MempoolEvent::LeaveEvicted {
+                txid,
+                reason: EvictReason::Reorg,
+                mempool_sequence: seq,
+            });
         }
     }
 
@@ -4583,8 +5036,7 @@ impl Mempool {
             if output.script_pubkey.is_op_return() {
                 continue;
             }
-            let threshold =
-                policy::dust_threshold_with_rate(&output.script_pubkey, dust_relay_fee);
+            let threshold = policy::dust_threshold_with_rate(&output.script_pubkey, dust_relay_fee);
             if output.value.to_sat() < threshold {
                 return true;
             }
@@ -4658,6 +5110,61 @@ impl Mempool {
         (Self::acting_mining_order(&inner), inner.sequence)
     }
 
+    /// The number of acting-class transactions, without copying any of
+    /// them. The unauthenticated Esplora root route counts the mempool on
+    /// every request, and [`Self::get_acting_entries`] would deep-copy every
+    /// transaction to do it.
+    pub fn acting_count(&self) -> usize {
+        self.inner
+            .read()
+            .entries
+            .values()
+            .filter(|v| v.scope.is_acting())
+            .count()
+    }
+
+    /// Visit every acting-class entry under one read lock, without copying
+    /// it. For read surfaces that need a few fields of each entry: `f` runs
+    /// with the lock held, so it must be cheap and must not call back into
+    /// the mempool.
+    pub fn for_each_acting(&self, mut f: impl FnMut(&Txid, &MempoolEntry)) {
+        let inner = self.inner.read();
+        for (txid, entry) in inner.entries.iter().filter(|(_, v)| v.scope.is_acting()) {
+            f(txid, entry);
+        }
+    }
+
+    /// The acting-class spender of each of `txid`'s first `n_outputs`
+    /// outputs that one has, as `vout -> (spending txid, input index)`, read
+    /// under one lock so every output is answered from the same mempool.
+    /// Costs one index lookup per output; nothing is copied but the result.
+    pub fn acting_spenders_of_outputs(
+        &self,
+        txid: &Txid,
+        n_outputs: u32,
+    ) -> HashMap<u32, (Txid, u32)> {
+        let inner = self.inner.read();
+        let mut out = HashMap::new();
+        for vout in 0..n_outputs {
+            let outpoint = OutPoint { txid: *txid, vout };
+            let Some(spender) = inner.spends.get(&outpoint) else {
+                continue;
+            };
+            let Some(entry) = inner.entries.get(spender).filter(|e| e.scope.is_acting()) else {
+                continue;
+            };
+            if let Some(vin) = entry
+                .tx
+                .input
+                .iter()
+                .position(|i| i.previous_output == outpoint)
+            {
+                out.insert(vout, (*spender, vin as u32));
+            }
+        }
+        out
+    }
+
     pub fn get_acting_entries(&self) -> Vec<(Txid, MempoolEntry)> {
         self.inner
             .read()
@@ -4719,7 +5226,10 @@ impl Mempool {
             .iter()
             .filter_map(|wtxid| {
                 let txid = inner.entries.txid_of(wtxid)?;
-                let entry = inner.entries.get(&txid).filter(|e| e.scope.assists_relay())?;
+                let entry = inner
+                    .entries
+                    .get(&txid)
+                    .filter(|e| e.scope.assists_relay())?;
                 Self::collect_ancestors(&inner, &txid, &mut ancestors, &mut queue);
                 Some(crate::net::tx_relay::Candidate {
                     wtxid: *wtxid,
@@ -4750,8 +5260,7 @@ impl Mempool {
             .tx
             .input
             .iter()
-            .position(|i| i.previous_output == *outpoint)?
-            as u32;
+            .position(|i| i.previous_output == *outpoint)? as u32;
         Some((spending_txid, vin))
     }
 
@@ -4762,11 +5271,18 @@ impl Mempool {
     pub fn acting_view_of(&self, outpoint: &OutPoint) -> ActingOutpointView {
         let inner = self.inner.read();
         if let Some(spender) = inner.spends.get(outpoint)
-            && inner.entries.get(spender).is_some_and(|e| e.scope.is_acting())
+            && inner
+                .entries
+                .get(spender)
+                .is_some_and(|e| e.scope.is_acting())
         {
             return ActingOutpointView::Spent;
         }
-        let Some(entry) = inner.entries.get(&outpoint.txid).filter(|e| e.scope.is_acting()) else {
+        let Some(entry) = inner
+            .entries
+            .get(&outpoint.txid)
+            .filter(|e| e.scope.is_acting())
+        else {
             return ActingOutpointView::NotInPool;
         };
         let output = entry.tx.output.get(outpoint.vout as usize).cloned();
@@ -4810,8 +5326,7 @@ impl Mempool {
             .tx
             .input
             .iter()
-            .position(|i| i.previous_output == *outpoint)?
-            as u32;
+            .position(|i| i.previous_output == *outpoint)? as u32;
         Some((spending_txid, vin))
     }
 
@@ -5028,8 +5543,11 @@ impl Mempool {
                     + size_of::<(OutPoint, Txid)>()
             })
             .sum();
-        let outputs: usize =
-            tx.output.iter().map(|o| size_of::<TxOut>() + o.script_pubkey.len()).sum();
+        let outputs: usize = tx
+            .output
+            .iter()
+            .map(|o| size_of::<TxOut>() + o.script_pubkey.len())
+            .sum();
         let prevouts = entry.prev_scripthashes.len() * size_of::<Scripthash>()
             + entry.prev_amounts.len() * size_of::<u64>()
             + entry
@@ -5165,11 +5683,7 @@ impl Mempool {
     /// One function for `accept_transaction` and `test_accept`. The RBF
     /// diagram is built over this set, so the two have to hand `rbf_check`
     /// the same one.
-    fn expand_ancestors(
-        inner: &MempoolInner,
-        cfg: &MempoolConfig,
-        ancestors: &mut HashSet<Txid>,
-    ) {
+    fn expand_ancestors(inner: &MempoolInner, cfg: &MempoolConfig, ancestors: &mut HashSet<Txid>) {
         if ancestors.is_empty() {
             return;
         }
@@ -5212,7 +5726,8 @@ impl Mempool {
         let max_weight = cfg.max_cluster_vsize.saturating_mul(4);
         let mut count = 1usize;
         let mut weight = adj_weight;
-        let oversized = |count: usize, weight: u64| count > cfg.max_cluster_count || weight > max_weight;
+        let oversized =
+            |count: usize, weight: u64| count > cfg.max_cluster_count || weight > max_weight;
         if oversized(count, weight) {
             return Err(MempoolError::TooLongMempoolChain);
         }
@@ -5244,7 +5759,10 @@ impl Mempool {
             }
             buf.extend(entry.tx.input.iter().map(|i| i.previous_output.txid));
             for next in buf.drain(..) {
-                if !evicted.contains(&next) && inner.entries.contains_key(&next) && seen.insert(next) {
+                if !evicted.contains(&next)
+                    && inner.entries.contains_key(&next)
+                    && seen.insert(next)
+                {
                     queue.push(next);
                 }
             }
@@ -5280,7 +5798,8 @@ impl Mempool {
             return Ok(None);
         }
         let vsize = policy::weight_to_vsize(adj_weight);
-        let Some(failure) = truc::single_truc_checks(inner, tx, vsize, mempool_parents, conflicts) else {
+        let Some(failure) = truc::single_truc_checks(inner, tx, vsize, mempool_parents, conflicts)
+        else {
             return Ok(None);
         };
         match failure.sibling {
@@ -5334,7 +5853,9 @@ impl Mempool {
             let detail = format!(
                 "too many potential replacements, rejecting replacement {}; \
                  too many conflicting clusters ({} > {})",
-                txid, clusters, policy::MAX_REPLACEMENT_CANDIDATES,
+                txid,
+                clusters,
+                policy::MAX_REPLACEMENT_CANDIDATES,
             );
             return Err(MempoolError::TooManyReplacements(detail));
         }
@@ -5367,16 +5888,21 @@ impl Mempool {
         }
 
         // Rules 3 and 4.
-        Self::pays_for_rbf(conflict_fee_total, new_fee, policy::weight_to_vsize(weight), cfg, txid).map_err(
-            |(required, err)| {
-                MempoolError::InsufficientReplacementFee(
-                    new_fee,
-                    required,
-                    txid.to_string(),
-                    format!("insufficient fee, {err}"),
-                )
-            },
-        )?;
+        Self::pays_for_rbf(
+            conflict_fee_total,
+            new_fee,
+            policy::weight_to_vsize(weight),
+            cfg,
+            txid,
+        )
+        .map_err(|(required, err)| {
+            MempoolError::InsufficientReplacementFee(
+                new_fee,
+                required,
+                txid.to_string(),
+                format!("insufficient fee, {err}"),
+            )
+        })?;
 
         // Core's `ReplacementChecks` checks the cluster limits after the fees
         // and before the diagram, and refuses a replacement past them as
@@ -5385,7 +5911,14 @@ impl Mempool {
         Self::check_cluster_limits(inner, cfg, &parents, weight, &all_evicted, None)?;
 
         Self::rbf_improves_diagram(
-            inner, cfg, weight, new_fee, &parents, conflicts, ancestors, &all_evicted,
+            inner,
+            cfg,
+            weight,
+            new_fee,
+            &parents,
+            conflicts,
+            ancestors,
+            &all_evicted,
         )?;
 
         Ok(all_evicted)
@@ -5424,7 +5957,10 @@ impl Mempool {
         // Saturating: the release profile has no overflow checks, so a
         // pathological `-incrementalrelayfee` would wrap and produce a *tiny*
         // floor — the opposite of what the operator asked for.
-        let min_relay = cfg.incremental_relay_fee.saturating_mul(replacement_vsize).div_ceil(1000);
+        let min_relay = cfg
+            .incremental_relay_fee
+            .saturating_mul(replacement_vsize)
+            .div_ceil(1000);
         if additional < min_relay {
             return Err((
                 original_fees + min_relay,
@@ -5585,8 +6121,7 @@ impl Mempool {
                     anc_weight_total += ae.adjusted_weight();
                 }
             }
-            let ancestor_feerate =
-                policy::fee_rate_sat_per_kvb(anc_fee_total, anc_weight_total);
+            let ancestor_feerate = policy::fee_rate_sat_per_kvb(anc_fee_total, anc_weight_total);
             let effective_feerate = new_feerate.min(ancestor_feerate);
             for conflict_txid in conflicts {
                 if let Some(ce) = inner.entries.get(conflict_txid) {
@@ -5614,8 +6149,7 @@ impl Mempool {
                 let entry = inner.entries.get(evicted)?;
                 let mut children: Vec<Txid> = Vec::new();
                 Self::collect_children(inner, evicted, &mut children);
-                let has_descendant =
-                    children.iter().any(|ch| inner.entries.contains_key(ch));
+                let has_descendant = children.iter().any(|ch| inner.entries.contains_key(ch));
                 let parent = entry
                     .tx
                     .input
@@ -5684,7 +6218,12 @@ impl Mempool {
             .iter()
             .filter(|anc| !all_evicted.contains(*anc))
             .filter_map(|anc| inner.entries.get(anc))
-            .map(|ae| FeeFrac::new(modified_fee(ae.fee, ae.fee_delta) as i64, vsize_of(ae.adjusted_weight())))
+            .map(|ae| {
+                FeeFrac::new(
+                    modified_fee(ae.fee, ae.fee_delta) as i64,
+                    vsize_of(ae.adjusted_weight()),
+                )
+            })
             .collect();
         parents.sort_by(|a, b| feerate_compare(*a, *b));
         let mut chunk = individual;
@@ -5725,10 +6264,13 @@ impl Mempool {
         parents: &[Txid],
         ancestors: &HashSet<Txid>,
         all_evicted: &HashSet<Txid>,
-    ) -> Option<(Vec<crate::mempool::feefrac::FeeFrac>, Vec<crate::mempool::feefrac::FeeFrac>)> {
+    ) -> Option<(
+        Vec<crate::mempool::feefrac::FeeFrac>,
+        Vec<crate::mempool::feefrac::FeeFrac>,
+    )> {
         use crate::mempool::feefrac::{
-            FeeFrac, MAX_CHUNKED_CLUSTER, chunk_order, feerate_compare, linearize, merge_linearizations,
-            sort_chunks,
+            FeeFrac, MAX_CHUNKED_CLUSTER, chunk_order, feerate_compare, linearize,
+            merge_linearizations, sort_chunks,
         };
 
         // Rule 5 bounds the clusters at MAX_REPLACEMENT_CANDIDATES, and the
@@ -5771,13 +6313,21 @@ impl Mempool {
             None => new_ff,
             Some(t) => {
                 let e = &inner.entries[t];
-                FeeFrac::new(modified_fee(e.fee, e.fee_delta) as i64, e.adjusted_weight() as i64)
+                FeeFrac::new(
+                    modified_fee(e.fee, e.fee_delta) as i64,
+                    e.adjusted_weight() as i64,
+                )
             }
         };
         let parents_of = |n: &Node| -> Vec<Node> {
             match n {
                 None => parents.iter().map(|p| Some(*p)).collect(),
-                Some(t) => inner.entries[t].tx.input.iter().map(|i| Some(i.previous_output.txid)).collect(),
+                Some(t) => inner.entries[t]
+                    .tx
+                    .input
+                    .iter()
+                    .map(|i| Some(i.previous_output.txid))
+                    .collect(),
             }
         };
         let is_evicted = |n: &Node| n.is_some_and(|t| all_evicted.contains(&t));
@@ -5816,11 +6366,15 @@ impl Mempool {
         };
         // A group as `feefrac` takes it, with each node's index.
         let cluster_txs = |component: &[Node]| -> (HashMap<Node, usize>, Vec<(FeeFrac, u64)>) {
-            let index: HashMap<Node, usize> = component.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+            let index: HashMap<Node, usize> =
+                component.iter().enumerate().map(|(i, n)| (*n, i)).collect();
             let txs = component
                 .iter()
                 .map(|n| {
-                    let mask = parents_of(n).iter().filter_map(|p| index.get(p)).fold(0u64, |m, i| m | (1u64 << i));
+                    let mask = parents_of(n)
+                        .iter()
+                        .filter_map(|p| index.get(p))
+                        .fold(0u64, |m, i| m | (1u64 << i));
                     (ff_of(n), mask)
                 })
                 .collect();
@@ -5868,8 +6422,11 @@ impl Mempool {
         // replacement in the first slot one held, after its parents. A
         // replacement that does better in place then never chunks worse
         // than the original, which a fresh order alone could not promise.
-        let mut new_nodes: HashSet<Node> =
-            region.iter().filter(|t| !all_evicted.contains(*t)).map(|t| Some(*t)).collect();
+        let mut new_nodes: HashSet<Node> = region
+            .iter()
+            .filter(|t| !all_evicted.contains(*t))
+            .map(|t| Some(*t))
+            .collect();
         new_nodes.insert(None);
         let mut new_chunks: Vec<FeeFrac> = Vec::new();
         for component in components(&new_nodes) {
@@ -5879,8 +6436,11 @@ impl Mempool {
             let (index, txs) = cluster_txs(&component);
             let fresh = linearize(&txs);
             let here: HashSet<Node> = component.iter().copied().collect();
-            let mut groups: Vec<usize> =
-                component.iter().flatten().filter_map(|t| group_of.get(t).copied()).collect();
+            let mut groups: Vec<usize> = component
+                .iter()
+                .flatten()
+                .filter_map(|t| group_of.get(t).copied())
+                .collect();
             groups.sort_unstable();
             groups.dedup();
             // The old clusters this one draws from, cut to its transactions
@@ -5888,8 +6448,11 @@ impl Mempool {
             let mut queues: Vec<std::collections::VecDeque<(Vec<Node>, FeeFrac)>> = groups
                 .iter()
                 .map(|g| {
-                    let seq: Vec<Node> =
-                        old_orders[*g].iter().filter(|n| here.contains(*n) || is_evicted(n)).copied().collect();
+                    let seq: Vec<Node> = old_orders[*g]
+                        .iter()
+                        .filter(|n| here.contains(*n) || is_evicted(n))
+                        .copied()
+                        .collect();
                     chunk_seq(&seq).into()
                 })
                 .collect();
@@ -5899,7 +6462,8 @@ impl Mempool {
                 for (q, queue) in queues.iter().enumerate() {
                     if let Some((_, ff)) = queue.front()
                         && pick.is_none_or(|b| {
-                            feerate_compare(*ff, queues[b].front().expect("picked").1) == std::cmp::Ordering::Greater
+                            feerate_compare(*ff, queues[b].front().expect("picked").1)
+                                == std::cmp::Ordering::Greater
                         })
                     {
                         pick = Some(q);
@@ -6217,6 +6781,17 @@ impl Mempool {
 
     /// Get verbose entry data for a single mempool transaction (for RPC).
     pub fn get_entry_verbose(&self, txid: &Txid) -> Option<serde_json::Value> {
+        self.get_entry_verbose_cached(txid, &mut ChunkCache::default())
+    }
+
+    /// [`Self::get_entry_verbose`] for one of many entries one RPC call
+    /// reports: `cache` carries the chunks of the clusters already
+    /// linearized for the call's earlier entries.
+    pub fn get_entry_verbose_cached(
+        &self,
+        txid: &Txid,
+        cache: &mut ChunkCache,
+    ) -> Option<serde_json::Value> {
         let inner = self.inner.read();
         let entry = inner.entries.get(txid)?;
         // Standard surface (design §6.1): a quarantined entry is invisible here —
@@ -6225,8 +6800,12 @@ impl Mempool {
         if !entry.scope.is_acting() {
             return None;
         }
-        // Core's `GetVirtualTransactionSize`: weight / 4, rounded up.
+        // Core's `GetTxSize`: the sigop-adjusted size, which `vsize` and
+        // `vsize_adjusted` both report (`entryToJSON`, src/rpc/mempool.cpp).
         let vsize = Self::entry_vsize(entry);
+        // Core's `GetVirtualTransactionSize(tx)`: the BIP 141 vsize, weight
+        // / 4 rounded up, with no sigop adjustment.
+        let vsize_bip141 = policy::weight_to_vsize(entry.weight as u64);
         let entry_fee = entry.fee;
         let entry_fee_delta = entry.fee_delta;
         // Signed, as Core's `GetModifiedFee`: a negative delta can take it
@@ -6235,7 +6814,7 @@ impl Mempool {
         let entry_weight = entry.weight;
         let entry_time = entry.time;
         let entry_height = entry.height;
-        let entry_wtxid = entry.tx.compute_wtxid();
+        let entry_wtxid = crate::validation::decode::wtxid(&entry.tx);
         let entry_tx_inputs: Vec<_> = entry.tx.input.clone();
         let is_unbroadcast = inner.unbroadcast.contains_key(txid);
         drop(inner);
@@ -6245,6 +6824,9 @@ impl Mempool {
         let children = self.get_children(txid).unwrap_or_default();
 
         let inner = self.inner.read();
+        // Core's `GetMainChunkFeerate`. The entry can have left the pool
+        // while the lock was released; it is then not in the mempool.
+        let chunk = Self::chunk_feerate(&inner, txid, cache)?;
 
         // Invisibility (design §6.1): the ancestor/descendant graph reported on
         // this standard surface must exclude the quarantine class. Infectious
@@ -6326,8 +6908,11 @@ impl Mempool {
                 "modified": signed_amount(entry_modified_fee),
                 "ancestor": signed_amount(ancestor_fees),
                 "descendant": signed_amount(descendant_fees),
+                "chunk": signed_amount(chunk.fee),
             },
             "vsize": vsize,
+            "vsize_bip141": vsize_bip141,
+            "vsize_adjusted": vsize,
             "weight": entry_weight,
             "fee": amount(entry_fee),
             "time": entry_time,
@@ -6338,6 +6923,7 @@ impl Mempool {
             "ancestorcount": ancestor_count + 1,
             "ancestorsize": ancestor_size,
             "ancestorfees": ancestor_fees,
+            "chunkweight": chunk.size,
             "depends": depends.into_iter().collect::<Vec<_>>(),
             "spentby": children.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
             "bip125-replaceable": bip125_replaceable,
@@ -6399,8 +6985,9 @@ impl Mempool {
         crate::validation::tx::check_transaction(tx)
             .map_err(|e| MempoolError::Validation(e.to_string()))?;
 
+        // Core's `PreChecks`: `coinbase`, `TX_CONSENSUS`.
         if tx.is_coinbase() {
-            return Err(MempoolError::Validation("coinbase not accepted".to_string()));
+            return Err(MempoolError::Validation("coinbase".to_string()));
         }
 
         // `tx-size` is part of `check_standardness` on admission, so
@@ -6413,28 +7000,31 @@ impl Mempool {
             }
             deferred_nonstd = Some(e);
         }
+        // Admission runs `check_standardness` before the size floor, as
+        // Core's `PreChecks` runs `IsStandardTx` before it: a transaction
+        // that fails both reports the standardness reason here too.
+        if let Err(e) = Self::check_nonwitness_size(tx, chain_state.chain) {
+            if !cfg.accept_non_std_txn && !has_allow {
+                Self::check_standardness(tx, &cfg, weight)?;
+            }
+            return Err(e);
+        }
 
         // Standardness checks (dust, etc.) are deferred until after the fee
         // rate check so that a 0-fee tx is rejected as "min relay fee not met"
         // rather than "dust" (Core parity).
 
         // Absolute finality check (Core parity: locktime against next block).
+        // Core's `PreChecks` runs `IsStandardTx` before `CheckFinalTxAtTip`,
+        // as admission does: a non-final transaction that is also
+        // non-standard reports the standardness reason. (A final one keeps
+        // the deferred standardness check below.)
         let next_height = chain_state.tip_height() + 1;
-        let locktime = tx.lock_time.to_consensus_u32();
-        if locktime > 0
-            && !tx
-                .input
-                .iter()
-                .all(|i| i.sequence == bitcoin::Sequence::MAX)
-        {
-            let cutoff = if locktime < 500_000_000 {
-                next_height
-            } else {
-                chain_state.get_median_time_past(next_height)
-            };
-            if locktime >= cutoff {
-                return Err(MempoolError::NonFinal);
+        if !Self::is_final_at_next_block(tx, chain_state) {
+            if !cfg.accept_non_std_txn && !has_allow {
+                Self::check_standardness(tx, &cfg, weight)?;
             }
+            return Err(MempoolError::NonFinal);
         }
 
         let bip68_enforced = (tx.version.0 as u32) >= 2;
@@ -6491,35 +7081,44 @@ impl Mempool {
             } else {
                 // Check mempool parents
                 if let Some(parent) = inner.entries.get(&input.previous_output.txid)
-                    && let Some(output) = parent.tx.output.get(input.previous_output.vout as usize) {
-                        // BIP 68 for unconfirmed parent.
-                        if bip68_enforced
-                            && !Self::bip68_satisfied(
-                                chain_state,
-                                input.sequence.0,
-                                next_height,
-                                next_height,
-                                tip_mtp,
-                            )
-                        {
-                            return Err(MempoolError::NonBip68Final);
-                        }
-                        sum_inputs += output.value.to_sat();
-                        prev_outputs.push(output.clone());
-                        prev_is_coinbase.push(false);
-                        ancestors.insert(input.previous_output.txid);
-                        continue;
+                    && let Some(output) = parent.tx.output.get(input.previous_output.vout as usize)
+                {
+                    // BIP 68 for unconfirmed parent.
+                    if bip68_enforced
+                        && !Self::bip68_satisfied(
+                            chain_state,
+                            input.sequence.0,
+                            next_height,
+                            next_height,
+                            tip_mtp,
+                        )
+                    {
+                        return Err(MempoolError::NonBip68Final);
                     }
+                    sum_inputs += output.value.to_sat();
+                    prev_outputs.push(output.clone());
+                    prev_is_coinbase.push(false);
+                    ancestors.insert(input.previous_output.txid);
+                    continue;
+                }
                 // An earlier member of the package being tested: unconfirmed,
                 // like a mempool parent, but not in the mempool's graph.
                 if let Some(output) = package
                     .and_then(|members| {
-                        members.iter().find(|m| m.compute_txid() == input.previous_output.txid)
+                        members
+                            .iter()
+                            .find(|m| m.compute_txid() == input.previous_output.txid)
                     })
                     .and_then(|m| m.output.get(input.previous_output.vout as usize))
                 {
                     if bip68_enforced
-                        && !Self::bip68_satisfied(chain_state, input.sequence.0, next_height, next_height, tip_mtp)
+                        && !Self::bip68_satisfied(
+                            chain_state,
+                            input.sequence.0,
+                            next_height,
+                            next_height,
+                            tip_mtp,
+                        )
                     {
                         return Err(MempoolError::NonBip68Final);
                     }
@@ -6531,6 +7130,7 @@ impl Mempool {
                 return Err(MempoolError::MissingInputs);
             }
         }
+        Self::check_bip54_sigops(tx, &prev_outputs, chain_state.chain)?;
 
         let sum_outputs: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
         if sum_inputs < sum_outputs {
@@ -6624,7 +7224,10 @@ impl Mempool {
             weight_u64,
             &mempool_parents,
             &mut conflicts,
-            &PackageAdmit { no_sibling_eviction: package.is_some(), ..Default::default() },
+            &PackageAdmit {
+                no_sibling_eviction: package.is_some(),
+                ..Default::default()
+            },
         )?;
         let mut evicted: HashSet<Txid> = HashSet::new();
         if !conflicts.is_empty() && !replacing {
@@ -6639,7 +7242,13 @@ impl Mempool {
                 &ancestors,
                 sibling,
             )
-            .map_err(|e| if sibling.is_some() { e.including_sibling_eviction() } else { e })?;
+            .map_err(|e| {
+                if sibling.is_some() {
+                    e.including_sibling_eviction()
+                } else {
+                    e
+                }
+            })?;
         }
         // A package is held to the limits as a whole, by the caller.
         if package.is_none() {
@@ -6673,8 +7282,16 @@ impl Mempool {
         script_verifier: &dyn ScriptVerifier,
         pre: TestPrechecked,
     ) -> Result<(Txid, usize, u64), MempoolError> {
-        self.test_finish_scoped(tx, chain_state, script_verifier, pre, QuarantineScope::acting(), None, TxSource::Rpc)
-            .map(|(txid, vsize, fee, _)| (txid, vsize, fee))
+        self.test_finish_scoped(
+            tx,
+            chain_state,
+            script_verifier,
+            pre,
+            QuarantineScope::acting(),
+            None,
+            TxSource::Rpc,
+        )
+        .map(|(txid, vsize, fee, _)| (txid, vsize, fee))
     }
 
     /// [`Self::test_finish`], also returning the quarantine scope the policy
@@ -6713,13 +7330,15 @@ impl Mempool {
         // Script verification, consensus then policy, as on admission
         // (tip + 1 = next block height).
         let tip_height = chain_state.tip_height();
+        let at = crate::validation::script::ScriptContext::unmined(tip_height + 1);
         script_verifier
-            .verify_transaction(tx, &prev_outputs, tip_height + 1)
+            .verify_transaction(tx, &prev_outputs, at)
+            .map_err(|e| MempoolError::Script(e.reason().to_string(), e.core_debug_string(tx)))?;
+        script_verifier
+            .verify_policy(tx, &prev_outputs)
             .map_err(|e| {
-                MempoolError::Script(e.reason().to_string(), e.core_debug_string(tx))
+                MempoolError::PolicyScript(e.reason().to_string(), e.core_debug_string(tx))
             })?;
-        script_verifier.verify_policy(tx, &prev_outputs)
-            .map_err(|e| MempoolError::PolicyScript(e.reason().to_string(), e.core_debug_string(tx)))?;
 
         // Policy dry-run (§6.1): `testmempoolaccept` answers "would a local
         // `sendrawtransaction` accept this?", so it must apply the same policy
@@ -6750,13 +7369,23 @@ impl Mempool {
                 }
             }
             let ctx = PolicyCtx {
-                network: chain_state.network,
+                chain: chain_state.chain,
                 height: tip_height,
                 mempool_bytes: mempool_bytes.unwrap_or(inner.total_bytes),
             };
             let verdict = policy_engine::evaluate(
-                rs, tx, &txid, &prev_outputs, &prev_is_coinbase, fee, fee_rate, weight, &cfg, ctx,
-                source, false,
+                rs,
+                tx,
+                &txid,
+                &prev_outputs,
+                &prev_is_coinbase,
+                fee,
+                fee_rate,
+                weight,
+                &cfg,
+                ctx,
+                source,
+                false,
             );
             let (mut scope, own_rule) = match &verdict {
                 satd_policy::Verdict::Allow { .. } => {
@@ -6839,7 +7468,8 @@ impl Mempool {
             match checked {
                 Ok(p) => pre.push(p),
                 Err(e) => {
-                    out.results.insert(tx.compute_wtxid(), Err(e));
+                    out.results
+                        .insert(crate::validation::decode::wtxid(tx), Err(e));
                     return out;
                 }
             }
@@ -6851,7 +7481,9 @@ impl Mempool {
             let members: Vec<&Transaction> = txs.iter().collect();
             for (tx, p) in txs.iter().zip(&pre) {
                 let vsize = policy::weight_to_vsize(p.adj_weight);
-                if let Some(detail) = truc::package_truc_checks(&*inner, tx, vsize, &members, &p.mempool_parents) {
+                if let Some(detail) =
+                    truc::package_truc_checks(&*inner, tx, vsize, &members, &p.mempool_parents)
+                {
                     out.package_error = Some(format!("TRUC-violation, {detail}"));
                     return out;
                 }
@@ -6864,13 +7496,14 @@ impl Mempool {
             if !cfg.accept_non_std_txn
                 && let Some((i, e)) = Self::package_ephemeral_spends(&inner, &cfg, txs)
             {
-                out.results.insert(txs[i].compute_wtxid(), Err(e));
+                out.results
+                    .insert(crate::validation::decode::wtxid(&txs[i]), Err(e));
                 return out;
             }
         }
 
         for (tx, p) in txs.iter().zip(pre) {
-            let wtxid = tx.compute_wtxid();
+            let wtxid = crate::validation::decode::wtxid(tx);
             match self.test_finish(tx, chain_state, script_verifier, p) {
                 Ok((_, vsize, fee)) => {
                     out.results.insert(wtxid, Ok((vsize, fee)));
@@ -6906,7 +7539,10 @@ impl Mempool {
         let mut spenders: HashMap<Txid, Vec<usize>> = HashMap::new();
         for (i, tx) in txs.iter().enumerate() {
             for input in &tx.input {
-                spenders.entry(input.previous_output.txid).or_default().push(i);
+                spenders
+                    .entry(input.previous_output.txid)
+                    .or_default()
+                    .push(i);
             }
         }
         let max_weight = cfg.max_cluster_vsize.saturating_mul(4);
@@ -6934,12 +7570,18 @@ impl Mempool {
                         txids[i]
                     }
                     Node::Pool(t) => {
-                        let Some(entry) = inner.entries.get(&t) else { continue };
+                        let Some(entry) = inner.entries.get(&t) else {
+                            continue;
+                        };
                         weight = weight.saturating_add(entry.adjusted_weight());
                         buf.clear();
                         Self::collect_children(inner, &t, &mut buf);
                         buf.extend(entry.tx.input.iter().map(|i| i.previous_output.txid));
-                        next.extend(buf.iter().filter(|n| inner.entries.contains_key(*n)).map(|n| Node::Pool(*n)));
+                        next.extend(
+                            buf.iter()
+                                .filter(|n| inner.entries.contains_key(*n))
+                                .map(|n| Node::Pool(*n)),
+                        );
                         t
                     }
                 };
@@ -6947,7 +7589,13 @@ impl Mempool {
                 if count > cfg.max_cluster_count || weight > max_weight {
                     return Err(MempoolError::TooLongMempoolChain);
                 }
-                next.extend(spenders.get(&txid).into_iter().flatten().map(|j| Node::Member(*j)));
+                next.extend(
+                    spenders
+                        .get(&txid)
+                        .into_iter()
+                        .flatten()
+                        .map(|j| Node::Member(*j)),
+                );
                 for n in next {
                     if seen.insert(n) {
                         queue.push(n);
@@ -6980,9 +7628,9 @@ impl Mempool {
                 let Some(parent) = parent else { continue };
                 let dust = Self::dust_output_indices(parent, cfg.dust_relay_fee);
                 let sweeps_all = dust.iter().all(|&di| {
-                    tx.input
-                        .iter()
-                        .any(|i| i.previous_output.txid == parent_txid && i.previous_output.vout == di)
+                    tx.input.iter().any(|i| {
+                        i.previous_output.txid == parent_txid && i.previous_output.vout == di
+                    })
                 });
                 if !sweeps_all {
                     return Some((
@@ -6990,7 +7638,7 @@ impl Mempool {
                         MempoolError::MissingEphemeralSpends(format!(
                             "missing-ephemeral-spends, tx {} (wtxid={}) did not spend parent's ephemeral dust",
                             tx.compute_txid(),
-                            tx.compute_wtxid()
+                            crate::validation::decode::wtxid(tx)
                         )),
                     ));
                 }
@@ -7033,23 +7681,39 @@ impl Mempool {
         // Only a parent and its child: with more, or with an unconfirmed
         // parent in the mempool, the new cluster would hold more than the
         // two of them, which the checks below do not describe.
-        if pre.len() != 2 || !members[1].input.iter().any(|i| i.previous_output.txid == pre[0].txid) {
+        if pre.len() != 2
+            || !members[1]
+                .input
+                .iter()
+                .any(|i| i.previous_output.txid == pre[0].txid)
+        {
             return Err(failed("package must be 1-parent-1-child", None));
         }
         if pre.iter().any(|p| !p.mempool_parents.is_empty()) {
-            return Err(failed("new transaction cannot have mempool ancestors", None));
+            return Err(failed(
+                "new transaction cannot have mempool ancestors",
+                None,
+            ));
         }
 
         let cfg = self.config.read().clone();
         let inner = self.inner.read();
         let child = pre[1].txid;
-        let conflicts: HashSet<Txid> = pre.iter().flat_map(|p| p.conflicts.iter().copied()).collect();
+        let conflicts: HashSet<Txid> = pre
+            .iter()
+            .flat_map(|p| p.conflicts.iter().copied())
+            .collect();
 
         // `-mempoolfullrbf=0`: every direct conflict must signal, as
         // `rbf_check` asks of a single replacement. Core has no such switch.
         if !cfg.full_rbf {
             for (i, p) in pre.iter().enumerate() {
-                if p.conflicts.iter().any(|c| inner.entries.get(c).is_some_and(|e| !Self::signals_rbf(&e.tx))) {
+                if p.conflicts.iter().any(|c| {
+                    inner
+                        .entries
+                        .get(c)
+                        .is_some_and(|e| !Self::signals_rbf(&e.tx))
+                }) {
                     return Err(PackageRbfRefusal::Member(i, MempoolError::ConflictingSpend));
                 }
             }
@@ -7057,8 +7721,12 @@ impl Mempool {
 
         // Rule 5 over the conflicts of both, as the child's replacement.
         let bound = Self::rbf_eviction_bound(&cfg);
-        let clusters =
-            Self::conflicting_cluster_count(&inner, &conflicts, policy::MAX_REPLACEMENT_CANDIDATES, bound);
+        let clusters = Self::conflicting_cluster_count(
+            &inner,
+            &conflicts,
+            policy::MAX_REPLACEMENT_CANDIDATES,
+            bound,
+        );
         if clusters > policy::MAX_REPLACEMENT_CANDIDATES {
             return Err(failed(
                 "too many potential replacements",
@@ -7068,10 +7736,13 @@ impl Mempool {
                 )),
             ));
         }
-        let Some((evicted, conflict_fees)) = Self::rbf_conflict_set(&inner, &conflicts, bound) else {
+        let Some((evicted, conflict_fees)) = Self::rbf_conflict_set(&inner, &conflicts, bound)
+        else {
             return Err(failed(
                 "too many potential replacements",
-                Some(format!("rejecting replacement {child}; the eviction set exceeds {bound} transactions")),
+                Some(format!(
+                    "rejecting replacement {child}; the eviction set exceeds {bound} transactions"
+                )),
             ));
         };
 
@@ -7088,7 +7759,8 @@ impl Mempool {
         // exact; its text is the rate per kvB, rounded down.
         let parent_fee = pre[0].modified_fee;
         let parent_vsize = pre[0].vsize as u64;
-        if u128::from(fee) * u128::from(parent_vsize) <= u128::from(parent_fee) * u128::from(vsize) {
+        if u128::from(fee) * u128::from(parent_vsize) <= u128::from(parent_fee) * u128::from(vsize)
+        {
             let per_kvb = |fee: u64, vsize: u64| {
                 let rate = fee.saturating_mul(1000) / vsize.max(1);
                 format!("{}.{:08} BTC/kvB", rate / 100_000_000, rate % 100_000_000)
@@ -7106,13 +7778,29 @@ impl Mempool {
         // The two make a cluster of their own: no mempool parent, and
         // nothing in the mempool spends them yet.
         if pre.len() > cfg.max_cluster_count || weight > cfg.max_cluster_vsize.saturating_mul(4) {
-            return Err(PackageRbfRefusal::Package(MempoolError::TooLongMempoolChain.state_string()));
+            return Err(PackageRbfRefusal::Package(
+                MempoolError::TooLongMempoolChain.state_string(),
+            ));
         }
 
         // A single chunk, so the new side of the diagram is the package as
         // one transaction with no mempool parents.
-        Self::rbf_improves_diagram(&inner, &cfg, weight, fee, &[], &conflicts, &HashSet::new(), &evicted)
-            .map_err(|e| failed(&e.reject_details().unwrap_or_else(|| e.reject_reason()), None))?;
+        Self::rbf_improves_diagram(
+            &inner,
+            &cfg,
+            weight,
+            fee,
+            &[],
+            &conflicts,
+            &HashSet::new(),
+            &evicted,
+        )
+        .map_err(|e| {
+            failed(
+                &e.reject_details().unwrap_or_else(|| e.reject_reason()),
+                None,
+            )
+        })?;
 
         // Unconditionally, unlike `testmempoolaccept`: admission enforces the
         // dust spends whatever `-acceptnonstdtxn` says, and a refusal there
@@ -7131,7 +7819,8 @@ impl Mempool {
             .filter_map(|t| inner.entries.get(t))
             .map(|e| bitcoin::consensus::serialize(&e.tx).len())
             .sum();
-        let child_sees = inner.total_bytes.saturating_sub(freed) + bitcoin::consensus::serialize(&members[0]).len();
+        let child_sees = inner.total_bytes.saturating_sub(freed)
+            + bitcoin::consensus::serialize(&members[0]).len();
         drop(inner);
 
         // Scripts and the policy, the child taking on its parent's scope.
@@ -7153,9 +7842,13 @@ impl Mempool {
                 )
                 .map_err(|e| PackageRbfRefusal::Member(i, e))?;
             if scope.is_quarantined()
-                && own_conflicts
-                    .iter()
-                    .any(|c| self.inner.read().entries.get(c).is_some_and(|e| e.scope.is_acting()))
+                && own_conflicts.iter().any(|c| {
+                    self.inner
+                        .read()
+                        .entries
+                        .get(c)
+                        .is_some_and(|e| e.scope.is_acting())
+                })
             {
                 return Err(PackageRbfRefusal::Member(i, MempoolError::ConflictingSpend));
             }
@@ -7190,8 +7883,7 @@ impl Mempool {
                 if o.script_pubkey.is_op_return() {
                     return None;
                 }
-                let threshold =
-                    policy::dust_threshold_with_rate(&o.script_pubkey, dust_relay_fee);
+                let threshold = policy::dust_threshold_with_rate(&o.script_pubkey, dust_relay_fee);
                 if o.value.to_sat() < threshold {
                     Some(i as u32)
                 } else {
@@ -7216,17 +7908,30 @@ impl Mempool {
         let mut prev_outputs = Vec::with_capacity(tx.input.len());
         for input in &tx.input {
             let prev = if let Some(coin) = chain_state.get_coin(&input.previous_output) {
-                TxOut { value: bitcoin::Amount::from_sat(coin.amount), script_pubkey: coin.script_pubkey }
+                TxOut {
+                    value: bitcoin::Amount::from_sat(coin.amount),
+                    script_pubkey: coin.script_pubkey,
+                }
             } else if let Some(parent) = pkg_tx_map.get(&input.previous_output.txid) {
-                parent.output.get(input.previous_output.vout as usize)?.clone()
+                parent
+                    .output
+                    .get(input.previous_output.vout as usize)?
+                    .clone()
             } else {
                 let inner = self.inner.read();
                 let entry = inner.entries.get(&input.previous_output.txid)?;
-                entry.tx.output.get(input.previous_output.vout as usize)?.clone()
+                entry
+                    .tx
+                    .output
+                    .get(input.previous_output.vout as usize)?
+                    .clone()
             };
             prev_outputs.push(prev);
         }
-        let sum_in: u64 = prev_outputs.iter().map(|o| o.value.to_sat()).fold(0, u64::saturating_add);
+        let sum_in: u64 = prev_outputs
+            .iter()
+            .map(|o| o.value.to_sat())
+            .fold(0, u64::saturating_add);
         let sum_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
         let adj_weight = policy::sigops_adjusted_weight(
             tx.weight().to_wu(),
@@ -7252,8 +7957,7 @@ impl Mempool {
         modified_fee: i64,
         dust_relay_fee: u64,
     ) -> Result<(), MempoolError> {
-        if (base_fee != 0 || modified_fee != 0)
-            && Self::count_dust_outputs(tx, dust_relay_fee) > 0
+        if (base_fee != 0 || modified_fee != 0) && Self::count_dust_outputs(tx, dust_relay_fee) > 0
         {
             return Err(MempoolError::EphemeralDustFee);
         }
@@ -7291,7 +7995,13 @@ impl Mempool {
         script_verifier: &dyn ScriptVerifier,
         client_maxfeerate: Option<u64>,
     ) -> PackageResult {
-        self.accept_package_from(txs, chain_state, script_verifier, client_maxfeerate, TxSource::Rpc)
+        self.accept_package_from(
+            txs,
+            chain_state,
+            script_verifier,
+            client_maxfeerate,
+            TxSource::Rpc,
+        )
     }
 
     /// [`Self::accept_package_with`] for a package from `source`: a local
@@ -7333,7 +8043,9 @@ impl Mempool {
             .into_iter()
             .map(|tx| {
                 let txid = tx.compute_txid();
-                let wtxid = tx.compute_wtxid();
+                // Core's wtxid, which keys `tx-results` (the txid for a
+                // transaction with no inputs).
+                let wtxid = crate::validation::decode::wtxid(&tx);
                 PkgTx { tx, txid, wtxid }
             })
             .collect();
@@ -7373,13 +8085,11 @@ impl Mempool {
             };
         }
 
-
         // Build a set of txids in the package for CPFP resolution.
         let _pkg_txids: HashSet<Txid> = pkg.iter().map(|p| p.txid).collect();
 
         // Track package outputs: txid -> tx, for CPFP within the package.
-        let pkg_tx_map: HashMap<Txid, &Transaction> =
-            pkg.iter().map(|p| (p.txid, &p.tx)).collect();
+        let pkg_tx_map: HashMap<Txid, &Transaction> = pkg.iter().map(|p| (p.txid, &p.tx)).collect();
 
         // `maxfeerate`, Core's `m_client_maxfeerate`: refuse a member above the
         // caller's own ceiling *before* admitting it, so the transaction never
@@ -7394,13 +8104,29 @@ impl Mempool {
                 if self.inner.read().entries.contains_key(&ptx.txid) {
                     continue;
                 }
+                // Core judges the ceiling only after `PreChecks`, which opens
+                // with `CheckTransaction` (`AcceptSingleTransactionInternal`,
+                // `AcceptMultipleTransactionsInternal`, `src/validation.cpp`
+                // v32.1). A member failing it is refused for that instead:
+                // one spending a coin twice would otherwise count the coin
+                // twice and report `max feerate exceeded`.
+                if crate::validation::tx::check_transaction(&ptx.tx).is_err() {
+                    continue;
+                }
                 // Unknowable fee (an input resolves nowhere) — acceptance will
                 // refuse it for that instead, and with a better reason.
-                let Some((base_fee, adj_weight)) = self.package_member_fee(&ptx.tx, chain_state, &pkg_tx_map)
+                let Some((base_fee, adj_weight)) =
+                    self.package_member_fee(&ptx.tx, chain_state, &pkg_tx_map)
                 else {
                     continue;
                 };
-                let delta = self.inner.read().fee_deltas.get(&ptx.txid).copied().unwrap_or(0);
+                let delta = self
+                    .inner
+                    .read()
+                    .fee_deltas
+                    .get(&ptx.txid)
+                    .copied()
+                    .unwrap_or(0);
                 // Core's `CFeeRate(ws.m_modified_fees, ws.m_vsize)`: the
                 // sigop-adjusted size.
                 let rate = policy::fee_rate_sat_per_kvb(modified_fee(base_fee, delta), adj_weight);
@@ -7484,7 +8210,7 @@ impl Mempool {
             {
                 let inner = self.inner.read();
                 if let Some(entry) = inner.entries.get(&ptx.txid) {
-                    let resident_wtxid = entry.tx.compute_wtxid();
+                    let resident_wtxid = crate::validation::decode::wtxid(&entry.tx);
                     if resident_wtxid != ptx.wtxid {
                         same_txid_other_witness.insert(ptx.txid, resident_wtxid);
                     } else {
@@ -7502,7 +8228,10 @@ impl Mempool {
 
             // Try normal acceptance. Room is made once the whole package is
             // in, not member by member.
-            let mut admit = PackageAdmit { defer_trim: true, ..Default::default() };
+            let mut admit = PackageAdmit {
+                defer_trim: true,
+                ..Default::default()
+            };
             let accepted = self.accept_transaction_led(
                 ptx.tx.clone(),
                 chain_state,
@@ -7549,8 +8278,11 @@ impl Mempool {
                     for input in &ptx.tx.input {
                         if let Some(coin) = chain_state.get_coin(&input.previous_output) {
                             sum_in += coin.amount;
-                        } else if let Some(parent_tx) = pkg_tx_map.get(&input.previous_output.txid) {
-                            if let Some(out) = parent_tx.output.get(input.previous_output.vout as usize) {
+                        } else if let Some(parent_tx) = pkg_tx_map.get(&input.previous_output.txid)
+                        {
+                            if let Some(out) =
+                                parent_tx.output.get(input.previous_output.vout as usize)
+                            {
                                 sum_in += out.value.to_sat();
                             } else {
                                 inputs_ok = false;
@@ -7559,7 +8291,9 @@ impl Mempool {
                         } else {
                             let inner = self.inner.read();
                             if let Some(entry) = inner.entries.get(&input.previous_output.txid) {
-                                if let Some(out) = entry.tx.output.get(input.previous_output.vout as usize) {
+                                if let Some(out) =
+                                    entry.tx.output.get(input.previous_output.vout as usize)
+                                {
                                     sum_in += out.value.to_sat();
                                 } else {
                                     inputs_ok = false;
@@ -7573,7 +8307,13 @@ impl Mempool {
                     }
 
                     if !inputs_ok {
-                        failed.insert(ptx.wtxid, ("bad-txns-inputs-missingorspent".to_string(), MempoolError::MissingInputs));
+                        failed.insert(
+                            ptx.wtxid,
+                            (
+                                "bad-txns-inputs-missingorspent".to_string(),
+                                MempoolError::MissingInputs,
+                            ),
+                        );
                         continue;
                     }
 
@@ -7585,15 +8325,21 @@ impl Mempool {
                     // pays a fee, then the relay floor applies. The strings
                     // come from the error variants so the two admission paths
                     // cannot drift apart.
-                    let fee_delta = self.inner.read().fee_deltas.get(&ptx.txid).copied().unwrap_or(0);
+                    let fee_delta = self
+                        .inner
+                        .read()
+                        .fee_deltas
+                        .get(&ptx.txid)
+                        .copied()
+                        .unwrap_or(0);
                     if dust_count > policy::MAX_DUST_OUTPUTS_PER_TX {
-                        failed.insert(ptx.wtxid, (MempoolError::Dust.to_string(), MempoolError::Dust));
-                    } else if let Err(e) = Self::pre_check_ephemeral(
-                        &ptx.tx,
-                        base_fee,
-                        fee_delta,
-                        cfg.dust_relay_fee,
-                    ) {
+                        failed.insert(
+                            ptx.wtxid,
+                            (MempoolError::Dust.to_string(), MempoolError::Dust),
+                        );
+                    } else if let Err(e) =
+                        Self::pre_check_ephemeral(&ptx.tx, base_fee, fee_delta, cfg.dust_relay_fee)
+                    {
                         failed.insert(ptx.wtxid, (e.to_string(), e));
                     } else if dust_count == 1 && base_fee == 0 {
                         // Valid ephemeral dust candidate — defer acceptance.
@@ -7602,7 +8348,8 @@ impl Mempool {
                     } else if dust_count == 0
                         && matches!(
                             orig_err,
-                            MempoolError::InsufficientFee(..) | MempoolError::MempoolMinFeeNotMet(..)
+                            MempoolError::InsufficientFee(..)
+                                | MempoolError::MempoolMinFeeNotMet(..)
                         )
                     {
                         // Below a floor and nothing else: the child may pay
@@ -7623,7 +8370,10 @@ impl Mempool {
                             failed.insert(
                                 ptx.wtxid,
                                 (
-                                    format!("min relay fee not met. {} < {}", fee_rate, cfg.min_fee_rate),
+                                    format!(
+                                        "min relay fee not met. {} < {}",
+                                        fee_rate, cfg.min_fee_rate
+                                    ),
                                     MempoolError::InsufficientFee(fee_rate, cfg.min_fee_rate),
                                 ),
                             );
@@ -7635,7 +8385,13 @@ impl Mempool {
                 Err(MempoolError::MissingInputs) => {
                     // Might be a child spending from a package parent — defer
                     // and retry after parents are accepted.
-                    deferred_err.insert(ptx.txid, (MempoolError::MissingInputs.to_string(), MempoolError::MissingInputs));
+                    deferred_err.insert(
+                        ptx.txid,
+                        (
+                            MempoolError::MissingInputs.to_string(),
+                            MempoolError::MissingInputs,
+                        ),
+                    );
                     let dust_count = Self::count_dust_outputs(&ptx.tx, cfg.dust_relay_fee);
                     if dust_count == 1 {
                         // Resolve inputs to check fee
@@ -7645,8 +8401,12 @@ impl Mempool {
                         for input in &ptx.tx.input {
                             if let Some(coin) = chain_state.get_coin(&input.previous_output) {
                                 sum_in += coin.amount;
-                            } else if let Some(parent_tx) = pkg_tx_map.get(&input.previous_output.txid) {
-                                if let Some(out) = parent_tx.output.get(input.previous_output.vout as usize) {
+                            } else if let Some(parent_tx) =
+                                pkg_tx_map.get(&input.previous_output.txid)
+                            {
+                                if let Some(out) =
+                                    parent_tx.output.get(input.previous_output.vout as usize)
+                                {
                                     sum_in += out.value.to_sat();
                                 } else {
                                     inputs_ok = false;
@@ -7654,8 +8414,11 @@ impl Mempool {
                                 }
                             } else {
                                 let inner = self.inner.read();
-                                if let Some(entry) = inner.entries.get(&input.previous_output.txid) {
-                                    if let Some(out) = entry.tx.output.get(input.previous_output.vout as usize) {
+                                if let Some(entry) = inner.entries.get(&input.previous_output.txid)
+                                {
+                                    if let Some(out) =
+                                        entry.tx.output.get(input.previous_output.vout as usize)
+                                    {
                                         sum_in += out.value.to_sat();
                                     } else {
                                         inputs_ok = false;
@@ -7667,11 +8430,21 @@ impl Mempool {
                                 }
                             }
                         }
-                        let base_fee = if inputs_ok { sum_in.saturating_sub(sum_out) } else { 1 };
+                        let base_fee = if inputs_ok {
+                            sum_in.saturating_sub(sum_out)
+                        } else {
+                            1
+                        };
                         if inputs_ok && base_fee == 0 {
                             ephemeral_parents.insert(ptx.txid, ptx.tx.clone());
                         } else if inputs_ok && base_fee > 0 {
-                            failed.insert(ptx.wtxid, (MempoolError::EphemeralDustFee.to_string(), MempoolError::EphemeralDustFee));
+                            failed.insert(
+                                ptx.wtxid,
+                                (
+                                    MempoolError::EphemeralDustFee.to_string(),
+                                    MempoolError::EphemeralDustFee,
+                                ),
+                            );
                         } else {
                             ephemeral_parents.insert(ptx.txid, ptx.tx.clone());
                         }
@@ -7709,9 +8482,13 @@ impl Mempool {
                     || rbf_members.contains(&p.txid)
             })
             .collect();
-        let refuse_deferred = |failed: &mut HashMap<bitcoin::Wtxid, Refusal>, members: &[&PkgTx]| {
+        let refuse_deferred = |failed: &mut HashMap<bitcoin::Wtxid, Refusal>,
+                               members: &[&PkgTx]| {
             for p in members {
-                if let Some(err) = cpfp_parents.get(&p.txid).or_else(|| deferred_err.get(&p.txid)) {
+                if let Some(err) = cpfp_parents
+                    .get(&p.txid)
+                    .or_else(|| deferred_err.get(&p.txid))
+                {
                     failed.insert(p.wtxid, err.clone());
                 }
             }
@@ -7746,21 +8523,45 @@ impl Mempool {
                     .collect();
                 Self::direct_mempool_parents(tx, &resident)
             };
-            let member_failure = eval.iter().zip(&vsizes).enumerate().find_map(|(i, (p, vsize))| {
-                let conflicts: HashSet<Txid> =
-                    p.tx.input.iter().filter_map(|i| inner.spends.get(&i.previous_output).copied()).collect();
-                truc::single_truc_checks(&*inner, &p.tx, (*vsize)?, &parents_in_pool(&p.tx), &conflicts)
-                    .map(|f| (i, f.detail))
-            });
+            let member_failure =
+                eval.iter()
+                    .zip(&vsizes)
+                    .enumerate()
+                    .find_map(|(i, (p, vsize))| {
+                        let conflicts: HashSet<Txid> =
+                            p.tx.input
+                                .iter()
+                                .filter_map(|i| inner.spends.get(&i.previous_output).copied())
+                                .collect();
+                        truc::single_truc_checks(
+                            &*inner,
+                            &p.tx,
+                            (*vsize)?,
+                            &parents_in_pool(&p.tx),
+                            &conflicts,
+                        )
+                        .map(|f| (i, f.detail))
+                    });
             let package_failure = || {
                 eval.iter().zip(&vsizes).find_map(|(p, vsize)| {
-                    truc::package_truc_checks(&*inner, &p.tx, (*vsize)?, &members, &parents_in_pool(&p.tx))
+                    truc::package_truc_checks(
+                        &*inner,
+                        &p.tx,
+                        (*vsize)?,
+                        &members,
+                        &parents_in_pool(&p.tx),
+                    )
                 })
             };
             if let Some((i, detail)) = member_failure {
                 // Core stops at the member; the others keep what they were
                 // refused for alone.
-                let rest: Vec<&PkgTx> = eval.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| *p).collect();
+                let rest: Vec<&PkgTx> = eval
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, p)| *p)
+                    .collect();
                 refuse_deferred(&mut failed, &rest);
                 let e = MempoolError::TrucViolation(detail);
                 failed.insert(eval[i].wtxid, (e.state_string(), e));
@@ -7778,7 +8579,13 @@ impl Mempool {
             // for acceptance to refuse, with the reason that says so.
             let totals = eval.iter().try_fold((0u64, 0u64), |(fee, weight), p| {
                 let (base, w) = self.package_member_fee(&p.tx, chain_state, &pkg_tx_map)?;
-                let delta = self.inner.read().fee_deltas.get(&p.txid).copied().unwrap_or(0);
+                let delta = self
+                    .inner
+                    .read()
+                    .fee_deltas
+                    .get(&p.txid)
+                    .copied()
+                    .unwrap_or(0);
                 Some((fee.saturating_add(modified_fee(base, delta)), weight + w))
             });
             if let Some((fee, weight)) = totals {
@@ -7801,7 +8608,11 @@ impl Mempool {
         // evicted; then committed, and the paths below have nothing left.
         let replaces = package_eval && {
             let inner = self.inner.read();
-            eval.iter().any(|p| p.tx.input.iter().any(|i| inner.spends.contains_key(&i.previous_output)))
+            eval.iter().any(|p| {
+                p.tx.input
+                    .iter()
+                    .any(|i| inner.spends.contains_key(&i.previous_output))
+            })
         };
         if replaces {
             let members: Vec<Transaction> = eval.iter().map(|p| p.tx.clone()).collect();
@@ -7811,8 +8622,12 @@ impl Mempool {
                     package_error = Some(msg);
                 }
                 Err(PackageRbfRefusal::Member(i, err)) => {
-                    let rest: Vec<&PkgTx> =
-                        eval.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| *p).collect();
+                    let rest: Vec<&PkgTx> = eval
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(_, p)| *p)
+                        .collect();
                     refuse_deferred(&mut failed, &rest);
                     failed.insert(eval[i].wtxid, (err.state_string(), err));
                 }
@@ -7832,7 +8647,10 @@ impl Mempool {
                         hold_events: true,
                         ..Default::default()
                     };
-                    let mut parent_admit = PackageAdmit { skip_fee_floor: true, ..hold() };
+                    let mut parent_admit = PackageAdmit {
+                        skip_fee_floor: true,
+                        ..hold()
+                    };
                     let mut child_admit = hold();
                     let mut gone: Vec<(Txid, QuarantineScope, u64)> = Vec::new();
                     let outcome = {
@@ -7913,7 +8731,11 @@ impl Mempool {
                         Err((member, err)) => {
                             self.emit_evicted(&gone, EvictReason::BlockConflict);
                             failed.insert(member.wtxid, (err.state_string(), err));
-                            let other = if member.txid == parent.txid { child } else { parent };
+                            let other = if member.txid == parent.txid {
+                                child
+                            } else {
+                                parent
+                            };
                             refuse_deferred(&mut failed, &[other]);
                         }
                     }
@@ -7978,6 +8800,9 @@ impl Mempool {
         // The mempool sequence number each admitted ephemeral parent took,
         // for its `Enter`, which waits for the child that sweeps its dust.
         let mut parent_sequence: HashMap<Txid, u64> = HashMap::new();
+        // The spent output values each admitted dust parent's held `Enter`
+        // carried, for the `Enter` announced in its place.
+        let mut parent_amounts: HashMap<Txid, Arc<[u64]>> = HashMap::new();
         // The quarantine-channel events of the dust parents, sent for those
         // still in once the package is settled.
         let mut dust_quarantine: HashMap<Txid, Vec<QuarantineEvent>> = HashMap::new();
@@ -7988,7 +8813,12 @@ impl Mempool {
         // First identify which deferred txs are parents and which are children.
         for (txid, tx) in &ephemeral_parents {
             let dust_indices = Self::dust_output_indices(tx, cfg.dust_relay_fee);
-            if dust_indices.is_empty() && !tx.input.iter().any(|i| ephemeral_parents.contains_key(&i.previous_output.txid) || accepted_txids.contains(&i.previous_output.txid)) {
+            if dust_indices.is_empty()
+                && !tx.input.iter().any(|i| {
+                    ephemeral_parents.contains_key(&i.previous_output.txid)
+                        || accepted_txids.contains(&i.previous_output.txid)
+                })
+            {
                 // Not a dust parent and not a child — this shouldn't be deferred.
                 // It might have been deferred due to MissingInputs with no dust.
                 children_to_accept.push(*txid);
@@ -8007,7 +8837,7 @@ impl Mempool {
                 None => continue,
             };
             let dust_indices = Self::dust_output_indices(parent_tx, cfg.dust_relay_fee);
-            let wtxid = parent_tx.compute_wtxid();
+            let wtxid = crate::validation::decode::wtxid(parent_tx);
 
             // Check that a child in the package (accepted or deferred) spends
             // ALL dust outputs.
@@ -8061,17 +8891,20 @@ impl Mempool {
                         // contributes none and the child is not refused at all.
                         if spends_parent && !accepted_txids.contains(&ptx.txid) {
                             let spends_all_dust = dust_indices.iter().all(|&di| {
-                                ptx.tx
-                                    .input
-                                    .iter()
-                                    .any(|i| i.previous_output.txid == parent_txid && i.previous_output.vout == di)
+                                ptx.tx.input.iter().any(|i| {
+                                    i.previous_output.txid == parent_txid
+                                        && i.previous_output.vout == di
+                                })
                             });
                             if !spends_all_dust {
                                 let text = format!(
                                     "missing-ephemeral-spends, tx {} (wtxid={}) did not spend parent's ephemeral dust",
                                     ptx.txid, ptx.wtxid
                                 );
-                                failed.insert(ptx.wtxid, (text.clone(), MempoolError::MissingEphemeralSpends(text)));
+                                failed.insert(
+                                    ptx.wtxid,
+                                    (text.clone(), MempoolError::MissingEphemeralSpends(text)),
+                                );
                             }
                         }
                     }
@@ -8094,13 +8927,20 @@ impl Mempool {
                     // An acting parent's `Enter` waits for its child. A held
                     // one has none: it is off the standard stream, and only
                     // its quarantine-channel event goes out, once settled.
-                    let seq = admit.held.iter().find_map(|e| match e {
-                        MempoolEvent::Enter { mempool_sequence, .. } => Some(*mempool_sequence),
+                    let held = admit.held.iter().find_map(|e| match e {
+                        MempoolEvent::Enter {
+                            mempool_sequence,
+                            prev_amounts,
+                            ..
+                        } => Some((*mempool_sequence, prev_amounts.clone())),
                         _ => None,
                     });
                     dust_quarantine.insert(parent_txid, std::mem::take(&mut admit.held_quarantine));
-                    if let Some(seq) = seq {
+                    if let Some((seq, amounts)) = held {
                         parent_sequence.insert(parent_txid, seq);
+                        if let Some(amounts) = amounts {
+                            parent_amounts.insert(parent_txid, amounts);
+                        }
                     }
                     accepted_txids.insert(parent_txid);
                     let inner = self.inner.read();
@@ -8125,7 +8965,7 @@ impl Mempool {
                 Some(tx) => tx,
                 None => continue,
             };
-            let wtxid = child_tx.compute_wtxid();
+            let wtxid = crate::validation::decode::wtxid(child_tx);
 
             // Already refused above, for a reason that describes the package
             // rather than the transaction: the child left one of its parent's
@@ -8147,14 +8987,15 @@ impl Mempool {
                 // Check in-mempool parents for dust outputs.
                 let inner = self.inner.read();
                 if let Some(parent_entry) = inner.entries.get(&parent_txid_ref) {
-                    let dust_indices = Self::dust_output_indices(&parent_entry.tx, cfg.dust_relay_fee);
+                    let dust_indices =
+                        Self::dust_output_indices(&parent_entry.tx, cfg.dust_relay_fee);
                     if !dust_indices.is_empty() {
                         // Parent has dust — does this child spend ALL dust outputs?
                         let spends_all = dust_indices.iter().all(|&di| {
-                            child_tx
-                                .input
-                                .iter()
-                                .any(|i| i.previous_output.txid == parent_txid_ref && i.previous_output.vout == di)
+                            child_tx.input.iter().any(|i| {
+                                i.previous_output.txid == parent_txid_ref
+                                    && i.previous_output.vout == di
+                            })
                         });
                         if !spends_all {
                             ephemeral_violation = true;
@@ -8169,7 +9010,10 @@ impl Mempool {
                     "missing-ephemeral-spends, tx {} (wtxid={}) did not spend parent's ephemeral dust",
                     child_txid, wtxid
                 );
-                failed.insert(wtxid, (text.clone(), MempoolError::MissingEphemeralSpends(text)));
+                failed.insert(
+                    wtxid,
+                    (text.clone(), MempoolError::MissingEphemeralSpends(text)),
+                );
                 continue;
             }
 
@@ -8188,7 +9032,8 @@ impl Mempool {
                             .iter()
                             .all(|&di| {
                                 child_tx.input.iter().any(|i| {
-                                    i.previous_output.txid == **parent && i.previous_output.vout == di
+                                    i.previous_output.txid == **parent
+                                        && i.previous_output.vout == di
                                 })
                             })
                     })
@@ -8198,13 +9043,20 @@ impl Mempool {
             swept.sort_unstable();
             let mut lead: Vec<MempoolEvent> = swept
                 .iter()
-                .filter_map(|(seq, parent)| self.dust_parent_enter(parent, *seq))
+                .filter_map(|(seq, parent)| {
+                    self.dust_parent_enter(parent, *seq, parent_amounts.get(parent).cloned())
+                })
                 .collect();
             // The held events of the below-floor parents it pays for, all in
             // the order the parents went in.
             let paid_for: Vec<Txid> = cpfp_admitted
                 .iter()
-                .filter(|parent| child_tx.input.iter().any(|i| i.previous_output.txid == **parent))
+                .filter(|parent| {
+                    child_tx
+                        .input
+                        .iter()
+                        .any(|i| i.previous_output.txid == **parent)
+                })
                 .copied()
                 .collect();
             for parent in &paid_for {
@@ -8213,11 +9065,17 @@ impl Mempool {
                 }
             }
             lead.sort_by_key(|event| match event {
-                MempoolEvent::Enter { mempool_sequence, .. } => *mempool_sequence,
+                MempoolEvent::Enter {
+                    mempool_sequence, ..
+                } => *mempool_sequence,
                 _ => 0,
             });
 
-            let mut admit = PackageAdmit { defer_trim: true, no_sibling_eviction: true, ..Default::default() };
+            let mut admit = PackageAdmit {
+                defer_trim: true,
+                no_sibling_eviction: true,
+                ..Default::default()
+            };
             let accepted = self.accept_transaction_led(
                 child_tx.clone(),
                 chain_state,
@@ -8287,7 +9145,10 @@ impl Mempool {
             .filter(|parent| {
                 !pkg.iter().any(|m| {
                     accepted_txids.contains(&m.txid)
-                        && m.tx.input.iter().any(|i| i.previous_output.txid == **parent)
+                        && m.tx
+                            .input
+                            .iter()
+                            .any(|i| i.previous_output.txid == **parent)
                 })
             })
             .copied()
@@ -8324,7 +9185,8 @@ impl Mempool {
             let Some(&mempool_sequence) = parent_sequence.get(parent_txid) else {
                 continue;
             };
-            if let Some(event) = self.dust_parent_enter(parent_txid, mempool_sequence) {
+            let amounts = parent_amounts.get(parent_txid).cloned();
+            if let Some(event) = self.dust_parent_enter(parent_txid, mempool_sequence, amounts) {
                 self.emit(event);
             }
         }
@@ -8359,13 +9221,21 @@ impl Mempool {
                 accepted_results.retain(|m| m.txid != p.txid);
                 accepted_txids.remove(&p.txid);
                 same_txid_other_witness.remove(&p.txid);
-                failed.insert(p.wtxid, (MempoolError::MempoolFull.to_string(), MempoolError::MempoolFull));
+                failed.insert(
+                    p.wtxid,
+                    (
+                        MempoolError::MempoolFull.to_string(),
+                        MempoolError::MempoolFull,
+                    ),
+                );
                 trimmed_member = true;
             }
         }
 
         let unspent_dust = !stranded.is_empty()
-            || parents_to_accept.iter().any(|txid| !accepted_txids.contains(txid) && !trimmed.contains(txid));
+            || parents_to_accept
+                .iter()
+                .any(|txid| !accepted_txids.contains(txid) && !trimmed.contains(txid));
         //
         // A member refused for the caller's `maxfeerate` ceiling never enters
         // the acceptance loop, so it is in `over_maxfeerate` and not `failed`
@@ -8459,7 +9329,12 @@ impl Mempool {
                     ptx.wtxid.to_string(),
                     json!({
                         "txid": ptx.txid.to_string(),
+                        // Core's `submitpackage`: `vsize` and
+                        // `vsize_adjusted` are the sigop-adjusted size,
+                        // `vsize_bip141` the BIP 141 one.
                         "vsize": m.vsize,
+                        "vsize_adjusted": m.vsize,
+                        "vsize_bip141": m.vsize_bip141,
                         "fees": fees,
                     }),
                 );
@@ -8486,8 +9361,16 @@ impl Mempool {
             }
         }
 
-        let member_errors = failed.into_iter().map(|(wtxid, (_, e))| (wtxid, e)).collect();
-        PackageResult { package_msg, tx_results, replaced, member_errors }
+        let member_errors = failed
+            .into_iter()
+            .map(|(wtxid, (_, e))| (wtxid, e))
+            .collect();
+        PackageResult {
+            package_msg,
+            tx_results,
+            replaced,
+            member_errors,
+        }
     }
 
     /// Admit an ephemeral dust parent of a package: the ordinary admission,
@@ -8508,14 +9391,27 @@ impl Mempool {
             hold_events: true,
             ..Default::default()
         };
-        let txid =
-            self.accept_transaction_led(tx, chain_state, script_verifier, source, false, Vec::new(), &mut admit)?;
+        let txid = self.accept_transaction_led(
+            tx,
+            chain_state,
+            script_verifier,
+            source,
+            false,
+            Vec::new(),
+            &mut admit,
+        )?;
         Ok((txid, admit))
     }
 
     /// The `Enter` of an ephemeral dust parent, whose admission held it back,
-    /// with the sequence number its insert took. `None` if it is no longer in the pool.
-    fn dust_parent_enter(&self, txid: &Txid, mempool_sequence: u64) -> Option<MempoolEvent> {
+    /// with the sequence number its insert took and the spent output values
+    /// its held `Enter` carried. `None` if it is no longer in the pool.
+    fn dust_parent_enter(
+        &self,
+        txid: &Txid,
+        mempool_sequence: u64,
+        prev_amounts: Option<Arc<[u64]>>,
+    ) -> Option<MempoolEvent> {
         let entry = self.get(txid)?;
         Some(MempoolEvent::Enter {
             txid: *txid,
@@ -8525,6 +9421,7 @@ impl Mempool {
             time: entry.time,
             mempool_sequence,
             raw_tx: self.raw_tx_for_event(&entry.tx),
+            prev_amounts,
         })
     }
 
@@ -8548,7 +9445,10 @@ impl Mempool {
             return Some(MempoolError::MempoolMinFeeNotMet(fee, required));
         }
         if policy::fee_rate_sat_per_kvb(fee, adj_weight) < cfg.min_fee_rate {
-            return Some(MempoolError::InsufficientFee(fee, policy::fee_for_rate(cfg.min_fee_rate, adj_weight)));
+            return Some(MempoolError::InsufficientFee(
+                fee,
+                policy::fee_for_rate(cfg.min_fee_rate, adj_weight),
+            ));
         }
         None
     }
@@ -8602,12 +9502,16 @@ impl Mempool {
         let left_at: HashMap<Txid, u64> = held
             .iter()
             .filter_map(|event| match event {
-                MempoolEvent::LeaveReplaced { txid, mempool_sequence, .. } => Some((*txid, *mempool_sequence)),
+                MempoolEvent::LeaveReplaced {
+                    txid,
+                    mempool_sequence,
+                    ..
+                } => Some((*txid, *mempool_sequence)),
                 _ => None,
             })
             .collect();
         let mut unbroadcast: HashMap<Txid, HashSet<std::net::IpAddr>> = HashMap::new();
-        let mut entries: FxHashMap<Txid, MempoolEntry> = FxHashMap::default();
+        let mut entries: SaltedMap<Txid, MempoolEntry> = SaltedMap::default();
         for (txid, entry, record) in evicted {
             if let Some(record) = record {
                 unbroadcast.insert(txid, record);
@@ -8617,16 +9521,17 @@ impl Mempool {
         let order = Self::topological_order(&entries);
         let mut gone: Vec<(Txid, QuarantineScope, u64)> = Vec::new();
         for txid in order {
-            let Some(entry) = entries.remove(&txid) else { continue };
-            let valid = !inner.entries.contains_key(&txid)
-                && entry.tx.input.iter().all(|i| {
-                    !inner.spends.contains_key(&i.previous_output)
-                        && (inner
-                            .entries
-                            .get(&i.previous_output.txid)
-                            .is_some_and(|p| (i.previous_output.vout as usize) < p.tx.output.len())
-                            || chain_state.get_coin(&i.previous_output).is_some())
-                });
+            let Some(entry) = entries.remove(&txid) else {
+                continue;
+            };
+            let valid =
+                !inner.entries.contains_key(&txid)
+                    && entry.tx.input.iter().all(|i| {
+                        !inner.spends.contains_key(&i.previous_output)
+                            && (inner.entries.get(&i.previous_output.txid).is_some_and(|p| {
+                                (i.previous_output.vout as usize) < p.tx.output.len()
+                            }) || chain_state.get_coin(&i.previous_output).is_some())
+                    });
             if valid {
                 for input in &entry.tx.input {
                     inner.spends.insert(input.previous_output, txid);
@@ -8651,24 +9556,42 @@ impl Mempool {
     fn trim_to_size(&self) -> HashSet<Txid> {
         let (max_size_bytes, quarantine_max_bytes, incremental_relay_fee) = {
             let cfg = self.config.read();
-            (cfg.max_size_bytes, cfg.quarantine_max_bytes, cfg.incremental_relay_fee)
+            (
+                cfg.max_size_bytes,
+                cfg.quarantine_max_bytes,
+                cfg.incremental_relay_fee,
+            )
         };
         let none = HashSet::new();
         let (acting, held) = {
             let mut inner = self.inner.write();
             let over = inner.acting_bytes().saturating_sub(max_size_bytes);
-            let acting =
-                Self::evict_lowest_fee_entries_except(&mut inner, over, false, incremental_relay_fee, &none);
+            let acting = Self::evict_lowest_fee_entries_except(
+                &mut inner,
+                over,
+                false,
+                incremental_relay_fee,
+                &none,
+            );
             let over = inner.quarantine_bytes.saturating_sub(quarantine_max_bytes);
-            let held =
-                Self::evict_lowest_fee_entries_except(&mut inner, over, true, incremental_relay_fee, &none);
+            let held = Self::evict_lowest_fee_entries_except(
+                &mut inner,
+                over,
+                true,
+                incremental_relay_fee,
+                &none,
+            );
             self.sync_unbroadcast_len(&inner);
             (acting, held)
         };
         // Reported as admission reports them: only what was acting.
         self.emit_evicted(&acting, EvictReason::FullPool);
         self.emit_evicted(&held, EvictReason::Policy);
-        acting.iter().chain(held.iter()).map(|(txid, _, _)| *txid).collect()
+        acting
+            .iter()
+            .chain(held.iter())
+            .map(|(txid, _, _)| *txid)
+            .collect()
     }
 
     /// Remove any ephemeral dust parent that made it into the mempool without
@@ -8712,8 +9635,7 @@ impl Mempool {
                 pkg.iter().any(|member| {
                     accepted_txids.contains(&member.txid())
                         && member.tx().input.iter().any(|i| {
-                            i.previous_output.txid == *parent_txid
-                                && i.previous_output.vout == di
+                            i.previous_output.txid == *parent_txid && i.previous_output.vout == di
                         })
                 })
             });
@@ -8781,7 +9703,11 @@ impl Mempool {
     /// v30 limit is 25), and a trim re-scores every ancestor of each package
     /// it evicts, under the pool's write lock: an unbounded family would make
     /// that cost grow with the square of its size.
-    fn descendant_score(inner: &MempoolInner, txid: &Txid, excluded: &HashSet<Txid>) -> Option<u64> {
+    fn descendant_score(
+        inner: &MempoolInner,
+        txid: &Txid,
+        excluded: &HashSet<Txid>,
+    ) -> Option<u64> {
         let entry = inner.entries.get(txid)?;
         let own_fee = modified_fee(entry.fee, entry.fee_delta);
         let own_weight = entry.adjusted_weight();
@@ -8860,13 +9786,16 @@ impl Mempool {
                 entry.scope.is_quarantined() == want_quarantined && !keep.contains(*txid)
             })
             .filter_map(|(txid, _)| {
-                Self::descendant_score(inner, txid, &none).map(|score| std::cmp::Reverse((score, *txid)))
+                Self::descendant_score(inner, txid, &none)
+                    .map(|score| std::cmp::Reverse((score, *txid)))
             })
             .collect();
         // Each candidate's current score. A heap entry whose key differs is
         // stale and skipped.
-        let mut current: HashMap<Txid, u64> =
-            by_score.iter().map(|std::cmp::Reverse((score, txid))| (*txid, *score)).collect();
+        let mut current: HashMap<Txid, u64> = by_score
+            .iter()
+            .map(|std::cmp::Reverse((score, txid))| (*txid, *score))
+            .collect();
 
         let mut freed = 0usize;
         let mut to_remove: Vec<Txid> = Vec::new();
@@ -8918,7 +9847,9 @@ impl Mempool {
             let mut up: Vec<Txid> = to_remove[package_start..].to_vec();
             let mut walked: HashSet<Txid> = HashSet::new();
             while let Some(t) = up.pop() {
-                let Some(entry) = inner.entries.get(&t) else { continue };
+                let Some(entry) = inner.entries.get(&t) else {
+                    continue;
+                };
                 for input in &entry.tx.input {
                     let parent = input.previous_output.txid;
                     if removing.contains(&parent) || !walked.insert(parent) {
@@ -8941,7 +9872,10 @@ impl Mempool {
                     .iter()
                     .filter_map(|t| inner.entries.get(t))
                     .fold((0u64, 0u64), |(f, w), e| {
-                        (f + modified_fee(e.fee, e.fee_delta), w + e.adjusted_weight())
+                        (
+                            f + modified_fee(e.fee, e.fee_delta),
+                            w + e.adjusted_weight(),
+                        )
                     });
                 let removed = policy::fee_rate_sat_per_kvb(fees, weight) + incremental_relay_fee;
                 inner.rolling.lock().package_removed(removed);
@@ -8982,8 +9916,10 @@ impl Mempool {
     /// Must be called (with the `inner` write lock still held) after any
     /// mutation of `inner.unbroadcast`.
     fn sync_unbroadcast_len(&self, inner: &MempoolInner) {
-        self.unbroadcast_len
-            .store(inner.unbroadcast.len(), std::sync::atomic::Ordering::Relaxed);
+        self.unbroadcast_len.store(
+            inner.unbroadcast.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Whether any local tx is pending propagation confirmation. Lock-free
@@ -8992,7 +9928,9 @@ impl Mempool {
     /// skip [`record_broadcast_witness`](Self::record_broadcast_witness)'s
     /// write-lock acquisition entirely.
     pub fn has_unbroadcast(&self) -> bool {
-        self.unbroadcast_len.load(std::sync::atomic::Ordering::Relaxed) > 0
+        self.unbroadcast_len
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
     }
 
     /// Mark a locally-originated tx as unbroadcast (pending propagation
@@ -9037,7 +9975,11 @@ impl Mempool {
     /// the retain here is a cheap second line of defense.
     pub fn unbroadcast_txids(&self) -> Vec<Txid> {
         let mut inner = self.inner.write();
-        let MempoolInner { entries, unbroadcast, .. } = &mut *inner;
+        let MempoolInner {
+            entries,
+            unbroadcast,
+            ..
+        } = &mut *inner;
         unbroadcast.retain(|txid, _| entries.contains_key(txid));
         let txids = unbroadcast.keys().copied().collect();
         self.sync_unbroadcast_len(&inner);
@@ -9057,7 +9999,11 @@ impl Mempool {
     /// still prunes departed txids regardless of scope.
     pub fn unbroadcast_entries(&self) -> Vec<(Txid, Wtxid, u64)> {
         let mut inner = self.inner.write();
-        let MempoolInner { entries, unbroadcast, .. } = &mut *inner;
+        let MempoolInner {
+            entries,
+            unbroadcast,
+            ..
+        } = &mut *inner;
         unbroadcast.retain(|txid, _| entries.contains_key(txid));
         let pairs = unbroadcast
             .keys()
@@ -9065,7 +10011,7 @@ impl Mempool {
                 let e = entries.get(txid)?;
                 e.scope
                     .assists_relay()
-                    .then(|| (*txid, e.tx.compute_wtxid(), e.fee_rate))
+                    .then(|| (*txid, crate::validation::decode::wtxid(&e.tx), e.fee_rate))
             })
             .collect();
         self.sync_unbroadcast_len(&inner);
@@ -9075,7 +10021,11 @@ impl Mempool {
     /// Count of live unbroadcast txs — Core's `getmempoolinfo.unbroadcastcount`.
     pub fn unbroadcast_count(&self) -> usize {
         let mut inner = self.inner.write();
-        let MempoolInner { entries, unbroadcast, .. } = &mut *inner;
+        let MempoolInner {
+            entries,
+            unbroadcast,
+            ..
+        } = &mut *inner;
         unbroadcast.retain(|txid, _| entries.contains_key(txid));
         let count = unbroadcast.len();
         self.sync_unbroadcast_len(&inner);
@@ -9086,7 +10036,8 @@ impl Mempool {
     /// `SetLoadTried`, which runs whether or not `-persistmempool` is on and
     /// whether or not the file loaded).
     pub fn set_load_tried(&self, tried: bool) {
-        self.load_tried.store(tried, std::sync::atomic::Ordering::Release);
+        self.load_tried
+            .store(tried, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether the startup load of `mempool.dat` has finished.
@@ -9111,6 +10062,8 @@ impl Mempool {
             full_rbf,
             max_data_carrier_size,
             permit_bare_multisig,
+            limit_cluster_count,
+            limit_cluster_size,
         ) = {
             let cfg = self.config.read();
             let dcs = if cfg.data_carrier {
@@ -9125,6 +10078,8 @@ impl Mempool {
                 cfg.full_rbf,
                 dcs,
                 cfg.permit_bare_multisig,
+                cfg.max_cluster_count,
+                cfg.max_cluster_vsize,
             )
         };
         let inner = self.inner.read();
@@ -9179,6 +10134,8 @@ impl Mempool {
             unbroadcast,
             max_data_carrier_size,
             permit_bare_multisig,
+            limit_cluster_count,
+            limit_cluster_size,
         }
     }
 
@@ -9279,7 +10236,23 @@ impl Mempool {
     /// Test-only: set an entry's sigop cost, which `insert_tx_weighted_for_test`
     /// leaves at zero.
     pub(crate) fn set_sigop_cost_for_test(&self, txid: &Txid, sigop_cost: u64) {
-        self.inner.write().entries.get_mut(txid).expect("entry").sigop_cost = sigop_cost;
+        self.inner
+            .write()
+            .entries
+            .get_mut(txid)
+            .expect("entry")
+            .sigop_cost = sigop_cost;
+    }
+
+    /// Test-only: set the scripthashes an entry's inputs spend, which
+    /// admission records and `insert_entry_for_test` leaves empty.
+    pub(crate) fn set_prev_scripthashes_for_test(&self, txid: &Txid, prevs: Vec<Scripthash>) {
+        let mut inner = self.inner.write();
+        inner
+            .entries
+            .get_mut(txid)
+            .expect("entry")
+            .prev_scripthashes = prevs;
     }
 
     /// Test-only: insert a fully-formed entry for `tx` with the given fee,
@@ -9434,6 +10407,14 @@ impl Mempool {
 mod sigops_tests;
 
 #[cfg(test)]
+#[path = "pool_bip54_tests.rs"]
+mod bip54_tests;
+
+#[cfg(test)]
+#[path = "pool_tx_size_small_tests.rs"]
+mod tx_size_small_tests;
+
+#[cfg(test)]
 #[path = "pool_policy_tests.rs"]
 mod policy_tests;
 
@@ -9475,6 +10456,7 @@ mod mempoolrpc_tests;
 
 #[cfg(test)]
 mod tests {
+    use crate::chain::Chain;
 
     /// Core's `IsWellFormedPackage`, check by check. Each of these bounds work
     /// that happens after it, so a missing one is a DoS or a wrong answer, not
@@ -9511,7 +10493,10 @@ mod tests {
         let parent = tx_spending(&[(1, 0)], 1000);
         let child = Transaction {
             input: vec![bitcoin::TxIn {
-                previous_output: OutPoint { txid: parent.compute_txid(), vout: 0 },
+                previous_output: OutPoint {
+                    txid: parent.compute_txid(),
+                    vout: 0,
+                },
                 script_sig: bitcoin::ScriptBuf::new(),
                 sequence: bitcoin::Sequence::MAX,
                 witness: bitcoin::Witness::new(),
@@ -9532,7 +10517,28 @@ mod tests {
         let a = tx_spending(&[(9, 0)], 500);
         let b = tx_spending(&[(9, 0)], 400);
         assert_ne!(a.compute_txid(), b.compute_txid());
-        assert_eq!(check_well_formed_package(&[a, b]), Err("conflict-in-package"));
+        assert_eq!(
+            check_well_formed_package(&[a.clone(), b]),
+            Err("conflict-in-package")
+        );
+
+        // One member spending one outpoint twice is not a package conflict:
+        // Core adds a member's inputs as one batch (`IsConsistentPackage`)
+        // and leaves the duplicate to `CheckTransaction`'s
+        // `bad-txns-inputs-duplicate`. Alone, first or after another member.
+        let dup = tx_spending(&[(8, 0), (8, 0)], 500);
+        assert_eq!(
+            check_well_formed_package(std::slice::from_ref(&dup)),
+            Ok(())
+        );
+        assert_eq!(check_well_formed_package(&[dup.clone(), a.clone()]), Ok(()));
+        assert_eq!(check_well_formed_package(&[a.clone(), dup.clone()]), Ok(()));
+        // It still conflicts with another member spending that outpoint.
+        let c = tx_spending(&[(8, 0)], 400);
+        assert_eq!(
+            check_well_formed_package(&[dup, c]),
+            Err("conflict-in-package")
+        );
 
         // Duplicates are caught by txid, which also covers a same-txid,
         // different-witness pair.
@@ -9542,8 +10548,7 @@ mod tests {
         );
 
         // 26 distinct transactions is one over MAX_PACKAGE_COUNT.
-        let many: Vec<Transaction> =
-            (0u8..26).map(|i| tx_spending(&[(i, 0)], 100)).collect();
+        let many: Vec<Transaction> = (0u8..26).map(|i| tx_spending(&[(i, 0)], 100)).collect();
         assert_eq!(
             check_well_formed_package(&many),
             Err("package-too-many-transactions")
@@ -9561,11 +10566,24 @@ mod tests {
             .collect();
         assert_eq!(check_well_formed_package(&heavy), Err("package-too-large"));
         assert!(check_well_formed_package(&heavy[..1]).is_ok());
+
+        // A member with no inputs, alone or not: Core's `IsConsistentPackage`
+        // refuses it, and `submitpackage` answers `conflict-in-package`.
+        let empty = tx_spending(&[], 0);
+        assert!(empty.input.is_empty());
+        assert_eq!(
+            check_well_formed_package(std::slice::from_ref(&empty)),
+            Err("conflict-in-package")
+        );
+        assert_eq!(
+            check_well_formed_package(&[parent.clone(), empty]),
+            Err("conflict-in-package")
+        );
     }
     use super::*;
+    use crate::chain::state::AssumeValid;
     use crate::storage::db::InMemoryStore;
     use crate::storage::flatfile::FlatFileManager;
-    use crate::chain::state::AssumeValid;
     use crate::validation::script::NoopVerifier;
 
     fn make_test_env() -> (ChainState, Mempool, std::path::PathBuf) {
@@ -9583,7 +10601,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            bitcoin::Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -9708,7 +10726,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            bitcoin::Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -9786,7 +10804,10 @@ mod tests {
             "policy() must read the reloaded policy"
         );
         let info = mp.info();
-        assert_eq!(info.min_fee_rate, 5_000, "info() must read the reloaded policy");
+        assert_eq!(
+            info.min_fee_rate, 5_000,
+            "info() must read the reloaded policy"
+        );
         assert_eq!(info.max_size, 2_000_000);
         assert!(!info.full_rbf, "info() must reflect the reloaded full_rbf");
     }
@@ -9899,9 +10920,7 @@ mod tests {
             output: vec![TxOut {
                 value: Amount::from_sat(1_000_000),
                 script_pubkey: ScriptBuf::from_bytes(vec![
-                    0x76, 0xa9, 0x14,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0x88, 0xac,
                 ]),
             }],
@@ -9922,9 +10941,9 @@ mod tests {
 
         // Fund a UTXO so the tx reaches the deferred dust check.
         let input_op = OutPoint {
-            txid: bitcoin::Txid::from_raw_hash(
-                bitcoin::hashes::sha256d::Hash::from_byte_array([0xbb; 32]),
-            ),
+            txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::from_byte_array(
+                [0xbb; 32],
+            )),
             vout: 0,
         };
         let coin = crate::storage::coinview::Coin {
@@ -9957,9 +10976,7 @@ mod tests {
             output: vec![TxOut {
                 value: Amount::from_sat(1), // 1 sat — definitely dust
                 script_pubkey: ScriptBuf::from_bytes(vec![
-                    0x76, 0xa9, 0x14,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0x88, 0xac,
                 ]),
             }],
@@ -10014,18 +11031,30 @@ mod tests {
             }],
             output: vec![TxOut {
                 value: Amount::from_sat(50_000),
-                script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
+                script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array(
+                    [7; 20],
+                )),
             }],
         };
         let cfg = MempoolConfig::default();
-        let is_version = |r: &Result<(), MempoolError>| {
-            matches!(r, Err(MempoolError::Validation(reason)) if reason == "version")
-        };
-        for (version, standard) in [(0, false), (1, true), (2, true), (3, true), (4, false), (-1, false)] {
+        let is_version = |r: &Result<(), MempoolError>| matches!(r, Err(MempoolError::Validation(reason)) if reason == "version");
+        for (version, standard) in [
+            (0, false),
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, false),
+            (-1, false),
+        ] {
             let tx = tx_with(version);
             let weight = tx.weight().to_wu() as usize;
             let result = Mempool::check_standardness(&tx, &cfg, weight);
-            assert_eq!(!is_version(&result), standard, "version {version:#x}: {result:?}", version = version as u32);
+            assert_eq!(
+                !is_version(&result),
+                standard,
+                "version {version:#x}: {result:?}",
+                version = version as u32
+            );
             if standard {
                 assert!(result.is_ok(), "version {version}: {result:?}");
             }
@@ -10037,8 +11066,12 @@ mod tests {
             matches!(&result, Err(MempoolError::Validation(reason)) if reason == "version"),
             "version 4 must be refused as non-standard, got {result:?}"
         );
-        let nonstd = Mempool::with_config(MempoolConfig { accept_non_std_txn: true, ..Default::default() });
-        let result = nonstd.accept_transaction(tx_with(4), &cs, &NoopVerifier, TxSource::Rpc, false);
+        let nonstd = Mempool::with_config(MempoolConfig {
+            accept_non_std_txn: true,
+            ..Default::default()
+        });
+        let result =
+            nonstd.accept_transaction(tx_with(4), &cs, &NoopVerifier, TxSource::Rpc, false);
         assert!(
             !matches!(&result, Err(MempoolError::Validation(reason)) if reason == "version"),
             "-acceptnonstdtxn must lift the version rule, got {result:?}"
@@ -10082,9 +11115,7 @@ mod tests {
             output: vec![TxOut {
                 value: Amount::from_sat(1), // dust under standard relay
                 script_pubkey: ScriptBuf::from_bytes(vec![
-                    0x76, 0xa9, 0x14,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0x88, 0xac,
                 ]),
             }],
@@ -10113,7 +11144,10 @@ mod tests {
         // for an output that is not a standard type at all -- reporting it
         // here tells a client its script was unrecognised when in fact its
         // data was merely too big (mempool_datacarrier.py).
-        assert_eq!(MempoolError::NonStandardOpReturn.reject_reason(), "datacarrier");
+        assert_eq!(
+            MempoolError::NonStandardOpReturn.reject_reason(),
+            "datacarrier"
+        );
 
         // `validation.cpp` `CheckMemPoolPolicyLimits`. The pre-cluster
         // "too-long-mempool-chain" does not appear anywhere in Core v31's
@@ -10189,7 +11223,10 @@ mod tests {
             .expect("parent");
         for vout in 0..120u32 {
             let child = tx_from(
-                &[OutPoint { txid: parent_txid, vout }],
+                &[OutPoint {
+                    txid: parent_txid,
+                    vout,
+                }],
                 &[(40_000, 0xA0)],
             );
             mp.accept_transaction(child, &cs, &NoopVerifier, TxSource::Rpc, false)
@@ -10226,8 +11263,9 @@ mod tests {
     /// function that always answered 1.
     #[test]
     fn rule_five_counts_distinct_clusters_separately() {
-        let coins: Vec<(OutPoint, Coin)> =
-            (0..5u8).map(|i| (outpoint(0xE1 + i), coin(100_000))).collect();
+        let coins: Vec<(OutPoint, Coin)> = (0..5u8)
+            .map(|i| (outpoint(0xE1 + i), coin(100_000)))
+            .collect();
         let (cs, mp, dir) = make_funded_env(&coins);
 
         let mut txids = HashSet::new();
@@ -10272,14 +11310,38 @@ mod tests {
 
         // A → B → C is two ancestors for C: at the limit, accepted.
         let a = tx_from(&[op], &[(90_000, 0xD2)]);
-        let a_txid = mp.accept_transaction(a, &cs, &NoopVerifier, TxSource::Rpc, false).expect("a");
-        let b = tx_from(&[OutPoint { txid: a_txid, vout: 0 }], &[(80_000, 0xD3)]);
-        let b_txid = mp.accept_transaction(b, &cs, &NoopVerifier, TxSource::Rpc, false).expect("b");
-        let c = tx_from(&[OutPoint { txid: b_txid, vout: 0 }], &[(70_000, 0xD4)]);
-        let c_txid = mp.accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false).expect("c");
+        let a_txid = mp
+            .accept_transaction(a, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("a");
+        let b = tx_from(
+            &[OutPoint {
+                txid: a_txid,
+                vout: 0,
+            }],
+            &[(80_000, 0xD3)],
+        );
+        let b_txid = mp
+            .accept_transaction(b, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("b");
+        let c = tx_from(
+            &[OutPoint {
+                txid: b_txid,
+                vout: 0,
+            }],
+            &[(70_000, 0xD4)],
+        );
+        let c_txid = mp
+            .accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("c");
 
         // D has three. Both paths must say so.
-        let d = tx_from(&[OutPoint { txid: c_txid, vout: 0 }], &[(60_000, 0xD5)]);
+        let d = tx_from(
+            &[OutPoint {
+                txid: c_txid,
+                vout: 0,
+            }],
+            &[(60_000, 0xD5)],
+        );
         assert!(matches!(
             mp.test_accept(&d, &cs, &NoopVerifier),
             Err(MempoolError::TooLongMempoolChain)
@@ -10311,15 +11373,27 @@ mod tests {
         let parent_txid = mp
             .accept_transaction(parent, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("parent");
-        let conflict = tx_from(&[OutPoint { txid: parent_txid, vout: 0 }], &[(55_000, 0xD9)]);
+        let conflict = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            }],
+            &[(55_000, 0xD9)],
+        );
         let conflict_txid = mp
             .accept_transaction(conflict, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("conflict");
 
         let replacement = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(74_700, 0xDA)],
         );
@@ -10349,11 +11423,28 @@ mod tests {
         let mut a = tx_from(&[op], &[(50_000, 0xDC)]);
         a.input[0].sequence = bitcoin::Sequence::from_consensus(0xffff_fffd);
         let a_weight = a.weight().to_wu();
-        let a_txid = mp.accept_transaction(a, &cs, &NoopVerifier, TxSource::Rpc, false).expect("a");
-        let b = tx_from(&[OutPoint { txid: a_txid, vout: 0 }], &[(49_700, 0xDD)]);
-        let b_txid = mp.accept_transaction(b, &cs, &NoopVerifier, TxSource::Rpc, false).expect("b");
-        let c = tx_from(&[OutPoint { txid: b_txid, vout: 0 }], &[(49_400, 0xDE)]);
-        mp.accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false).expect("c");
+        let a_txid = mp
+            .accept_transaction(a, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("a");
+        let b = tx_from(
+            &[OutPoint {
+                txid: a_txid,
+                vout: 0,
+            }],
+            &[(49_700, 0xDD)],
+        );
+        let b_txid = mp
+            .accept_transaction(b, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("b");
+        let c = tx_from(
+            &[OutPoint {
+                txid: b_txid,
+                vout: 0,
+            }],
+            &[(49_400, 0xDE)],
+        );
+        mp.accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("c");
 
         let outs: Vec<(u64, u8)> = (0..5).map(|i| (9_800, 0xE0 + i)).collect();
         let r = tx_from(&[op], &outs);
@@ -10387,13 +11478,26 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[(op_p, coin(100_000)), (op_c, coin(100_000))]);
 
         let p = tx_from(&[op_p], &[(60_000, 0xE9), (20_000, 0xEA)]);
-        let p_txid = mp.accept_transaction(p, &cs, &NoopVerifier, TxSource::Rpc, false).expect("p");
+        let p_txid = mp
+            .accept_transaction(p, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("p");
         let mut c = tx_from(&[op_c], &[(99_000, 0xEB)]);
         c.input[0].sequence = bitcoin::Sequence::from_consensus(0xffff_fffd);
         let c_weight = c.weight().to_wu();
-        let c_txid = mp.accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false).expect("c");
+        let c_txid = mp
+            .accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("c");
 
-        let r = tx_from(&[op_c, OutPoint { txid: p_txid, vout: 1 }], &[(118_700, 0xEC)]);
+        let r = tx_from(
+            &[
+                op_c,
+                OutPoint {
+                    txid: p_txid,
+                    vout: 1,
+                },
+            ],
+            &[(118_700, 0xEC)],
+        );
         let rate = crate::mempool::policy::fee_rate_sat_per_kvb;
         assert!(
             rate(1_300, r.weight().to_wu()) < rate(1_000, c_weight),
@@ -10426,15 +11530,31 @@ mod tests {
         ]);
 
         let p = tx_from(&[op_p], &[(70_000, 0xF0), (20_000, 0xF1)]);
-        let p_txid = mp.accept_transaction(p, &cs, &NoopVerifier, TxSource::Rpc, false).expect("p");
+        let p_txid = mp
+            .accept_transaction(p, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("p");
         let q = tx_from(&[op_q], &[(80_000, 0xF2), (19_900, 0xF3)]);
-        let q_txid = mp.accept_transaction(q, &cs, &NoopVerifier, TxSource::Rpc, false).expect("q");
+        let q_txid = mp
+            .accept_transaction(q, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("q");
         let mut c = tx_from(&[op_c], &[(99_000, 0xF4)]);
         c.input[0].sequence = bitcoin::Sequence::from_consensus(0xffff_fffd);
-        let c_txid = mp.accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false).expect("c");
+        let c_txid = mp
+            .accept_transaction(c, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("c");
 
         let r = tx_from(
-            &[op_c, OutPoint { txid: p_txid, vout: 1 }, OutPoint { txid: q_txid, vout: 1 }],
+            &[
+                op_c,
+                OutPoint {
+                    txid: p_txid,
+                    vout: 1,
+                },
+                OutPoint {
+                    txid: q_txid,
+                    vout: 1,
+                },
+            ],
             &[(135_900, 0xF5)],
         );
         let r_txid = r.compute_txid();
@@ -10445,7 +11565,10 @@ mod tests {
         );
         assert!(in_pool(&mp, &r_txid));
         assert!(!in_pool(&mp, &c_txid), "the conflict is evicted");
-        assert!(in_pool(&mp, &p_txid) && in_pool(&mp, &q_txid), "the ancestors stay");
+        assert!(
+            in_pool(&mp, &p_txid) && in_pool(&mp, &q_txid),
+            "the ancestors stay"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10472,7 +11595,10 @@ mod tests {
         for vout in 0..N {
             // Signal RBF so the replacement below is allowed to displace them.
             let mut child = tx_from(
-                &[OutPoint { txid: parent_txid, vout }],
+                &[OutPoint {
+                    txid: parent_txid,
+                    vout,
+                }],
                 &[(90_000, 0xA0)],
             );
             child.input[0].sequence = bitcoin::Sequence::from_consensus(0xffff_fffd);
@@ -10483,7 +11609,10 @@ mod tests {
         // One transaction spending every one of the parent's outputs conflicts
         // with all 120 children at once, and pays far more than they do.
         let ins: Vec<OutPoint> = (0..N)
-            .map(|vout| OutPoint { txid: parent_txid, vout })
+            .map(|vout| OutPoint {
+                txid: parent_txid,
+                vout,
+            })
             .collect();
         let replacement = tx_from(&ins, &[(1_000_000, 0xA1)]);
         let r = mp.accept_transaction(replacement, &cs, &NoopVerifier, TxSource::Rpc, false);
@@ -10552,8 +11681,16 @@ mod tests {
 
         let listed = mp.get_prioritised_transactions();
         // 100_000 in, 90_000 out: a 10_000 base fee, lifted by the delta.
-        assert_eq!(listed.get(&txid), Some(&(5_000, true, Some(15_000))), "{listed:?}");
-        assert_eq!(listed.get(&absent), Some(&(7_000, false, None)), "{listed:?}");
+        assert_eq!(
+            listed.get(&txid),
+            Some(&(5_000, true, Some(15_000))),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed.get(&absent),
+            Some(&(7_000, false, None)),
+            "{listed:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10570,7 +11707,13 @@ mod tests {
         let parent_txid = mp
             .accept_transaction(parent, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("parent admitted");
-        let child = tx_from(&[OutPoint { txid: parent_txid, vout: 0 }], &[(80_000, 0xC3)]);
+        let child = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            }],
+            &[(80_000, 0xC3)],
+        );
         let child_txid = mp
             .accept_transaction(child, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("child admitted");
@@ -10580,7 +11723,10 @@ mod tests {
 
         assert_eq!(mp.remove_expired(), 2);
         assert!(mp.get_entry_verbose(&parent_txid).is_none());
-        assert!(mp.get_entry_verbose(&child_txid).is_none(), "the child must not outlive its parent");
+        assert!(
+            mp.get_entry_verbose(&child_txid).is_none(),
+            "the child must not outlive its parent"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10595,7 +11741,11 @@ mod tests {
         assert_eq!(r.at(0, limit, limit, 1_000), 0);
 
         r.package_removed(8_000);
-        assert_eq!(r.at(1_000_000, limit, limit, 1_000), 8_000, "no decay before a block");
+        assert_eq!(
+            r.at(1_000_000, limit, limit, 1_000),
+            8_000,
+            "no decay before a block"
+        );
 
         r.last_update = 100;
         r.block_since_bump = true;
@@ -10605,7 +11755,11 @@ mod tests {
         let min = r.at(100 + half_day + half_day / 4, limit / 5, limit, 1_000);
         assert_eq!(min, 2_000, "a quarter-full pool decays four times as fast");
         let min = r.at(100 + 4 * half_day, limit, limit, 1_000);
-        assert_eq!((min, r.rate), (0, 0.0), "below half the incremental fee it is gone");
+        assert_eq!(
+            (min, r.rate),
+            (0, 0.0),
+            "below half the incremental fee it is gone"
+        );
     }
 
     /// Core's `GetMinFee` writes the decay it computed through `mutable`
@@ -10652,6 +11806,64 @@ mod tests {
         );
     }
 
+    /// Core's `trackPackageRemoved` bumps on a strictly higher rate only
+    /// (`txmempool.cpp`). An eviction at the current rate leaves the decay
+    /// running: clearing `block_since_bump` would hold the floor until the
+    /// next block.
+    #[test]
+    fn an_eviction_at_the_current_rate_keeps_the_decay_running() {
+        let mut r = RollingMinFee {
+            rate: 20_000.0,
+            last_update: 0,
+            block_since_bump: true,
+        };
+        r.package_removed(20_000);
+        assert!(r.block_since_bump);
+        r.package_removed(20_001);
+        assert_eq!((r.rate, r.block_since_bump), (20_001.0, false));
+    }
+
+    /// Core's `FormatMoney`: trailing zeros go, but two decimals stay, and
+    /// every satoshi shows.
+    #[test]
+    fn format_btc_keeps_two_decimals_and_every_satoshi() {
+        assert_eq!(format_btc(4_999), "0.00004999");
+        assert_eq!(format_btc(100_000_000), "1.00");
+        assert_eq!(format_btc(150_000_000), "1.50");
+        assert_eq!(format_btc(0), "0.00");
+    }
+
+    /// `relatives_capped` counts in-mempool relatives only: a confirmed
+    /// input is no ancestor.
+    #[test]
+    fn relatives_capped_counts_only_mempool_relatives() {
+        let (a, b, c) = (outpoint(0xD1), outpoint(0xD2), outpoint(0xD3));
+        let (cs, mp, dir) =
+            make_funded_env(&[(a, coin(100_000)), (b, coin(100_000)), (c, coin(100_000))]);
+        let parent = tx_from(&[a, b], &[(190_000, 0xD4)]);
+        let parent_txid = mp
+            .accept_transaction(parent, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("parent admitted");
+        let child = tx_from(
+            &[
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                c,
+            ],
+            &[(280_000, 0xD5)],
+        );
+        let child_txid = mp
+            .accept_transaction(child, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .expect("child admitted");
+        let inner = mp.inner.read();
+        assert_eq!(Mempool::relatives_capped(&inner, &child_txid, 8), (1, 0));
+        assert_eq!(Mempool::relatives_capped(&inner, &parent_txid, 8), (0, 1));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `remove_for_block` records the block's non-coinbase weight and the
     /// weight this pool held, for the health window, and a second report of
     /// the same block keeps that coverage.
@@ -10659,7 +11871,8 @@ mod tests {
     fn remove_for_block_records_the_mempool_coverage_of_the_block() {
         let held_op = outpoint(0xC1);
         let other_op = outpoint(0xC2);
-        let (cs, mp, _dir) = make_funded_env(&[(held_op, coin(100_000)), (other_op, coin(100_000))]);
+        let (cs, mp, _dir) =
+            make_funded_env(&[(held_op, coin(100_000)), (other_op, coin(100_000))]);
         let held = tx_from(&[held_op], &[(90_000, 0xC3)]);
         mp.accept_transaction(held.clone(), &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("held");
@@ -10683,7 +11896,11 @@ mod tests {
         assert_eq!(mp.health_blocks(), vec![want]);
         // The caller then cleans up again and finds nothing left to remove.
         mp.remove_for_block(&block, 5);
-        assert_eq!(mp.health_blocks(), vec![want], "the second report removed nothing");
+        assert_eq!(
+            mp.health_blocks(),
+            vec![want],
+            "the second report removed nothing"
+        );
     }
 
     /// Arrivals count only once resident for ten seconds, and only while in
@@ -10702,7 +11919,10 @@ mod tests {
             tx_from(&[outpoint(0xD2)], &[(1_000, 0xD2)]),
             100_000,
             4_000,
-            QuarantineScope { relay: false, template: true },
+            QuarantineScope {
+                relay: false,
+                template: true,
+            },
         );
         let gone = <Txid as bitcoin::hashes::Hash>::from_byte_array([0xD3; 32]);
         let t0 = 1_000_000;
@@ -10711,7 +11931,13 @@ mod tests {
         }
         mp.promote_arrivals_at(t0 + 9);
         let total = |mp: &Mempool| -> f64 {
-            mp.arrivals.lock().rates(t0 + 10).bands.iter().map(|(_, r)| r).sum()
+            mp.arrivals
+                .lock()
+                .rates(t0 + 10)
+                .bands
+                .iter()
+                .map(|(_, r)| r)
+                .sum()
         };
         assert_eq!(total(&mp), 0.0, "nothing counts before 10 s");
         mp.promote_arrivals_at(t0 + 10);
@@ -10719,7 +11945,10 @@ mod tests {
         let half_life = crate::mempool::arrivals::RATE_HALF_LIFE_SECS;
         let one = 4_000.0 * std::f64::consts::LN_2 / half_life * 0.5f64.powf(10.0 / half_life);
         let got = total(&mp);
-        assert!((got - one).abs() < 1e-9, "only the acting entry counts: {got} vs {one}");
+        assert!(
+            (got - one).abs() < 1e-9,
+            "only the acting entry counts: {got} vs {one}"
+        );
     }
 
     /// A full mempool floors `estimatesmartfee` at the rolling minimum: the
@@ -10736,17 +11965,39 @@ mod tests {
         let rich_op = outpoint(0xE2);
         let (cs, mp, _dir) =
             make_funded_env(&[(cheap_op, coin(100_000)), (rich_op, coin(100_000))]);
-        mp.accept_transaction(tx_from(&[cheap_op], &[(99_000, 0xD1)]), &cs, &NoopVerifier, TxSource::Rpc, false)
-            .expect("cheap");
-        mp.accept_transaction(tx_from(&[rich_op], &[(50_000, 0xD2)]), &cs, &NoopVerifier, TxSource::Rpc, false)
-            .expect("rich");
+        mp.accept_transaction(
+            tx_from(&[cheap_op], &[(99_000, 0xD1)]),
+            &cs,
+            &NoopVerifier,
+            TxSource::Rpc,
+            false,
+        )
+        .expect("cheap");
+        mp.accept_transaction(
+            tx_from(&[rich_op], &[(50_000, 0xD2)]),
+            &cs,
+            &NoopVerifier,
+            TxSource::Rpc,
+            false,
+        )
+        .expect("rich");
 
         let history = FeeEstimator::new();
         history.record_block(&[5_000; 50]); // 5 sat/vB at every percentile
 
-        let calm = estimate_smart_fee(&mp, &history, 6, EstimateMode::Historical, FeeRateEstimator::Auto, false)
-            .expect("history answers");
-        assert_eq!(calm.feerate_sat_per_kvb, 5_000, "uncongested: the history value");
+        let calm = estimate_smart_fee(
+            &mp,
+            &history,
+            6,
+            EstimateMode::Historical,
+            FeeRateEstimator::Auto,
+            false,
+        )
+        .expect("history answers");
+        assert_eq!(
+            calm.feerate_sat_per_kvb, 5_000,
+            "uncongested: the history value"
+        );
         assert_eq!(calm.estimator, EstimateSource::BlockPolicy);
 
         let mut inner = mp.inner.write();
@@ -10754,11 +12005,24 @@ mod tests {
         Mempool::evict_lowest_fee_entries(&mut inner, half, false, 1_000);
         drop(inner);
         let rolling = mp.info().mempool_min_fee;
-        assert!(rolling > 5_000, "the eviction must lift the minimum past history ({rolling})");
+        assert!(
+            rolling > 5_000,
+            "the eviction must lift the minimum past history ({rolling})"
+        );
 
-        let full = estimate_smart_fee(&mp, &history, 6, EstimateMode::Historical, FeeRateEstimator::Auto, false)
-            .expect("history answers");
-        assert_eq!(full.feerate_sat_per_kvb, rolling, "full: the rolling minimum");
+        let full = estimate_smart_fee(
+            &mp,
+            &history,
+            6,
+            EstimateMode::Historical,
+            FeeRateEstimator::Auto,
+            false,
+        )
+        .expect("history answers");
+        assert_eq!(
+            full.feerate_sat_per_kvb, rolling,
+            "full: the rolling minimum"
+        );
         assert_eq!(full.estimator, EstimateSource::Floor);
         assert_eq!(full.blocks, 6);
     }
@@ -10785,8 +12049,14 @@ mod tests {
             let e = &inner.entries[&txid];
             policy::fee_rate_sat_per_kvb(e.fee, e.weight as u64)
         };
-        mp.accept_transaction(tx_from(&[rich_op], &[(50_000, 0xD2)]), &cs, &NoopVerifier, TxSource::Rpc, false)
-            .expect("rich");
+        mp.accept_transaction(
+            tx_from(&[rich_op], &[(50_000, 0xD2)]),
+            &cs,
+            &NoopVerifier,
+            TxSource::Rpc,
+            false,
+        )
+        .expect("rich");
         let min_relay = mp.info().min_fee_rate;
         assert_eq!(mp.info().mempool_min_fee, min_relay);
 
@@ -10800,8 +12070,16 @@ mod tests {
         let err = mp
             .accept_transaction(low, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect_err("below the raised minimum");
-        assert!(matches!(err, MempoolError::MempoolMinFeeNotMet(..)), "{err:?}");
-        assert!(err.state_string().starts_with("mempool min fee not met, 1000 < "), "{}", err.state_string());
+        assert!(
+            matches!(err, MempoolError::MempoolMinFeeNotMet(..)),
+            "{err:?}"
+        );
+        assert!(
+            err.state_string()
+                .starts_with("mempool min fee not met, 1000 < "),
+            "{}",
+            err.state_string()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10818,7 +12096,13 @@ mod tests {
         let parent_txid = mp
             .accept_transaction(parent, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("parent admitted");
-        let child = tx_from(&[OutPoint { txid: parent_txid, vout: 0 }], &[(80_000, 0xC5)]);
+        let child = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            }],
+            &[(80_000, 0xC5)],
+        );
         mp.accept_transaction(child, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("child admitted");
         let (txids, sequence) = mp.acting_txids_with_sequence();
@@ -10863,7 +12147,13 @@ mod tests {
 
         // The first addition takes 1, and the snapshot then reports 2.
         let a = mp
-            .accept_transaction(tx_from(&[ops[0]], &[(90_000, 0xB0)]), &cs, &NoopVerifier, TxSource::Rpc, false)
+            .accept_transaction(
+                tx_from(&[ops[0]], &[(90_000, 0xB0)]),
+                &cs,
+                &NoopVerifier,
+                TxSource::Rpc,
+                false,
+            )
             .expect("a");
         assert_eq!(drain_sequenced(&mut rx), vec![("enter", a, 1)]);
         assert_eq!(seq(&mp), 2);
@@ -10871,9 +12161,18 @@ mod tests {
         // A replacement: the conflict leaves with 2, the replacement enters
         // with 3.
         let a2 = mp
-            .accept_transaction(tx_from(&[ops[0]], &[(80_000, 0xB1)]), &cs, &NoopVerifier, TxSource::Rpc, false)
+            .accept_transaction(
+                tx_from(&[ops[0]], &[(80_000, 0xB1)]),
+                &cs,
+                &NoopVerifier,
+                TxSource::Rpc,
+                false,
+            )
             .expect("replacement");
-        assert_eq!(drain_sequenced(&mut rx), vec![("replaced", a, 2), ("enter", a2, 3)]);
+        assert_eq!(
+            drain_sequenced(&mut rx),
+            vec![("replaced", a, 2), ("enter", a2, 3)]
+        );
         assert_eq!(seq(&mp), 4);
 
         // Expiry.
@@ -10889,9 +12188,18 @@ mod tests {
             .accept_transaction(confirmed.clone(), &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("c");
         let d = mp
-            .accept_transaction(tx_from(&[ops[2]], &[(90_000, 0xB3)]), &cs, &NoopVerifier, TxSource::Rpc, false)
+            .accept_transaction(
+                tx_from(&[ops[2]], &[(90_000, 0xB3)]),
+                &cs,
+                &NoopVerifier,
+                TxSource::Rpc,
+                false,
+            )
             .expect("d");
-        assert_eq!(drain_sequenced(&mut rx), vec![("enter", c, 5), ("enter", d, 6)]);
+        assert_eq!(
+            drain_sequenced(&mut rx),
+            vec![("enter", c, 5), ("enter", d, 6)]
+        );
         let mut block = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
         block.txdata.push(confirmed);
         block.txdata.push(tx_from(&[ops[2]], &[(70_000, 0xB4)]));
@@ -10913,13 +12221,25 @@ mod tests {
         // second one pushes the first out. The eviction takes its number
         // before the newcomer's insert does.
         let low = mp
-            .accept_transaction(tx_from(&[ops[3]], &[(99_000, 0xB6)]), &cs, &NoopVerifier, TxSource::Rpc, false)
+            .accept_transaction(
+                tx_from(&[ops[3]], &[(99_000, 0xB6)]),
+                &cs,
+                &NoopVerifier,
+                TxSource::Rpc,
+                false,
+            )
             .expect("low");
         assert_eq!(drain_sequenced(&mut rx), vec![("enter", low, 10)]);
         let one_tx = mp.inner.read().total_bytes;
         mp.config.write().max_size_bytes = one_tx;
         let high = mp
-            .accept_transaction(tx_from(&[ops[4]], &[(50_000, 0xB7)]), &cs, &NoopVerifier, TxSource::Rpc, false)
+            .accept_transaction(
+                tx_from(&[ops[4]], &[(50_000, 0xB7)]),
+                &cs,
+                &NoopVerifier,
+                TxSource::Rpc,
+                false,
+            )
             .expect("high evicts low");
         assert_eq!(
             drain_sequenced(&mut rx),
@@ -10940,10 +12260,18 @@ mod tests {
         let (event_tx, mut rx) = broadcast::channel::<MempoolEvent>(16);
         mp.set_event_sender(event_tx);
 
-        mp.accept_transaction(tx_from(&[op1], &[(90_000, 0xC2)]), &cs, &NoopVerifier, TxSource::Rpc, false)
-            .expect("first");
+        mp.accept_transaction(
+            tx_from(&[op1], &[(90_000, 0xC2)]),
+            &cs,
+            &NoopVerifier,
+            TxSource::Rpc,
+            false,
+        )
+        .expect("first");
         match rx.try_recv() {
-            Ok(MempoolEvent::Enter { raw_tx, .. }) => assert!(raw_tx.is_none(), "raw_tx is off by default"),
+            Ok(MempoolEvent::Enter { raw_tx, .. }) => {
+                assert!(raw_tx.is_none(), "raw_tx is off by default")
+            }
             other => panic!("expected Enter, got {other:?}"),
         }
 
@@ -10953,17 +12281,22 @@ mod tests {
             .accept_transaction(tx.clone(), &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("second");
         match rx.try_recv() {
-            Ok(MempoolEvent::Enter { txid: t, raw_tx: Some(raw), .. }) => {
+            Ok(MempoolEvent::Enter {
+                txid: t,
+                raw_tx: Some(raw),
+                ..
+            }) => {
                 assert_eq!(t, txid);
                 assert_eq!(*raw, tx, "the event carries the admitted transaction");
             }
             other => panic!("expected Enter with raw_tx, got {other:?}"),
         }
         // The MCP ring keeps the event, but not the transaction.
-        assert!(mp.recent_events().iter().all(|e| matches!(
-            e,
-            MempoolEvent::Enter { raw_tx: None, .. }
-        )));
+        assert!(
+            mp.recent_events()
+                .iter()
+                .all(|e| matches!(e, MempoolEvent::Enter { raw_tx: None, .. }))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10976,8 +12309,7 @@ mod tests {
     fn a_prioritised_transaction_survives_eviction() {
         let cheap_op = outpoint(0xEB);
         let rich_op = outpoint(0xEC);
-        let (cs, mp, dir) =
-            make_funded_env(&[(cheap_op, coin(100_000)), (rich_op, coin(100_000))]);
+        let (cs, mp, dir) = make_funded_env(&[(cheap_op, coin(100_000)), (rich_op, coin(100_000))]);
 
         let cheap = tx_from(&[cheap_op], &[(99_800, 0xC1)]);
         let cheap_txid = mp
@@ -10989,7 +12321,8 @@ mod tests {
             .expect("rich");
 
         // Lift the cheap one well above the rich one.
-        mp.prioritise_transaction(&cheap_txid, 1_000_000).expect("delta");
+        mp.prioritise_transaction(&cheap_txid, 1_000_000)
+            .expect("delta");
 
         // Squeeze the pool until exactly one entry can stay.
         let mut inner = mp.inner.write();
@@ -11073,20 +12406,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn test_multiple_op_return_rejected() {
+    /// A transaction with the given outputs and one dummy input, for the
+    /// output half of `check_standardness`.
+    fn tx_with_outputs(outputs: Vec<bitcoin::ScriptBuf>) -> Transaction {
         use bitcoin::blockdata::locktime::absolute::LockTime;
         use bitcoin::hashes::Hash;
-        use bitcoin::transaction;
-        use bitcoin::{Amount, ScriptBuf, Sequence, TxIn, TxOut, Witness};
-
-        let (cs, mp, dir) = make_test_env();
-
-        // Build a tx with two OP_RETURN outputs (each within size limit)
-        let op_return_script = ScriptBuf::from_bytes(vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef]);
-
-        let tx = Transaction {
-            version: transaction::Version(2),
+        use bitcoin::{Amount, Sequence, TxIn, TxOut, Witness};
+        Transaction {
+            version: bitcoin::transaction::Version(2),
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
                 previous_output: OutPoint {
@@ -11095,26 +12422,182 @@ mod tests {
                     ),
                     vout: 0,
                 },
-                script_sig: ScriptBuf::new(),
+                script_sig: bitcoin::ScriptBuf::new(),
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![
-                TxOut {
-                    value: Amount::ZERO,
-                    script_pubkey: op_return_script.clone(),
-                },
-                TxOut {
-                    value: Amount::ZERO,
-                    script_pubkey: op_return_script,
-                },
-            ],
+            output: outputs
+                .into_iter()
+                .map(|script_pubkey| TxOut {
+                    // Zero for OP_RETURN, well above dust for the rest.
+                    value: if script_pubkey.as_bytes().first() == Some(&0x6a) {
+                        Amount::ZERO
+                    } else {
+                        Amount::from_sat(100_000)
+                    },
+                    script_pubkey,
+                })
+                .collect(),
+        }
+    }
+
+    fn standardness_reason(tx: &Transaction, cfg: &MempoolConfig) -> Option<String> {
+        let weight = tx.weight().to_wu() as usize;
+        Mempool::check_standardness(tx, cfg, weight)
+            .err()
+            .map(|e| e.reject_reason())
+    }
+
+    fn data_output(len: usize) -> bitcoin::ScriptBuf {
+        // OP_RETURN, then OP_PUSHDATA1 of the rest: `len` bytes in all.
+        assert!(len >= 3 && len - 3 <= 0xff);
+        let mut v = vec![0x6a, 0x4c, (len - 3) as u8];
+        v.resize(len, 0xab);
+        bitcoin::ScriptBuf::from_bytes(v)
+    }
+
+    fn p2wpkh_output() -> bitcoin::ScriptBuf {
+        let mut v = vec![0x00, 0x14];
+        v.extend_from_slice(&[0x11; 20]);
+        bitcoin::ScriptBuf::from_bytes(v)
+    }
+
+    /// Core v30's `IsStandardTx`: every NULL_DATA output draws on one
+    /// `-datacarriersize` budget, so several OP_RETURN outputs are standard
+    /// while their scripts fit together. satd used to refuse the second
+    /// OP_RETURN output whatever its size.
+    #[test]
+    fn op_return_outputs_share_one_datacarrier_budget() {
+        let tx = tx_with_outputs(vec![data_output(40), p2wpkh_output(), data_output(43)]);
+        let at = |size| MempoolConfig {
+            data_carrier_size: size,
+            ..Default::default()
         };
+        assert_eq!(standardness_reason(&tx, &MempoolConfig::default()), None);
+        assert_eq!(
+            standardness_reason(&tx, &at(83)),
+            None,
+            "40 + 43 fits a budget of 83"
+        );
+        assert_eq!(
+            standardness_reason(&tx, &at(82)).as_deref(),
+            Some("datacarrier"),
+            "40 + 43 does not fit 82, though each fits alone"
+        );
+        let three = tx_with_outputs(vec![data_output(10), data_output(10), data_output(10)]);
+        assert_eq!(standardness_reason(&three, &at(30)), None);
+        assert_eq!(
+            standardness_reason(&three, &at(29)).as_deref(),
+            Some("datacarrier")
+        );
+    }
 
-        let result = mp.accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false);
-        assert!(matches!(result, Err(MempoolError::NonStandardOpReturn)));
+    /// `-datacarrier=0` leaves a budget of 0: even a bare `OP_RETURN` is
+    /// refused, as in Core.
+    #[test]
+    fn datacarrier_off_refuses_a_bare_op_return() {
+        let cfg = MempoolConfig {
+            data_carrier: false,
+            ..Default::default()
+        };
+        let tx = tx_with_outputs(vec![bitcoin::ScriptBuf::from_bytes(vec![0x6a])]);
+        assert_eq!(
+            standardness_reason(&tx, &cfg).as_deref(),
+            Some("datacarrier")
+        );
+        let plain = tx_with_outputs(vec![p2wpkh_output()]);
+        assert_eq!(standardness_reason(&plain, &cfg), None);
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    /// Core's NULL_DATA is `OP_RETURN` followed by pushes only; anything else
+    /// after it is NONSTANDARD, refused as `scriptpubkey`, and draws nothing
+    /// from the datacarrier budget.
+    #[test]
+    fn op_return_followed_by_a_non_push_is_scriptpubkey() {
+        let tx = tx_with_outputs(vec![bitcoin::ScriptBuf::from_bytes(vec![0x6a, 0xac])]);
+        assert_eq!(
+            standardness_reason(&tx, &MempoolConfig::default()).as_deref(),
+            Some("scriptpubkey")
+        );
+        // OP_RESERVED (0x50) and the small-number opcodes count as pushes.
+        let pushes = tx_with_outputs(vec![bitcoin::ScriptBuf::from_bytes(vec![
+            0x6a, 0x50, 0x51, 0x00,
+        ])]);
+        assert_eq!(
+            standardness_reason(&pushes, &MempoolConfig::default()),
+            None
+        );
+    }
+
+    /// Core checks outputs in order, and the first failing one decides the
+    /// reason; the dust count comes after every output has passed.
+    #[test]
+    fn first_failing_output_decides_the_reason_before_dust() {
+        let cfg = MempoolConfig {
+            data_carrier_size: 83,
+            ..Default::default()
+        };
+        let junk = bitcoin::ScriptBuf::from_bytes(vec![0xff; 10]);
+        let a = tx_with_outputs(vec![junk.clone(), data_output(100)]);
+        assert_eq!(
+            standardness_reason(&a, &cfg).as_deref(),
+            Some("scriptpubkey")
+        );
+        let b = tx_with_outputs(vec![data_output(100), junk]);
+        assert_eq!(
+            standardness_reason(&b, &cfg).as_deref(),
+            Some("datacarrier")
+        );
+
+        // Two dust outputs (one is allowed) and an oversize OP_RETURN: Core's
+        // output loop refuses it as `datacarrier` before it counts dust.
+        let mut dusty = tx_with_outputs(vec![p2wpkh_output(), p2wpkh_output(), data_output(100)]);
+        dusty.output[0].value = bitcoin::Amount::from_sat(1);
+        dusty.output[1].value = bitcoin::Amount::from_sat(1);
+        assert_eq!(
+            standardness_reason(&dusty, &cfg).as_deref(),
+            Some("datacarrier")
+        );
+        dusty.output.pop();
+        assert_eq!(standardness_reason(&dusty, &cfg).as_deref(), Some("dust"));
+    }
+
+    /// Under `-permitbaremultisig=0` Core refuses an x-of-3 bare multisig as
+    /// `bare-multisig`; past x-of-3 it is NONSTANDARD, `scriptpubkey`, either
+    /// way.
+    #[test]
+    fn bare_multisig_reasons_match_core() {
+        fn multisig(m: u8, n: u8) -> bitcoin::ScriptBuf {
+            let mut v = vec![0x50 + m];
+            for _ in 0..n {
+                v.push(33);
+                v.push(0x02);
+                v.extend_from_slice(&[0x11; 32]);
+            }
+            v.push(0x50 + n);
+            v.push(0xae);
+            bitcoin::ScriptBuf::from_bytes(v)
+        }
+        let off = MempoolConfig {
+            permit_bare_multisig: false,
+            ..Default::default()
+        };
+        let on = MempoolConfig::default();
+        let one_of_two = tx_with_outputs(vec![multisig(1, 2)]);
+        assert_eq!(standardness_reason(&one_of_two, &on), None);
+        assert_eq!(
+            standardness_reason(&one_of_two, &off).as_deref(),
+            Some("bare-multisig")
+        );
+        let four = tx_with_outputs(vec![multisig(1, 4)]);
+        assert_eq!(
+            standardness_reason(&four, &on).as_deref(),
+            Some("scriptpubkey")
+        );
+        assert_eq!(
+            standardness_reason(&four, &off).as_deref(),
+            Some("scriptpubkey")
+        );
     }
 
     #[test]
@@ -11184,8 +12667,7 @@ mod tests {
         use bitcoin::{Amount, ScriptBuf, Sequence, TxIn, TxOut, Witness, transaction};
 
         let (_cs, mp, dir) = make_test_env();
-        let (event_tx, mut event_rx) =
-            tokio::sync::broadcast::channel::<MempoolEvent>(64);
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<MempoolEvent>(64);
         mp.set_event_sender(event_tx);
 
         // A mempool tx spending UTXO X. We bypass accept_transaction
@@ -11193,9 +12675,9 @@ mod tests {
         // is "tx is in the mempool, a conflicting block arrives" and
         // that state is awkward to reach through the public API.
         let contested = OutPoint {
-            txid: bitcoin::Txid::from_raw_hash(
-                bitcoin::hashes::sha256d::Hash::from_byte_array([7u8; 32]),
-            ),
+            txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::from_byte_array(
+                [7u8; 32],
+            )),
             vout: 0,
         };
         let mempool_tx = Transaction {
@@ -11267,9 +12749,7 @@ mod tests {
         let mut saw_block_conflict = false;
         for _ in 0..8 {
             match event_rx.try_recv() {
-                Ok(MempoolEvent::LeaveEvicted { txid, reason, .. })
-                    if txid == mempool_txid =>
-                {
+                Ok(MempoolEvent::LeaveEvicted { txid, reason, .. }) if txid == mempool_txid => {
                     assert_eq!(
                         reason,
                         EvictReason::BlockConflict,
@@ -11333,7 +12813,10 @@ mod tests {
             version: transaction::Version(2),
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
-                previous_output: OutPoint { txid: parent_txid, vout: 0 },
+                previous_output: OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
                 script_sig: ScriptBuf::new(),
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
@@ -11667,6 +13150,7 @@ mod tests {
         // script, and `None` when the gate is cold. Same CPFP admission harness
         // as `mempool_entry_retains_prevout_meta_by_level`, but with an
         // SP-eligible child: a taproot key-path spend into a taproot output.
+        // The `mempool_tweaks` firehose gate alone caches the tweak too.
         use bitcoin::blockdata::locktime::absolute::LockTime;
         use bitcoin::hashes::Hash;
         use bitcoin::secp256k1::{Secp256k1, SecretKey};
@@ -11684,7 +13168,9 @@ mod tests {
         };
         const PREVOUT_VALUE: u64 = 10_000;
 
-        for hot in [false, true] {
+        // (silent-payment gate hot, `mempool_tweaks` gate hot)
+        for (sp_hot, tweaks_hot) in [(false, false), (true, false), (false, true)] {
+            let hot = sp_hot || tweaks_hot;
             let (cs, _mp, dir) = make_test_env();
             let mp = Mempool::with_config(MempoolConfig {
                 max_size_bytes: 1_000_000,
@@ -11692,9 +13178,13 @@ mod tests {
                 prevout_meta: PrevoutMetaLevel::Hash, // no scripts on its own
                 ..Default::default()
             });
-            if hot {
+            if sp_hot {
                 let gate = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
                 mp.set_sp_gate(gate);
+            }
+            if tweaks_hot {
+                let gate = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+                mp.set_mempool_tweaks_gate(gate);
             }
 
             let parent_tx = Transaction {
@@ -11820,7 +13310,10 @@ mod tests {
         let ip9: std::net::IpAddr = "10.0.0.9".parse().unwrap();
         assert!(!mp.record_broadcast_witness(&txid, ip7, 2));
         assert!(!mp.record_broadcast_witness(&txid, ip7, 2));
-        assert!(mp.is_unbroadcast(&txid), "one distinct witness < threshold 2");
+        assert!(
+            mp.is_unbroadcast(&txid),
+            "one distinct witness < threshold 2"
+        );
         assert!(mp.has_unbroadcast());
 
         // A second distinct host crosses the threshold → dropped.
@@ -11924,10 +13417,8 @@ mod tests {
         let acting = mp.insert_scoped_for_test(3, 1, QuarantineScope::acting()); // cheapest overall
 
         // Free just enough to drop one held entry — the cheapest held one.
-        let one_entry = bitcoin::consensus::serialize(
-            &mp.inner.read().entries.get(&q_lo).unwrap().tx,
-        )
-        .len();
+        let one_entry =
+            bitcoin::consensus::serialize(&mp.inner.read().entries.get(&q_lo).unwrap().tx).len();
         let evicted = {
             let mut inner = mp.inner.write();
             Mempool::evict_lowest_fee_entries(&mut inner, one_entry, true, 0)
@@ -11957,56 +13448,57 @@ mod tests {
         use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
         let mp = Mempool::new(1_000_000, 0);
 
-        let insert = |inputs: Vec<OutPoint>, nonce: u64, fee_rate: u64, scope: QuarantineScope| -> Txid {
-            let tx = Transaction {
-                version: bitcoin::transaction::Version(2),
-                lock_time: bitcoin::absolute::LockTime::ZERO,
-                input: inputs
-                    .into_iter()
-                    .map(|o| TxIn {
-                        previous_output: o,
-                        script_sig: ScriptBuf::new(),
-                        sequence: Sequence::MAX,
-                        witness: Witness::new(),
-                    })
-                    .collect(),
-                output: vec![TxOut {
-                    value: Amount::from_sat(nonce),
-                    script_pubkey: ScriptBuf::new(),
-                }],
+        let insert =
+            |inputs: Vec<OutPoint>, nonce: u64, fee_rate: u64, scope: QuarantineScope| -> Txid {
+                let tx = Transaction {
+                    version: bitcoin::transaction::Version(2),
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: inputs
+                        .into_iter()
+                        .map(|o| TxIn {
+                            previous_output: o,
+                            script_sig: ScriptBuf::new(),
+                            sequence: Sequence::MAX,
+                            witness: Witness::new(),
+                        })
+                        .collect(),
+                    output: vec![TxOut {
+                        value: Amount::from_sat(nonce),
+                        script_pubkey: ScriptBuf::new(),
+                    }],
+                };
+                let txid = tx.compute_txid();
+                let tx_size = bitcoin::consensus::serialize(&tx).len();
+                let mut inner = mp.inner.write();
+                // Index the spends as every admission does: eviction finds a
+                // descendant through them.
+                for i in &tx.input {
+                    inner.spends.insert(i.previous_output, txid);
+                }
+                inner.entries.insert(
+                    txid,
+                    MempoolEntry {
+                        entry_sequence: 0,
+                        tx,
+                        fee: 0,
+                        weight: 4,
+                        fee_rate,
+                        time: 0,
+                        height: 0,
+                        fee_delta: 0,
+                        sigop_cost: 0,
+                        prev_scripthashes: Vec::new(),
+                        prev_amounts: Vec::new(),
+                        prev_scripts: Vec::new(),
+                        sp_tweak: None,
+                        source: TxSource::Rpc,
+                        scope,
+                        quarantine_rule: None,
+                    },
+                );
+                inner.account_insert(scope, tx_size);
+                txid
             };
-            let txid = tx.compute_txid();
-            let tx_size = bitcoin::consensus::serialize(&tx).len();
-            let mut inner = mp.inner.write();
-            // Index the spends as every admission does: eviction finds a
-            // descendant through them.
-            for i in &tx.input {
-                inner.spends.insert(i.previous_output, txid);
-            }
-            inner.entries.insert(
-                txid,
-                MempoolEntry {
-                    entry_sequence: 0,
-                    tx,
-                    fee: 0,
-                    weight: 4,
-                    fee_rate,
-                    time: 0,
-                    height: 0,
-                    fee_delta: 0,
-                    sigop_cost: 0,
-                    prev_scripthashes: Vec::new(),
-                    prev_amounts: Vec::new(),
-                    prev_scripts: Vec::new(),
-                    sp_tweak: None,
-                    source: TxSource::Rpc,
-                    scope,
-                    quarantine_rule: None,
-                },
-            );
-            inner.account_insert(scope, tx_size);
-            txid
-        };
 
         // Acting parent P (cheapest), a quarantined child C spending P, and a
         // second acting entry that also has to go to meet the goal.
@@ -12077,7 +13569,7 @@ mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            bitcoin::Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
@@ -12173,8 +13665,7 @@ mod tests {
         (dir, path)
     }
 
-    const CSV_RULE: &str =
-        "version 1\nquarantine csv when any inputs (in.leaf_script.count_op(OP_CHECKSEQUENCEVERIFY) > 0)\n";
+    const CSV_RULE: &str = "version 1\nquarantine csv when any inputs (in.leaf_script.count_op(OP_CHECKSEQUENCEVERIFY) > 0)\n";
 
     #[test]
     fn danger_gate_refuses_relay_withholding_rule_unless_allowed() {
@@ -12217,7 +13708,10 @@ mod tests {
     fn danger_gate_reload_keeps_last_good() {
         // A safe ruleset loads; a dangerous reload is refused and the safe one
         // stays installed (I7 last-good).
-        let (dir, safe) = write_policy("safe", "version 1\nquarantine cheap when tx.fee_rate < 1000\n");
+        let (dir, safe) = write_policy(
+            "safe",
+            "version 1\nquarantine cheap when tx.fee_rate < 1000\n",
+        );
         let danger = dir.join("danger.policy");
         std::fs::write(&danger, CSV_RULE).unwrap();
 
@@ -12265,7 +13759,10 @@ mod tests {
         assert!(err.contains("withhold relay"), "{err}");
 
         // A safe policy never trips the recheck regardless of the flag.
-        let (sdir, safe) = write_policy("recheck-safe", "version 1\nquarantine cheap when tx.fee_rate < 1000\n");
+        let (sdir, safe) = write_policy(
+            "recheck-safe",
+            "version 1\nquarantine cheap when tx.fee_rate < 1000\n",
+        );
         let mp2 = Mempool::with_config(MempoolConfig::default());
         mp2.load_policy_file(&safe).expect("safe loads");
         assert!(mp2.recheck_loaded_danger_gate().is_ok());
@@ -12293,7 +13790,10 @@ mod tests {
         };
         let mp = Mempool::with_config(cfg.clone());
 
-        let (pdir, path) = write_policy("eject", "version 1\nquarantine catch when tx.version == 2\n");
+        let (pdir, path) = write_policy(
+            "eject",
+            "version 1\nquarantine catch when tx.version == 2\n",
+        );
         mp.load_policy_file(&path)
             .expect("dangerous policy loads with the flag on");
         assert!(mp.has_policy());
@@ -12304,7 +13804,13 @@ mod tests {
             .accept_transaction(tx, &cs, &NoopVerifier, TxSource::P2p, false)
             .expect("admitted into quarantine");
         assert!(
-            mp.inner.read().entries.get(&txid).unwrap().scope.is_quarantined(),
+            mp.inner
+                .read()
+                .entries
+                .get(&txid)
+                .unwrap()
+                .scope
+                .is_quarantined(),
             "tx is held under the dangerous policy"
         );
 
@@ -12330,7 +13836,13 @@ mod tests {
             t.promoted
         );
         assert!(
-            mp.inner.read().entries.get(&txid).unwrap().scope.is_acting(),
+            mp.inner
+                .read()
+                .entries
+                .get(&txid)
+                .unwrap()
+                .scope
+                .is_acting(),
             "tx is acting after the eject"
         );
 
@@ -12377,7 +13889,10 @@ mod tests {
         let inner = mp.inner.read();
         let entry = inner.entries.get(&txid).unwrap();
         assert!(entry.scope.is_quarantined(), "held in quarantine class");
-        assert!(entry.scope.relay && entry.scope.template, "default full scope");
+        assert!(
+            entry.scope.relay && entry.scope.template,
+            "default full scope"
+        );
         assert!(inner.quarantine_bytes > 0);
         // The held entry must NOT count against the acting class.
         assert_eq!(inner.acting_bytes(), 0);
@@ -12485,11 +14000,17 @@ mod tests {
                 None => mp.clear_policy(),
             }
             let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
-            assert!(matches!(tested, MempoolError::Dust), "{rules:?}: test_accept got {tested:?}");
+            assert!(
+                matches!(tested, MempoolError::Dust),
+                "{rules:?}: test_accept got {tested:?}"
+            );
             let admitted = mp
                 .accept_transaction(tx.clone(), &cs, &NoopVerifier, TxSource::Rpc, false)
                 .unwrap_err();
-            assert!(matches!(admitted, MempoolError::Dust), "{rules:?}: admission got {admitted:?}");
+            assert!(
+                matches!(admitted, MempoolError::Dust),
+                "{rules:?}: admission got {admitted:?}"
+            );
         }
 
         // A matching quarantine rule does not forgive it either: the
@@ -12499,7 +14020,10 @@ mod tests {
             "version 1\nallow mine when tx.source == mcp\nquarantine catch when tx.version == 2",
         );
         let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
-        assert!(matches!(tested, MempoolError::Dust), "quarantine: test_accept got {tested:?}");
+        assert!(
+            matches!(tested, MempoolError::Dust),
+            "quarantine: test_accept got {tested:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12509,7 +14033,10 @@ mod tests {
         // `check_standardness`), so `testmempoolaccept` must lift it too:
         // with no policy, and with an `allow` rule that does not match.
         use bitcoin::{Amount, ScriptBuf, TxOut};
-        for (tag, rules) in [(0xa8u8, None), (0xa9, Some("version 1\nallow mine when tx.source == mcp"))] {
+        for (tag, rules) in [
+            (0xa8u8, None),
+            (0xa9, Some("version 1\nallow mine when tx.source == mcp")),
+        ] {
             let op = outpoint(tag);
             let (cs, mp, dir) = make_funded_env(&[(op, coin(100_000))]);
             mp.config.write().accept_non_std_txn = true;
@@ -12520,10 +14047,16 @@ mod tests {
             let mut data = vec![0x6a, 0x4e];
             data.extend_from_slice(&(100_300u32).to_le_bytes());
             data.extend(std::iter::repeat_n(0u8, 100_300));
-            tx.output.push(TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::from_bytes(data) });
+            tx.output.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(data),
+            });
             // Over the standard weight, under the 101 kvB cluster limit.
             let w = tx.weight().to_wu() as usize;
-            assert!(w > MAX_STANDARD_TX_WEIGHT && w < 404_000, "fixture: oversize, weight {w}");
+            assert!(
+                w > MAX_STANDARD_TX_WEIGHT && w < 404_000,
+                "fixture: oversize, weight {w}"
+            );
 
             let tested = mp.test_accept(&tx, &cs, &NoopVerifier);
             let admitted = mp.accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false);
@@ -12531,6 +14064,52 @@ mod tests {
             assert!(admitted.is_ok(), "{rules:?}: admission got {admitted:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_accept_refuses_an_oversize_tx_as_tx_size_before_its_fee() {
+        // Without `-acceptnonstdtxn` and with no `allow` rule, `tx-size`
+        // refuses at once, ahead of a relay fee the transaction also fails,
+        // as Core's `IsStandardTx` runs in `PreChecks` before the fees. A
+        // transaction of exactly the standard weight is standard.
+        use bitcoin::{Amount, ScriptBuf, TxOut};
+        let with_data = |mut tx: Transaction, len: usize| {
+            let mut data = vec![0x6a, 0x4e];
+            data.extend_from_slice(&(len as u32).to_le_bytes());
+            data.extend(std::iter::repeat_n(0u8, len));
+            tx.output.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(data),
+            });
+            tx
+        };
+
+        let op = outpoint(0xab);
+        let (cs, mp, dir) = make_funded_env(&[(op, coin(100_000))]);
+        mp.config.write().min_fee_rate = 1_000;
+        let over = with_data(spend(op, 99_000, 0x22), 99_900);
+        assert_eq!(
+            over.weight().to_wu(),
+            MAX_STANDARD_TX_WEIGHT as u64 + 4,
+            "fixture"
+        );
+        let r = mp.test_accept(&over, &cs, &NoopVerifier);
+        assert!(
+            matches!(r, Err(MempoolError::Validation(ref e)) if e == "tx-size"),
+            "{r:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (cs, mp, dir) = make_funded_env(&[(op, coin(100_000))]);
+        let at = with_data(spend(op, 99_000, 0x22), 99_899);
+        assert_eq!(
+            at.weight().to_wu(),
+            MAX_STANDARD_TX_WEIGHT as u64,
+            "fixture"
+        );
+        mp.test_accept(&at, &cs, &NoopVerifier)
+            .expect("the standard weight itself is standard");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12582,7 +14161,14 @@ mod tests {
         );
 
         // Child spends the parent's output; it matches no rule on its own.
-        let child = spend(OutPoint { txid: parent_txid, vout: 0 }, 50_000, 0x33);
+        let child = spend(
+            OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
+            50_000,
+            0x33,
+        );
         let child_txid = child.compute_txid();
         mp.accept_transaction(child, &cs, &NoopVerifier, TxSource::P2p, false)
             .expect("child admitted");
@@ -12675,7 +14261,13 @@ mod tests {
             .accept_transaction(tx, &cs, &NoopVerifier, TxSource::P2p, false)
             .expect("p2p quarantine is admitted, not refused");
         assert!(
-            mp.inner.read().entries.get(&txid).unwrap().scope.is_quarantined()
+            mp.inner
+                .read()
+                .entries
+                .get(&txid)
+                .unwrap()
+                .scope
+                .is_quarantined()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12705,7 +14297,13 @@ mod tests {
         );
         // Exactly one Quarantined event on the separate channel, naming the rule.
         match qrx.try_recv() {
-            Ok(QuarantineEvent::Quarantined { txid: t, rule, relay, template, .. }) => {
+            Ok(QuarantineEvent::Quarantined {
+                txid: t,
+                rule,
+                relay,
+                template,
+                ..
+            }) => {
                 assert_eq!(t, txid);
                 assert_eq!(rule, "catch");
                 assert!(relay && template, "full default scope");
@@ -12836,7 +14434,10 @@ mod tests {
         let op = outpoint(0xc7);
         let (cs, mp, dir) = make_funded_env(&[(op, coin(1_000_000))]);
         // Quarantine txs with a small output; a large output stays acting.
-        set_ruleset(&mp, "version 1\nquarantine small when any output (out.value < 200000)");
+        set_ruleset(
+            &mp,
+            "version 1\nquarantine small when any output (out.value < 200000)",
+        );
 
         let rbf_spend = |value: u64, tag: u8| Transaction {
             version: transaction::Version(2),
@@ -12855,14 +14456,26 @@ mod tests {
 
         // Acting tx: large output (fee 100k), admitted to the acting class.
         let acting_id = mp
-            .accept_transaction(rbf_spend(900_000, 0x01), &cs, &NoopVerifier, TxSource::P2p, false)
+            .accept_transaction(
+                rbf_spend(900_000, 0x01),
+                &cs,
+                &NoopVerifier,
+                TxSource::P2p,
+                false,
+            )
             .expect("acting tx admitted");
         assert!(mp.get(&acting_id).unwrap().scope.is_acting());
 
         // Conflicting quarantined replacement: small output ⇒ higher fee (900k),
         // which clears the RBF fee bar, but the two-class guard rejects it.
         let err = mp
-            .accept_transaction(rbf_spend(100_000, 0x02), &cs, &NoopVerifier, TxSource::P2p, false)
+            .accept_transaction(
+                rbf_spend(100_000, 0x02),
+                &cs,
+                &NoopVerifier,
+                TxSource::P2p,
+                false,
+            )
             .unwrap_err();
         assert!(
             matches!(err, MempoolError::ConflictingSpend),
@@ -12877,8 +14490,14 @@ mod tests {
 
     // --- PR 5: assist-path scope filtering (the three-consumer split, §2.4) ---
 
-    const RELAY_ONLY: QuarantineScope = QuarantineScope { relay: true, template: false };
-    const TEMPLATE_ONLY: QuarantineScope = QuarantineScope { relay: false, template: true };
+    const RELAY_ONLY: QuarantineScope = QuarantineScope {
+        relay: true,
+        template: false,
+    };
+    const TEMPLATE_ONLY: QuarantineScope = QuarantineScope {
+        relay: false,
+        template: true,
+    };
 
     #[test]
     fn scope_assist_predicates() {
@@ -12904,13 +14523,22 @@ mod tests {
         let template_only = mp.insert_scoped_for_test(3, 100, TEMPLATE_ONLY);
         let full = mp.insert_scoped_for_test(4, 100, RELAY_TEMPLATE);
 
-        let ids: std::collections::HashSet<Txid> =
-            mp.get_template_entries().into_iter().map(|(t, _)| t).collect();
+        let ids: std::collections::HashSet<Txid> = mp
+            .get_template_entries()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
         // The template (and the smart-fee simulator that shares this view)
         // mine what we would build: acting + relay-only-quarantined.
         assert!(ids.contains(&acting));
-        assert!(ids.contains(&relay_only), "on-relay txs are still mineable by us");
-        assert!(!ids.contains(&template_only), "on-template txs are withheld from blocks");
+        assert!(
+            ids.contains(&relay_only),
+            "on-relay txs are still mineable by us"
+        );
+        assert!(
+            !ids.contains(&template_only),
+            "on-template txs are withheld from blocks"
+        );
         assert!(!ids.contains(&full));
         // The union still has everything (reconstruction / observability rely on it).
         assert_eq!(mp.get_all_entries().len(), 4);
@@ -12924,12 +14552,21 @@ mod tests {
         let template_only = mp.insert_scoped_for_test(3, 100, TEMPLATE_ONLY);
         let full = mp.insert_scoped_for_test(4, 100, RELAY_TEMPLATE);
 
-        let ids: std::collections::HashSet<Txid> =
-            mp.relay_ids_above_feerate(0).into_iter().map(|(t, _)| t).collect();
+        let ids: std::collections::HashSet<Txid> = mp
+            .relay_ids_above_feerate(0)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
         // BIP35 is a relay path: announce only what we gossip.
         assert!(ids.contains(&acting));
-        assert!(ids.contains(&template_only), "on-template txs are still relayed");
-        assert!(!ids.contains(&relay_only), "on-relay txs are withheld from announcement");
+        assert!(
+            ids.contains(&template_only),
+            "on-template txs are still relayed"
+        );
+        assert!(
+            !ids.contains(&relay_only),
+            "on-relay txs are withheld from announcement"
+        );
         assert!(!ids.contains(&full));
     }
 
@@ -12942,8 +14579,11 @@ mod tests {
         mp.mark_unbroadcast(acting);
         mp.mark_unbroadcast(relay_only);
 
-        let ids: std::collections::HashSet<Txid> =
-            mp.unbroadcast_entries().into_iter().map(|(t, _, _)| t).collect();
+        let ids: std::collections::HashSet<Txid> = mp
+            .unbroadcast_entries()
+            .into_iter()
+            .map(|(t, _, _)| t)
+            .collect();
         assert!(ids.contains(&acting));
         assert!(
             !ids.contains(&relay_only),
@@ -12961,7 +14601,10 @@ mod tests {
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
             input: vec![bitcoin::TxIn {
-                previous_output: OutPoint { txid: Txid::from_byte_array([seed; 32]), vout: 0 },
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([seed; 32]),
+                    vout: 0,
+                },
                 script_sig: ScriptBuf::new(),
                 sequence: bitcoin::Sequence::MAX,
                 witness: bitcoin::Witness::from_slice(&[vec![witness_byte]]),
@@ -13005,24 +14648,50 @@ mod tests {
         let b = witness_tx(2, 0xaa);
         let txid = a.compute_txid();
         assert_eq!(a_other.compute_txid(), txid, "fixture: same txid");
-        assert_ne!(a.compute_wtxid(), a_other.compute_wtxid(), "fixture: other witness");
-        assert_ne!(a.compute_wtxid().to_raw_hash(), txid.to_raw_hash(), "fixture: wtxid is not the txid");
+        assert_ne!(
+            a.compute_wtxid(),
+            a_other.compute_wtxid(),
+            "fixture: other witness"
+        );
+        assert_ne!(
+            a.compute_wtxid().to_raw_hash(),
+            txid.to_raw_hash(),
+            "fixture: wtxid is not the txid"
+        );
 
         let mut map = EntryMap::default();
         assert!(map.insert(txid, entry_of(a.clone())).is_none());
         map.insert(b.compute_txid(), entry_of(b.clone()));
         assert_eq!(map.txid_of(&a.compute_wtxid()), Some(txid));
         assert_eq!(map.txid_of(&b.compute_wtxid()), Some(b.compute_txid()));
-        assert_eq!(map.txid_of(&a_other.compute_wtxid()), None, "another witness is another transaction");
+        assert_eq!(
+            map.txid_of(&a_other.compute_wtxid()),
+            None,
+            "another witness is another transaction"
+        );
 
-        let replaced = map.insert(txid, entry_of(a_other.clone())).expect("same txid replaces");
+        let replaced = map
+            .insert(txid, entry_of(a_other.clone()))
+            .expect("same txid replaces");
         assert_eq!(replaced.tx.compute_wtxid(), a.compute_wtxid());
         assert_eq!(map.txid_of(&a_other.compute_wtxid()), Some(txid));
-        assert_eq!(map.txid_of(&a.compute_wtxid()), None, "the replaced witness no longer resolves");
+        assert_eq!(
+            map.txid_of(&a.compute_wtxid()),
+            None,
+            "the replaced witness no longer resolves"
+        );
 
         map.remove(&txid).expect("resident");
-        assert_eq!(map.txid_of(&a_other.compute_wtxid()), None, "a removed entry takes its wtxid with it");
-        assert_eq!(map.txid_of(&b.compute_wtxid()), Some(b.compute_txid()), "the other entry is untouched");
+        assert_eq!(
+            map.txid_of(&a_other.compute_wtxid()),
+            None,
+            "a removed entry takes its wtxid with it"
+        );
+        assert_eq!(
+            map.txid_of(&b.compute_wtxid()),
+            Some(b.compute_txid()),
+            "the other entry is untouched"
+        );
         assert_eq!(map.by_wtxid.len(), map.len());
 
         let ids: Vec<(Txid, Wtxid)> = map.iter_with_wtxid().map(|(t, w, _)| (t, w)).collect();
@@ -13043,10 +14712,14 @@ mod tests {
         assert_eq!(entry.tx, tx);
         assert_eq!(mp.txid_of_wtxid(&wtxid), Some(txid));
         assert!(
-            mp.get_by_wtxid(&Wtxid::from_raw_hash(txid.to_raw_hash())).is_none(),
+            mp.get_by_wtxid(&Wtxid::from_raw_hash(txid.to_raw_hash()))
+                .is_none(),
             "a txid is not a wtxid for a witness transaction"
         );
-        assert!(mp.get_by_wtxid(&witness_tx(3, 0xbb).compute_wtxid()).is_none());
+        assert!(
+            mp.get_by_wtxid(&witness_tx(3, 0xbb).compute_wtxid())
+                .is_none()
+        );
 
         assert_eq!(mp.relay_ids_above_feerate(0), vec![(txid, wtxid)]);
         mp.mark_unbroadcast(txid);
@@ -13074,9 +14747,17 @@ mod tests {
             .accept_transaction(one.clone(), &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("admitted");
 
-        for (tx, want) in [(&one, "txn-already-in-mempool"), (&two, "txn-same-nonwitness-data-in-mempool")] {
-            let accepted = mp.accept_transaction(tx.clone(), &cs, &NoopVerifier, TxSource::Rpc, false);
-            assert_eq!(accepted.unwrap_err().reject_reason(), want, "accept_transaction");
+        for (tx, want) in [
+            (&one, "txn-already-in-mempool"),
+            (&two, "txn-same-nonwitness-data-in-mempool"),
+        ] {
+            let accepted =
+                mp.accept_transaction(tx.clone(), &cs, &NoopVerifier, TxSource::Rpc, false);
+            assert_eq!(
+                accepted.unwrap_err().reject_reason(),
+                want,
+                "accept_transaction"
+            );
             let tested = mp.test_accept(tx, &cs, &NoopVerifier);
             assert_eq!(tested.unwrap_err().reject_reason(), want, "test_accept");
         }
@@ -13163,7 +14844,10 @@ mod tests {
         let t = mp.reapply_policy(&cs);
         assert_eq!(t.demoted, vec![txid]);
         let (acting_after, seq_after) = mp.acting_txids_with_sequence();
-        assert!(acting_after.is_empty(), "the tx is still visible: {acting_after:?}");
+        assert!(
+            acting_after.is_empty(),
+            "the tx is still visible: {acting_after:?}"
+        );
         assert!(
             seq_after > seq,
             "the acting set emptied at the same sequence ({seq} -> {seq_after})"
@@ -13222,7 +14906,11 @@ mod tests {
         // The quarantined admission took sequence 1 without an event (a gap
         // on the stream); crossing into the acting set takes the next one.
         match erx.try_recv() {
-            Ok(MempoolEvent::Enter { txid: e, mempool_sequence, .. }) => {
+            Ok(MempoolEvent::Enter {
+                txid: e,
+                mempool_sequence,
+                ..
+            }) => {
                 assert_eq!(e, txid);
                 assert_eq!(mempool_sequence, 2);
             }
@@ -13234,7 +14922,11 @@ mod tests {
         let t = mp.reapply_policy(&cs);
         assert_eq!(t.demoted, vec![txid]);
         match erx.try_recv() {
-            Ok(MempoolEvent::LeaveEvicted { txid: e, reason, mempool_sequence }) => {
+            Ok(MempoolEvent::LeaveEvicted {
+                txid: e,
+                reason,
+                mempool_sequence,
+            }) => {
                 assert_eq!(e, txid);
                 assert_eq!(reason, EvictReason::Policy);
                 assert_eq!(mempool_sequence, 3);
@@ -13301,7 +14993,10 @@ mod tests {
         mp.clear_policy();
         mp.reapply_policy(&cs);
         assert!(scope_of(&mp, &txid).is_acting());
-        assert!(mp.inner.read().entries.contains_key(&txid), "nothing dropped");
+        assert!(
+            mp.inner.read().entries.contains_key(&txid),
+            "nothing dropped"
+        );
         assert_eq!(mp.inner.read().total_bytes, before_total);
         assert_eq!(mp.acting_bytes(), before_acting);
         assert_eq!(mp.quarantine_bytes(), 0);
@@ -13332,13 +15027,20 @@ mod tests {
         // Reload to template-only quarantine: relay is recovered, template stays
         // held. Net result is still quarantined → this is a Demoted move, never a
         // Promoted one.
-        set_ruleset(&mp, "version 1\nquarantine catch on template when tx.version == 2");
+        set_ruleset(
+            &mp,
+            "version 1\nquarantine catch on template when tx.version == 2",
+        );
         let t = mp.reapply_policy(&cs);
         assert!(
             t.promoted.is_empty(),
             "still template-held ⇒ not a promotion"
         );
-        assert_eq!(t.demoted, vec![txid], "partial recovery reported as a scope change");
+        assert_eq!(
+            t.demoted,
+            vec![txid],
+            "partial recovery reported as a scope change"
+        );
         let s = scope_of(&mp, &txid);
         assert!(!s.relay && s.template, "now relay-assisting, template-held");
         assert!(s.is_quarantined(), "still quarantined overall");
@@ -13354,8 +15056,7 @@ mod tests {
         // `Promoted` event for a tx that no longer exists.
         let op_keep = outpoint(0xd1);
         let op_q = outpoint(0xd2);
-        let (cs, mp, dir) =
-            make_funded_env(&[(op_keep, coin(100_000)), (op_q, coin(100_000))]);
+        let (cs, mp, dir) = make_funded_env(&[(op_keep, coin(100_000)), (op_q, coin(100_000))]);
 
         // High-fee acting tx to keep; low-fee tx that will be quarantined then
         // promoted. Both are 1-in/1-out and serialize to the same length.
@@ -13419,7 +15120,10 @@ mod tests {
         // Parent: version 2, will match the rule. Child spends the parent.
         let parent = spend(op, 150_000, 0x33);
         let parent_txid = parent.compute_txid();
-        let parent_out = OutPoint { txid: parent_txid, vout: 0 };
+        let parent_out = OutPoint {
+            txid: parent_txid,
+            vout: 0,
+        };
         let child = spend(parent_out, 100_000, 0x44);
         let child_txid = child.compute_txid();
 
@@ -13445,6 +15149,97 @@ mod tests {
             cscope.template,
             "child inherits the parent's template hold (infectious, §3/§7)"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reapply_propagates_a_relay_hold_infectiously() {
+        // The same as the template case, for the other path: a child of a
+        // relay-held parent may not be relayed either, and is attributed to
+        // the infectious marker since no rule matched it directly.
+        let op = outpoint(0xc5);
+        let (cs, mp, dir) = make_funded_env(&[(op, coin(200_000))]);
+        let parent = spend(op, 150_000, 0x33);
+        let parent_txid = parent.compute_txid();
+        let child = spend(
+            OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
+            100_000,
+            0x44,
+        );
+        let child_txid = child.compute_txid();
+
+        mp.accept_transaction(parent, &cs, &NoopVerifier, TxSource::P2p, false)
+            .expect("parent admitted");
+        mp.accept_transaction(child, &cs, &NoopVerifier, TxSource::P2p, false)
+            .expect("child admitted");
+
+        set_ruleset(
+            &mp,
+            "version 1\nquarantine big on relay when any outputs (out.value == 150000)",
+        );
+        mp.reapply_policy(&cs);
+
+        let pscope = scope_of(&mp, &parent_txid);
+        assert!(pscope.relay && !pscope.template, "parent held on relay");
+        let cscope = scope_of(&mp, &child_txid);
+        assert!(
+            cscope.relay,
+            "child inherits the parent's relay hold (infectious, §3/§7)"
+        );
+        assert_eq!(
+            mp.inner.read().entries[&child_txid]
+                .quarantine_rule
+                .as_deref(),
+            Some(INFECTIOUS_RULE)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reapply_evicts_only_the_quarantine_overflow() {
+        // §8 for the quarantine class: a reload that moves more into
+        // quarantine than its budget holds evicts the overflow, lowest fee
+        // first, and keeps the rest held.
+        let ops = [outpoint(0xd5), outpoint(0xd6), outpoint(0xd7)];
+        let (cs, mp, dir) = make_funded_env(&ops.map(|op| (op, coin(100_000))));
+        // Fees 100, 200 and 300; all 1-in/1-out, so the same size.
+        let txs: Vec<Transaction> = ops
+            .iter()
+            .zip([100u64, 200, 300])
+            .map(|(op, fee)| spend(*op, 100_000 - fee, 0x33))
+            .collect();
+        let l = bitcoin::consensus::serialize(&txs[0]).len();
+        assert!(
+            txs.iter()
+                .all(|t| bitcoin::consensus::serialize(t).len() == l)
+        );
+        let ids: Vec<Txid> = txs
+            .iter()
+            .map(|t| {
+                mp.accept_transaction(t.clone(), &cs, &NoopVerifier, TxSource::P2p, false)
+                    .expect("admitted to acting")
+            })
+            .collect();
+
+        // Room for two and a half of them in quarantine.
+        mp.reload_policy(MempoolConfig {
+            max_size_bytes: 1_000_000,
+            min_fee_rate: 0,
+            dust_relay_fee: 3_000,
+            quarantine_max_bytes: 2 * l + l / 2,
+            ..Default::default()
+        });
+        set_ruleset(&mp, "version 1\nquarantine catch when tx.version == 2");
+        let t = mp.reapply_policy(&cs);
+
+        assert_eq!(t.evicted, vec![ids[0]], "only the lowest-fee overflow goes");
+        for txid in &ids[1..] {
+            assert!(scope_of(&mp, txid).is_quarantined(), "the rest stay, held");
+        }
+        assert_eq!(mp.quarantine_bytes(), 2 * l);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13516,7 +15311,101 @@ mod tests {
             .map(|(t, _)| t)
             .collect();
         assert_eq!(acting, vec![a], "only the fully-acting tx is visible");
-        assert_eq!(mp.get_all_entries().len(), 4, "all four are physically held");
+        assert_eq!(
+            mp.get_all_entries().len(),
+            4,
+            "all four are physically held"
+        );
+    }
+
+    /// The borrowing accessors the unauthenticated Esplora routes use see
+    /// exactly what `get_acting_entries` sees, the acting class only, and
+    /// the per-output spender lookup skips a quarantined spender as
+    /// `spending_tx_acting` does. Each spender is indexed under the output it
+    /// spends; an output nobody spends, and one past the asked range, are
+    /// absent.
+    #[test]
+    fn borrowing_acting_accessors_match_get_acting_entries() {
+        let mp = Mempool::new(300_000_000, 1_000);
+        let funding = mp.insert_scoped_for_test(1, 100, QuarantineScope::acting());
+        mp.insert_scoped_for_test(2, 100, RELAY_ONLY);
+        mp.insert_scoped_for_test(3, 100, TEMPLATE_ONLY);
+        let spend = |vout: u32, nonce: u64, scope: QuarantineScope| -> Txid {
+            let mut tx = Transaction {
+                version: bitcoin::transaction::Version(2),
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![bitcoin::TxIn {
+                    previous_output: OutPoint {
+                        txid: funding,
+                        vout,
+                    },
+                    ..Default::default()
+                }],
+                output: vec![bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(nonce),
+                    script_pubkey: bitcoin::ScriptBuf::new(),
+                }],
+            };
+            // A second, unrelated input first, so the spender's input index
+            // is 1, not 0.
+            tx.input.insert(
+                0,
+                bitcoin::TxIn {
+                    previous_output: OutPoint {
+                        txid: <Txid as bitcoin::hashes::Hash>::all_zeros(),
+                        vout: nonce as u32,
+                    },
+                    ..Default::default()
+                },
+            );
+            let txid = tx.compute_txid();
+            let mut inner = mp.inner.write();
+            let mut entry = inner.entries.get(&funding).unwrap().clone();
+            entry.tx = tx;
+            entry.scope = scope;
+            inner.entries.insert(txid, entry);
+            inner.spends.insert(
+                OutPoint {
+                    txid: funding,
+                    vout,
+                },
+                txid,
+            );
+            txid
+        };
+        let acting_spender = spend(0, 10, QuarantineScope::acting());
+        spend(1, 11, RELAY_ONLY);
+
+        let mut cloned: Vec<Txid> = mp
+            .get_acting_entries()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        cloned.sort();
+        let mut borrowed = Vec::new();
+        mp.for_each_acting(|t, _| borrowed.push(*t));
+        borrowed.sort();
+        assert_eq!(borrowed, cloned);
+        assert_eq!(mp.acting_count(), cloned.len());
+        assert_eq!(
+            mp.acting_count(),
+            2,
+            "the funding tx and its acting spender"
+        );
+
+        let spenders = mp.acting_spenders_of_outputs(&funding, 3);
+        assert_eq!(spenders.get(&0), Some(&(acting_spender, 1)));
+        assert_eq!(spenders.get(&1), None, "a quarantined spender is invisible");
+        assert_eq!(spenders.len(), 1);
+        assert_eq!(
+            spenders.get(&0).copied(),
+            mp.spending_tx_acting(&OutPoint {
+                txid: funding,
+                vout: 0
+            }),
+            "agrees with the single-output lookup"
+        );
+        assert!(mp.acting_spenders_of_outputs(&funding, 0).is_empty());
     }
 
     #[test]
@@ -13534,8 +15423,14 @@ mod tests {
 
         let r = reference.info();
         let q = occupied.info();
-        assert_eq!(r.size, q.size, "getmempoolinfo.size counts the acting class only");
-        assert_eq!(r.bytes, q.bytes, "getmempoolinfo.bytes counts the acting class only");
+        assert_eq!(
+            r.size, q.size,
+            "getmempoolinfo.size counts the acting class only"
+        );
+        assert_eq!(
+            r.bytes, q.bytes,
+            "getmempoolinfo.bytes counts the acting class only"
+        );
         assert_eq!(q.size, 1);
         assert!(
             occupied.quarantine_bytes() > 0,
@@ -13549,7 +15444,10 @@ mod tests {
         let a = mp.insert_scoped_for_test(1, 100, QuarantineScope::acting());
         let r = mp.insert_scoped_for_test(2, 100, RELAY_ONLY);
         let t = mp.insert_scoped_for_test(3, 100, TEMPLATE_ONLY);
-        assert!(mp.get_entry_verbose(&a).is_some(), "acting entry is visible");
+        assert!(
+            mp.get_entry_verbose(&a).is_some(),
+            "acting entry is visible"
+        );
         assert!(
             mp.get_entry_verbose(&r).is_none(),
             "relay-quarantined entry is not-found on getmempoolentry"
@@ -13622,9 +15520,14 @@ mod tests {
         // unchanged, so the byte-accounting move is correctly skipped).
         set_ruleset(&mp, "version 1\nquarantine renamed when tx.version == 2");
         let t = mp.reapply_policy(&cs);
-        assert!(t.promoted.is_empty() && t.demoted.is_empty(), "scope unchanged ⇒ no move");
+        assert!(
+            t.promoted.is_empty() && t.demoted.is_empty(),
+            "scope unchanged ⇒ no move"
+        );
         assert_eq!(
-            mp.get_quarantine_entry(&txid).expect("still quarantined").rule,
+            mp.get_quarantine_entry(&txid)
+                .expect("still quarantined")
+                .rule,
             "renamed",
             "rename with same scope must update the attributed rule"
         );
@@ -13658,7 +15561,11 @@ mod tests {
         let mut block2 = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
         block2.txdata.push(tx2);
         mp.remove_for_block(&block2, 102);
-        assert_eq!(mp.quarantine_confirmed_count(), 1, "acting confirmation is not counted");
+        assert_eq!(
+            mp.quarantine_confirmed_count(),
+            1,
+            "acting confirmation is not counted"
+        );
     }
 
     #[test]
@@ -13667,7 +15574,10 @@ mod tests {
         // placement the tx would receive. The tx is NOT admitted.
         let op = outpoint(0xab);
         let (cs, mp, dir) = make_funded_env(&[(op, coin(100_000))]);
-        set_ruleset(&mp, "version 1\nquarantine catch on relay when tx.version == 2");
+        set_ruleset(
+            &mp,
+            "version 1\nquarantine catch on relay when tx.version == 2",
+        );
         let tx = spend(op, 99_000, 0x66);
         let hex_tx = hex::encode(bitcoin::consensus::serialize(&tx));
 
@@ -13677,7 +15587,10 @@ mod tests {
         assert_eq!(v["decisive_rule"], serde_json::json!("catch"));
         assert_eq!(v["placement"]["class"], serde_json::json!("quarantine"));
         assert_eq!(v["placement"]["scope"]["relay"], serde_json::json!(true));
-        assert_eq!(v["placement"]["scope"]["template"], serde_json::json!(false));
+        assert_eq!(
+            v["placement"]["scope"]["template"],
+            serde_json::json!(false)
+        );
         assert_eq!(v["rules"][0]["name"], serde_json::json!("catch"));
         assert_eq!(v["rules"][0]["decisive"], serde_json::json!(true));
         // Dry-run only: nothing was admitted.
@@ -13984,6 +15897,43 @@ mod tests {
     }
 
     #[test]
+    fn a_nonstandard_nonfinal_tx_reports_standardness_first() {
+        // Core's `PreChecks` runs `IsStandardTx` before `CheckFinalTxAtTip`:
+        // a transaction that is both non-standard (version 4) and non-final
+        // is refused for its version, on admission and on test-accept alike.
+        let op = outpoint(0xE4);
+        let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000))]);
+        let tx = spend_with(op, 40_000, 0x24, 4, 0, 1);
+        let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
+        assert_eq!(tested.reject_reason(), "version", "{tested:?}");
+        let r = mp
+            .accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .unwrap_err();
+        assert_eq!(r.reject_reason(), "version", "{r:?}");
+        // Standard but non-final is still `non-final` on both paths.
+        let tx = spend_with(op, 40_000, 0x24, 2, 0, 1);
+        let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
+        assert!(matches!(tested, MempoolError::NonFinal), "{tested:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loose_coinbase_is_refused_with_cores_reason() {
+        // Core's `PreChecks`: `coinbase` (TX_CONSENSUS), on both paths.
+        let (cs, mp, dir) = make_funded_env(&[]);
+        let mut cb = spend(OutPoint::null(), 40_000, 0x25);
+        cb.input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x51]);
+        assert!(cb.is_coinbase());
+        let tested = mp.test_accept(&cb, &cs, &NoopVerifier).unwrap_err();
+        assert_eq!(tested.reject_reason(), "coinbase", "{tested:?}");
+        let r = mp
+            .accept_transaction(cb, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .unwrap_err();
+        assert_eq!(r.reject_reason(), "coinbase", "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_final_sequence_makes_any_locktime_final() {
         // Same unsatisfied locktime, but SEQUENCE_FINAL on every input
         // disables locktime entirely (Core's IsFinalTx escape hatch).
@@ -14002,7 +15952,10 @@ mod tests {
         let op = outpoint(0xE3);
         let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000))]);
         let tip_mtp = cs.get_median_time_past(1);
-        assert!(tip_mtp >= 500_000_000, "regtest genesis time is a time-locktime");
+        assert!(
+            tip_mtp >= 500_000_000,
+            "regtest genesis time is a time-locktime"
+        );
 
         let at = spend_with(op, 40_000, 0x23, 2, 0, tip_mtp);
         let r = mp.accept_transaction(at, &cs, &NoopVerifier, TxSource::Rpc, false);
@@ -14083,10 +16036,36 @@ mod tests {
         // which `-acceptnonstdtxn` does not lift.
         let op = outpoint(0xEA);
         let (cs, _, dir) = make_funded_env(&[(op, coin_at(50_000, 1))]);
-        let mp = Mempool::with_config(MempoolConfig { accept_non_std_txn: true, ..Default::default() });
+        let mp = Mempool::with_config(MempoolConfig {
+            accept_non_std_txn: true,
+            ..Default::default()
+        });
         let tx = spend_with(op, 40_000, 0x2A, 0x8000_0002u32 as i32, 1, 0);
         let r = mp.accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false);
         assert!(matches!(r, Err(MempoolError::NonBip68Final)), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bip68_time_lock_counts_512_second_units_not_blocks() {
+        // The type flag (bit 22) makes the lock value a count of 512-second
+        // units from the prevout's MTP context. Read as a block count, one
+        // unit would be met two blocks on, however little time had passed.
+        let (cs, _, dir) = make_funded_env(&[]);
+        let seq_time_1 = (1u32 << 22) | 1;
+        let anchor = cs.get_median_time_past(0);
+        assert!(
+            !Mempool::bip68_satisfied(&cs, seq_time_1, 0, 2, anchor),
+            "two blocks, no time"
+        );
+        assert!(
+            !Mempool::bip68_satisfied(&cs, seq_time_1, 0, 2, anchor + 511),
+            "one second short"
+        );
+        assert!(
+            Mempool::bip68_satisfied(&cs, seq_time_1, 0, 0, anchor + 512),
+            "512 seconds, no blocks"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14108,7 +16087,32 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[(op, cb_coin)]);
         let tx = spend_with(op, 40_000, 0x2B, 2, 0xffff_ffff, 0);
         let r = mp.accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false);
-        assert!(matches!(r, Err(MempoolError::PrematureCoinbaseSpend)), "{r:?}");
+        assert!(
+            matches!(r, Err(MempoolError::PrematureCoinbaseSpend)),
+            "{r:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_immature_coinbase_spend_is_rejected_by_test_accept() {
+        // `testmempoolaccept` holds a coinbase spend to the same maturity as
+        // admission: a height-0 coinbase coin spent at height 1 is refused.
+        let op = outpoint(0xEC);
+        let cb_coin = Coin {
+            amount: 50_000,
+            script_pubkey: p2wpkh_spk(0x11),
+            height: 0,
+            coinbase: true,
+            txseq: node_index::TXSEQ_UNKNOWN,
+        };
+        let (cs, mp, dir) = make_funded_env(&[(op, cb_coin)]);
+        let tx = spend_with(op, 40_000, 0x2C, 2, 0xffff_ffff, 0);
+        let r = mp.test_accept(&tx, &cs, &NoopVerifier);
+        assert!(
+            matches!(r, Err(MempoolError::PrematureCoinbaseSpend)),
+            "{r:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14124,7 +16128,10 @@ mod tests {
             .accept_transaction(parent, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("parent admits");
 
-        let child_prev = OutPoint { txid: parent_txid, vout: 0 };
+        let child_prev = OutPoint {
+            txid: parent_txid,
+            vout: 0,
+        };
         let locked_child = spend_with(child_prev, 30_000, 0x2C, 2, 1, 0);
         let r = mp.accept_transaction(locked_child, &cs, &NoopVerifier, TxSource::Rpc, false);
         assert!(matches!(r, Err(MempoolError::NonBip68Final)), "{r:?}");
@@ -14201,7 +16208,10 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000))]);
         let txid = insert_raw(&mp, spend(op, 40_000, 0x30));
         mp.remove_for_reorg(&cs);
-        assert!(in_pool(&mp, &txid), "a valid transaction was evicted by the reorg sweep");
+        assert!(
+            in_pool(&mp, &txid),
+            "a valid transaction was evicted by the reorg sweep"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14242,8 +16252,14 @@ mod tests {
 
         mp.remove_for_reorg(&cs);
 
-        assert!(!in_pool(&mp, &evicted), "an unsatisfiable height locktime survived the reorg");
-        assert!(in_pool(&mp, &kept), "a locktime the next block satisfies was evicted");
+        assert!(
+            !in_pool(&mp, &evicted),
+            "an unsatisfiable height locktime survived the reorg"
+        );
+        assert!(
+            in_pool(&mp, &kept),
+            "a locktime the next block satisfies was evicted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14257,17 +16273,25 @@ mod tests {
         // delete the surviving transaction's index row.
         let op = outpoint(0xF3);
         let op2 = outpoint(0xFE);
-        let (cs, mp, dir) =
-            make_funded_env(&[(op, coin(50_000)), (op2, coin(50_000))]);
+        let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000)), (op2, coin(50_000))]);
         let tip_mtp = cs.get_median_time_past(1);
-        assert!(tip_mtp >= 500_000_000, "regtest genesis time is a time locktime");
+        assert!(
+            tip_mtp >= 500_000_000,
+            "regtest genesis time is a time locktime"
+        );
         let evicted = insert_raw(&mp, spend_with(op, 40_000, 0x33, 2, 0, tip_mtp));
         let kept = insert_raw(&mp, spend_with(op2, 40_000, 0x34, 2, 0, tip_mtp - 1));
 
         mp.remove_for_reorg(&cs);
 
-        assert!(!in_pool(&mp, &evicted), "a time locktime at the tip MTP survived the reorg");
-        assert!(in_pool(&mp, &kept), "a time locktime below the tip MTP was evicted");
+        assert!(
+            !in_pool(&mp, &evicted),
+            "a time locktime at the tip MTP survived the reorg"
+        );
+        assert!(
+            in_pool(&mp, &kept),
+            "a time locktime below the tip MTP was evicted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14280,7 +16304,10 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000))]);
         let txid = insert_raw(&mp, spend_with(op, 40_000, 0x35, 2, 0xffff_ffff, 1_000_000));
         mp.remove_for_reorg(&cs);
-        assert!(in_pool(&mp, &txid), "a final-sequence transaction was evicted for its locktime");
+        assert!(
+            in_pool(&mp, &txid),
+            "a final-sequence transaction was evicted for its locktime"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14301,7 +16328,10 @@ mod tests {
         // Sequence MAX and locktime 0 isolate maturity from the other guards.
         let txid = insert_raw(&mp, spend_with(op, 40_000, 0x36, 2, 0xffff_ffff, 0));
         mp.remove_for_reorg(&cs);
-        assert!(!in_pool(&mp, &txid), "an immature coinbase spend survived the reorg");
+        assert!(
+            !in_pool(&mp, &txid),
+            "an immature coinbase spend survived the reorg"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14313,7 +16343,10 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[(op, coin_at(50_000, 0))]);
         let txid = insert_raw(&mp, spend_with(op, 40_000, 0x37, 2, 0xffff_ffff, 0));
         mp.remove_for_reorg(&cs);
-        assert!(in_pool(&mp, &txid), "a shallow non-coinbase spend was evicted as immature");
+        assert!(
+            in_pool(&mp, &txid),
+            "a shallow non-coinbase spend was evicted as immature"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14326,7 +16359,10 @@ mod tests {
         // Coin at height 1 evaluated at height 1: zero blocks elapsed.
         let evicted = insert_raw(&mp, spend_with(op, 40_000, 0x38, 2, 1, 0));
         mp.remove_for_reorg(&cs);
-        assert!(!in_pool(&mp, &evicted), "an unmet BIP 68 height lock survived the reorg");
+        assert!(
+            !in_pool(&mp, &evicted),
+            "an unmet BIP 68 height lock survived the reorg"
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         // The same lock against a coin one block older is met.
@@ -14348,7 +16384,10 @@ mod tests {
         let op = outpoint(0xB0);
         let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000))]);
         let parent = insert_raw(&mp, spend(op, 45_000, 0xA0));
-        let prev = OutPoint { txid: parent, vout: 0 };
+        let prev = OutPoint {
+            txid: parent,
+            vout: 0,
+        };
         let evicted = insert_raw(&mp, spend_with(prev, 40_000, 0xA1, 2, 1, 0));
 
         mp.remove_for_reorg(&cs);
@@ -14366,10 +16405,23 @@ mod tests {
         let parent2 = insert_raw(&mp2, spend(op2, 45_000, 0xA2));
         let free = insert_raw(
             &mp2,
-            spend_with(OutPoint { txid: parent2, vout: 0 }, 40_000, 0xA3, 2, 0, 0),
+            spend_with(
+                OutPoint {
+                    txid: parent2,
+                    vout: 0,
+                },
+                40_000,
+                0xA3,
+                2,
+                0,
+                0,
+            ),
         );
         mp2.remove_for_reorg(&cs2);
-        assert!(in_pool(&mp2, &free), "a zero lock value against a mempool parent was evicted");
+        assert!(
+            in_pool(&mp2, &free),
+            "a zero lock value against a mempool parent was evicted"
+        );
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
@@ -14385,7 +16437,10 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[(op, coin_at(50_000, 1))]);
         let evicted = insert_raw(&mp, spend_with(op, 40_000, 0xA4, 2, seq_time_1, 0));
         mp.remove_for_reorg(&cs);
-        assert!(!in_pool(&mp, &evicted), "an unmet BIP 68 time lock survived the reorg");
+        assert!(
+            !in_pool(&mp, &evicted),
+            "an unmet BIP 68 time lock survived the reorg"
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         // A coin at height 0 anchors at an empty MTP window, so the whole
@@ -14406,7 +16461,10 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[(op, coin_at(50_000, 1))]);
         let txid = insert_raw(&mp, spend_with(op, 40_000, 0x3A, 1, 1, 0));
         mp.remove_for_reorg(&cs);
-        assert!(in_pool(&mp, &txid), "BIP 68 was enforced against a version-1 transaction");
+        assert!(
+            in_pool(&mp, &txid),
+            "BIP 68 was enforced against a version-1 transaction"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14419,7 +16477,10 @@ mod tests {
         let (cs, mp, dir) = make_funded_env(&[]);
         let txid = insert_raw(&mp, spend(outpoint(0xFA), 40_000, 0x3B));
         mp.remove_for_reorg(&cs);
-        assert!(!in_pool(&mp, &txid), "a spend of a vanished coin survived the reorg");
+        assert!(
+            !in_pool(&mp, &txid),
+            "a spend of a vanished coin survived the reorg"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14432,15 +16493,40 @@ mod tests {
         // Parent spends a coin that does not exist -> directly invalid.
         let parent_tx = spend(outpoint(0xFB), 40_000, 0x3C);
         let parent = insert_raw(&mp, parent_tx);
-        let child = insert_raw(&mp, spend(OutPoint { txid: parent, vout: 0 }, 30_000, 0x3D));
-        let grandchild =
-            insert_raw(&mp, spend(OutPoint { txid: child, vout: 0 }, 20_000, 0x3E));
+        let child = insert_raw(
+            &mp,
+            spend(
+                OutPoint {
+                    txid: parent,
+                    vout: 0,
+                },
+                30_000,
+                0x3D,
+            ),
+        );
+        let grandchild = insert_raw(
+            &mp,
+            spend(
+                OutPoint {
+                    txid: child,
+                    vout: 0,
+                },
+                20_000,
+                0x3E,
+            ),
+        );
 
         mp.remove_for_reorg(&cs);
 
         assert!(!in_pool(&mp, &parent), "the invalid parent survived");
-        assert!(!in_pool(&mp, &child), "the child of an evicted parent survived");
-        assert!(!in_pool(&mp, &grandchild), "the descendant walk stopped after one level");
+        assert!(
+            !in_pool(&mp, &child),
+            "the child of an evicted parent survived"
+        );
+        assert!(
+            !in_pool(&mp, &grandchild),
+            "the descendant walk stopped after one level"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14473,7 +16559,8 @@ mod tests {
             "the evicted transaction left its outpoint marked as spent"
         );
         assert_eq!(
-            inner.total_bytes, SLACK,
+            inner.total_bytes,
+            SLACK,
             "eviction released {} bytes, not the transaction's {size}",
             (size + SLACK).saturating_sub(inner.total_bytes)
         );
@@ -14495,7 +16582,10 @@ mod tests {
 
         let mut seen = None;
         while let Ok(ev) = rx.try_recv() {
-            if let MempoolEvent::LeaveEvicted { txid: t, reason, .. } = ev {
+            if let MempoolEvent::LeaveEvicted {
+                txid: t, reason, ..
+            } = ev
+            {
                 seen = Some((t, reason));
             }
         }
@@ -14602,8 +16692,14 @@ mod tests {
         // pays the package's fee.
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0x52)],
         );
@@ -14613,8 +16709,100 @@ mod tests {
             mp.accept_package(vec![parent.clone(), child.clone()], &cs, &NoopVerifier);
 
         assert_eq!(msg, "success", "package rejected: {results:?}");
-        assert!(in_pool(&mp, &parent_txid), "the ephemeral dust parent was not accepted");
+        assert!(
+            in_pool(&mp, &parent_txid),
+            "the ephemeral dust parent was not accepted"
+        );
         assert!(in_pool(&mp, &child_txid), "the child was not accepted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The child only has to sweep the dust. One that spends nothing else of
+    /// the parent, and funds itself from a coin of its own, keeps its parent:
+    /// unwinding it would leave the accepted child spending an output nothing
+    /// provides.
+    #[test]
+    fn a_child_sweeping_only_the_dust_keeps_its_parent() {
+        let op = outpoint(0xCA);
+        let funding = outpoint(0xCB);
+        let (cs, mp, dir) = make_package_env(&[(op, coin(50_000)), (funding, coin(50_000))]);
+        let dust = p2wpkh_dust_threshold() - 1;
+
+        let parent = tx_from(&[op], &[(dust, 0x50), (50_000 - dust, 0x51)]);
+        let parent_txid = parent.compute_txid();
+        // Output 0 is the dust; output 1 is left for later.
+        let child = tx_from(
+            &[
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                funding,
+            ],
+            &[(dust + 50_000 - 2_000, 0x52)],
+        );
+        let child_txid = child.compute_txid();
+
+        let (msg, results) =
+            mp.accept_package(vec![parent.clone(), child.clone()], &cs, &NoopVerifier);
+
+        assert_eq!(msg, "success", "package rejected: {results:?}");
+        assert!(
+            in_pool(&mp, &parent_txid),
+            "the parent was unwound: {results:?}"
+        );
+        assert!(
+            in_pool(&mp, &child_txid),
+            "the child was not accepted: {results:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dust parent that is already confirmed has no dust left to strand.
+    /// Resubmitted with a child that spends only its ordinary output, the
+    /// parent cannot enter (its input is spent), and the child, accepted on
+    /// its own, is not refused for the dust. In Core the parent fails
+    /// `PreChecks` (`txn-already-known`), so `CheckEphemeralSpends` never
+    /// judges the child. Only the child's outcome is pinned here: satd's
+    /// package-level answer for the parent differs from Core's.
+    #[test]
+    fn an_accepted_child_of_a_confirmed_dust_parent_is_not_refused() {
+        let op = outpoint(0xCC);
+        let dust = p2wpkh_dust_threshold() - 1;
+        let parent = tx_from(&[op], &[(dust, 0x50), (50_000 - dust, 0x51)]);
+        let parent_txid = parent.compute_txid();
+        let (dust_out, rest_out) = (
+            OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
+            OutPoint {
+                txid: parent_txid,
+                vout: 1,
+            },
+        );
+        // Mined: its outputs are coins, and the coin it spent is gone.
+        let (cs, mp, dir) =
+            make_package_env(&[(dust_out, coin(dust)), (rest_out, coin(50_000 - dust))]);
+        let child = tx_from(&[rest_out], &[(40_000, 0x55)]);
+        let child_txid = child.compute_txid();
+
+        let (_msg, results) =
+            mp.accept_package(vec![parent.clone(), child.clone()], &cs, &NoopVerifier);
+
+        assert!(
+            in_pool(&mp, &child_txid),
+            "the child was not accepted: {results:?}"
+        );
+        assert!(
+            !in_pool(&mp, &parent_txid),
+            "a confirmed parent entered the mempool"
+        );
+        assert_eq!(
+            err_of(&results, &child),
+            "<no error reported>",
+            "{results:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14630,8 +16818,14 @@ mod tests {
         let parent_txid = parent.compute_txid();
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0x58)],
         );
@@ -14641,15 +16835,24 @@ mod tests {
         // `time::tests` for why a concurrent test cannot be harmed by one.
         let mock = crate::time::now_secs() - 60;
         let times = {
-            let _clock = crate::time::CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _clock = crate::time::CLOCK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             crate::time::set_mock_time(Some(mock));
             let (msg, results) = mp.accept_package(vec![parent, child], &cs, &NoopVerifier);
             crate::time::set_mock_time(None);
             assert_eq!(msg, "success", "package rejected: {results:?}");
             let inner = mp.inner.read();
-            (inner.entries[&parent_txid].time, inner.entries[&child_txid].time)
+            (
+                inner.entries[&parent_txid].time,
+                inner.entries[&child_txid].time,
+            )
         };
-        assert_eq!(times, (mock, mock), "(parent, child) entry times under setmocktime");
+        assert_eq!(
+            times,
+            (mock, mock),
+            "(parent, child) entry times under setmocktime"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14665,7 +16868,13 @@ mod tests {
         let parent = tx_from(&[op], &[(dust, 0x53), (50_000 - dust, 0x54)]);
         let parent_txid = parent.compute_txid();
         // Spends output 1 only, leaving the dust at output 0.
-        let child = tx_from(&[OutPoint { txid: parent_txid, vout: 1 }], &[(40_000, 0x55)]);
+        let child = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 1,
+            }],
+            &[(40_000, 0x55)],
+        );
 
         let (msg, results) =
             mp.accept_package(vec![parent.clone(), child.clone()], &cs, &NoopVerifier);
@@ -14679,8 +16888,14 @@ mod tests {
             "wrong reason: {}",
             err_of(&results, &child)
         );
-        assert!(!in_pool(&mp, &parent_txid), "the dust parent entered with its dust unspent");
-        assert!(!in_pool(&mp, &child.compute_txid()), "the offending child entered");
+        assert!(
+            !in_pool(&mp, &parent_txid),
+            "the dust parent entered with its dust unspent"
+        );
+        assert!(
+            !in_pool(&mp, &child.compute_txid()),
+            "the offending child entered"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14698,8 +16913,14 @@ mod tests {
         let parent_txid = parent.compute_txid();
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0x58)],
         );
@@ -14712,7 +16933,10 @@ mod tests {
             "wrong reason: {}",
             err_of(&results, &parent)
         );
-        assert!(!in_pool(&mp, &parent_txid), "a fee-paying dust parent entered the mempool");
+        assert!(
+            !in_pool(&mp, &parent_txid),
+            "a fee-paying dust parent entered the mempool"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14727,13 +16951,25 @@ mod tests {
         let (cs, mp, dir) = make_package_env(&[(op, coin(50_000))]);
         let dust = p2wpkh_dust_threshold() - 1;
 
-        let parent = tx_from(&[op], &[(dust, 0x59), (dust, 0x5A), (50_000 - 2 * dust, 0x5B)]);
+        let parent = tx_from(
+            &[op],
+            &[(dust, 0x59), (dust, 0x5A), (50_000 - 2 * dust, 0x5B)],
+        );
         let parent_txid = parent.compute_txid();
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
-                OutPoint { txid: parent_txid, vout: 2 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 2,
+                },
             ],
             &[(40_000, 0x5C)],
         );
@@ -14742,7 +16978,10 @@ mod tests {
 
         assert_eq!(msg, "transaction failed", "{results:?}");
         assert_eq!(err_of(&results, &parent), "dust");
-        assert!(!in_pool(&mp, &parent_txid), "a two-dust parent entered the mempool");
+        assert!(
+            !in_pool(&mp, &parent_txid),
+            "a two-dust parent entered the mempool"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14763,8 +17002,14 @@ mod tests {
         let (msg, results) = mp.accept_package(vec![parent.clone()], &cs, &NoopVerifier);
 
         assert_eq!(msg, "transaction failed", "{results:?}");
-        assert!(err_of(&results, &parent).starts_with("min relay fee not met, 0 < "), "{results:?}");
-        assert!(!in_pool(&mp, &parent_txid), "a lone dust parent entered the mempool");
+        assert!(
+            err_of(&results, &parent).starts_with("min relay fee not met, 0 < "),
+            "{results:?}"
+        );
+        assert!(
+            !in_pool(&mp, &parent_txid),
+            "a lone dust parent entered the mempool"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14791,8 +17036,14 @@ mod tests {
         // acceptance finds only once the parent is in the pool.
         let child = bip68_locked(tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0x63)],
         ));
@@ -14800,7 +17051,10 @@ mod tests {
 
         let (msg, results) = mp.accept_package(vec![parent, child.clone()], &cs, &NoopVerifier);
 
-        assert!(!in_pool(&mp, &child_txid), "the non-final child was accepted: {results:?}");
+        assert!(
+            !in_pool(&mp, &child_txid),
+            "the non-final child was accepted: {results:?}"
+        );
         assert_eq!(err_of(&results, &child), "non-BIP68-final", "{results:?}");
         assert!(
             !in_pool(&mp, &parent_txid),
@@ -14815,7 +17069,10 @@ mod tests {
             !inner.spends.contains_key(&op),
             "the unwound parent left its input marked as spent"
         );
-        assert_eq!(inner.total_bytes, 0, "the unwound parent's bytes were not released");
+        assert_eq!(
+            inner.total_bytes, 0,
+            "the unwound parent's bytes were not released"
+        );
         drop(inner);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14842,13 +17099,25 @@ mod tests {
         // Names the dust, so the parent is admitted — then refused for its fee.
         let sweeper = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(dust + 25_000 - 1, 0x67)],
         );
         // Pays properly and conflicts with nobody, but leaves the dust alone.
-        let sibling = tx_from(&[OutPoint { txid: parent_txid, vout: 2 }], &[(20_000, 0x68)]);
+        let sibling = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 2,
+            }],
+            &[(20_000, 0x68)],
+        );
         let sibling_txid = sibling.compute_txid();
 
         let (msg, results) =
@@ -14856,13 +17125,19 @@ mod tests {
 
         // Guards the fixture: any well-formedness refusal would short-circuit
         // the whole function and make every assertion below vacuously true.
-        assert_eq!(msg, "unspent-dust", "the package never reached the dust policy: {results:?}");
+        assert_eq!(
+            msg, "unspent-dust",
+            "the package never reached the dust policy: {results:?}"
+        );
         assert!(
             err_of(&results, &sibling).contains("missing-ephemeral-spends"),
             "the sibling was not refused for leaving the dust: {}",
             err_of(&results, &sibling)
         );
-        assert!(!in_pool(&mp, &parent_txid), "the dust parent survived: {results:?}");
+        assert!(
+            !in_pool(&mp, &parent_txid),
+            "the dust parent survived: {results:?}"
+        );
         assert!(
             !in_pool(&mp, &sibling_txid),
             "a transaction that left the dust unswept was accepted: {results:?}"
@@ -14899,16 +17174,28 @@ mod tests {
         // combined feerate to it.
         let sweeper = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(10_000, 0x78)],
         );
         let sweeper_txid = sweeper.compute_txid();
         let (msg, results) = mp.accept_package(vec![parent, sweeper], &cs, &NoopVerifier);
         assert_eq!(msg, "success", "{results:?}");
-        assert!(in_pool(&mp, &parent_txid), "the dust parent was refused: {results:?}");
-        assert!(in_pool(&mp, &sweeper_txid), "the sweeping child was stranded: {results:?}");
+        assert!(
+            in_pool(&mp, &parent_txid),
+            "the dust parent was refused: {results:?}"
+        );
+        assert!(
+            in_pool(&mp, &sweeper_txid),
+            "the sweeping child was stranded: {results:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14930,18 +17217,33 @@ mod tests {
         let parent_txid = parent.compute_txid();
         let sweeper = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(20_000, 0x73)],
         );
         let (msg, results) = mp.accept_package(vec![parent, sweeper], &cs, &NoopVerifier);
         assert_eq!(msg, "success", "{results:?}");
-        assert!(in_pool(&mp, &parent_txid), "the fixture needs a resident dust parent");
+        assert!(
+            in_pool(&mp, &parent_txid),
+            "the fixture needs a resident dust parent"
+        );
 
         // Now, separately: a transaction spending the parent's *other* output
         // and leaving the dust behind.
-        let around = tx_from(&[OutPoint { txid: parent_txid, vout: 2 }], &[(20_000, 0x74)]);
+        let around = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 2,
+            }],
+            &[(20_000, 0x74)],
+        );
         let r = mp.accept_transaction(around, &cs, &NoopVerifier, TxSource::Rpc, false);
         assert!(
             matches!(r, Err(MempoolError::MissingEphemeralSpends(_))),
@@ -14976,7 +17278,10 @@ mod tests {
         for tx in [&a, &b] {
             let entry = &r.tx_results[&tx.compute_wtxid().to_string()];
             assert_eq!(entry["error"], serde_json::json!("package-not-validated"));
-            assert_eq!(entry["txid"], serde_json::json!(tx.compute_txid().to_string()));
+            assert_eq!(
+                entry["txid"],
+                serde_json::json!(tx.compute_txid().to_string())
+            );
         }
         assert!(r.replaced.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -14999,7 +17304,10 @@ mod tests {
         let parent = tx_from(&[op], &[(90_000, 0xC7)]);
         let parent_txid = parent.compute_txid();
         let child = tx_from(
-            &[OutPoint { txid: parent_txid, vout: 0 }],
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            }],
             &[(80_000, 0xC8)],
         );
         let wtxids: Vec<String> = [&parent, &child]
@@ -15045,8 +17353,14 @@ mod tests {
         let parent_txid = parent.compute_txid();
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0xD2)],
         );
@@ -15097,13 +17411,22 @@ mod tests {
         mp.accept_transaction(parent.clone(), &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("parent");
 
-        let child = tx_from(&[OutPoint { txid: parent_txid, vout: 0 }], &[(49_000, 0xD4)]);
+        let child = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            }],
+            &[(49_000, 0xD4)],
+        );
         let child_wtxid = child.compute_wtxid().to_string();
         let r = mp.accept_package_with(vec![parent, child], &cs, &NoopVerifier, Some(100_000));
         assert_eq!(r.package_msg, "success", "{:?}", r.tx_results);
 
         let resident = &r.tx_results[&parent_wtxid];
-        assert!(resident["error"].is_null(), "a resident member is not refused: {resident}");
+        assert!(
+            resident["error"].is_null(),
+            "a resident member is not refused: {resident}"
+        );
         assert!(!resident["vsize"].is_null(), "{resident}");
         assert!(!resident["fees"]["base"].is_null(), "{resident}");
         assert!(
@@ -15113,7 +17436,11 @@ mod tests {
         );
 
         let fresh = &r.tx_results[&child_wtxid]["fees"];
-        assert_eq!(fresh["effective-includes"], serde_json::json!([child_wtxid]), "{fresh}");
+        assert_eq!(
+            fresh["effective-includes"],
+            serde_json::json!([child_wtxid]),
+            "{fresh}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15137,7 +17464,10 @@ mod tests {
             r.tx_results[&tx.compute_wtxid().to_string()]["error"],
             serde_json::json!("max feerate exceeded")
         );
-        assert!(!in_pool(&mp, &txid), "a refused transaction reached the mempool");
+        assert!(
+            !in_pool(&mp, &txid),
+            "a refused transaction reached the mempool"
+        );
         // The refusal is the package's verdict as well: Core sets `PCKG_TX,
         // "transaction failed"` alongside the member's error, and
         // `rpc_packages.py` asserts both. A caller that keys "retry?" off
@@ -15169,21 +17499,37 @@ mod tests {
         let parent_txid = parent.compute_txid();
         let parent_wtxid = parent.compute_wtxid().to_string();
         // 50_000 sats over ~82 vbytes is ~610_000 sat/kvB: over it.
-        let child = tx_from(&[OutPoint { txid: parent_txid, vout: 0 }], &[(49_000, 0xD6)]);
+        let child = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            }],
+            &[(49_000, 0xD6)],
+        );
         let child_txid = child.compute_txid();
         let child_wtxid = child.compute_wtxid().to_string();
 
         let r = mp.accept_package_with(vec![parent, child], &cs, &NoopVerifier, Some(100_000));
         assert_eq!(r.package_msg, "transaction failed", "{:?}", r.tx_results);
-        assert!(r.tx_results[&parent_wtxid]["error"].is_null(), "{:?}", r.tx_results);
+        assert!(
+            r.tx_results[&parent_wtxid]["error"].is_null(),
+            "{:?}",
+            r.tx_results
+        );
         assert_eq!(
             r.tx_results[&child_wtxid]["error"],
             serde_json::json!("max feerate exceeded"),
             "{:?}",
             r.tx_results
         );
-        assert!(in_pool(&mp, &parent_txid), "the parent under the ceiling is admitted");
-        assert!(!in_pool(&mp, &child_txid), "the child over the ceiling is not");
+        assert!(
+            in_pool(&mp, &parent_txid),
+            "the parent under the ceiling is admitted"
+        );
+        assert!(
+            !in_pool(&mp, &child_txid),
+            "the child over the ceiling is not"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15205,7 +17551,13 @@ mod tests {
         // A child of the original goes with it: Core's set is
         // `m_all_conflicts`, conflicts and descendants, and the child is in
         // fact gone afterwards.
-        let child = tx_from(&[OutPoint { txid: original_txid, vout: 0 }], &[(90_000, 0xCC)]);
+        let child = tx_from(
+            &[OutPoint {
+                txid: original_txid,
+                vout: 0,
+            }],
+            &[(90_000, 0xCC)],
+        );
         let child_txid = child.compute_txid();
         mp.accept_transaction(child, &cs, &NoopVerifier, TxSource::Rpc, false)
             .expect("child");
@@ -15252,12 +17604,24 @@ mod tests {
         // Names the dust, so the parent is admitted — then refused for its fee.
         let sweeper = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(dust + 25_000 - 1, 0xCF)],
         );
-        let sibling = tx_from(&[OutPoint { txid: parent_txid, vout: 2 }], &[(20_000, 0xD9)]);
+        let sibling = tx_from(
+            &[OutPoint {
+                txid: parent_txid,
+                vout: 2,
+            }],
+            &[(20_000, 0xD9)],
+        );
 
         let r = mp.accept_package_with(
             vec![parent.clone(), sweeper, sibling],
@@ -15266,7 +17630,11 @@ mod tests {
             None,
         );
         assert_eq!(r.package_msg, "unspent-dust", "{:?}", r.tx_results);
-        assert!(!in_pool(&mp, &parent_txid), "the parent survived: {:?}", r.tx_results);
+        assert!(
+            !in_pool(&mp, &parent_txid),
+            "the parent survived: {:?}",
+            r.tx_results
+        );
 
         let entry = &r.tx_results[&parent.compute_wtxid().to_string()];
         assert!(
@@ -15341,7 +17709,10 @@ mod tests {
         let err = mp
             .accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false)
             .unwrap_err();
-        assert!(matches!(err, MempoolError::InsufficientFee(..)), "got {err:?}");
+        assert!(
+            matches!(err, MempoolError::InsufficientFee(..)),
+            "got {err:?}"
+        );
         assert_eq!(err.reject_reason(), "min relay fee not met");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15421,8 +17792,14 @@ mod tests {
         let parent_txid = parent.compute_txid();
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0x77)],
         );
@@ -15433,12 +17810,23 @@ mod tests {
 
         let mut entered: HashMap<Txid, u64> = HashMap::new();
         while let Ok(ev) = rx.try_recv() {
-            if let MempoolEvent::Enter { txid, mempool_sequence, .. } = ev {
+            if let MempoolEvent::Enter {
+                txid,
+                mempool_sequence,
+                ..
+            } = ev
+            {
                 entered.insert(txid, mempool_sequence);
             }
         }
-        assert!(entered.contains_key(&parent_txid), "the dust parent entered silently");
-        assert!(entered.contains_key(&child_txid), "the child entered silently");
+        assert!(
+            entered.contains_key(&parent_txid),
+            "the dust parent entered silently"
+        );
+        assert!(
+            entered.contains_key(&child_txid),
+            "the child entered silently"
+        );
         // The parent went in first and keeps the number it took then.
         assert_eq!(
             (entered[&parent_txid], entered[&child_txid]),
@@ -15475,8 +17863,14 @@ mod tests {
         let parent_txid = parent.compute_txid();
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0x7D)],
         );
@@ -15515,8 +17909,14 @@ mod tests {
         // Sweeps the dust and spends `original`'s coin with far more fee.
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
                 op2,
             ],
             &[(90_000, 0x81)],
@@ -15567,17 +17967,33 @@ mod tests {
         let invalid = tx_from(&[op2], &[(60_000, 0x82)]);
         let child = tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
-                OutPoint { txid: invalid.compute_txid(), vout: 0 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
+                OutPoint {
+                    txid: invalid.compute_txid(),
+                    vout: 0,
+                },
             ],
             &[(100_000, 0x83)],
         );
 
-        let (msg, results) = mp.accept_package(vec![parent.clone(), invalid, child.clone()], &cs, &NoopVerifier);
+        let (msg, results) = mp.accept_package(
+            vec![parent.clone(), invalid, child.clone()],
+            &cs,
+            &NoopVerifier,
+        );
 
         assert_eq!(msg, "transaction failed", "{results:?}");
-        assert!(err_of(&results, &parent).starts_with("min relay fee not met, 0 < "), "{results:?}");
+        assert!(
+            err_of(&results, &parent).starts_with("min relay fee not met, 0 < "),
+            "{results:?}"
+        );
         assert_eq!(err_of(&results, &child), "bad-txns-inputs-missingorspent");
         assert!(!in_pool(&mp, &parent_txid), "{results:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -15601,8 +18017,14 @@ mod tests {
         // non-final.
         let child = bip68_locked(tx_from(
             &[
-                OutPoint { txid: parent_txid, vout: 0 },
-                OutPoint { txid: parent_txid, vout: 1 },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 0,
+                },
+                OutPoint {
+                    txid: parent_txid,
+                    vout: 1,
+                },
             ],
             &[(40_000, 0x7A)],
         ));
@@ -15631,13 +18053,19 @@ mod tests {
         let op = outpoint(0xC5);
         let at_threshold = p2wpkh_dust_threshold();
 
-        let parent = tx_from(&[op], &[(at_threshold, 0x5F), (50_000 - at_threshold, 0x60)]);
+        let parent = tx_from(
+            &[op],
+            &[(at_threshold, 0x5F), (50_000 - at_threshold, 0x60)],
+        );
         assert_eq!(
             Mempool::count_dust_outputs(&parent, policy::DUST_RELAY_FEE_RATE),
             0,
             "an output at the threshold was counted as dust"
         );
-        let below = tx_from(&[op], &[(at_threshold - 1, 0x5F), (50_000 - at_threshold, 0x60)]);
+        let below = tx_from(
+            &[op],
+            &[(at_threshold - 1, 0x5F), (50_000 - at_threshold, 0x60)],
+        );
         assert_eq!(
             Mempool::count_dust_outputs(&below, policy::DUST_RELAY_FEE_RATE),
             1,
@@ -15682,6 +18110,38 @@ mod tests {
         assert!(
             MEMPOOL_VSIZE_BUCKETS.last().unwrap().1.is_none(),
             "the last bucket must be open-ended"
+        );
+    }
+
+    /// Every map keyed by a peer-chosen hash is keyed per instance, as Core
+    /// salts its txid and outpoint hashers: two mempools (two processes, as
+    /// far as an attacker is concerned) bucket the same key differently, so
+    /// a set of colliding txids ground against one does not collide in
+    /// another. An unkeyed hasher gives both the same value (#1434).
+    #[test]
+    fn mempool_maps_hash_peer_chosen_keys_under_a_random_key() {
+        use bitcoin::hashes::Hash as _;
+        use std::hash::BuildHasher as _;
+        let txid = Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::hash(b"ground"));
+        let wtxid = Wtxid::from_raw_hash(txid.to_raw_hash());
+        let outpoint = OutPoint { txid, vout: 7 };
+        let (a, b) = (Mempool::new(1_000_000, 0), Mempool::new(1_000_000, 0));
+        let (a, b) = (a.inner.read(), b.inner.read());
+        assert_ne!(
+            a.spends.hasher().hash_one(outpoint),
+            b.spends.hasher().hash_one(outpoint)
+        );
+        assert_ne!(
+            a.entries.by_txid.hasher().hash_one(txid),
+            b.entries.by_txid.hasher().hash_one(txid)
+        );
+        assert_ne!(
+            a.entries.by_wtxid.hasher().hash_one(wtxid),
+            b.entries.by_wtxid.hasher().hash_one(wtxid)
+        );
+        assert_ne!(
+            a.fee_deltas.hasher().hash_one(txid),
+            b.fee_deltas.hasher().hash_one(txid)
         );
     }
 }

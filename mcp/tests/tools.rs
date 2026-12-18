@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use bitcoin::Network;
+use node::chain::Chain;
 use node::chain::state::{AssumeValid, ChainState};
 use node::mempool::fee::FeeEstimator;
 use node::mempool::pool::Mempool;
@@ -26,14 +27,15 @@ fn make_test_ctx() -> (McpContext, tempfile::TempDir) {
         ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            Chain::Regtest,
             Box::new(NoopVerifier),
             AssumeValid::Disabled,
             450,
-        4,
-        Default::default(),
-        Default::default(),
-            Default::default(),)
+            4,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
         .unwrap(),
     );
     let mempool = Arc::new(Mempool::new(1_000_000, 0));
@@ -43,7 +45,6 @@ fn make_test_ctx() -> (McpContext, tempfile::TempDir) {
         chain_state.clone(),
         mempool.clone(),
         fee_estimator.clone(),
-        Network::Regtest,
         shutdown_rx,
     );
 
@@ -63,6 +64,7 @@ fn make_test_ctx() -> (McpContext, tempfile::TempDir) {
         health: None,
         webhooks: None,
         shutdown: None,
+        nap_aggregator: None,
     };
     (ctx, dir)
 }
@@ -331,13 +333,11 @@ mod mempool {
         let (ctx, _dir) = make_test_ctx();
 
         // getpolicyinfo reports unloaded.
-        let info: serde_json::Value =
-            serde_json::from_str(&pol::get_policy_info(&ctx)).unwrap();
+        let info: serde_json::Value = serde_json::from_str(&pol::get_policy_info(&ctx)).unwrap();
         assert_eq!(info["loaded"], serde_json::json!(false));
 
         // getquarantineinfo + listquarantine return empty, never error.
-        let q: serde_json::Value =
-            serde_json::from_str(&pol::get_quarantine_info(&ctx)).unwrap();
+        let q: serde_json::Value = serde_json::from_str(&pol::get_quarantine_info(&ctx)).unwrap();
         assert_eq!(q["count"], serde_json::json!(0));
         let list: serde_json::Value =
             serde_json::from_str(&pol::list_quarantine(&ctx, None, 0, 0)).unwrap();
@@ -543,6 +543,161 @@ mod construction {
         assert!(json["error"].is_string());
     }
 
+    /// A transaction spending block 1's coinbase (mature at height 101)
+    /// into `outputs`. Signatures are not checked (`NoopVerifier`).
+    fn spend_first_coinbase(ctx: &McpContext, outputs: Vec<bitcoin::TxOut>) -> String {
+        let hash = ctx.chain_state.get_block_hash_by_height(1).unwrap();
+        let coinbase = ctx.chain_state.get_block(&hash).unwrap().txdata[0].clone();
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(coinbase.compute_txid(), 0),
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: bitcoin::Witness::new(),
+            }],
+            output: outputs,
+        };
+        hex::encode(bitcoin::consensus::serialize(&tx))
+    }
+
+    /// `send_transaction` applies `sendrawtransaction`'s default
+    /// `maxburnamount` (0) and `maxfeerate` (0.10 BTC/kvB), with its codes
+    /// and messages, as the Electrum and Esplora broadcasts do (#1456).
+    #[test]
+    fn test_send_transaction_applies_the_default_burn_and_fee_caps() {
+        let (ctx, _dir) = make_test_ctx_with_blocks(101);
+        let payout = ctx
+            .chain_state
+            .get_block(&ctx.chain_state.get_block_hash_by_height(1).unwrap())
+            .unwrap()
+            .txdata[0]
+            .output[0]
+            .clone();
+        let pay = |sats: u64| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(sats),
+            script_pubkey: payout.script_pubkey.clone(),
+        };
+        let total = payout.value.to_sat();
+
+        // Burns 1000 sat into an OP_RETURN.
+        let burn = bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::new_op_return([1u8, 2, 3]),
+        };
+        let raw = spend_first_coinbase(&ctx, vec![burn, pay(total - 11_000)]);
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -25, "{json}");
+        assert_eq!(json["error"], node::rpc::rawtx::MAX_BURN_EXCEEDED, "{json}");
+
+        // Pays all but one coin in fees.
+        let raw = spend_first_coinbase(&ctx, vec![pay(100_000_000)]);
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -25, "{json}");
+        assert_eq!(
+            json["error"], "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+            "{json}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 0);
+
+        // Within both, it goes out.
+        let raw = spend_first_coinbase(&ctx, vec![pay(total - 10_000)]);
+        let result = cst::send_transaction(&ctx, &raw, false);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()["error"].is_null(),
+            "{result}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 1);
+    }
+
+    /// Under `-privatebroadcast`, `send_transaction` (the shared broadcast
+    /// core `sendrawtransaction` uses too) never touches the mempool. With
+    /// no proxy that reaches Tor it is refused with Core's text and `-1`;
+    /// with one, the transaction is checked, queued for private broadcast
+    /// and its txid returned, and the pool stays empty.
+    #[test]
+    fn test_send_transaction_under_private_broadcast() {
+        let (mut ctx, _dir) = make_test_ctx_with_blocks(101);
+        let payout = ctx
+            .chain_state
+            .get_block(&ctx.chain_state.get_block_hash_by_height(1).unwrap())
+            .unwrap()
+            .txdata[0]
+            .output[0]
+            .clone();
+        let total = payout.value.to_sat();
+        let raw = spend_first_coinbase(
+            &ctx,
+            vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(total - 10_000),
+                script_pubkey: payout.script_pubkey.clone(),
+            }],
+        );
+
+        ctx.peer_manager.enable_private_broadcast();
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -1, "{json}");
+        assert_eq!(
+            json["error"],
+            node::net::manager::PRIVATE_BROADCAST_UNREACHABLE,
+            "{json}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 0);
+        assert!(ctx.peer_manager.private_broadcast_info().is_empty());
+
+        // A node whose onion proxy is set (never dialled here: the
+        // connection loop is not started).
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        ctx.peer_manager = PeerManager::with_config(
+            ctx.chain_state.clone(),
+            ctx.mempool.clone(),
+            ctx.fee_estimator.clone(),
+            shutdown_rx,
+            0,
+            125,
+            3,
+            86400,
+            None,
+            Some("127.0.0.1:9".to_string()),
+            1,
+            50_000,
+            0,
+            None,
+        );
+        ctx.peer_manager.enable_private_broadcast();
+        let result = cst::send_transaction(&ctx, &raw, false);
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let tx: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&hex::decode(&raw).unwrap()).unwrap();
+        assert_eq!(json, tx.compute_txid().to_string(), "{result}");
+        assert_eq!(ctx.mempool.acting_count(), 0, "not in the pool");
+        let info = ctx.peer_manager.private_broadcast_info();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].txid, tx.compute_txid());
+        // A second submission of the same transaction is ignored.
+        cst::send_transaction(&ctx, &raw, false);
+        assert_eq!(ctx.peer_manager.private_broadcast_info().len(), 1);
+
+        // An invalid one is refused as testmempoolaccept refuses it, and
+        // not queued: this spends more than the coinbase holds.
+        let bad = spend_first_coinbase(
+            &ctx,
+            vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(total + 1),
+                script_pubkey: payout.script_pubkey.clone(),
+            }],
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &bad, false)).unwrap();
+        assert!(json["error"].is_string(), "{json}");
+        assert_eq!(ctx.peer_manager.private_broadcast_info().len(), 1);
+        assert_eq!(ctx.mempool.acting_count(), 0);
+    }
+
     #[test]
     fn test_psbt_create() {
         let (ctx, _dir) = make_test_ctx();
@@ -578,7 +733,12 @@ mod construction {
             .as_array()
             .expect("an array")
             .iter()
-            .find(|v| v["description"].as_str().unwrap_or_default().starts_with(prefix))
+            .find(|v| {
+                v["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with(prefix)
+            })
             .unwrap_or_else(|| panic!("no vector starting {prefix:?}"))["psbt"]
             .as_str()
             .expect("base64")
@@ -664,7 +824,10 @@ mod construction {
         ))
         .unwrap();
         assert!(
-            joined["error"].as_str().unwrap_or_default().contains("computed"),
+            joined["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("computed"),
             "{joined}"
         );
     }
@@ -679,8 +842,12 @@ mod construction {
         let (ctx, _dir) = make_test_ctx();
         let secp = Secp256k1::new();
         let address = SpAddress::new(
-            SecretKey::from_slice(&[0x51u8; 32]).unwrap().public_key(&secp),
-            SecretKey::from_slice(&[0x52u8; 32]).unwrap().public_key(&secp),
+            SecretKey::from_slice(&[0x51u8; 32])
+                .unwrap()
+                .public_key(&secp),
+            SecretKey::from_slice(&[0x52u8; 32])
+                .unwrap()
+                .public_key(&secp),
         );
         let sp1 = address.encode(ctx.network);
         let inputs = serde_json::json!([{
@@ -751,7 +918,12 @@ mod construction {
         let (ctx, _dir) = make_test_ctx();
         let result = cst::psbt_workflow(&ctx, "foobar", &serde_json::json!({}));
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(json["error"].as_str().unwrap().contains("Unknown PSBT action"));
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("Unknown PSBT action")
+        );
     }
 }
 
@@ -761,6 +933,7 @@ mod construction {
 
 mod mining {
     use super::*;
+    use node::chain::Chain;
     use satd_mcp::tools::mining as mine;
 
     #[test]
@@ -773,10 +946,10 @@ mod mining {
         assert!(json["network_hashrate"].is_number());
     }
 
-    #[test]
-    fn test_generate_blocks_regtest() {
+    #[tokio::test]
+    async fn test_generate_blocks_regtest() {
         let (ctx, _dir) = make_test_ctx();
-        let result = mine::generate_blocks(&ctx, 5, REGTEST_ADDR);
+        let result = mine::generate_blocks(&ctx, 5, REGTEST_ADDR).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
 
         assert!(json.is_array());
@@ -784,8 +957,8 @@ mod mining {
         assert_eq!(ctx.chain_state.tip_height(), 5);
     }
 
-    #[test]
-    fn test_generate_blocks_mainnet_rejected() {
+    #[tokio::test]
+    async fn test_generate_blocks_mainnet_rejected() {
         // Create a mainnet context — generate_blocks should refuse
         let dir = tempfile::TempDir::new().unwrap();
         let store = Box::new(InMemoryStore::new());
@@ -794,21 +967,26 @@ mod mining {
             ChainState::new(
                 store,
                 flat_files,
-                Network::Bitcoin,
+                Chain::Main,
                 Box::new(NoopVerifier),
                 AssumeValid::Disabled,
                 450,
-            4,
-            Default::default(),
-            Default::default(),
-            Default::default(),)
+                4,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
             .unwrap(),
         );
         let mempool = Arc::new(Mempool::new(1_000_000, 0));
         let fee_estimator = Arc::new(FeeEstimator::new());
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let peer_manager =
-            PeerManager::new(chain_state.clone(), mempool.clone(), fee_estimator.clone(), Network::Bitcoin, rx);
+        let peer_manager = PeerManager::new(
+            chain_state.clone(),
+            mempool.clone(),
+            fee_estimator.clone(),
+            rx,
+        );
 
         let ctx = McpContext {
             chain_state,
@@ -826,17 +1004,18 @@ mod mining {
             health: None,
             webhooks: None,
             shutdown: None,
+            nap_aggregator: None,
         };
 
-        let result = mine::generate_blocks(&ctx, 1, REGTEST_ADDR);
+        let result = mine::generate_blocks(&ctx, 1, REGTEST_ADDR).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(json["error"].is_string());
     }
 
-    #[test]
-    fn test_get_block_template() {
+    #[tokio::test]
+    async fn test_get_block_template() {
         let (ctx, _dir) = make_test_ctx_with_blocks(1);
-        let result = mine::get_block_template(&ctx);
+        let result = mine::get_block_template(&ctx).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
 
         assert!(json["height"].is_number());
@@ -927,7 +1106,7 @@ mod tool_router {
         let (ctx, _dir) = make_test_ctx();
         // Leak the TempDir so it lives long enough (tests are short-lived)
         std::mem::forget(_dir);
-        satd_mcp::SatdMcpServer::new(Arc::new(ctx))
+        satd_mcp::SatdMcpServer::new(Arc::new(ctx), false)
     }
 
     #[test]
@@ -943,13 +1122,15 @@ mod tool_router {
     fn test_tool_router_lists_expected_tools() {
         // 27 original + 8 ergonomics-backfill (#68) + 4 policy observability
         // (PR 7c: get_policy_info / get_quarantine_info / list_quarantine /
-        // get_quarantine_entry) + get_opreturn_prune_info = 40
+        // get_quarantine_entry) + get_opreturn_prune_info = 40, + the two
+        // NAP tools (get_nap_report, list_nap_aggregate) = 42, + the crawl,
+        // survey and behaviour tools = 45
         let server = make_server();
         let tools = server.list_tools_from_router();
         assert_eq!(
             tools.len(),
-            40,
-            "Expected 40 tools, got {}. Tools: {:?}",
+            45,
+            "Expected 45 tools, got {}. Tools: {:?}",
             tools.len(),
             tools.iter().map(|t| &*t.name).collect::<Vec<_>>()
         );
@@ -994,6 +1175,11 @@ mod tool_router {
             "get_quarantine_info",
             "list_quarantine",
             "get_quarantine_entry",
+            "get_nap_report",
+            "list_nap_aggregate",
+            "get_crawl_info",
+            "get_peer_survey",
+            "get_peer_behavior",
         ];
 
         for name in &expected {
@@ -1160,9 +1346,8 @@ mod ergonomics {
     #[test]
     fn test_get_mempool_entries_bulk_missing_is_null() {
         let (ctx, _dir) = make_test_ctx();
-        let fake = vec![
-            "0000000000000000000000000000000000000000000000000000000000000001".to_string(),
-        ];
+        let fake =
+            vec!["0000000000000000000000000000000000000000000000000000000000000001".to_string()];
         let out = mempool::get_mempool_entries_bulk(&ctx, &fake);
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         let obj = json.as_object().unwrap();
@@ -1191,5 +1376,126 @@ mod ergonomics {
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(json["count"].is_number());
         assert!(json["events"].is_array());
+    }
+}
+
+// ============================================================
+// NAP Tools
+// ============================================================
+
+mod nap {
+    use super::*;
+    use satd_mcp::tools::nap;
+
+    fn parse(out: &str) -> serde_json::Value {
+        serde_json::from_str(out).unwrap()
+    }
+
+    /// `ctx` with an empty aggregator, its set in `dir`.
+    fn with_aggregator(mut ctx: McpContext, dir: &std::path::Path) -> McpContext {
+        let path = dir.join("nap").join("aggregate").join("aggregate.dat");
+        let aggregate = node::nap::aggregate::Aggregate::open(path, &*ctx.chain_state).unwrap();
+        let collector = Arc::new(node::nap::collect::Collector::new(aggregate));
+        ctx.nap_aggregator = Some(Arc::new(node::nap::pull::Puller::new(collector)));
+        ctx
+    }
+
+    #[tokio::test]
+    async fn both_tools_say_the_aggregator_is_off_without_it() {
+        let (ctx, _dir) = make_test_ctx();
+        let report = parse(&nap::get_nap_report(&ctx).await);
+        assert_eq!(report["error"], "the NAP aggregator is disabled");
+        let page = parse(&nap::list_nap_aggregate(&ctx, None, None, None));
+        assert_eq!(page["error"], "the NAP aggregator is disabled");
+    }
+
+    #[tokio::test]
+    async fn an_empty_aggregate_reports_and_lists_nothing() {
+        let (ctx, dir) = make_test_ctx_with_blocks(3);
+        let ctx = with_aggregator(ctx, dir.path());
+        let report = parse(&nap::get_nap_report(&ctx).await);
+        assert!(report["error"].is_null(), "{report}");
+        assert_eq!(report["height"], 3, "{report}");
+        let page = parse(&nap::list_nap_aggregate(&ctx, None, None, Some(10)));
+        assert_eq!(page["height"], 3);
+        assert_eq!(page["held"], 0);
+        assert_eq!(page["attestations"], serde_json::json!([]));
+        assert!(page["next"].is_null());
+    }
+
+    #[test]
+    fn a_cursor_needs_both_halves_and_a_real_outpoint() {
+        let (ctx, dir) = make_test_ctx();
+        let ctx = with_aggregator(ctx, dir.path());
+        let half = parse(&nap::list_nap_aggregate(&ctx, None, Some("k"), None));
+        assert!(
+            half["error"].as_str().unwrap().contains("go together"),
+            "{half}"
+        );
+        let bad = parse(&nap::list_nap_aggregate(
+            &ctx,
+            Some("nope"),
+            Some("k"),
+            None,
+        ));
+        assert!(bad["error"].is_string(), "{bad}");
+        let txid = "00".repeat(32);
+        let ok = parse(&nap::list_nap_aggregate(
+            &ctx,
+            Some(&format!("{txid}:0")),
+            Some("k"),
+            Some(0),
+        ));
+        assert!(ok["error"].is_null(), "{ok}");
+    }
+}
+
+// ============================================================
+// Network survey, crawl and peer behaviour
+// ============================================================
+
+mod network_survey {
+    use super::*;
+    use satd_mcp::tools::network;
+
+    fn parse(out: &str) -> serde_json::Value {
+        serde_json::from_str(out).unwrap()
+    }
+
+    #[test]
+    fn crawl_info_with_the_crawl_off_says_so() {
+        let (ctx, _dir) = make_test_ctx();
+        let info = parse(&network::get_crawl_info(&ctx));
+        assert_eq!(info["enabled"], false, "{info}");
+        assert_eq!(info["state"], "off", "{info}");
+    }
+
+    #[test]
+    fn the_survey_tool_returns_the_aggregate_without_rows() {
+        let (ctx, _dir) = make_test_ctx();
+        let survey = parse(&network::get_peer_survey(&ctx));
+        // The verbose answer is the aggregate's keys plus per-address
+        // records; the tool never asks for it.
+        let verbose = ctx.peer_manager.get_peer_survey(true);
+        let rows_key = verbose
+            .as_object()
+            .unwrap()
+            .keys()
+            .find(|k| survey.get(k.as_str()).is_none())
+            .cloned();
+        assert!(
+            rows_key.is_some(),
+            "verbose and aggregate answers are the same shape: {verbose}"
+        );
+        assert_eq!(survey, ctx.peer_manager.get_peer_survey(false));
+    }
+
+    #[test]
+    fn peer_behavior_lists_no_peers_and_refuses_an_unknown_id() {
+        let (ctx, _dir) = make_test_ctx();
+        let all = parse(&network::get_peer_behavior(&ctx, None));
+        assert_eq!(all["peers"], serde_json::json!([]), "{all}");
+        let one = parse(&network::get_peer_behavior(&ctx, Some(7)));
+        assert_eq!(one["error"], "peer_id 7 not found", "{one}");
     }
 }

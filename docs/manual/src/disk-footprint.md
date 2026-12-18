@@ -537,7 +537,7 @@ chain, because the merkle root commits only to txids: when the coinbase carries
 a BIP 141 commitment it must hold exactly one 32-byte witness item and the
 commitment must verify; otherwise no transaction may carry witness data at all.
 Together those pin every byte, so a peer can only return the genuine block or
-be rejected. A peer whose reply fails is banned.
+be rejected. A peer whose reply fails is discouraged.
 
 The same test decides whether there is anything to repair. A stored copy is
 left alone only if it is the *canonical* block, not merely one that parses —

@@ -17,6 +17,10 @@ pub const DEFAULT_MIN_RELAY_FEE_RATE: u64 = 100;
 /// Maximum standard transaction weight (400,000 weight units).
 pub const MAX_STANDARD_TX_WEIGHT: usize = 400_000;
 
+/// Core's `MIN_STANDARD_TX_NONWITNESS_SIZE`: a transaction under 65 bytes
+/// without its witness is not relayed (`tx-size-small`, CVE-2017-12842).
+pub const MIN_STANDARD_TX_NONWITNESS_SIZE: usize = 65;
+
 /// The most dust outputs a standard transaction may carry (Core's
 /// `MAX_DUST_OUTPUTS_PER_TX`, `src/policy/policy.h`). One is permitted so that
 /// ephemeral dust — a zero-fee anchor swept by a child — stays relayable;
@@ -216,7 +220,7 @@ pub fn is_standard_output_script(script: &bitcoin::Script, permit_bare_multisig:
     script.is_p2pkh()
         || script.is_p2sh()
         || is_p2pk(script)
-        || script.is_op_return()
+        || is_null_data(script)
         // Witness programs: v0 only at the two sizes Core recognises, and any
         // other version at any valid program size (`WITNESS_UNKNOWN`, which
         // also covers pay-to-anchor). A v0 program of some other length is
@@ -229,6 +233,15 @@ pub fn is_standard_output_script(script: &bitcoin::Script, permit_bare_multisig:
             Some(v) if v != bitcoin::WitnessVersion::V0
         )
         || (permit_bare_multisig && is_standard_bare_multisig(script))
+}
+
+/// Core's `NULL_DATA` (`Solver`, `src/script/solver.cpp`): `OP_RETURN`
+/// followed only by pushes. rust-bitcoin's `is_op_return` checks the first
+/// byte alone, so `OP_RETURN OP_CHECKSIG` passed it; Core calls that
+/// `NONSTANDARD` and refuses it as `scriptpubkey`.
+pub fn is_null_data(script: &bitcoin::Script) -> bool {
+    let b = script.as_bytes();
+    b.first() == Some(&0x6a) && bitcoin::Script::from_bytes(&b[1..]).is_push_only()
 }
 
 /// Core's `MatchPayToPubkey` (`src/script/solver.cpp`): a single 33- or
@@ -251,7 +264,7 @@ fn is_p2pk(script: &bitcoin::Script) -> bool {
 
 /// Core's `IsStandard` accepts `MULTISIG` only up to x-of-3: `1 <= n <= 3` and
 /// `1 <= m <= n`. `Script::is_multisig` checks the shape but not the bound.
-fn is_standard_bare_multisig(script: &bitcoin::Script) -> bool {
+pub(crate) fn is_standard_bare_multisig(script: &bitcoin::Script) -> bool {
     if !script.is_multisig() {
         return false;
     }
@@ -307,8 +320,7 @@ mod tests {
     fn p2sh_script() -> ScriptBuf {
         ScriptBuf::from_bytes(vec![
             0xa9, 0x14, // OP_HASH160 PUSH20
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0x87, // OP_EQUAL
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x87, // OP_EQUAL
         ])
     }
 
@@ -367,8 +379,20 @@ mod tests {
             ("P2WSH", p2wsh_script(), 43, 67, 330),
             ("P2TR", p2tr_script(), 43, 67, 330),
             ("P2A", p2a_script(), 13, 67, 240),
-            ("unknown witness version", unknown_witness_script(), 31, 67, 294),
-            ("bare 10-byte script", ScriptBuf::from_bytes(vec![0xff; 10]), 19, 148, 501),
+            (
+                "unknown witness version",
+                unknown_witness_script(),
+                31,
+                67,
+                294,
+            ),
+            (
+                "bare 10-byte script",
+                ScriptBuf::from_bytes(vec![0xff; 10]),
+                19,
+                148,
+                501,
+            ),
         ];
         for (name, script, output_size, spend_size, expected) in vectors {
             assert_eq!(
@@ -465,6 +489,12 @@ mod tests {
                     v.extend_from_slice(&[0u8; 16]);
                     v
                 }),
+            ),
+            // `OP_RETURN` then a non-push: Core's Solver needs push-only
+            // after the `OP_RETURN` for NULL_DATA.
+            (
+                "OP_RETURN OP_CHECKSIG",
+                ScriptBuf::from_bytes(vec![0x6a, 0xac]),
             ),
             (
                 "P2PK with a bad key prefix",

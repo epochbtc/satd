@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::chain::state::ChainState;
 use crate::rpc::amounts::{default_unit, format_amount};
+use crate::rpc::psbt;
 
 type RpcError = (i32, String);
 
@@ -57,6 +58,15 @@ fn script_is_computed(map: &RawMap) -> bool {
 pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value, RpcError> {
     let view = V2View::new(raw).map_err(bad)?;
     let unit = default_unit();
+    // Scripts are spelled as the version 0 decoder spells them.
+    let script_net = network.unwrap_or(bitcoin::Network::Bitcoin);
+    let script = |bytes: &[u8], include_address: bool| {
+        psbt::script_univ(
+            bitcoin::Script::from_bytes(bytes),
+            include_address,
+            script_net,
+        )
+    };
 
     let mut out = json!({
         "psbt_version": 2,
@@ -82,7 +92,7 @@ pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value,
     if let Some(sp) = global_silent_payments(&raw.global) {
         out["silent_payments"] = sp;
     }
-    out["unknown"] = unknown_json(&raw.global, &known_global_types());
+    crate::rpc::psbt_fields::global_fields(&raw.global, &mut out);
 
     let mut inputs = Vec::with_capacity(raw.inputs.len());
     for input in view.inputs() {
@@ -108,34 +118,24 @@ pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value,
         if let Ok(Some(utxo)) = input.witness_utxo() {
             v["witness_utxo"] = json!({
                 "amount": format_amount(utxo.value.to_sat(), unit),
-                "scriptPubKey": { "hex": hex::encode(utxo.script_pubkey.as_bytes()) },
+                "scriptPubKey": script(utxo.script_pubkey.as_bytes(), true),
             });
         }
-        let sigs: Vec<Value> = input
-            .partial_sigs()
-            .map(|(pk, sig)| json!({ "pubkey": hex::encode(pk), "signature": hex::encode(sig) }))
-            .collect();
-        if !sigs.is_empty() {
-            v["partial_signatures"] = json!(sigs);
+        if let Some(s) = map.get_single(keys::input::REDEEM_SCRIPT) {
+            v["redeem_script"] = script(s, false);
         }
-        if let Some(script) = map.get_single(keys::input::REDEEM_SCRIPT) {
-            v["redeem_script"] = json!({ "hex": hex::encode(script) });
-        }
-        if let Some(script) = map.get_single(keys::input::WITNESS_SCRIPT) {
-            v["witness_script"] = json!({ "hex": hex::encode(script) });
+        if let Some(s) = map.get_single(keys::input::WITNESS_SCRIPT) {
+            v["witness_script"] = script(s, false);
         }
         if let Some(sig) = map.get_single(keys::input::FINAL_SCRIPTSIG) {
-            v["final_scriptSig"] = json!({ "hex": hex::encode(sig) });
+            v["final_scriptSig"] = psbt::final_script_sig_univ(bitcoin::Script::from_bytes(sig));
         }
         if let Some(wit) = map.get_single(keys::input::FINAL_SCRIPTWITNESS) {
-            v["final_scriptwitness"] = match bitcoin::consensus::deserialize::<bitcoin::Witness>(wit)
-            {
-                Ok(w) => json!(w.iter().map(hex::encode).collect::<Vec<_>>()),
-                Err(_) => json!(hex::encode(wit)),
-            };
-        }
-        if let Ok(Some(sighash)) = input.sighash_type() {
-            v["sighash"] = json!(sighash);
+            v["final_scriptwitness"] =
+                match bitcoin::consensus::deserialize::<bitcoin::Witness>(wit) {
+                    Ok(w) => json!(w.iter().map(hex::encode).collect::<Vec<_>>()),
+                    Err(_) => json!(hex::encode(wit)),
+                };
         }
         v["has_utxo"] = json!(
             map.contains_type(keys::input::WITNESS_UTXO)
@@ -148,7 +148,7 @@ pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value,
         if let Some(shares) = shares_json(map, keys::input::SP_ECDH_SHARE, keys::input::SP_DLEQ) {
             v["sp_shares"] = shares;
         }
-        v["unknown"] = unknown_json(map, &known_input_types());
+        crate::rpc::psbt_fields::input_fields(map, &mut v, script_net);
         inputs.push(v);
     }
     out["inputs"] = json!(inputs);
@@ -163,14 +163,14 @@ pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value,
         // Absent means "not computed yet", which is a state only a silent
         // payment output can be in. Emitting an empty script here instead
         // would read as an output paying nobody.
-        if let Some(script) = map.get_single(keys::output::SCRIPT) {
-            v["script"] = json!({ "hex": hex::encode(script) });
+        if let Some(s) = map.get_single(keys::output::SCRIPT) {
+            v["script"] = script(s, true);
         }
-        if let Some(script) = map.get_single(keys::output::REDEEM_SCRIPT) {
-            v["redeem_script"] = json!({ "hex": hex::encode(script) });
+        if let Some(s) = map.get_single(keys::output::REDEEM_SCRIPT) {
+            v["redeem_script"] = script(s, false);
         }
-        if let Some(script) = map.get_single(keys::output::WITNESS_SCRIPT) {
-            v["witness_script"] = json!({ "hex": hex::encode(script) });
+        if let Some(s) = map.get_single(keys::output::WITNESS_SCRIPT) {
+            v["witness_script"] = script(s, false);
         }
         if let Some(info) = map.get_single(keys::output::SP_V0_INFO) {
             let mut sp = json!({});
@@ -187,8 +187,7 @@ pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value,
                         bitcoin::secp256k1::PublicKey::from_slice(&info[33..]),
                     )
                 {
-                    sp["address"] =
-                        json!(satd_psbt::SpAddress::new(scan, spend).encode(network));
+                    sp["address"] = json!(satd_psbt::SpAddress::new(scan, spend).encode(network));
                 }
             } else {
                 // Shown, not swallowed: an operator staring at a rejected
@@ -203,7 +202,7 @@ pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value,
             }
             v["silent_payment"] = sp;
         }
-        v["unknown"] = unknown_json(map, &known_output_types());
+        crate::rpc::psbt_fields::output_fields(map, &mut v);
         outputs.push(v);
     }
     out["outputs"] = json!(outputs);
@@ -212,24 +211,32 @@ pub fn decode(raw: &RawPsbt, network: Option<bitcoin::Network>) -> Result<Value,
     // silent payment output is still being computed there is nothing to
     // serialise, and inventing something would be worse than saying so.
     if let Ok(tx) = view.unsigned_tx() {
-        out["tx"] = json!({
-            "txid": tx.compute_txid().to_string(),
-            "version": tx.version.0,
-            "locktime": tx.lock_time.to_consensus_u32(),
-            "vin": tx.input.len(),
-            "vout": tx.output.len(),
-        });
+        out["tx"] = psbt::tx_univ(&tx, script_net);
         out["tx_hex"] = json!(hex::encode(bitcoin::consensus::serialize(&tx)));
     }
     if let Ok(id) = view.unique_id() {
         out["unique_id"] = json!(id.to_string());
     }
 
-    out["fee"] = match fee(&view) {
-        Some(fee) => format_amount(fee.to_sat(), default_unit()),
-        None => Value::Null,
-    };
+    // Core writes `fee` only when it can be known, and signed.
+    if let Some(fee) = decode_fee(&view) {
+        out["fee"] = crate::rpc::amounts::format_signed_amount(fee, default_unit());
+    }
     Ok(out)
+}
+
+/// `decodepsbt`'s `fee`, as Core computes it: every input's previous
+/// output known, amounts within `MoneyRange`, inputs minus outputs.
+fn decode_fee(view: &V2View<'_>) -> Option<i64> {
+    let mut inputs = Vec::new();
+    for input in view.inputs() {
+        inputs.push(input.prevout().ok()??.value);
+    }
+    let mut outputs = Vec::new();
+    for output in view.outputs() {
+        outputs.push(output.amount().ok()?);
+    }
+    psbt::signed_fee(inputs, outputs)
 }
 
 /// The global ECDH shares and their proofs, if any are present.
@@ -270,56 +277,6 @@ fn shares_json(map: &RawMap, share_type: u64, proof_type: u64) -> Option<Value> 
     }
 }
 
-fn unknown_json(map: &RawMap, known: &[u64]) -> Value {
-    let mut obj = serde_json::Map::new();
-    for pair in map.pairs() {
-        if known.contains(&pair.key_type) {
-            continue;
-        }
-        let mut key = Vec::new();
-        satd_psbt::raw::write_compact_size(&mut key, pair.key_type);
-        key.extend_from_slice(&pair.key_data);
-        obj.insert(hex::encode(&key), json!(hex::encode(&pair.value)));
-    }
-    Value::Object(obj)
-}
-
-fn known_global_types() -> Vec<u64> {
-    vec![
-        keys::global::UNSIGNED_TX,
-        keys::global::XPUB,
-        keys::global::TX_VERSION,
-        keys::global::FALLBACK_LOCKTIME,
-        keys::global::INPUT_COUNT,
-        keys::global::OUTPUT_COUNT,
-        keys::global::TX_MODIFIABLE,
-        keys::global::SP_ECDH_SHARE,
-        keys::global::SP_DLEQ,
-        keys::global::VERSION,
-        keys::global::PROPRIETARY,
-    ]
-}
-
-fn known_input_types() -> Vec<u64> {
-    let mut v: Vec<u64> = (0x00..=0x18).collect();
-    v.extend([
-        keys::input::SP_ECDH_SHARE,
-        keys::input::SP_DLEQ,
-        keys::input::PROPRIETARY,
-    ]);
-    v
-}
-
-fn known_output_types() -> Vec<u64> {
-    let mut v: Vec<u64> = (0x00..=0x07).collect();
-    v.extend([
-        keys::output::SP_V0_INFO,
-        keys::output::SP_V0_LABEL,
-        keys::output::PROPRIETARY,
-    ]);
-    v
-}
-
 /// Inputs minus outputs, when every input's previous output is known.
 ///
 /// Same rule as the version 0 path: Core omits the fee entirely rather than
@@ -352,7 +309,7 @@ pub fn fee(view: &V2View<'_>) -> Option<Amount> {
 /// `"verified": false` so that a client can tell "not checked" from "checked
 /// and fine". The two must never look the same.
 pub fn analyze(raw: &RawPsbt, chain_state: Option<&ChainState>) -> Result<Value, RpcError> {
-    let network = chain_state.map(|c| c.network);
+    let network = chain_state.map(|c| c.network());
     let view = V2View::new(raw).map_err(bad)?;
 
     let mut inputs = Vec::with_capacity(raw.inputs.len());
@@ -406,9 +363,9 @@ pub fn analyze(raw: &RawPsbt, chain_state: Option<&ChainState>) -> Result<Value,
     // A silent payment output whose script has not been computed is the
     // Signer's job, whatever the inputs look like. Nothing downstream of the
     // Signer can run while the transaction is still undetermined.
-    let awaiting_script = view.outputs().any(|o| {
-        o.map().contains_type(keys::output::SP_V0_INFO) && !script_is_computed(o.map())
-    });
+    let awaiting_script = view
+        .outputs()
+        .any(|o| o.map().contains_type(keys::output::SP_V0_INFO) && !script_is_computed(o.map()));
     if awaiting_script && (next == "extractor" || next == "finalizer") {
         next = "signer";
     }
@@ -738,8 +695,7 @@ pub fn join(psbts: &[RawPsbt]) -> Result<RawPsbt, RpcError> {
             )));
         }
         let modifiable = view.tx_modifiable().map_err(bad)?;
-        if modifiable & keys::modifiable::INPUTS == 0
-            || modifiable & keys::modifiable::OUTPUTS == 0
+        if modifiable & keys::modifiable::INPUTS == 0 || modifiable & keys::modifiable::OUTPUTS == 0
         {
             return Err(refuse(format!(
                 "PSBT {n} does not allow inputs and outputs to be added; \

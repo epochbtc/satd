@@ -1,7 +1,6 @@
 use bitcoin::consensus::serialize;
-use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::Magic;
-use bitcoin::Network;
+use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -38,8 +37,11 @@ pub enum ConnectionWriter {
 }
 
 impl Connection {
-    pub fn new(stream: TcpStream, network: Network) -> Self {
-        Self::with_magic(stream, Magic::from(network))
+    /// A v1 connection framed with `chain`'s message start. Taken from the
+    /// chain, not a rust-bitcoin network: testnet5 has its own magic but
+    /// encodes as testnet4.
+    pub fn new(stream: TcpStream, chain: crate::chain::Chain) -> Self {
+        Self::with_magic(stream, chain.magic())
     }
 
     /// Construct a v1 connection with an explicit network magic. Used for
@@ -162,6 +164,16 @@ impl ConnectionWriter {
         }
     }
 
+    /// Close our side of the connection (a TCP FIN): the peer reads what we
+    /// sent, then the end of the stream, where dropping the socket with
+    /// bytes still unread would reset it.
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        match self {
+            ConnectionWriter::V1(w) => w.stream.shutdown().await,
+            ConnectionWriter::V2(w) => w.shutdown().await,
+        }
+    }
+
     /// Attach the per-peer byte/activity counters, recorded on every send.
     /// Called once after [`Connection::split`], when the peer's `PeerStats`
     /// is known.
@@ -277,10 +289,21 @@ impl V1Connection {
     pub async fn recv(&mut self) -> io::Result<NetworkMessage> {
         if let Some(lead) = self.leading.take() {
             let mut reader = LeadingReader::new(lead, &mut self.stream);
-            return recv_message(&mut reader, self.magic, &mut self.buf, self.counters.as_ref())
-                .await;
+            return recv_message(
+                &mut reader,
+                self.magic,
+                &mut self.buf,
+                self.counters.as_ref(),
+            )
+            .await;
         }
-        recv_message(&mut self.stream, self.magic, &mut self.buf, self.counters.as_ref()).await
+        recv_message(
+            &mut self.stream,
+            self.magic,
+            &mut self.buf,
+            self.counters.as_ref(),
+        )
+        .await
     }
 
     /// Get the peer's remote address.
@@ -374,7 +397,13 @@ impl V1Reader {
     /// This method must NOT be used inside `tokio::select!` — it is not
     /// cancel-safe. Instead, run it in a dedicated task that is never cancelled.
     pub async fn recv(&mut self) -> io::Result<NetworkMessage> {
-        recv_message(&mut self.stream, self.magic, &mut self.buf, self.counters.as_ref()).await
+        recv_message(
+            &mut self.stream,
+            self.magic,
+            &mut self.buf,
+            self.counters.as_ref(),
+        )
+        .await
     }
 }
 
@@ -489,7 +518,9 @@ async fn recv_message<R: AsyncReadExt + Unpin>(
                     }
                     // The peer's own text: sanitized as Core's
                     // `SanitizeString(msg_type)`, so it cannot break a log line.
-                    let cmd = crate::net::limits::sanitize_string(&String::from_utf8_lossy(&header[4..16]));
+                    let cmd = crate::net::limits::sanitize_string(&String::from_utf8_lossy(
+                        &header[4..16],
+                    ));
                     tracing::debug!(cmd = %cmd, "Skipping unparseable message");
                     None
                 }

@@ -103,7 +103,9 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         | "getsatdindexinfo"
         | "getmemoryinfo"
         | "getmempoolancestors"
+        | "getmempoolcluster"
         | "getmempooldescendants"
+        | "getmempoolfeeratediagram"
         | "getmempoolentry"
         | "getmempoolhistory"
         | "getmempoolinfo"
@@ -115,6 +117,11 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         | "getorphaninfo"
         | "getorphantxs"
         | "getpeerinfo"
+        // Counters and judgements by peer id; no address.
+        | "getpeerbehavior"
+        // The crawl's state and aggregate: counts only, never an address
+        // (`getcrawlnodes` has those).
+        | "getcrawlinfo"
         | "getpolicyinfo"
         | "getquarantineentry"
         | "getquarantineinfo"
@@ -226,8 +233,46 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         // test harnesses, not a consumer read
         | "syncwithvalidationinterfacequeue"
         // NAP: what this node publishes to its peers is the operator's call.
+        // Off the read-only listener; a bearer token submits with
+        // `nap:submit` (which `rpc:write` implies) and removes with
+        // `rpc:write`.
         | "submitnapattestation"
-        | "removenapattestation" => Control,
+        | "removenapattestation"
+        // Private broadcast: the queue holds the node's own transactions and
+        // the addresses each went to, which is what the option hides; and
+        // an abort undoes an operator's submission. Off the read-only
+        // listener (which takes submissions) and away from read-only
+        // tokens.
+        | "getprivatebroadcastinfo"
+        | "abortprivatebroadcast"
+        // The network survey's records: with `verbose`, the address of every
+        // peer the survey reached. An operator's diagnostic, kept off the
+        // read-only listener and away from read-only tokens.
+        | "getpeersurvey"
+        // The user agents of the survey's unknown records: peer text, kept
+        // where the survey's rows are.
+        | "getpeersurveyuseragents"
+        // The crawl's book: the raw address of every node it learned or
+        // reached. Kept off the read-only listener and away from read-only
+        // tokens, as the survey's rows are.
+        | "getcrawlnodes"
+        // The user agents of the crawl's unknown addresses: peer text, kept
+        // where `getcrawlnodes` is.
+        | "getcrawluseragents"
+        // A live dial of an address the caller names, and for the
+        // requester's own address the crawl book's record: it opens
+        // connections, and its node ID is only as safe as the export key.
+        // Off the read-only listener; `crawl:check` for a bearer token.
+        | "checkcrawlnode"
+        // One crawl session to an address the caller chooses: the
+        // operator's, as `addnode` is.
+        | "fingerprintnode"
+        // The crawl's export, keyed or raw. Raw, it is every reachable
+        // node's address. Keyed, it is the deliberate act of publishing the
+        // crawl, it creates the export key on first use, and every ID it
+        // gives out is only as safe as that key: so it is the operator's
+        // too, never a read-only token's.
+        | "dumpcrawlsnapshot" => Control,
 
         // --- Control: index management ---
         "backfillindex" | "pauseindex" | "resumeindex" | "cancelindex" => Control,
@@ -317,6 +362,15 @@ mod tests {
             "setnetworkactive",
             "logging",
             "getblockfrompeer",
+            "getpeersurvey",
+            "getpeersurveyuseragents",
+            "getprivatebroadcastinfo",
+            "abortprivatebroadcast",
+            "getcrawlnodes",
+            "getcrawluseragents",
+            "checkcrawlnode",
+            "fingerprintnode",
+            "dumpcrawlsnapshot",
             "prioritisetransaction",
             "getprioritisedtransactions",
             "savemempool",
@@ -341,7 +395,10 @@ mod tests {
 
     #[test]
     fn mempool_submit_is_allowed_on_readonly() {
-        assert_eq!(classify("sendrawtransaction"), Some(RpcAccess::MempoolSubmit));
+        assert_eq!(
+            classify("sendrawtransaction"),
+            Some(RpcAccess::MempoolSubmit)
+        );
         assert!(readonly_listener_allows("sendrawtransaction"));
         assert_eq!(classify("submitpackage"), Some(RpcAccess::MempoolSubmit));
         assert!(readonly_listener_allows("submitpackage"));
@@ -367,6 +424,7 @@ mod tests {
             "getaddrmaninfo",
             "getrawaddrman",
             "getnapreport",
+            "getcrawlinfo",
         ] {
             assert_eq!(classify(m), Some(RpcAccess::Read), "{m}");
             assert!(readonly_listener_allows(m), "{m} must be allowed");

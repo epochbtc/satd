@@ -1,8 +1,10 @@
+use bitcoin::BlockHash;
 use bitcoin::block::Header;
 use bitcoin::pow::{CompactTarget, Target};
-use bitcoin::{BlockHash, Network};
 
-use crate::storage::blockindex::{target_from_compact, compact_from_target, BlockIndexEntry};
+use crate::chain::Chain;
+
+use crate::storage::blockindex::{BlockIndexEntry, compact_from_target, target_from_compact};
 use crate::validation::ValidationError;
 
 /// Mainnet minimum difficulty target.
@@ -16,11 +18,17 @@ const TESTNET_POWLIMIT_BITS: u32 = 0x1d00ffff;
 /// [`check_proof_of_work_bounded`] read it, and signet `nBits` is checked
 /// against the retarget schedule like every chain's, as in Core.
 const SIGNET_POWLIMIT_BITS: u32 = 0x1e0377ae;
-/// Number of blocks between difficulty retargets.
+/// Testnet5 minimum difficulty target (BIP 95: the genesis block's bits,
+/// about a million times testnet4's minimum difficulty). Exact: Core's
+/// `powLimit` is `0000000000000fffff00…00`.
+const TESTNET5_POWLIMIT_BITS: u32 = 0x1a0fffff;
 /// Bitcoin's difficulty adjustment interval, in blocks (Core's
-/// `Consensus::Params::DifficultyAdjustmentInterval()`). The same on every
-/// network satd supports.
+/// `Consensus::Params::DifficultyAdjustmentInterval()`) on every network but
+/// regtest; see [`difficulty_adjustment_interval`].
 pub const RETARGET_INTERVAL: u32 = 2016;
+/// Regtest's difficulty adjustment interval: its `nPowTargetTimespan` is one
+/// day, so 144 ten-minute blocks (Core v28 and later).
+const REGTEST_RETARGET_INTERVAL: u32 = 144;
 /// Target time span for one retarget period (14 days in seconds).
 const TARGET_TIMESPAN: u32 = 14 * 24 * 60 * 60;
 /// Testnet: allow minimum difficulty if block is >20 minutes after previous.
@@ -29,6 +37,10 @@ const TESTNET_ALLOW_MIN_DIFF_AFTER: u32 = 20 * 60;
 /// first block of a retarget period may not have a timestamp more than this
 /// many seconds before its parent.
 pub const MAX_TIMEWARP: u32 = 600;
+/// BIP 54's timewarp bound (Core's `MAX_TIMEWARP_BIP54`): where BIP 54 is
+/// enforced and BIP 94 is not, the first block of a retarget period may not
+/// have a timestamp more than this many seconds before its parent.
+pub const MAX_TIMEWARP_BIP54: u32 = 2 * 60 * 60;
 /// Bitcoin Core's `MAX_FUTURE_BLOCK_TIME` (2 hours): a block whose timestamp
 /// is more than this far ahead of the node's current time is rejected.
 pub const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
@@ -38,21 +50,54 @@ static REGTEST_BIP94: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// Enforce BIP 94 on regtest, Core's `-test=bip94` (`enforce_BIP94`). Called
 /// once at daemon startup, before any validation runs, and only when the
 /// chain is regtest: the config layer refuses the option elsewhere, and
-/// [`enforces_bip94`] only consults it for [`Network::Regtest`]. Returns
+/// [`enforces_bip94`] only consults it for [`Chain::Regtest`]. Returns
 /// `Err` if it was already set.
 pub fn set_regtest_bip94() -> Result<(), &'static str> {
-    REGTEST_BIP94.set(()).map_err(|_| "regtest BIP 94 already set")
+    REGTEST_BIP94
+        .set(())
+        .map_err(|_| "regtest BIP 94 already set")
 }
 
-/// Whether `network` enforces BIP 94's timewarp guard: testnet4 always,
+/// Whether `chain` enforces BIP 94's timewarp guard: testnet4 always,
 /// regtest under `-test=bip94` (Core's `consensus.enforce_BIP94`). Regtest
 /// never retargets, so on regtest the option has no effect on `nBits`.
-pub fn enforces_bip94(network: Network) -> bool {
-    match network {
-        Network::Testnet4 => true,
-        Network::Regtest => REGTEST_BIP94.get().is_some(),
-        _ => false,
+pub fn enforces_bip94(chain: Chain) -> bool {
+    match chain {
+        Chain::Testnet4 => true,
+        Chain::Regtest => REGTEST_BIP94.get().is_some(),
+        Chain::Main | Chain::Testnet3 | Chain::Testnet5 | Chain::Signet => false,
     }
+}
+
+static REGTEST_BIP54: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Enforce BIP 54 on regtest, satd's `-test=bip54`. Called once at daemon
+/// startup, before any validation runs, and only when the chain is regtest,
+/// as [`set_regtest_bip94`]. Returns `Err` if it was already set.
+pub fn set_regtest_bip54() -> Result<(), &'static str> {
+    REGTEST_BIP54
+        .set(())
+        .map_err(|_| "regtest BIP 54 already set")
+}
+
+/// Whether `chain` enforces BIP 54 (the consensus cleanup): testnet5 from
+/// block 1 (BIP 95), regtest under `-test=bip54`. No other chain has it;
+/// BIP 54 has no deployment on mainnet. Core #35793 makes it always active
+/// on regtest; satd keeps it behind the switch until Core releases it.
+pub fn enforces_bip54(chain: Chain) -> bool {
+    match chain {
+        Chain::Testnet5 => true,
+        Chain::Regtest => REGTEST_BIP54.get().is_some(),
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Signet => false,
+    }
+}
+
+/// Whether BIP 54's block rules apply to a block at `height` on `chain`:
+/// every block above genesis where [`enforces_bip54`] holds (Core's
+/// `DeploymentActiveAfter(pindexPrev, DEPLOYMENT_CONSENSUSCLEANUP)`; the
+/// genesis block is never validated).
+pub fn bip54_active_at(chain: Chain, height: u32) -> bool {
+    height > 0 && enforces_bip54(chain)
 }
 
 /// Check that the block header hash meets the proof-of-work target.
@@ -67,12 +112,13 @@ pub fn check_proof_of_work(header: &Header) -> Result<(), ValidationError> {
 /// The network's proof-of-work limit, as compact bits: Core's
 /// `consensus.powLimit`. No valid block on the network may claim an easier
 /// target than this.
-pub fn pow_limit_bits(network: Network) -> u32 {
-    match network {
-        Network::Regtest => REGTEST_POWLIMIT_BITS,
-        Network::Signet => SIGNET_POWLIMIT_BITS,
-        Network::Testnet | Network::Testnet4 => TESTNET_POWLIMIT_BITS,
-        _ => MAINNET_POWLIMIT_BITS,
+pub fn pow_limit_bits(chain: Chain) -> u32 {
+    match chain {
+        Chain::Regtest => REGTEST_POWLIMIT_BITS,
+        Chain::Signet => SIGNET_POWLIMIT_BITS,
+        Chain::Testnet3 | Chain::Testnet4 => TESTNET_POWLIMIT_BITS,
+        Chain::Testnet5 => TESTNET5_POWLIMIT_BITS,
+        Chain::Main => MAINNET_POWLIMIT_BITS,
     }
 }
 
@@ -87,18 +133,18 @@ pub fn pow_limit_bits(network: Network) -> u32 {
 /// any nonce meets. A check that trusts the header's own `bits` therefore
 /// bounds nothing; this is what makes "the hash meets the target" mean the
 /// header cost real work.
-pub fn derive_target(bits: CompactTarget, network: Network) -> Option<Target> {
+pub fn derive_target(bits: CompactTarget, chain: Chain) -> Option<Target> {
     let raw = bits.to_consensus();
     let size = raw >> 24;
     let word = raw & 0x007f_ffff;
     let negative = word != 0 && raw & 0x0080_0000 != 0;
-    let overflow = word != 0
-        && (size > 34 || (word > 0xff && size > 33) || (word > 0xffff && size > 32));
+    let overflow =
+        word != 0 && (size > 34 || (word > 0xff && size > 33) || (word > 0xffff && size > 32));
     if negative || overflow {
         return None;
     }
     let target = Target::from_compact(bits);
-    let limit = Target::from_compact(CompactTarget::from_consensus(pow_limit_bits(network)));
+    let limit = Target::from_compact(CompactTarget::from_consensus(pow_limit_bits(chain)));
     if target == Target::ZERO || target > limit {
         return None;
     }
@@ -113,12 +159,26 @@ pub fn derive_target(bits: CompactTarget, network: Network) -> Option<Target> {
 /// blocks the gap is covered by [`check_difficulty`], which pins `bits` to
 /// the chain's schedule; this is for the places that must judge a header
 /// before, or without, knowing where it sits in the chain.
-pub fn check_proof_of_work_bounded(header: &Header, network: Network) -> Result<(), ValidationError> {
-    let target = derive_target(header.bits, network).ok_or(ValidationError::BadProofOfWork)?;
+pub fn check_proof_of_work_bounded(header: &Header, chain: Chain) -> Result<(), ValidationError> {
+    let target = derive_target(header.bits, chain).ok_or(ValidationError::BadProofOfWork)?;
     if target.is_met_by(header.block_hash()) {
         Ok(())
     } else {
         Err(ValidationError::BadProofOfWork)
+    }
+}
+
+/// Core's `DifficultyAdjustmentInterval()`: `nPowTargetTimespan /
+/// nPowTargetSpacing`. Two weeks of ten-minute blocks (2016) everywhere but
+/// regtest, whose timespan is one day (144, `chainparams.cpp`). Regtest never
+/// retargets, but BIP 94's timewarp rule under `-test=bip94`, a template's
+/// `mintime` and `getnetworkhashps -1` all count periods in these units.
+pub fn difficulty_adjustment_interval(chain: Chain) -> u32 {
+    match chain {
+        Chain::Regtest => REGTEST_RETARGET_INTERVAL,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => {
+            RETARGET_INTERVAL
+        }
     }
 }
 
@@ -128,48 +188,130 @@ pub fn check_proof_of_work_bounded(header: &Header, network: Network) -> Result<
 pub fn check_difficulty<G>(
     header: &Header,
     prev: &BlockIndexEntry,
-    network: Network,
+    chain: Chain,
     get_by_hash: G,
 ) -> Result<(), ValidationError>
 where
     G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
 {
-    check_difficulty_with(header, prev, network, enforces_bip94(network), get_by_hash)
+    check_difficulty_with(
+        header,
+        prev,
+        chain,
+        enforces_bip94(chain),
+        enforces_bip54(chain),
+        get_by_hash,
+    )
 }
 
-/// [`check_difficulty`] with BIP 94 enforcement given, so tests can cover
-/// regtest under `-test=bip94` without installing the process-wide option.
-fn check_difficulty_with<G>(
+/// [`check_difficulty`] with BIP 94 and BIP 54 enforcement given, so tests
+/// can cover regtest under `-test=bip94` or `-test=bip54`, and BIP 54 on
+/// mainnet data (its test vectors), without installing a process-wide
+/// option.
+pub(crate) fn check_difficulty_with<G>(
     header: &Header,
     prev: &BlockIndexEntry,
-    network: Network,
+    chain: Chain,
     bip94: bool,
+    bip54: bool,
     get_by_hash: G,
+) -> Result<(), ValidationError>
+where
+    G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
+{
+    // Signet retargets as mainnet does, against its own proof-of-work
+    // limit, with no minimum-difficulty exception. Core checks it like
+    // every chain, and so does satd (#838), on top of the block signature.
+    // BIP 94 and BIP 54 add bounds on the timestamps at the edges of a
+    // retarget period; see `check_period_times`. BIP 94's seeding change
+    // lives in `next_bits`, and only testnet4 retargets that way.
+    check_period_times(header, prev, chain, bip94, bip54, &get_by_hash)?;
+
+    let expected = next_bits(chain, prev, header.time, get_by_hash)?;
+    if header.bits != expected {
+        return Err(ValidationError::BadDifficulty);
+    }
+    Ok(())
+}
+
+/// The timestamp rules at the edges of a retarget period, from Core's
+/// `ContextualCheckBlockHeader` (#35793), for a header building on `prev`:
+///
+/// - The first block of a period (height a multiple of
+///   [`difficulty_adjustment_interval`]) may not be timestamped more than a
+///   bound before its parent: [`MAX_TIMEWARP`] under BIP 94 (testnet4,
+///   regtest under `-test=bip94`), else [`MAX_TIMEWARP_BIP54`] under BIP 54
+///   (`time-timewarp-attack`). BIP 94's bound is the tighter one and wins
+///   when both are on, as in Core.
+/// - Under BIP 54, the last block of a period may not be timestamped before
+///   the period's first block (`time-negative-interval`, the Murch-Zawy
+///   fix). The first block is the header's ancestor at
+///   `height - interval + 1`, reached through parent links (Core's
+///   `pindexPrev->GetAncestor`), so a header on any branch is judged against
+///   its own branch. A missing link fails closed (`bad-diffbits`), as
+///   [`period_first`] does.
+///
+/// Every header path reaches this through [`check_difficulty`].
+fn check_period_times<G>(
+    header: &Header,
+    prev: &BlockIndexEntry,
+    chain: Chain,
+    bip94: bool,
+    bip54: bool,
+    get_by_hash: &G,
 ) -> Result<(), ValidationError>
 where
     G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
 {
     let height = prev.height + 1;
-
-    // Signet retargets as mainnet does, against its own proof-of-work
-    // limit, with no minimum-difficulty exception. Core checks it like
-    // every chain, and so does satd (#838), on top of the block signature.
-    // BIP 94 (testnet4, and regtest under `-test=bip94`) adds the timewarp
-    // guard: the first block of each retarget period must not be
-    // timestamped more than MAX_TIMEWARP before its parent. The seeding
-    // change lives in `next_bits`, and only testnet4 retargets.
-    if bip94
-        && height.is_multiple_of(RETARGET_INTERVAL)
-        && header.time < prev.header.time.saturating_sub(MAX_TIMEWARP)
-    {
-        return Err(ValidationError::TimewarpAttack);
+    let interval = difficulty_adjustment_interval(chain);
+    if height.is_multiple_of(interval) {
+        let max_timewarp = if bip94 {
+            Some(MAX_TIMEWARP)
+        } else if bip54 {
+            Some(MAX_TIMEWARP_BIP54)
+        } else {
+            None
+        };
+        if let Some(max) = max_timewarp
+            && header.time < prev.header.time.saturating_sub(max)
+        {
+            return Err(ValidationError::TimewarpAttack);
+        }
     }
-
-    let expected = next_bits(network, prev, header.time, get_by_hash)?;
-    if header.bits != expected {
-        return Err(ValidationError::BadDifficulty);
+    if bip54 && height % interval == interval - 1 {
+        let first = ancestor_at(prev, height + 1 - interval, get_by_hash)?;
+        if header.time < first.header.time {
+            return Err(ValidationError::NegativeInterval);
+        }
     }
     Ok(())
+}
+
+/// `prev`'s ancestor at `height` (at most `prev.height`), reached through
+/// parent links. Fails closed (`BadDifficulty`) if a link is missing or
+/// inconsistent.
+pub(crate) fn ancestor_at<G>(
+    prev: &BlockIndexEntry,
+    height: u32,
+    get_by_hash: &G,
+) -> Result<BlockIndexEntry, ValidationError>
+where
+    G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
+{
+    if height > prev.height {
+        return Err(ValidationError::BadDifficulty);
+    }
+    let mut current = prev.clone();
+    while current.height > height {
+        let parent =
+            get_by_hash(&current.header.prev_blockhash).ok_or(ValidationError::BadDifficulty)?;
+        if parent.height + 1 != current.height {
+            return Err(ValidationError::BadDifficulty);
+        }
+        current = parent;
+    }
+    Ok(current)
 }
 
 /// The `nBits` a block building on `prev` with timestamp `header_time` must
@@ -184,10 +326,10 @@ where
 /// `pindexLast->GetAncestor()` and `pprev` walk do, so a block on any branch
 /// is judged against its own ancestors.
 ///
-/// Signet retargets with the mainnet rules against its own proof-of-work
-/// limit.
+/// Signet and testnet5 retarget with the mainnet rules against their own
+/// proof-of-work limits.
 pub fn next_bits<G>(
-    network: Network,
+    chain: Chain,
     prev: &BlockIndexEntry,
     header_time: u32,
     get_by_hash: G,
@@ -196,29 +338,23 @@ where
     G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
 {
     let height = prev.height + 1;
-    let bits = match network {
-        Network::Regtest => REGTEST_POWLIMIT_BITS,
-        Network::Testnet => calculate_next_bits_testnet(
-            height,
-            header_time,
-            prev,
-            &get_by_hash,
-            false,
-        )?,
+    let bits = match chain {
+        Chain::Regtest => REGTEST_POWLIMIT_BITS,
+        Chain::Testnet3 => {
+            calculate_next_bits_testnet(height, header_time, prev, &get_by_hash, false)?
+        }
         // Testnet4 uses testnet3's 20-minute min-difficulty rule, with the
         // retarget seeded from the first block of the period (see
         // calculate_next_bits_bip94), so an end-of-period min-difficulty
         // block can't reset the real difficulty.
-        Network::Testnet4 => calculate_next_bits_testnet(
-            height,
-            header_time,
-            prev,
-            &get_by_hash,
-            true,
-        )?,
-        Network::Signet => calculate_next_bits(height, prev, &get_by_hash, SIGNET_POWLIMIT_BITS)?,
-        // Mainnet
-        _ => calculate_next_bits(height, prev, &get_by_hash, MAINNET_POWLIMIT_BITS)?,
+        Chain::Testnet4 => {
+            calculate_next_bits_testnet(height, header_time, prev, &get_by_hash, true)?
+        }
+        Chain::Signet => calculate_next_bits(height, prev, &get_by_hash, SIGNET_POWLIMIT_BITS)?,
+        // BIP 95: mainnet's retarget, with no minimum-difficulty exception
+        // and no BIP 94 seed.
+        Chain::Testnet5 => calculate_next_bits(height, prev, &get_by_hash, TESTNET5_POWLIMIT_BITS)?,
+        Chain::Main => calculate_next_bits(height, prev, &get_by_hash, MAINNET_POWLIMIT_BITS)?,
     };
     Ok(CompactTarget::from_consensus(bits))
 }
@@ -276,7 +412,11 @@ where
     let actual_timespan = prev.header.time.saturating_sub(first_entry.header.time);
     let actual_timespan = actual_timespan.clamp(TARGET_TIMESPAN / 4, TARGET_TIMESPAN * 4);
     // BIP 94: seed from the first block of the period, not `prev`.
-    Ok(retarget(first_entry.header.bits, actual_timespan, MAINNET_POWLIMIT_BITS))
+    Ok(retarget(
+        first_entry.header.bits,
+        actual_timespan,
+        MAINNET_POWLIMIT_BITS,
+    ))
 }
 
 /// Calculate expected difficulty bits for testnet (with special min-difficulty rule).
@@ -314,7 +454,9 @@ where
     // Testnet special rule: if >20 minutes since last block, allow min
     // difficulty. Compared in 64 bits, as Core's `int64_t` block times are,
     // so a parent timestamp near `u32::MAX` cannot wrap the sum.
-    if u64::from(header_time) > u64::from(prev.header.time) + u64::from(TESTNET_ALLOW_MIN_DIFF_AFTER) {
+    if u64::from(header_time)
+        > u64::from(prev.header.time) + u64::from(TESTNET_ALLOW_MIN_DIFF_AFTER)
+    {
         return Ok(TESTNET_POWLIMIT_BITS);
     }
 
@@ -355,29 +497,24 @@ where
 /// timestamps.
 ///
 /// Fails closed (`BadDifficulty`) if a link is missing or inconsistent.
-fn period_first<G>(prev: &BlockIndexEntry, get_by_hash: &G) -> Result<BlockIndexEntry, ValidationError>
+fn period_first<G>(
+    prev: &BlockIndexEntry,
+    get_by_hash: &G,
+) -> Result<BlockIndexEntry, ValidationError>
 where
     G: Fn(&BlockHash) -> Option<BlockIndexEntry>,
 {
     let first_height = (prev.height + 1)
         .checked_sub(RETARGET_INTERVAL)
         .ok_or(ValidationError::BadDifficulty)?;
-    let mut current = prev.clone();
-    while current.height > first_height {
-        let parent = get_by_hash(&current.header.prev_blockhash).ok_or(ValidationError::BadDifficulty)?;
-        if parent.height + 1 != current.height {
-            return Err(ValidationError::BadDifficulty);
-        }
-        current = parent;
-    }
-    Ok(current)
+    ancestor_at(prev, first_height, get_by_hash)
 }
 
 /// Compute new target bits after retarget.
 /// new_target = old_target * actual_timespan / TARGET_TIMESPAN
 /// Clamped to not exceed powlimit.
 fn retarget(old_bits: CompactTarget, actual_timespan: u32, powlimit_bits: u32) -> u32 {
-    use crate::storage::blockindex::{mul_u256_u32, div_u256_u32};
+    use crate::storage::blockindex::{div_u256_u32, mul_u256_u32};
 
     let old_target = target_from_compact(old_bits);
 
@@ -399,8 +536,12 @@ fn retarget(old_bits: CompactTarget, actual_timespan: u32, powlimit_bits: u32) -
 /// Compare two big-endian U256 values. Returns 1 if a > b, -1 if a < b, 0 if equal.
 fn compare_targets(a: &[u8; 32], b: &[u8; 32]) -> i32 {
     for i in 0..32 {
-        if a[i] > b[i] { return 1; }
-        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] {
+            return 1;
+        }
+        if a[i] < b[i] {
+            return -1;
+        }
     }
     0
 }
@@ -474,6 +615,75 @@ pub fn check_future_timestamp(header: &Header, now: u64) -> Result<(), Validatio
     Ok(())
 }
 
+/// Core's `fPowAllowMinDifficultyBlocks`: testnet3, testnet4 and regtest,
+/// where a block may fall back to the minimum difficulty.
+pub fn allows_min_difficulty_blocks(chain: Chain) -> bool {
+    match chain {
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Regtest => true,
+        Chain::Main | Chain::Testnet5 | Chain::Signet => false,
+    }
+}
+
+/// Core's `consensus.powLimit` as a full 256-bit value, big-endian. On
+/// mainnet it is `00000000ffff…ff`, which the compact form `0x1d00ffff`
+/// rounds down; everywhere else the compact form is exact.
+fn pow_limit_target(chain: Chain) -> [u8; 32] {
+    match chain {
+        Chain::Main => {
+            let mut limit = [0xffu8; 32];
+            limit[..4].fill(0);
+            limit
+        }
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            target_from_compact(CompactTarget::from_consensus(pow_limit_bits(chain)))
+        }
+    }
+}
+
+/// Core's `PermittedDifficultyTransition` (v32.1 `pow.cpp`): whether a
+/// header at `height` may carry `new_bits` after a parent with `old_bits`,
+/// judged without the parent's ancestors. Off a retarget boundary the bits
+/// may not change; on one the target may move by at most the factor of four
+/// the retarget clamp allows. Networks that allow minimum-difficulty blocks
+/// skip the check. Headers presync runs it on headers it does not store
+/// ([`crate::net::headerssync`]), so a chain cannot pack its work into a few
+/// blocks of very high difficulty.
+pub fn permitted_difficulty_transition(
+    chain: Chain,
+    height: u32,
+    old_bits: u32,
+    new_bits: u32,
+) -> bool {
+    use crate::storage::blockindex::{div_u256_u32, mul_u256_u32};
+    if allows_min_difficulty_blocks(chain) {
+        return true;
+    }
+    if height.is_multiple_of(difficulty_adjustment_interval(chain)) {
+        let pow_limit = pow_limit_target(chain);
+        let observed = target_from_compact(CompactTarget::from_consensus(new_bits));
+        let old = target_from_compact(CompactTarget::from_consensus(old_bits));
+        // The target the bits round to after scaling by `timespan`, capped
+        // at the limit: Core's `SetCompact(target.GetCompact())`.
+        let bound = |timespan: u32| {
+            let mut scaled = div_u256_u32(&mul_u256_u32(&old, timespan), TARGET_TIMESPAN);
+            if scaled > pow_limit {
+                scaled = pow_limit;
+            }
+            target_from_compact(CompactTarget::from_consensus(compact_from_target(&scaled)))
+        };
+        // Both big-endian, so byte order is numeric order.
+        if bound(TARGET_TIMESPAN * 4) < observed {
+            return false;
+        }
+        if bound(TARGET_TIMESPAN / 4) > observed {
+            return false;
+        }
+    } else if old_bits != new_bits {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 #[path = "pow_hdrsync_tests.rs"]
 mod hdrsync_tests;
@@ -485,7 +695,7 @@ mod tests {
     /// First nonce under 64 at which `check` accepts `header` with these
     /// `bits` — a stand-in for "how much work does it take".
     fn cheap_nonce(bits: u32, check: impl Fn(&Header) -> bool) -> Option<u32> {
-        let mut h = bitcoin::constants::genesis_block(Network::Bitcoin).header;
+        let mut h = Chain::Main.genesis_block().header;
         h.bits = CompactTarget::from_consensus(bits);
         (0..64).find(|&n| {
             h.nonce = n;
@@ -504,7 +714,7 @@ mod tests {
         // them: its mantissa sign bit is set, so it decodes to zero and meets
         // nothing. The free ones are the non-negative ones.)
         let unbounded = |h: &Header| check_proof_of_work(h).is_ok();
-        let bounded = |h: &Header| check_proof_of_work_bounded(h, Network::Bitcoin).is_ok();
+        let bounded = |h: &Header| check_proof_of_work_bounded(h, Chain::Main).is_ok();
         for bits in [0x207f_ffff, 0x2101_ffff] {
             assert!(
                 cheap_nonce(bits, unbounded).is_some(),
@@ -518,8 +728,8 @@ mod tests {
         }
 
         // And real work still passes, so the bound is not refusing everything.
-        let genesis = bitcoin::constants::genesis_block(Network::Bitcoin).header;
-        assert!(check_proof_of_work_bounded(&genesis, Network::Bitcoin).is_ok());
+        let genesis = Chain::Main.genesis_block().header;
+        assert!(check_proof_of_work_bounded(&genesis, Chain::Main).is_ok());
     }
 
     #[test]
@@ -528,35 +738,51 @@ mod tests {
 
         // Each network's own limit is allowed, exactly.
         for (net, limit) in [
-            (Network::Bitcoin, MAINNET_POWLIMIT_BITS),
-            (Network::Testnet, TESTNET_POWLIMIT_BITS),
-            (Network::Testnet4, TESTNET_POWLIMIT_BITS),
-            (Network::Signet, SIGNET_POWLIMIT_BITS),
-            (Network::Regtest, REGTEST_POWLIMIT_BITS),
+            (Chain::Main, MAINNET_POWLIMIT_BITS),
+            (Chain::Testnet3, TESTNET_POWLIMIT_BITS),
+            (Chain::Testnet4, TESTNET_POWLIMIT_BITS),
+            (Chain::Testnet5, TESTNET5_POWLIMIT_BITS),
+            (Chain::Signet, SIGNET_POWLIMIT_BITS),
+            (Chain::Regtest, REGTEST_POWLIMIT_BITS),
         ] {
             assert!(t(limit, net).is_some(), "{net:?} accepts its own powLimit");
         }
         // One mantissa step easier than mainnet's limit is not.
-        assert!(t(0x1d01_0000, Network::Bitcoin).is_none(), "above powLimit");
+        assert!(t(0x1d01_0000, Chain::Main).is_none(), "above powLimit");
         // Regtest's limit is regtest's alone.
-        assert!(t(REGTEST_POWLIMIT_BITS, Network::Bitcoin).is_none());
+        assert!(t(REGTEST_POWLIMIT_BITS, Chain::Main).is_none());
 
         // Harder than the limit is always fine.
-        assert!(t(0x1c00_ffff, Network::Bitcoin).is_some());
+        assert!(t(0x1c00_ffff, Chain::Main).is_some());
 
         // Core's encoding rejections, each on a network where the limit
         // would otherwise allow the value.
-        assert!(t(0x0492_3456, Network::Regtest).is_none(), "negative");
-        assert!(t(0x0000_0000, Network::Regtest).is_none(), "zero");
-        assert!(t(0x2101_ffff, Network::Regtest).is_none(), "overflow past 256 bits");
-        assert!(t(0x2300_0001, Network::Regtest).is_none(), "overflow by exponent alone");
+        assert!(t(0x0492_3456, Chain::Regtest).is_none(), "negative");
+        assert!(t(0x0000_0000, Chain::Regtest).is_none(), "zero");
+        assert!(
+            t(0x2101_ffff, Chain::Regtest).is_none(),
+            "overflow past 256 bits"
+        );
+        assert!(
+            t(0x2300_0001, Chain::Regtest).is_none(),
+            "overflow by exponent alone"
+        );
+        // Each size bound is strict: a 33-byte encoding may carry a 2-byte
+        // mantissa (0x100 << 240 = 2^248, inside regtest's limit), as Core's
+        // `nWord > 0xff && nSize > 33` allows.
+        assert!(
+            t(0x2100_0100, Chain::Regtest).is_some(),
+            "size 33, two-byte word"
+        );
         // A zero mantissa with the sign bit set is zero, not negative.
-        assert!(t(0x0480_0000, Network::Regtest).is_none());
+        assert!(t(0x0480_0000, Chain::Regtest).is_none());
 
         // The value itself matches the unchecked decode when it is valid.
         assert_eq!(
-            t(MAINNET_POWLIMIT_BITS, Network::Bitcoin),
-            Some(Target::from_compact(CompactTarget::from_consensus(MAINNET_POWLIMIT_BITS)))
+            t(MAINNET_POWLIMIT_BITS, Chain::Main),
+            Some(Target::from_compact(CompactTarget::from_consensus(
+                MAINNET_POWLIMIT_BITS
+            )))
         );
     }
     use super::*;
@@ -565,7 +791,7 @@ mod tests {
     #[test]
     fn test_future_timestamp_2h_window() {
         let now = 1_700_000_000u64;
-        let mut h = bitcoin::constants::genesis_block(Network::Regtest).header;
+        let mut h = Chain::Regtest.genesis_block().header;
         // Exactly at the 2-hour boundary is accepted (Core uses strict `>`).
         h.time = (now + MAX_FUTURE_BLOCK_TIME) as u32;
         assert!(check_future_timestamp(&h, now).is_ok());
@@ -599,7 +825,10 @@ mod tests {
     fn link_period(
         first: &BlockIndexEntry,
         prev: &BlockIndexEntry,
-    ) -> (BlockIndexEntry, std::collections::HashMap<BlockHash, BlockIndexEntry>) {
+    ) -> (
+        BlockIndexEntry,
+        std::collections::HashMap<BlockHash, BlockIndexEntry>,
+    ) {
         let mut by_hash = std::collections::HashMap::new();
         by_hash.insert(first.header.block_hash(), first.clone());
         let mut parent = first.header.block_hash();
@@ -619,20 +848,26 @@ mod tests {
     fn testnet4_timewarp_rejected_at_retarget_boundary() {
         // BIP 94: the first block of a retarget period (height % 2016 == 0)
         // may not be timestamped more than 600s before its parent.
-        let genesis = bitcoin::constants::genesis_block(Network::Testnet4);
+        let genesis = Chain::Testnet4.genesis_block();
         let mut prev_header = genesis.header;
         prev_header.time = 1_700_000_000;
         let prev = entry(prev_header, 2015); // child height 2016 = boundary
 
         let mut new_header = genesis.header;
         new_header.time = prev_header.time - 601; // 601s before parent → violation
-        let res = check_difficulty(&new_header, &prev, Network::Testnet4, |_| None);
-        assert!(matches!(res, Err(ValidationError::TimewarpAttack)), "got {res:?}");
+        let res = check_difficulty(&new_header, &prev, Chain::Testnet4, |_| None);
+        assert!(
+            matches!(res, Err(ValidationError::TimewarpAttack)),
+            "got {res:?}"
+        );
 
         // Exactly 600s before is allowed by the timewarp rule.
         new_header.time = prev_header.time - 600;
-        let res = check_difficulty(&new_header, &prev, Network::Testnet4, |_| None);
-        assert!(!matches!(res, Err(ValidationError::TimewarpAttack)), "600s must pass timewarp");
+        let res = check_difficulty(&new_header, &prev, Chain::Testnet4, |_| None);
+        assert!(
+            !matches!(res, Err(ValidationError::TimewarpAttack)),
+            "600s must pass timewarp"
+        );
     }
 
     /// Core's `-test=bip94` gives regtest testnet4's timewarp guard and
@@ -640,25 +875,47 @@ mod tests {
     /// Without the option, regtest accepts the same block.
     #[test]
     fn regtest_timewarp_rejected_only_under_test_bip94() {
-        let genesis = bitcoin::constants::genesis_block(Network::Regtest);
+        let genesis = Chain::Regtest.genesis_block();
         let mut prev_header = genesis.header;
         prev_header.time = 1_700_000_000;
-        let prev = entry(prev_header, 2015);
+        // Regtest's period is 144 blocks, so 144 starts one.
+        let prev = entry(prev_header, 143);
 
         let mut new_header = genesis.header;
         new_header.time = prev_header.time - 601;
-        let res = check_difficulty_with(&new_header, &prev, Network::Regtest, true, |_| None);
-        assert!(matches!(res, Err(ValidationError::TimewarpAttack)), "got {res:?}");
-        let res = check_difficulty_with(&new_header, &prev, Network::Regtest, false, |_| None);
-        assert!(res.is_ok(), "regtest without -test=bip94 has no timewarp guard: {res:?}");
+        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, true, false, |_| None);
+        assert!(
+            matches!(res, Err(ValidationError::TimewarpAttack)),
+            "got {res:?}"
+        );
+        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, false, false, |_| None);
+        assert!(
+            res.is_ok(),
+            "regtest without -test=bip94 has no timewarp guard: {res:?}"
+        );
 
         // Only the first block of a period is guarded.
-        let mut mid = prev.clone();
-        mid.height = 2016;
-        let res = check_difficulty_with(&new_header, &mid, Network::Regtest, true, |_| None);
-        assert!(res.is_ok(), "height 2017 is not a period start: {res:?}");
+        for mid_height in [144, 2014] {
+            let mut mid = prev.clone();
+            mid.height = mid_height;
+            let res =
+                check_difficulty_with(&new_header, &mid, Chain::Regtest, true, false, |_| None);
+            assert!(
+                res.is_ok(),
+                "height {} is not a period start: {res:?}",
+                mid_height + 1
+            );
+        }
+        // 2016 = 14 x 144 starts a period on regtest too.
+        let mut late = prev.clone();
+        late.height = 2015;
+        let res = check_difficulty_with(&new_header, &late, Chain::Regtest, true, false, |_| None);
+        assert!(
+            matches!(res, Err(ValidationError::TimewarpAttack)),
+            "got {res:?}"
+        );
         new_header.time = prev_header.time - 600;
-        let res = check_difficulty_with(&new_header, &prev, Network::Regtest, true, |_| None);
+        let res = check_difficulty_with(&new_header, &prev, Chain::Regtest, true, false, |_| None);
         assert!(res.is_ok(), "600s before the parent passes: {res:?}");
     }
 
@@ -678,10 +935,10 @@ mod tests {
         // Linked chain: height 100 = real-difficulty, 101..=110 = min-difficulty.
         let mut by_height: HashMap<u32, BlockIndexEntry> = HashMap::new();
         let mut by_hash: HashMap<BlockHash, BlockIndexEntry> = HashMap::new();
-        let mut prev_hash = bitcoin::constants::genesis_block(Network::Testnet4).block_hash();
+        let mut prev_hash = Chain::Testnet4.genesis_block().block_hash();
         let base_time = 1_700_000_000u32;
         for h in 100..=110u32 {
-            let mut hdr = bitcoin::constants::genesis_block(Network::Testnet4).header;
+            let mut hdr = Chain::Testnet4.genesis_block().header;
             hdr.prev_blockhash = prev_hash;
             hdr.time = base_time + (h - 100) * 100; // <20min apart
             hdr.bits = CompactTarget::from_consensus(if h == 100 { real_bits } else { pow });
@@ -694,7 +951,7 @@ mod tests {
 
         // Block 111: <20min after parent → not min-difficulty → walk-back runs.
         let prev = by_height[&110].clone();
-        let mut new_header = bitcoin::constants::genesis_block(Network::Testnet4).header;
+        let mut new_header = Chain::Testnet4.genesis_block().header;
         new_header.prev_blockhash = prev.header.block_hash();
         new_header.time = prev.header.time + 100;
         new_header.bits = CompactTarget::from_consensus(real_bits);
@@ -703,8 +960,7 @@ mod tests {
         let get_by_hash = |hsh: &BlockHash| by_hash.get(hsh).cloned();
 
         assert!(
-            check_difficulty(&new_header, &prev, Network::Testnet4, get_by_hash)
-                .is_ok(),
+            check_difficulty(&new_header, &prev, Chain::Testnet4, get_by_hash).is_ok(),
             "walk-back must follow parent pointers and survive the height-index gap"
         );
     }
@@ -721,10 +977,10 @@ mod tests {
 
         let mut by_height: HashMap<u32, BlockIndexEntry> = HashMap::new();
         let mut by_hash: HashMap<BlockHash, BlockIndexEntry> = HashMap::new();
-        let mut prev_hash = bitcoin::constants::genesis_block(Network::Testnet4).block_hash();
+        let mut prev_hash = Chain::Testnet4.genesis_block().block_hash();
         let base_time = 1_700_000_000u32;
         for h in 100..=110u32 {
-            let mut hdr = bitcoin::constants::genesis_block(Network::Testnet4).header;
+            let mut hdr = Chain::Testnet4.genesis_block().header;
             hdr.prev_blockhash = prev_hash;
             hdr.time = base_time + (h - 100) * 100; // <20min apart
             hdr.bits = CompactTarget::from_consensus(if h == 100 { 0x1a00ffff } else { pow });
@@ -740,7 +996,7 @@ mod tests {
         }
 
         let prev = by_height[&110].clone();
-        let mut new_header = bitcoin::constants::genesis_block(Network::Testnet4).header;
+        let mut new_header = Chain::Testnet4.genesis_block().header;
         new_header.prev_blockhash = prev.header.block_hash();
         new_header.time = prev.header.time + 100; // <20min → walk-back runs
         new_header.bits = CompactTarget::from_consensus(0x1a00ffff);
@@ -749,7 +1005,7 @@ mod tests {
 
         assert!(
             matches!(
-                check_difficulty(&new_header, &prev, Network::Testnet4, get_by_hash),
+                check_difficulty(&new_header, &prev, Chain::Testnet4, get_by_hash),
                 Err(ValidationError::BadDifficulty)
             ),
             "a missing by-hash ancestor mid-walk must fail closed, not return powlimit"
@@ -762,7 +1018,7 @@ mod tests {
     #[test]
     fn mainnet_retarget_missing_seed_is_fail_closed() {
         // prev at height 2015 → child height 2016 is a retarget boundary.
-        let genesis = bitcoin::constants::genesis_block(Network::Bitcoin);
+        let genesis = Chain::Main.genesis_block();
         let mut prev_header = genesis.header;
         prev_header.bits = CompactTarget::from_consensus(0x1a00ffff);
         let prev = entry(prev_header, 2015);
@@ -771,18 +1027,372 @@ mod tests {
         new_header.bits = prev_header.bits;
 
         // The seed lookup (height 0) returns None → retarget cannot be computed.
-        let res = check_difficulty(&new_header, &prev, Network::Bitcoin, |_| None);
+        let res = check_difficulty(&new_header, &prev, Chain::Main, |_| None);
         assert!(
             matches!(res, Err(ValidationError::BadDifficulty)),
             "missing retarget seed must fail closed, got {res:?}"
         );
     }
 
+    /// BIP 95: testnet5 has no minimum-difficulty exception. A block more
+    /// than 20 minutes after its parent claiming the network's minimum
+    /// difficulty mid-period is refused, where testnet4 takes the same block
+    /// at its own minimum.
+    #[test]
+    fn testnet5_rejects_a_min_difficulty_block() {
+        let period_bits = 0x1a00_ffffu32; // harder than testnet5's limit
+        for (chain, limit, accepted) in [
+            (Chain::Testnet5, TESTNET5_POWLIMIT_BITS, false),
+            (Chain::Testnet4, TESTNET_POWLIMIT_BITS, true),
+        ] {
+            let genesis = chain.genesis_block();
+            let mut prev_header = genesis.header;
+            prev_header.time = 1_700_000_000;
+            prev_header.bits = CompactTarget::from_consensus(period_bits);
+            let prev = entry(prev_header, 100); // child height 101, not a boundary
+
+            let mut new_header = genesis.header;
+            new_header.time = prev_header.time + TESTNET_ALLOW_MIN_DIFF_AFTER + 1;
+            new_header.bits = CompactTarget::from_consensus(limit);
+            let res = check_difficulty(&new_header, &prev, chain, |_| None);
+            if accepted {
+                assert!(res.is_ok(), "{chain:?}: got {res:?}");
+            } else {
+                assert!(
+                    matches!(res, Err(ValidationError::BadDifficulty)),
+                    "{chain:?}: got {res:?}"
+                );
+            }
+            // However late the block, testnet5 expects the period's bits.
+            let expected = next_bits(chain, &prev, new_header.time, |_| None).unwrap();
+            if !accepted {
+                assert_eq!(expected.to_consensus(), period_bits);
+                new_header.bits = expected;
+                assert!(check_difficulty(&new_header, &prev, chain, |_| None).is_ok());
+            }
+        }
+        assert!(!allows_min_difficulty_blocks(Chain::Testnet5));
+    }
+
+    /// Testnet5's proof-of-work limit is BIP 95's `0x1a0fffff`: its genesis
+    /// meets it, and testnet4's minimum difficulty is far easier than it
+    /// allows.
+    #[test]
+    fn testnet5_pow_limit_is_bip95s() {
+        let t = |bits: u32| derive_target(CompactTarget::from_consensus(bits), Chain::Testnet5);
+        assert!(t(TESTNET5_POWLIMIT_BITS).is_some());
+        assert!(t(0x1a10_0000).is_none(), "one step past the limit");
+        assert!(t(TESTNET_POWLIMIT_BITS).is_none(), "testnet4's minimum");
+        let genesis = Chain::Testnet5.genesis_block().header;
+        assert!(check_proof_of_work_bounded(&genesis, Chain::Testnet5).is_ok());
+        // The full 256-bit limit is the compact form exactly (Core's
+        // `0000000000000fffff00…00`).
+        let mut limit = [0u8; 32];
+        limit[6..9].copy_from_slice(&[0x0f, 0xff, 0xff]);
+        assert_eq!(pow_limit_target(Chain::Testnet5), limit);
+    }
+
+    /// The first headers on testnet5 follow the genesis: block 1 must carry
+    /// the genesis bits however late it comes, and any other bits are
+    /// refused, the minimum included (it is the genesis's own).
+    #[test]
+    fn testnet5_headers_from_genesis_keep_the_genesis_bits() {
+        let genesis = Chain::Testnet5.genesis_block();
+        let g = entry(genesis.header, 0);
+        let mut h1 = genesis.header;
+        h1.prev_blockhash = genesis.block_hash();
+        for gap in [600, 3 * 3600] {
+            h1.time = genesis.header.time + gap;
+            h1.bits = genesis.header.bits;
+            assert!(check_difficulty(&h1, &g, Chain::Testnet5, |_| None).is_ok());
+            h1.bits = CompactTarget::from_consensus(0x1a00_ffff);
+            assert!(matches!(
+                check_difficulty(&h1, &g, Chain::Testnet5, |_| None),
+                Err(ValidationError::BadDifficulty)
+            ));
+        }
+    }
+
+    /// Testnet5 retargets as mainnet does, against its own limit, with no
+    /// BIP 94: a fast period halves the target, a slow one from the limit
+    /// stays at the limit, and the boundary block is not held to BIP 94's
+    /// 600-second guard. The headers-presync transition bound applies.
+    #[test]
+    fn testnet5_retargets_as_mainnet_against_its_limit() {
+        let t0 = 1_700_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        for (period_bits, span, want) in [
+            // Twice as fast: the target halves (mantissa 0x00ffff → 0x7fff8).
+            (0x1a00_ffffu32, TARGET_TIMESPAN / 2, 0x197f_ff80u32),
+            // Four times slower from the limit: capped at the limit.
+            (
+                TESTNET5_POWLIMIT_BITS,
+                TARGET_TIMESPAN * 4,
+                TESTNET5_POWLIMIT_BITS,
+            ),
+        ] {
+            let mut first_header = genesis.header;
+            first_header.time = t0;
+            first_header.bits = CompactTarget::from_consensus(period_bits);
+            let first_entry = entry(first_header, 2016);
+            let mut prev_header = genesis.header;
+            prev_header.time = t0 + span;
+            prev_header.bits = CompactTarget::from_consensus(period_bits);
+            let prev = entry(prev_header, 4031);
+            let (prev, by_hash) = link_period(&first_entry, &prev);
+            let get_by_hash = |h: &BlockHash| by_hash.get(h).cloned();
+
+            let bits = next_bits(Chain::Testnet5, &prev, prev_header.time + 600, get_by_hash)
+                .expect("the seed is present");
+            let mainnet_rule = retarget(
+                CompactTarget::from_consensus(period_bits),
+                span,
+                TESTNET5_POWLIMIT_BITS,
+            );
+            assert_eq!(bits.to_consensus(), mainnet_rule, "{period_bits:08x}");
+            assert_eq!(bits.to_consensus(), want, "{period_bits:08x}");
+
+            // A boundary block 601 s before its parent: no BIP 94 guard.
+            let mut header = genesis.header;
+            header.time = prev_header.time - 601;
+            header.bits = next_bits(Chain::Testnet5, &prev, header.time, get_by_hash).unwrap();
+            assert!(check_difficulty(&header, &prev, Chain::Testnet5, get_by_hash).is_ok());
+        }
+        assert!(!enforces_bip94(Chain::Testnet5));
+        assert_eq!(difficulty_adjustment_interval(Chain::Testnet5), 2016);
+
+        // Presync's transition bound is on, as on mainnet.
+        assert!(permitted_difficulty_transition(
+            Chain::Testnet5,
+            4032,
+            TESTNET5_POWLIMIT_BITS,
+            0x1a03_ffff
+        ));
+        assert!(!permitted_difficulty_transition(
+            Chain::Testnet5,
+            4032,
+            TESTNET5_POWLIMIT_BITS,
+            0x1a01_0000
+        ));
+        assert!(!permitted_difficulty_transition(
+            Chain::Testnet5,
+            4033,
+            TESTNET5_POWLIMIT_BITS,
+            0x1a03_ffff
+        ));
+    }
+
+    /// BIP 54 rule 1 on testnet5: the first block of a period (2016, 4032)
+    /// may be up to two hours before its parent, not one second more
+    /// (`time-timewarp-attack`). Other heights are not bound by it, and
+    /// mainnet, testnet3 and signet are not bound at all.
+    #[test]
+    fn bip54_timewarp_bound_is_two_hours_on_testnet5() {
+        let t = 1_800_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        for boundary in [2016u32, 4032] {
+            let mut first_header = genesis.header;
+            first_header.time = t - TARGET_TIMESPAN;
+            let first = entry(first_header, boundary - 2016);
+            let mut prev_header = genesis.header;
+            prev_header.time = t;
+            let (prev, by_hash) = link_period(&first, &entry(prev_header, boundary - 1));
+            let get = |h: &BlockHash| by_hash.get(h).cloned();
+            let at = |chain: Chain, offset: u32| {
+                let mut header = genesis.header;
+                header.time = t - offset;
+                header.bits = next_bits(chain, &prev, header.time, get).unwrap();
+                check_difficulty(&header, &prev, chain, get)
+            };
+            assert!(
+                at(Chain::Testnet5, MAX_TIMEWARP_BIP54).is_ok(),
+                "{boundary}"
+            );
+            assert!(
+                matches!(
+                    at(Chain::Testnet5, MAX_TIMEWARP_BIP54 + 1),
+                    Err(ValidationError::TimewarpAttack)
+                ),
+                "{boundary}"
+            );
+            for chain in [Chain::Main, Chain::Testnet3, Chain::Signet] {
+                let res = check_difficulty_with(
+                    &{
+                        let mut h = genesis.header;
+                        h.time = t - MAX_TIMEWARP_BIP54 - 1;
+                        h.bits = next_bits(chain, &prev, h.time, get).unwrap();
+                        h
+                    },
+                    &prev,
+                    chain,
+                    enforces_bip94(chain),
+                    false,
+                    get,
+                );
+                assert!(res.is_ok(), "{chain:?} {boundary}: {res:?}");
+            }
+        }
+        // One block past the boundary: no bound.
+        let mut prev_header = genesis.header;
+        prev_header.time = t;
+        let prev = entry(prev_header, 2016);
+        let mut header = genesis.header;
+        header.time = t - 10 * MAX_TIMEWARP_BIP54;
+        header.bits = prev_header.bits;
+        assert!(check_difficulty(&header, &prev, Chain::Testnet5, |_| None).is_ok());
+    }
+
+    /// BIP 54 rule 2 on testnet5: the last block of a period (2015, 4031)
+    /// may not be timestamped before the period's first block (genesis for
+    /// the first period), found through its own parent links
+    /// (`time-negative-interval`). The same time is allowed, and the
+    /// block before the last is not bound.
+    #[test]
+    fn bip54_last_block_of_a_period_not_before_its_first_on_testnet5() {
+        let t = 1_800_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        for last in [2015u32, 4031] {
+            let mut first_header = genesis.header;
+            first_header.time = t;
+            let first = entry(first_header, last - 2015);
+            let mut prev_header = genesis.header;
+            prev_header.time = t + 5_000;
+            let (prev, by_hash) = link_period(&first, &entry(prev_header, last - 1));
+            let get = |h: &BlockHash| by_hash.get(h).cloned();
+            let at = |chain: Chain, time: u32| {
+                let mut header = genesis.header;
+                header.time = time;
+                check_difficulty(&header, &prev, chain, get)
+            };
+            assert!(at(Chain::Testnet5, t).is_ok(), "{last}");
+            assert!(
+                matches!(
+                    at(Chain::Testnet5, t - 1),
+                    Err(ValidationError::NegativeInterval)
+                ),
+                "{last}"
+            );
+            for chain in [Chain::Main, Chain::Testnet3, Chain::Testnet4, Chain::Signet] {
+                let mut header = genesis.header;
+                header.time = t - 1;
+                header.bits = prev.header.bits;
+                let res =
+                    check_difficulty_with(&header, &prev, chain, enforces_bip94(chain), false, get);
+                assert!(
+                    !matches!(res, Err(ValidationError::NegativeInterval)),
+                    "{chain:?} {last}: {res:?}"
+                );
+            }
+            // A missing ancestor fails closed.
+            assert!(matches!(
+                check_difficulty(
+                    &{
+                        let mut h = genesis.header;
+                        h.time = t;
+                        h
+                    },
+                    &prev,
+                    Chain::Testnet5,
+                    |_| None
+                ),
+                Err(ValidationError::BadDifficulty)
+            ));
+        }
+        // The block before the last of the period is not bound.
+        let mut first_header = genesis.header;
+        first_header.time = t;
+        let first = entry(first_header, 0);
+        let mut prev_header = genesis.header;
+        prev_header.time = t + 5_000;
+        let (prev, by_hash) = link_period(&first, &entry(prev_header, 2013));
+        let mut header = genesis.header;
+        header.time = t - 1;
+        assert!(
+            check_difficulty(&header, &prev, Chain::Testnet5, |h| by_hash.get(h).cloned()).is_ok()
+        );
+    }
+
+    /// Rule 2 judges a block against the first block of its own branch, not
+    /// whichever block another branch has at that height.
+    #[test]
+    fn bip54_negative_interval_follows_the_branch() {
+        let t = 1_800_000_000u32;
+        let genesis = Chain::Testnet5.genesis_block();
+        let mut first_a = genesis.header;
+        first_a.time = t;
+        let mut first_b = genesis.header;
+        first_b.time = t + 1_000;
+        first_b.nonce = 7;
+        let mut prev_header = genesis.header;
+        prev_header.time = t + 5_000;
+        let mut by_hash = std::collections::HashMap::new();
+        let mut tips = Vec::new();
+        for first in [first_a, first_b] {
+            let (prev, map) = link_period(&entry(first, 2016), &entry(prev_header, 4030));
+            by_hash.extend(map);
+            tips.push(prev);
+        }
+        let get = |h: &BlockHash| by_hash.get(h).cloned();
+        let mut header = genesis.header;
+        header.time = t + 500;
+        assert!(check_difficulty(&header, &tips[0], Chain::Testnet5, get).is_ok());
+        assert!(matches!(
+            check_difficulty(&header, &tips[1], Chain::Testnet5, get),
+            Err(ValidationError::NegativeInterval)
+        ));
+    }
+
+    /// Regtest under `-test=bip54` counts periods in its own 144 blocks.
+    /// BIP 94's 600 s bound is the tighter one and wins when both are on,
+    /// as in Core; rule 2 applies under BIP 54 whatever BIP 94 says.
+    #[test]
+    fn regtest_bip54_uses_regtest_periods_and_yields_the_timewarp_bound_to_bip94() {
+        let genesis = Chain::Regtest.genesis_block();
+        let t = 1_800_000_000u32;
+        let mut prev_header = genesis.header;
+        prev_header.time = t;
+        let prev = entry(prev_header, 143);
+        let at = |offset: u32, bip94: bool, bip54: bool| {
+            let mut header = genesis.header;
+            header.time = t - offset;
+            check_difficulty_with(&header, &prev, Chain::Regtest, bip94, bip54, |_| None)
+        };
+        let timewarp =
+            |r: Result<(), ValidationError>| matches!(r, Err(ValidationError::TimewarpAttack));
+        assert!(at(601, false, true).is_ok());
+        assert!(at(MAX_TIMEWARP_BIP54, false, true).is_ok());
+        assert!(timewarp(at(MAX_TIMEWARP_BIP54 + 1, false, true)));
+        assert!(timewarp(at(601, true, true)));
+        assert!(timewarp(at(601, true, false)));
+        assert!(at(MAX_TIMEWARP_BIP54 + 1, false, false).is_ok());
+
+        // Height 143 ends regtest's first period, whose first block is
+        // genesis.
+        let mut first_header = genesis.header;
+        first_header.time = t;
+        let (prev, by_hash) = link_period(&entry(first_header, 0), &entry(prev_header, 142));
+        let get = |h: &BlockHash| by_hash.get(h).cloned();
+        let mut header = genesis.header;
+        header.time = t - 1;
+        for (bip94, bip54, negative) in [
+            (false, true, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let res = check_difficulty_with(&header, &prev, Chain::Regtest, bip94, bip54, get);
+            assert_eq!(
+                matches!(res, Err(ValidationError::NegativeInterval)),
+                negative,
+                "bip94 {bip94} bip54 {bip54}: {res:?}"
+            );
+        }
+    }
+
     #[test]
     fn testnet4_uses_testnet_min_difficulty_rule() {
         // Mid-period, >20 minutes since parent → min-difficulty allowed,
         // same as testnet3.
-        let genesis = bitcoin::constants::genesis_block(Network::Testnet4);
+        let genesis = Chain::Testnet4.genesis_block();
         let mut prev_header = genesis.header;
         prev_header.time = 1_700_000_000;
         prev_header.bits = CompactTarget::from_consensus(0x1a00ffff); // non-powlimit
@@ -791,7 +1401,7 @@ mod tests {
         let mut new_header = genesis.header;
         new_header.time = prev_header.time + TESTNET_ALLOW_MIN_DIFF_AFTER + 1;
         new_header.bits = CompactTarget::from_consensus(TESTNET_POWLIMIT_BITS);
-        assert!(check_difficulty(&new_header, &prev, Network::Testnet4, |_| None).is_ok());
+        assert!(check_difficulty(&new_header, &prev, Chain::Testnet4, |_| None).is_ok());
     }
 
     #[test]
@@ -806,7 +1416,7 @@ mod tests {
         let period_bits = 0x1c00ffffu32; // harder than powlimit
         let t0 = 1_700_000_000u32;
 
-        let genesis = bitcoin::constants::genesis_block(Network::Testnet4);
+        let genesis = Chain::Testnet4.genesis_block();
         let mut first_header = genesis.header;
         first_header.time = t0;
         first_header.bits = CompactTarget::from_consensus(period_bits);
@@ -835,7 +1445,7 @@ mod tests {
         // A block carrying the BIP94 (first-block-seeded) bits is accepted.
         new_header.bits = CompactTarget::from_consensus(expected_bip94);
         assert!(
-            check_difficulty(&new_header, &prev, Network::Testnet4, get_by_hash).is_ok(),
+            check_difficulty(&new_header, &prev, Chain::Testnet4, get_by_hash).is_ok(),
             "BIP94 first-block-seeded difficulty must be accepted on testnet4"
         );
 
@@ -844,11 +1454,73 @@ mod tests {
         new_header.bits = CompactTarget::from_consensus(TESTNET_POWLIMIT_BITS);
         assert!(
             matches!(
-                check_difficulty(&new_header, &prev, Network::Testnet4, get_by_hash),
+                check_difficulty(&new_header, &prev, Chain::Testnet4, get_by_hash),
                 Err(ValidationError::BadDifficulty)
             ),
             "prev-seeded (testnet3) difficulty must be rejected on testnet4"
         );
+    }
+
+    /// The BIP 94 retarget clamps its timespan to [T/4, 4T] like every other
+    /// retarget (Core's `CalculateNextWorkRequired` clamps before it seeds
+    /// from the first block under `enforce_BIP94`). The test above runs on an
+    /// exactly on-target period, and the clamp tests below run on mainnet, so
+    /// neither reaches the BIP 94 path's own clamp. A testnet4 period that
+    /// took ten times too long eases difficulty by exactly 4x; one that took
+    /// a tenth of the time tightens it by exactly 4x.
+    #[test]
+    fn testnet4_bip94_retarget_clamps_the_timespan_to_four_times_either_way() {
+        let period_bits = 0x1c00ffffu32;
+        let seed = CompactTarget::from_consensus(period_bits);
+        let t0 = 1_700_000_000u32;
+        let genesis = Chain::Testnet4.genesis_block();
+
+        for (elapsed, clamped) in [
+            (TARGET_TIMESPAN * 10, TARGET_TIMESPAN * 4),
+            (TARGET_TIMESPAN / 10, TARGET_TIMESPAN / 4),
+        ] {
+            let mut first_header = genesis.header;
+            first_header.time = t0;
+            first_header.bits = seed;
+            let first_entry = entry(first_header, 2016);
+
+            let mut prev_header = genesis.header;
+            prev_header.time = t0 + elapsed;
+            prev_header.bits = seed;
+            let prev = entry(prev_header, 4031);
+            let (prev, by_hash) = link_period(&first_entry, &prev);
+            let get_by_hash = |h: &BlockHash| by_hash.get(h).cloned();
+
+            let expected = retarget(seed, clamped, MAINNET_POWLIMIT_BITS);
+            // The clamp must move the target, and stay inside powLimit, or
+            // the test proves nothing.
+            assert_ne!(expected, period_bits, "{elapsed}s: premise");
+            assert_ne!(expected, MAINNET_POWLIMIT_BITS, "{elapsed}s: premise");
+
+            let mut new_header = genesis.header;
+            new_header.time = prev_header.time;
+            new_header.bits = CompactTarget::from_consensus(expected);
+            assert!(
+                check_difficulty(&new_header, &prev, Chain::Testnet4, get_by_hash).is_ok(),
+                "{elapsed}s: the timespan clamped to {clamped}s gives the period's bits"
+            );
+
+            // A bound only a few seconds off the target timespan leaves the
+            // difficulty where it was, which testnet4 must not accept.
+            for wrong in [
+                period_bits,
+                retarget(seed, TARGET_TIMESPAN + 4, MAINNET_POWLIMIT_BITS),
+            ] {
+                new_header.bits = CompactTarget::from_consensus(wrong);
+                assert!(
+                    matches!(
+                        check_difficulty(&new_header, &prev, Chain::Testnet4, get_by_hash),
+                        Err(ValidationError::BadDifficulty)
+                    ),
+                    "{elapsed}s: bits {wrong:#x} ignore the clamp"
+                );
+            }
+        }
     }
 
     /// Block templates take their `nBits` from `next_bits`, and a received
@@ -862,8 +1534,8 @@ mod tests {
         let t0 = 1_700_000_000u32;
         let period_bits = 0x1c00ffffu32;
 
-        for network in [Network::Bitcoin, Network::Testnet4] {
-            let genesis = bitcoin::constants::genesis_block(network);
+        for network in [Chain::Main, Chain::Testnet4] {
+            let genesis = network.genesis_block();
             let mut first_header = genesis.header;
             first_header.time = t0;
             first_header.bits = CompactTarget::from_consensus(period_bits);
@@ -878,11 +1550,11 @@ mod tests {
             let get_by_hash = |h: &BlockHash| by_hash.get(h).cloned();
 
             let header_time = prev_header.time + 600;
-            let bits = next_bits(network, &prev, header_time, get_by_hash)
-                .expect("the seed is present");
+            let bits =
+                next_bits(network, &prev, header_time, get_by_hash).expect("the seed is present");
             assert_ne!(
                 bits, prev_header.bits,
-                "{network}: premise — a boundary block does not inherit its parent's bits"
+                "{network:?}: premise — a boundary block does not inherit its parent's bits"
             );
 
             let mut header = genesis.header;
@@ -890,7 +1562,7 @@ mod tests {
             header.bits = bits;
             assert!(
                 check_difficulty(&header, &prev, network, get_by_hash).is_ok(),
-                "{network}: the bits next_bits computes must pass check_difficulty"
+                "{network:?}: the bits next_bits computes must pass check_difficulty"
             );
             header.bits = prev_header.bits;
             assert!(
@@ -898,41 +1570,41 @@ mod tests {
                     check_difficulty(&header, &prev, network, get_by_hash),
                     Err(ValidationError::BadDifficulty)
                 ),
-                "{network}: the parent's bits are wrong at the boundary"
+                "{network:?}: the parent's bits are wrong at the boundary"
             );
         }
 
         // Mid-period on testnet4 the header's own timestamp decides: within 20
         // minutes of the parent the period difficulty holds, past it the
         // minimum difficulty applies.
-        let genesis = bitcoin::constants::genesis_block(Network::Testnet4);
+        let genesis = Chain::Testnet4.genesis_block();
         let mut prev_header = genesis.header;
         prev_header.time = t0;
         prev_header.bits = CompactTarget::from_consensus(period_bits);
         let prev = entry(prev_header, 100);
         let soon = prev_header.time + TESTNET_ALLOW_MIN_DIFF_AFTER;
         let late = soon + 1;
-        let at_soon = next_bits(Network::Testnet4, &prev, soon, |_| None).unwrap();
-        let at_late = next_bits(Network::Testnet4, &prev, late, |_| None).unwrap();
+        let at_soon = next_bits(Chain::Testnet4, &prev, soon, |_| None).unwrap();
+        let at_late = next_bits(Chain::Testnet4, &prev, late, |_| None).unwrap();
         assert_eq!(at_soon.to_consensus(), period_bits);
         assert_eq!(at_late.to_consensus(), TESTNET_POWLIMIT_BITS);
         for (time, bits) in [(soon, at_soon), (late, at_late)] {
             let mut header = genesis.header;
             header.time = time;
             header.bits = bits;
-            assert!(check_difficulty(&header, &prev, Network::Testnet4, |_| None).is_ok());
+            assert!(check_difficulty(&header, &prev, Chain::Testnet4, |_| None).is_ok());
         }
     }
 
     #[test]
     fn test_regtest_genesis_pow() {
-        let genesis = bitcoin::constants::genesis_block(Network::Regtest);
+        let genesis = Chain::Regtest.genesis_block();
         assert!(check_proof_of_work(&genesis.header).is_ok());
     }
 
     #[test]
     fn test_regtest_difficulty_check() {
-        let genesis = bitcoin::constants::genesis_block(Network::Regtest);
+        let genesis = Chain::Regtest.genesis_block();
         let entry = BlockIndexEntry {
             header: genesis.header,
             height: 0,
@@ -942,12 +1614,12 @@ mod tests {
             data_pos: 0,
             chainwork: [0u8; 32],
         };
-        assert!(check_difficulty(&genesis.header, &entry, Network::Regtest, |_| None).is_ok());
+        assert!(check_difficulty(&genesis.header, &entry, Chain::Regtest, |_| None).is_ok());
     }
 
     #[test]
     fn test_bad_difficulty_regtest() {
-        let mut genesis = bitcoin::constants::genesis_block(Network::Regtest);
+        let mut genesis = Chain::Regtest.genesis_block();
         genesis.header.bits = CompactTarget::from_consensus(0x1d00ffff);
         let entry = BlockIndexEntry {
             header: genesis.header,
@@ -958,13 +1630,13 @@ mod tests {
             data_pos: 0,
             chainwork: [0u8; 32],
         };
-        assert!(check_difficulty(&genesis.header, &entry, Network::Regtest, |_| None).is_err());
+        assert!(check_difficulty(&genesis.header, &entry, Chain::Regtest, |_| None).is_err());
     }
 
     #[test]
     fn test_mainnet_no_retarget_mid_period() {
         // Mid-period: bits must match parent's bits
-        let genesis = bitcoin::constants::genesis_block(Network::Bitcoin);
+        let genesis = Chain::Main.genesis_block();
         let prev = BlockIndexEntry {
             header: genesis.header,
             height: 100, // not a retarget boundary
@@ -975,14 +1647,14 @@ mod tests {
             chainwork: [0u8; 32],
         };
         // Expected bits = parent bits (since not at retarget boundary)
-        assert!(check_difficulty(&genesis.header, &prev, Network::Bitcoin, |_| None).is_ok());
+        assert!(check_difficulty(&genesis.header, &prev, Chain::Main, |_| None).is_ok());
     }
 
     #[test]
     fn test_retarget_clamp_too_fast() {
         // At retarget boundary (height 4032), with a tiny timespan (1 second),
         // the new bits should be clamped to TARGET_TIMESPAN / 4.
-        let genesis = bitcoin::constants::genesis_block(Network::Bitcoin);
+        let genesis = Chain::Main.genesis_block();
         let base_time = genesis.header.time;
 
         // prev at height 4031
@@ -1022,14 +1694,16 @@ mod tests {
         new_header.bits = CompactTarget::from_consensus(expected_bits);
 
         let (prev, by_hash) = link_period(&first_entry, &prev);
-        assert!(check_difficulty(&new_header, &prev, Network::Bitcoin, |h| by_hash.get(h).cloned()).is_ok());
+        assert!(
+            check_difficulty(&new_header, &prev, Chain::Main, |h| by_hash.get(h).cloned()).is_ok()
+        );
     }
 
     #[test]
     fn test_retarget_clamp_too_slow() {
         // At retarget boundary (height 4032), with a very large timespan,
         // the new bits should be clamped to TARGET_TIMESPAN * 4.
-        let genesis = bitcoin::constants::genesis_block(Network::Bitcoin);
+        let genesis = Chain::Main.genesis_block();
         let base_time = genesis.header.time;
 
         // prev at height 4031 with timestamp far in the future
@@ -1069,7 +1743,9 @@ mod tests {
         new_header.bits = CompactTarget::from_consensus(expected_bits);
 
         let (prev, by_hash) = link_period(&first_entry, &prev);
-        assert!(check_difficulty(&new_header, &prev, Network::Bitcoin, |h| by_hash.get(h).cloned()).is_ok());
+        assert!(
+            check_difficulty(&new_header, &prev, Chain::Main, |h| by_hash.get(h).cloned()).is_ok()
+        );
     }
 
     /// Signet `nBits` follows the retarget schedule, as in Core (#838): the
@@ -1077,7 +1753,7 @@ mod tests {
     /// parent's bits there, or any other value, is `bad-diffbits`.
     #[test]
     fn signet_bits_follow_the_retarget_schedule() {
-        let genesis = bitcoin::constants::genesis_block(Network::Signet);
+        let genesis = Chain::Signet.genesis_block();
         // Signet heights 288288 (first of the period) and 290303 (its last).
         let mut first_header = genesis.header;
         first_header.time = 1_769_157_340;
@@ -1085,18 +1761,22 @@ mod tests {
         let mut prev_header = genesis.header;
         prev_header.time = 1_770_338_984;
         prev_header.bits = CompactTarget::from_consensus(0x1d15_7c9b);
-        let (prev, by_hash) = link_period(&entry(first_header, 288_288), &entry(prev_header, 290_303));
+        let (prev, by_hash) =
+            link_period(&entry(first_header, 288_288), &entry(prev_header, 290_303));
         let by_hash = |h: &BlockHash| by_hash.get(h).cloned();
 
         let mut header = genesis.header;
         header.time = 1_770_339_573;
         header.bits = CompactTarget::from_consensus(0x1d14_fd7a); // block 290304's bits
-        assert!(check_difficulty(&header, &prev, Network::Signet, by_hash).is_ok());
+        assert!(check_difficulty(&header, &prev, Chain::Signet, by_hash).is_ok());
 
         for wrong in [0x1d15_7c9b, 0x1a0f_ffff, SIGNET_POWLIMIT_BITS] {
             header.bits = CompactTarget::from_consensus(wrong);
             assert!(
-                matches!(check_difficulty(&header, &prev, Network::Signet, by_hash), Err(ValidationError::BadDifficulty)),
+                matches!(
+                    check_difficulty(&header, &prev, Chain::Signet, by_hash),
+                    Err(ValidationError::BadDifficulty)
+                ),
                 "bits {wrong:#x} at a signet retarget"
             );
         }
@@ -1104,10 +1784,10 @@ mod tests {
         // Inside a period the bits must equal the parent's.
         let mid = entry(prev_header, 290_000);
         header.bits = prev_header.bits;
-        assert!(check_difficulty(&header, &mid, Network::Signet, |_| None).is_ok());
+        assert!(check_difficulty(&header, &mid, Chain::Signet, |_| None).is_ok());
         header.bits = CompactTarget::from_consensus(0x1a0f_ffff);
         assert!(matches!(
-            check_difficulty(&header, &mid, Network::Signet, |_| None),
+            check_difficulty(&header, &mid, Chain::Signet, |_| None),
             Err(ValidationError::BadDifficulty)
         ));
     }
@@ -1120,8 +1800,11 @@ mod tests {
     fn build_chain(
         count: u32,
         time_at: impl Fn(u32) -> u32,
-    ) -> (Vec<BlockIndexEntry>, std::collections::HashMap<BlockHash, BlockIndexEntry>) {
-        let genesis = bitcoin::constants::genesis_block(Network::Regtest);
+    ) -> (
+        Vec<BlockIndexEntry>,
+        std::collections::HashMap<BlockHash, BlockIndexEntry>,
+    ) {
+        let genesis = Chain::Regtest.genesis_block();
         let mut entries: Vec<BlockIndexEntry> = Vec::with_capacity(count as usize);
         for i in 0..count {
             let mut hdr = genesis.header;
@@ -1238,7 +1921,7 @@ mod tests {
     #[test]
     fn test_check_pow_invalid_hash() {
         // Use mainnet difficulty bits (very hard), any random header will fail.
-        let mut header = bitcoin::constants::genesis_block(Network::Regtest).header;
+        let mut header = Chain::Regtest.genesis_block().header;
         header.bits = CompactTarget::from_consensus(MAINNET_POWLIMIT_BITS);
         // The regtest genesis header hash won't meet mainnet difficulty
         assert!(matches!(

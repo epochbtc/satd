@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -374,6 +375,63 @@ func (c *Client) NodeVersion() string {
 	return c.nodeVersion
 }
 
+// refusalProbe is how long openCheck waits to learn whether a stream that came
+// back without a satd version header has already ended. A refusal arrives in
+// the same frame as the headers, so its status is available at once; this only
+// bounds the wait for a stream that is open and healthy.
+const refusalProbe = 100 * time.Millisecond
+
+// openCheck runs the stream-opening checks on the response headers md and
+// returns the receive function the caller must use from then on.
+//
+// A stream the server refuses (Unauthenticated, OutOfRange, ResourceExhausted,
+// PermissionDenied, ...) or that something in between answers without speaking
+// gRPC (an HTTP error page from a reverse proxy or CDN) ends in a
+// trailers-only response, so Header returns empty metadata with no error. That
+// is indistinguishable from a node that predates the version header until the
+// stream's status is read, so when no version is advertised the stream is
+// probed first and its real error is returned instead of NodeTooOld. Only a
+// stream that is open and has no version header is judged by the version rule.
+func (c *Client) openCheck(md metadata.MD, recv func() (*eventspb.NodeEvent, error)) (func() (*eventspb.NodeEvent, error), error) {
+	if len(md.Get(versionHeader)) > 0 {
+		return recv, c.checkCompat(md)
+	}
+	type result struct {
+		ev  *eventspb.NodeEvent
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		ev, err := recv()
+		ch <- result{ev, err}
+	}()
+	var first *result
+	t := time.NewTimer(refusalProbe)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		first = &r
+		if r.err != nil && !errors.Is(r.err, io.EOF) {
+			return nil, fromStatus(r.err)
+		}
+	case <-t.C:
+	}
+	// Replay what the probe consumed, then fall through to the live stream.
+	pending := true
+	replay := func() (*eventspb.NodeEvent, error) {
+		if pending {
+			pending = false
+			if first == nil {
+				r := <-ch
+				return r.ev, r.err
+			}
+			return first.ev, first.err
+		}
+		return recv()
+	}
+	return replay, c.checkCompat(md)
+}
+
 // checkCompat applies the SDK <-> node compatibility rule to a stream-opening
 // response's headers (STABILITY_POLICY.md, "Streaming API & SDK
 // compatibility").
@@ -673,11 +731,12 @@ func (c *Client) Subscribe(ctx context.Context, opts SubscribeOptions) (*Stream,
 		cancel()
 		return nil, fromStatus(err)
 	}
-	if err := c.checkCompat(md); err != nil {
+	recv, err := c.openCheck(md, sc.Recv)
+	if err != nil {
 		cancel()
 		return nil, err
 	}
-	return &Stream{recv: sc.Recv, cancel: cancel, head: headCursorFromMD(md)}, nil
+	return &Stream{recv: recv, cancel: cancel, head: headCursorFromMD(md)}, nil
 }
 
 // splitScheme accepts a bare gRPC target or one carrying an http:// or https://

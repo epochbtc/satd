@@ -1,19 +1,22 @@
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use bitcoin::psbt::Psbt;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use satd_psbt::raw::{PsbtVersion, RawPsbt};
 
 use crate::chain::state::ChainState;
 use crate::rpc::amounts::{default_unit, format_amount};
+use crate::rpc::psbt_fields;
 use crate::rpc::psbt_v2;
+use crate::rpc::script_asm::script_to_asm_str;
 
 fn psbt_to_base64(psbt: &Psbt) -> String {
     let mut buf = Vec::new();
-    psbt.serialize_to_writer(&mut buf).expect("PSBT serialization");
+    psbt.serialize_to_writer(&mut buf)
+        .expect("PSBT serialization");
     B64.encode(&buf)
 }
 
@@ -40,7 +43,9 @@ impl Parsed {
 /// message. Nothing this crate says about version 2 may change what an
 /// existing client sees.
 pub(crate) fn parse_any(b64: &str) -> Result<Parsed, (i32, String)> {
-    let raw = B64.decode(b64).map_err(|_| (-22, "PSBT base64 decode failed".to_string()))?;
+    let raw = B64
+        .decode(b64)
+        .map_err(|_| (-22, "PSBT base64 decode failed".to_string()))?;
     match satd_psbt::version_of_bytes(&raw) {
         Ok(PsbtVersion::V2) => RawPsbt::parse(&raw)
             .map(Parsed::V2)
@@ -85,9 +90,7 @@ pub fn create_psbt(
         let vout = input["vout"]
             .as_u64()
             .ok_or((-8, "Missing vout".to_string()))? as u32;
-        let sequence = input["sequence"]
-            .as_u64()
-            .unwrap_or(0xffff_fffd) as u32;
+        let sequence = input["sequence"].as_u64().unwrap_or(0xffff_fffd) as u32;
 
         tx_inputs.push(TxIn {
             previous_output: OutPoint { txid, vout },
@@ -116,10 +119,7 @@ pub fn create_psbt(
         }
         Some(2) => {}
         Some(other) => {
-            return Err((
-                -8,
-                format!("psbt_version must be 0 or 2, not {other}"),
-            ));
+            return Err((-8, format!("psbt_version must be 0 or 2, not {other}")));
         }
     }
 
@@ -152,8 +152,8 @@ pub fn create_psbt(
         output: tx_outputs,
     };
 
-    let psbt = Psbt::from_unsigned_tx(tx)
-        .map_err(|e| (-22, format!("PSBT creation failed: {}", e)))?;
+    let psbt =
+        Psbt::from_unsigned_tx(tx).map_err(|e| (-22, format!("PSBT creation failed: {}", e)))?;
     Ok(Value::String(psbt_to_base64(&psbt)))
 }
 
@@ -370,21 +370,140 @@ fn build_v2_psbt(
 }
 
 /// `decodepsbt` — decode a base64-encoded PSBT to JSON.
-/// `chain_state` is used only to spell a silent payment output's address for
-/// the network this node is on. The version 0 path ignores it.
+/// `chain_state` gives the network this node is on, which spells the
+/// addresses and descriptors in the decoded scripts and a silent payment
+/// output's address.
 pub fn decode_psbt(
     psbt_b64: &str,
     chain_state: Option<&ChainState>,
 ) -> Result<Value, (i32, String)> {
+    decode_psbt_for(psbt_b64, chain_state.map(|c| c.network()))
+}
+
+/// [`decode_psbt`] for a network. Without one, scripts are spelled for
+/// mainnet and a silent payment output has no address.
+pub fn decode_psbt_for(
+    psbt_b64: &str,
+    network: Option<bitcoin::Network>,
+) -> Result<Value, (i32, String)> {
     match parse_any(psbt_b64)? {
-        Parsed::V0(psbt) => decode_psbt_v0(&psbt),
-        Parsed::V2(raw) => psbt_v2::decode(&raw, chain_state.map(|c| c.network)),
+        Parsed::V0(psbt) => {
+            // The fields Core prints byte for byte are read from the bytes
+            // the caller sent, as Core reads them; `parse_any` has already
+            // decoded the same base64.
+            let bytes = B64
+                .decode(psbt_b64)
+                .map_err(|_| (-22, "PSBT base64 decode failed".to_string()))?;
+            let raw = RawPsbt::parse(&bytes)
+                .ok()
+                .or_else(|| split_maps(&bytes, psbt.inputs.len(), psbt.outputs.len()))
+                .ok_or_else(|| (-22, "PSBT decode failed".to_string()))?;
+            decode_psbt_v0(&psbt, &raw, network.unwrap_or(bitcoin::Network::Bitcoin))
+        }
+        Parsed::V2(raw) => psbt_v2::decode(&raw, network),
     }
 }
 
-fn decode_psbt_v0(psbt: &Psbt) -> Result<Value, (i32, String)> {
+/// The key-value maps of a version 0 PSBT `RawPsbt::parse` cannot read
+/// though rust-bitcoin can: one whose unsigned transaction has no inputs,
+/// which `RawPsbt` counts by decoding it as a segwit transaction. The
+/// counts come from rust-bitcoin's parse.
+fn split_maps(bytes: &[u8], n_in: usize, n_out: usize) -> Option<RawPsbt> {
+    fn compact(b: &[u8], at: &mut usize) -> Option<u64> {
+        let first = *b.get(*at)?;
+        *at += 1;
+        let len = match first {
+            0xfd => 2,
+            0xfe => 4,
+            0xff => 8,
+            n => return Some(u64::from(n)),
+        };
+        let mut v = [0u8; 8];
+        v[..len].copy_from_slice(b.get(*at..*at + len)?);
+        *at += len;
+        Some(u64::from_le_bytes(v))
+    }
+    fn map(b: &[u8], at: &mut usize) -> Option<satd_psbt::raw::RawMap> {
+        let mut pairs = Vec::new();
+        loop {
+            let key_len = usize::try_from(compact(b, at)?).ok()?;
+            if key_len == 0 {
+                return Some(pairs.into_iter().collect());
+            }
+            let key = b.get(*at..at.checked_add(key_len)?)?;
+            *at += key_len;
+            let mut k = 0;
+            let key_type = compact(key, &mut k)?;
+            let value_len = usize::try_from(compact(b, at)?).ok()?;
+            let value = b.get(*at..at.checked_add(value_len)?)?;
+            *at += value_len;
+            pairs.push(satd_psbt::raw::RawPair::new(key_type, &key[k..], value));
+        }
+    }
+    let mut at = 5;
+    if bytes.get(..5)? != b"psbt\xff" {
+        return None;
+    }
+    let global = map(bytes, &mut at)?;
+    let inputs = (0..n_in)
+        .map(|_| map(bytes, &mut at))
+        .collect::<Option<Vec<_>>>()?;
+    let outputs = (0..n_out)
+        .map(|_| map(bytes, &mut at))
+        .collect::<Option<Vec<_>>>()?;
+    (at == bytes.len()).then_some(RawPsbt {
+        global,
+        inputs,
+        outputs,
+    })
+}
+
+/// The unsigned transaction as Core's `decodepsbt` writes it: `TxToUniv`
+/// with `include_hex=false` (src/rpc/rawtransaction.cpp), the same object
+/// `decoderawtransaction` answers, less its `hex`.
+pub(crate) fn tx_univ(tx: &Transaction, network: bitcoin::Network) -> Value {
+    crate::rpc::rawtx::decode_transaction_verbose_net(tx, None, None, false, false, network)
+}
+
+/// A script as Core's `ScriptToUniv` (src/core_io.cpp) writes it in
+/// `decodepsbt`. A scriptPubKey (`witness_utxo`, a version 2 output's
+/// `script`) is written with `include_address=true`: `asm`, `desc`, `hex`,
+/// `address` where it has one, and `type`. A redeem or witness script uses
+/// the defaults, `asm`, `hex` and `type`.
+pub(crate) fn script_univ(
+    script: &bitcoin::Script,
+    include_address: bool,
+    network: bitcoin::Network,
+) -> Value {
+    if include_address {
+        return crate::rpc::rawtx::script_pubkey_json(script, network);
+    }
+    json!({
+        "asm": script_to_asm_str(script.as_bytes(), false),
+        "hex": hex::encode(script.as_bytes()),
+        "type": crate::rpc::rawtx::script_type(script),
+    })
+}
+
+/// `final_scriptSig` as Core writes it: `asm` with
+/// `fAttemptSighashDecode=true`, so a signature ends in `[ALL]` and the
+/// like, and `hex`. No `type`.
+pub(crate) fn final_script_sig_univ(script: &bitcoin::Script) -> Value {
+    json!({
+        "asm": script_to_asm_str(script.as_bytes(), true),
+        "hex": hex::encode(script.as_bytes()),
+    })
+}
+
+fn decode_psbt_v0(
+    psbt: &Psbt,
+    raw: &RawPsbt,
+    network: bitcoin::Network,
+) -> Result<Value, (i32, String)> {
     let tx = &psbt.unsigned_tx;
-    let tx_hex = hex::encode(bitcoin::consensus::serialize(tx));
+    // Core's bytes, also for an unsigned transaction with no inputs, the
+    // bytes the PSBT itself holds (`validation::decode`).
+    let tx_hex = hex::encode(crate::validation::decode::serialize_transaction(tx));
 
     let inputs: Vec<Value> = psbt
         .inputs
@@ -395,40 +514,29 @@ fn decode_psbt_v0(psbt: &Psbt) -> Result<Value, (i32, String)> {
             if let Some(ref utxo) = input.witness_utxo {
                 v["witness_utxo"] = json!({
                     "amount": format_amount(utxo.value.to_sat(), default_unit()),
-                    "scriptPubKey": {
-                        "hex": hex::encode(utxo.script_pubkey.as_bytes()),
-                    },
+                    "scriptPubKey": script_univ(&utxo.script_pubkey, true, network),
                 });
             }
-            if !input.partial_sigs.is_empty() {
-                let sigs: Vec<Value> = input
-                    .partial_sigs
-                    .iter()
-                    .map(|(pk, sig)| {
-                        json!({
-                            "pubkey": pk.to_string(),
-                            "signature": hex::encode(sig.serialize()),
-                        })
-                    })
-                    .collect();
-                v["partial_signatures"] = json!(sigs);
-            }
             if let Some(ref script) = input.redeem_script {
-                v["redeem_script"] = json!({"hex": hex::encode(script.as_bytes())});
+                v["redeem_script"] = script_univ(script, false, network);
             }
             if let Some(ref script) = input.witness_script {
-                v["witness_script"] = json!({"hex": hex::encode(script.as_bytes())});
+                v["witness_script"] = script_univ(script, false, network);
             }
             if let Some(ref final_sig) = input.final_script_sig {
-                v["final_scriptSig"] = json!({"hex": hex::encode(final_sig.as_bytes())});
+                v["final_scriptSig"] = final_script_sig_univ(final_sig);
             }
             if let Some(ref final_witness) = input.final_script_witness {
                 let items: Vec<String> = final_witness.iter().map(hex::encode).collect();
                 v["final_scriptwitness"] = json!(items);
             }
+            if let Some(map) = raw.inputs.get(i) {
+                psbt_fields::input_fields(map, &mut v, network);
+            }
+            // satd's own, beside Core's fields.
             v["has_utxo"] = json!(input.witness_utxo.is_some() || input.non_witness_utxo.is_some());
-            v["is_final"] = json!(input.final_script_sig.is_some() || input.final_script_witness.is_some());
-            let _ = i; // suppress unused
+            v["is_final"] =
+                json!(input.final_script_sig.is_some() || input.final_script_witness.is_some());
             v
         })
         .collect();
@@ -436,38 +544,68 @@ fn decode_psbt_v0(psbt: &Psbt) -> Result<Value, (i32, String)> {
     let outputs: Vec<Value> = psbt
         .outputs
         .iter()
-        .map(|output| {
+        .enumerate()
+        .map(|(i, output)| {
             let mut v = json!({});
             if let Some(ref script) = output.redeem_script {
-                v["redeem_script"] = json!({"hex": hex::encode(script.as_bytes())});
+                v["redeem_script"] = script_univ(script, false, network);
             }
             if let Some(ref script) = output.witness_script {
-                v["witness_script"] = json!({"hex": hex::encode(script.as_bytes())});
+                v["witness_script"] = script_univ(script, false, network);
+            }
+            if let Some(map) = raw.outputs.get(i) {
+                psbt_fields::output_fields(map, &mut v);
             }
             v
         })
         .collect();
 
-    Ok(json!({
-        "tx": {
-            "txid": tx.compute_txid().to_string(),
-            "version": tx.version.0,
-            "locktime": tx.lock_time.to_consensus_u32(),
-            "vin": tx.input.len(),
-            "vout": tx.output.len(),
-        },
+    let mut out = json!({
+        "tx": tx_univ(tx, network),
+        // satd's own: the unsigned transaction's bytes.
         "tx_hex": tx_hex,
+        "psbt_version": 0,
         "inputs": inputs,
         "outputs": outputs,
-        // Core emits `fee` once every input's UTXO is present, and omits it
-        // otherwise. This was an unconditional `null`, so a fully-populated
-        // PSBT still reported no fee — the number a signer most wants before
-        // committing.
-        "fee": match psbt_fee(psbt) {
-            Some(fee) => format_amount(fee.to_sat(), default_unit()),
-            None => Value::Null,
-        },
-    }))
+    });
+    psbt_fields::global_fields(&raw.global, &mut out);
+    // Core writes `fee` only when every input's UTXO is known, and then as
+    // inputs minus outputs, negative if the outputs are more.
+    if let Some(fee) = decode_fee(psbt) {
+        out["fee"] = crate::rpc::amounts::format_signed_amount(fee, default_unit());
+    }
+    Ok(out)
+}
+
+/// `decodepsbt`'s `fee`, as Core's `DecodePSBT` computes it: every input's
+/// UTXO known (as [`total_input_value`] reads them), each amount and running
+/// total within `MoneyRange`, and inputs minus outputs, which may be
+/// negative.
+fn decode_fee(psbt: &Psbt) -> Option<i64> {
+    signed_fee(
+        input_values(psbt)?,
+        psbt.unsigned_tx.output.iter().map(|o| o.value),
+    )
+}
+
+/// Core's `MAX_MONEY`.
+const MAX_MONEY: Amount = Amount::from_sat(21_000_000 * 100_000_000);
+
+/// Inputs minus outputs, when each amount and each running total is within
+/// Core's `MoneyRange`.
+pub(crate) fn signed_fee(
+    inputs: impl IntoIterator<Item = Amount>,
+    outputs: impl IntoIterator<Item = Amount>,
+) -> Option<i64> {
+    fn sum(amounts: impl IntoIterator<Item = Amount>) -> Option<Amount> {
+        amounts.into_iter().try_fold(Amount::ZERO, |acc, a| {
+            let next = acc.checked_add(a)?;
+            (a <= MAX_MONEY && next <= MAX_MONEY).then_some(next)
+        })
+    }
+    let total_in = sum(inputs)?;
+    let total_out = sum(outputs)?;
+    Some(total_in.to_sat() as i64 - total_out.to_sat() as i64)
 }
 
 /// Total input value, when every input's UTXO is known.
@@ -478,7 +616,15 @@ fn decode_psbt_v0(psbt: &Psbt) -> Result<Value, (i32, String)> {
 /// subset of the inputs is not a smaller truth, it is a wrong number on the
 /// one field a signer checks before committing funds.
 fn total_input_value(psbt: &Psbt) -> Option<Amount> {
-    let mut total = Amount::ZERO;
+    input_values(psbt)?
+        .into_iter()
+        .try_fold(Amount::ZERO, |acc, v| acc.checked_add(v))
+}
+
+/// Each input's previous output value, when every one is known; see
+/// [`total_input_value`].
+fn input_values(psbt: &Psbt) -> Option<Vec<Amount>> {
+    let mut values = Vec::with_capacity(psbt.inputs.len());
     for (i, input) in psbt.inputs.iter().enumerate() {
         let prevout = psbt.unsigned_tx.input.get(i)?.previous_output;
         // Core's `PartiallySignedTransaction::GetInputUTXO` (`src/psbt.cpp`),
@@ -514,9 +660,9 @@ fn total_input_value(psbt: &Psbt) -> Option<Amount> {
             (None, Some(txout)) => txout.value,
             (None, None) => return None,
         };
-        total = total.checked_add(value)?;
+        values.push(value);
     }
-    Some(total)
+    Some(values)
 }
 
 /// The fee this PSBT pays, when it can be known: inputs minus outputs.
@@ -545,15 +691,13 @@ pub fn analyze_psbt(
 }
 
 fn analyze_psbt_v0(psbt: &Psbt) -> Result<Value, (i32, String)> {
-
     let inputs: Vec<Value> = psbt
         .inputs
         .iter()
         .enumerate()
         .map(|(i, input)| {
             let has_utxo = input.witness_utxo.is_some() || input.non_witness_utxo.is_some();
-            let is_final =
-                input.final_script_sig.is_some() || input.final_script_witness.is_some();
+            let is_final = input.final_script_sig.is_some() || input.final_script_witness.is_some();
             let has_sigs = !input.partial_sigs.is_empty();
 
             let next = if is_final {
@@ -573,15 +717,20 @@ fn analyze_psbt_v0(psbt: &Psbt) -> Result<Value, (i32, String)> {
         })
         .collect();
 
-    let all_final = psbt.inputs.iter().all(|i| {
-        i.final_script_sig.is_some() || i.final_script_witness.is_some()
-    });
+    let all_final = psbt
+        .inputs
+        .iter()
+        .all(|i| i.final_script_sig.is_some() || i.final_script_witness.is_some());
 
     let next = if all_final {
         "extractor"
     } else if psbt.inputs.iter().any(|i| !i.partial_sigs.is_empty()) {
         "finalizer"
-    } else if psbt.inputs.iter().all(|i| i.witness_utxo.is_some() || i.non_witness_utxo.is_some()) {
+    } else if psbt
+        .inputs
+        .iter()
+        .all(|i| i.witness_utxo.is_some() || i.non_witness_utxo.is_some())
+    {
         "signer"
     } else {
         "updater"
@@ -706,7 +855,7 @@ pub fn finalize_psbt(
             if extract && complete {
                 let tx = psbt_v2::extract(&finalized)?;
                 Ok(json!({
-                    "hex": hex::encode(bitcoin::consensus::serialize(&tx)),
+                    "hex": hex::encode(crate::validation::decode::serialize_transaction(&tx)),
                     "complete": true,
                 }))
             } else {
@@ -720,19 +869,20 @@ pub fn finalize_psbt(
 }
 
 fn finalize_psbt_v0(mut psbt: Psbt, extract: bool) -> Result<Value, (i32, String)> {
-
     // Attempt to finalize each input from partial_sigs / tap_key_sig
     for input in &mut psbt.inputs {
         try_finalize_input(input);
     }
 
-    let complete = psbt.inputs.iter().all(|i| {
-        i.final_script_sig.is_some() || i.final_script_witness.is_some()
-    });
+    let complete = psbt
+        .inputs
+        .iter()
+        .all(|i| i.final_script_sig.is_some() || i.final_script_witness.is_some());
 
     if extract && complete {
         let tx = psbt.extract_tx_unchecked_fee_rate();
-        let tx_hex = hex::encode(bitcoin::consensus::serialize(&tx));
+        // Core's bytes, also for a transaction with no inputs.
+        let tx_hex = hex::encode(crate::validation::decode::serialize_transaction(&tx));
         Ok(json!({
             "hex": tx_hex,
             "complete": true,
@@ -841,12 +991,9 @@ pub fn convert_to_psbt(
     // from `converttopsbt` and `decoderawtransaction` alike, so `iswitness`
     // means the same thing in both. satd refused the argument here rather
     // than accept a flag it could not honour; now it honours it.
-    let mut tx: Transaction = crate::rpc::rawtx::decode_tx(
-        &tx_bytes,
-        iswitness != Some(true),
-        iswitness != Some(false),
-    )
-    .ok_or((-22i32, "TX decode failed".to_string()))?;
+    let mut tx: Transaction =
+        crate::rpc::rawtx::decode_tx(&tx_bytes, iswitness != Some(true), iswitness != Some(false))
+            .ok_or((-22i32, "TX decode failed".to_string()))?;
 
     // Clear scriptSigs and witnesses for the PSBT unsigned tx
     for input in &mut tx.input {
@@ -860,8 +1007,8 @@ pub fn convert_to_psbt(
         input.witness = Witness::new();
     }
 
-    let psbt = Psbt::from_unsigned_tx(tx)
-        .map_err(|e| (-22, format!("PSBT creation failed: {}", e)))?;
+    let psbt =
+        Psbt::from_unsigned_tx(tx).map_err(|e| (-22, format!("PSBT creation failed: {}", e)))?;
     Ok(Value::String(psbt_to_base64(&psbt)))
 }
 
@@ -893,10 +1040,7 @@ pub fn join_psbts(psbt_b64s: &[String]) -> Result<Value, (i32, String)> {
 }
 
 /// `utxoupdatepsbt` — update PSBT with UTXO data from the node's chain state.
-pub fn utxo_update_psbt(
-    chain_state: &ChainState,
-    psbt_b64: &str,
-) -> Result<Value, (i32, String)> {
+pub fn utxo_update_psbt(chain_state: &ChainState, psbt_b64: &str) -> Result<Value, (i32, String)> {
     let mut psbt = match parse_any(psbt_b64)? {
         Parsed::V0(psbt) => psbt,
         Parsed::V2(raw) => {
@@ -916,13 +1060,15 @@ pub fn utxo_update_psbt(
         .collect();
 
     for (i, input) in psbt.inputs.iter_mut().enumerate() {
-        if input.witness_utxo.is_none() && input.non_witness_utxo.is_none()
-            && let Some(coin) = chain_state.get_coin(&outpoints[i]) {
-                input.witness_utxo = Some(TxOut {
-                    value: Amount::from_sat(coin.amount),
-                    script_pubkey: coin.script_pubkey.clone(),
-                });
-            }
+        if input.witness_utxo.is_none()
+            && input.non_witness_utxo.is_none()
+            && let Some(coin) = chain_state.get_coin(&outpoints[i])
+        {
+            input.witness_utxo = Some(TxOut {
+                value: Amount::from_sat(coin.amount),
+                script_pubkey: coin.script_pubkey.clone(),
+            });
+        }
     }
 
     Ok(Value::String(psbt_to_base64(&psbt)))
@@ -931,6 +1077,27 @@ pub fn utxo_update_psbt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PSBT whose unsigned transaction has no inputs holds it in Core's
+    /// form, without the marker and flag (rust-bitcoin writes and reads the
+    /// global record that way), and `decodepsbt` shows it in that form too.
+    /// The PSBTs are Core v31.1's `converttopsbt` answers for
+    /// `02000000000000000000` and for `createrawtransaction [] [{"data":"00"}]`.
+    #[test]
+    fn a_psbt_of_a_transaction_with_no_inputs_matches_cores() {
+        for (hex_tx, core_psbt) in [
+            ("02000000000000000000", "cHNidP8BAAoCAAAAAAAAAAAAAA=="),
+            (
+                "0200000000010000000000000000036a010000000000",
+                "cHNidP8BABYCAAAAAAEAAAAAAAAAAANqAQAAAAAAAAA=",
+            ),
+        ] {
+            assert_eq!(convert_to_psbt(hex_tx, false, None), Ok(json!(core_psbt)));
+            let decoded = decode_psbt_for(core_psbt, Some(bitcoin::Network::Regtest)).unwrap();
+            assert_eq!(decoded["tx_hex"], json!(hex_tx), "{decoded}");
+            assert_eq!(decoded["tx"]["size"], json!(hex_tx.len() / 2), "{decoded}");
+        }
+    }
 
     /// Core reads a PSBT input's amount through `GetInputUTXO`, which prefers
     /// the `non_witness_utxo` and only after checking its txid against the
@@ -958,7 +1125,10 @@ mod tests {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
-                previous_output: OutPoint { txid: funding_txid, vout: 0 },
+                previous_output: OutPoint {
+                    txid: funding_txid,
+                    vout: 0,
+                },
                 script_sig: ScriptBuf::new(),
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
@@ -968,9 +1138,7 @@ mod tests {
                 script_pubkey: ScriptBuf::new(),
             }],
         };
-        let analyze = |psbt: &Psbt| {
-            analyze_psbt(&psbt_to_base64(psbt), None).expect("analyzes")
-        };
+        let analyze = |psbt: &Psbt| analyze_psbt(&psbt_to_base64(psbt), None).expect("analyzes");
 
         // The honest PSBT: a matching non_witness_utxo, fee 0.01 BTC.
         let mut psbt = bitcoin::Psbt::from_unsigned_tx(unsigned.clone()).unwrap();
@@ -988,7 +1156,11 @@ mod tests {
             script_pubkey: ScriptBuf::new(),
         });
         let out = analyze(&psbt);
-        assert_eq!(out["fee"].to_string(), "0.01000000", "the non_witness_utxo wins: {out}");
+        assert_eq!(
+            out["fee"].to_string(),
+            "0.01000000",
+            "the non_witness_utxo wins: {out}"
+        );
 
         // A non_witness_utxo that is not the transaction being spent: Core
         // returns false from GetInputUTXO and omits the fee entirely.
@@ -1005,7 +1177,10 @@ mod tests {
         let mut psbt = bitcoin::Psbt::from_unsigned_tx(unsigned.clone()).unwrap();
         psbt.inputs[0].non_witness_utxo = Some(other);
         let out = analyze(&psbt);
-        assert!(out["fee"].is_null(), "a mismatched txid has no usable value: {out}");
+        assert!(
+            out["fee"].is_null(),
+            "a mismatched txid has no usable value: {out}"
+        );
 
         // And `estimated_feerate` is never reported: satd cannot dummy-sign,
         // so the only size it has is the unsigned one, and a feerate divided
@@ -1014,5 +1189,261 @@ mod tests {
         psbt.inputs[0].non_witness_utxo = Some(funding);
         let out = analyze(&psbt);
         assert!(out["estimated_feerate"].is_null(), "{out}");
+    }
+
+    /// A version 2 pair of a type Core reads but whose value does not
+    /// parse is shown in `unknown`, not dropped: Core refuses such a PSBT,
+    /// and the operator needs to see the bytes. Here an input's
+    /// `PSBT_IN_WITNESS_UTXO` is one byte, and an output's
+    /// `PSBT_OUT_AMOUNT` three.
+    #[test]
+    fn a_version_2_pair_that_does_not_parse_stays_in_unknown() {
+        let core: Value =
+            serde_json::from_str(include_str!("testdata/core_v32_1_decodepsbt.json")).unwrap();
+        let b64 = core["decodepsbt"]["v2_WPKH_0_created"]["psbt"]
+            .as_str()
+            .unwrap();
+        let mut raw = RawPsbt::parse(&B64.decode(b64).unwrap()).unwrap();
+        raw.inputs[0].set(satd_psbt::raw::RawPair::new(0x01, Vec::new(), vec![0x00]));
+        raw.outputs[0].set(satd_psbt::raw::RawPair::new(
+            0x03,
+            Vec::new(),
+            vec![1, 2, 3],
+        ));
+        let got = decode_psbt_for(
+            &B64.encode(raw.serialize()),
+            Some(bitcoin::Network::Regtest),
+        )
+        .unwrap();
+        assert!(got["inputs"][0].get("witness_utxo").is_none(), "{got}");
+        assert_eq!(got["inputs"][0]["unknown"], json!({ "01": "00" }), "{got}");
+        assert!(got["outputs"][0].get("amount").is_none(), "{got}");
+        assert_eq!(
+            got["outputs"][0]["unknown"],
+            json!({ "03": "010203" }),
+            "{got}"
+        );
+    }
+
+    /// A keyless type with key data beside the keyless pair the decoder
+    /// renders is a second pair, and is shown in `unknown` too.
+    #[test]
+    fn a_keyless_type_with_key_data_stays_in_unknown() {
+        let core: Value =
+            serde_json::from_str(include_str!("testdata/core_v32_1_decodepsbt.json")).unwrap();
+        let b64 = core["decodepsbt"]["v2_WPKH_1_updated"]["psbt"]
+            .as_str()
+            .unwrap();
+        let mut raw = RawPsbt::parse(&B64.decode(b64).unwrap()).unwrap();
+        raw.inputs[0].set(satd_psbt::raw::RawPair::new(0x01, vec![0xaa], vec![0x00]));
+        let got = decode_psbt_for(
+            &B64.encode(raw.serialize()),
+            Some(bitcoin::Network::Regtest),
+        )
+        .unwrap();
+        assert!(got["inputs"][0]["witness_utxo"].is_object(), "{got}");
+        assert_eq!(
+            got["inputs"][0]["unknown"],
+            json!({ "01aa": "00" }),
+            "{got}"
+        );
+    }
+
+    /// A version 2 global pair in a version 0 PSBT, which rust-bitcoin
+    /// accepts and Core refuses, is shown in `unknown`: the version 0
+    /// answer has no field for it.
+    #[test]
+    fn a_version_2_global_pair_in_version_0_stays_in_unknown() {
+        let core: Value =
+            serde_json::from_str(include_str!("testdata/core_v32_1_decodepsbt.json")).unwrap();
+        let b64 = core["decodepsbt"]["v0_WPKH_0_created"]["psbt"]
+            .as_str()
+            .unwrap();
+        let bytes = B64.decode(b64).unwrap();
+        // Its global map holds only the unsigned transaction: magic, key
+        // length, `0x00`, value length, the transaction, then the
+        // separator, before which the new pair goes.
+        let psbt = Psbt::deserialize(&bytes).unwrap();
+        let tx_len = bitcoin::consensus::serialize(&psbt.unsigned_tx).len();
+        let global_len = 5 + 1 + 1 + raw_compact_len(tx_len) + tx_len;
+        assert_eq!(bytes[global_len], 0x00, "the global separator");
+        let mut spliced = bytes[..global_len].to_vec();
+        spliced.extend([0x01, 0x02, 0x04, 0x02, 0x00, 0x00, 0x00]);
+        spliced.extend(&bytes[global_len..]);
+        let got = decode_psbt_for(&B64.encode(&spliced), Some(bitcoin::Network::Regtest)).unwrap();
+        assert_eq!(got["unknown"], json!({ "02": "02000000" }), "{got}");
+        assert!(got.get("tx_version").is_none(), "{got}");
+    }
+
+    fn raw_compact_len(n: usize) -> usize {
+        match n {
+            0..=0xfc => 1,
+            0xfd..=0xffff => 3,
+            _ => 5,
+        }
+    }
+
+    /// `decodepsbt` against Bitcoin Core v32.1's own answers: PSBTs its
+    /// wallet built with P2PKH, P2SH-P2WPKH, P2WPKH, P2WSH 2-of-2 and P2TR
+    /// inputs, at each stage from created to finalized
+    /// (`testdata/core_v32_1_decodepsbt.json`, from
+    /// `gen_core_v32_1_decodepsbt.sh`), and the same PSBTs with every field
+    /// its wallet does not write added (`core_v32_1_decodepsbt_fields.json`,
+    /// from `gen_core_v32_1_decodepsbt_fields.py`), as version 0 and
+    /// version 2.
+    ///
+    /// A version 0 answer is Core's exactly, less satd's own `tx_hex`,
+    /// `has_utxo` and `is_final`. A version 2 answer has every field Core
+    /// writes, with Core's value; the fields it adds are the version 2
+    /// ones `CORE_DIFFERENCES.md` lists, and its `tx`, which Core does not
+    /// write for version 2, is Core's version 0 `tx` of the same
+    /// transaction.
+    #[test]
+    fn decodepsbt_matches_core_v32_1() {
+        let mut cases = serde_json::Map::new();
+        for fixture in [
+            include_str!("testdata/core_v32_1_decodepsbt.json"),
+            include_str!("testdata/core_v32_1_decodepsbt_fields.json"),
+        ] {
+            let core: Value = serde_json::from_str(fixture).unwrap();
+            cases.extend(core["decodepsbt"].as_object().unwrap().clone());
+        }
+        assert!(cases.len() >= 60);
+
+        const V2_TOP: &[&str] = &[
+            "tx",
+            "tx_hex",
+            "locktime",
+            "unique_id",
+            "inputs_modifiable",
+            "outputs_modifiable",
+            "has_sighash_single",
+            "fallback_locktime",
+            "silent_payments",
+        ];
+        const V2_INPUT: &[&str] = &[
+            "has_utxo",
+            "is_final",
+            "required_time_locktime",
+            "required_height_locktime",
+            "sp_shares",
+        ];
+        let mut core_v0_tx: std::collections::HashMap<String, Value> = Default::default();
+        for (name, case) in &cases {
+            if name.starts_with("v0_") {
+                let tx = &case["core"]["tx"];
+                core_v0_tx.insert(tx["txid"].as_str().unwrap().to_string(), tx.clone());
+            }
+        }
+        // Core's keys in `want` all appear in `got` with Core's value, and
+        // `got`'s others are among `extra`.
+        fn superset(name: &str, got: &Value, want: &Value, extra: &[&str]) {
+            let (g, w) = (got.as_object().unwrap(), want.as_object().unwrap());
+            for (k, v) in w {
+                assert_eq!(g.get(k), Some(v), "{name}: {k}");
+            }
+            for k in g.keys().filter(|k| !w.contains_key(*k)) {
+                assert!(
+                    extra.contains(&k.as_str()),
+                    "{name}: {k} is not Core's: {got}"
+                );
+            }
+        }
+
+        let mut seen: std::collections::BTreeSet<String> = Default::default();
+        for (name, case) in &cases {
+            let want = &case["core"];
+            let mut got = decode_psbt_for(
+                case["psbt"].as_str().unwrap(),
+                Some(bitcoin::Network::Regtest),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let (gi, wi) = (
+                got["inputs"].as_array().unwrap(),
+                want["inputs"].as_array().unwrap(),
+            );
+            assert_eq!(gi.len(), wi.len(), "{name}");
+            for w in wi.iter().chain(want["outputs"].as_array().unwrap()) {
+                seen.extend(w.as_object().unwrap().keys().cloned());
+            }
+            seen.extend(want.as_object().unwrap().keys().cloned());
+            if want.get("fee").is_none() {
+                seen.insert("no fee".into());
+            }
+            if name.starts_with("v0_") {
+                let obj = got.as_object_mut().unwrap();
+                assert!(obj.remove("tx_hex").is_some(), "{name}");
+                for input in obj["inputs"].as_array_mut().unwrap() {
+                    let input = input.as_object_mut().unwrap();
+                    assert!(
+                        input.remove("has_utxo").is_some() && input.remove("is_final").is_some()
+                    );
+                }
+                assert_eq!(&got, want, "{name}");
+                continue;
+            }
+            let top = |v: &Value| {
+                let mut v = v.clone();
+                let o = v.as_object_mut().unwrap();
+                o.remove("inputs");
+                o.remove("outputs");
+                v
+            };
+            superset(name, &top(&got), &top(want), V2_TOP);
+            for (i, (g, w)) in gi.iter().zip(wi).enumerate() {
+                superset(&format!("{name}: inputs[{i}]"), g, w, V2_INPUT);
+            }
+            let (go, wo) = (
+                got["outputs"].as_array().unwrap(),
+                want["outputs"].as_array().unwrap(),
+            );
+            assert_eq!(go.len(), wo.len(), "{name}");
+            for (i, (g, w)) in go.iter().zip(wo).enumerate() {
+                superset(&format!("{name}: outputs[{i}]"), g, w, &["silent_payment"]);
+            }
+            if got["tx"].is_object() {
+                let txid = got["tx"]["txid"].as_str().unwrap();
+                if let Some(v0) = core_v0_tx.get(txid) {
+                    assert_eq!(&got["tx"], v0, "{name}: version 2 tx");
+                    seen.insert("v2 tx".into());
+                }
+            }
+        }
+        // The corpus covers what it claims to.
+        for f in [
+            "witness_utxo",
+            "non_witness_utxo",
+            "partial_signatures",
+            "sighash",
+            "redeem_script",
+            "witness_script",
+            "bip32_derivs",
+            "final_scriptSig",
+            "final_scriptwitness",
+            "ripemd160_preimages",
+            "sha256_preimages",
+            "hash160_preimages",
+            "hash256_preimages",
+            "taproot_key_path_sig",
+            "taproot_script_path_sigs",
+            "taproot_scripts",
+            "taproot_bip32_derivs",
+            "taproot_internal_key",
+            "taproot_merkle_root",
+            "musig2_participant_pubkeys",
+            "musig2_pubnonces",
+            "musig2_partial_sigs",
+            "proprietary",
+            "unknown",
+            "global_xpubs",
+            "taproot_tree",
+            "script",
+            "amount",
+            "fee",
+            "no fee",
+            "v2 tx",
+        ] {
+            assert!(seen.contains(f), "the corpus has no {f}");
+        }
     }
 }

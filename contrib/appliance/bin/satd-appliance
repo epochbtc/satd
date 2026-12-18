@@ -41,6 +41,7 @@ p2p_port_for() {
         mainnet) echo 8333 ;;
         signet) echo 38333 ;;
         testnet4) echo 48333 ;;
+        testnet5) echo 18353 ;;
         testnet) echo 18333 ;;
         regtest) echo 18444 ;;
         *) die "unknown network: $1" ;;
@@ -174,7 +175,7 @@ cmd_tls() {
 cmd_set_network() {
     need_root set-network "$@"
     local target="${1:-}"
-    [[ -n "$target" ]] || die "usage: satd-appliance set-network <mainnet|signet|testnet4|regtest>"
+    [[ -n "$target" ]] || die "usage: satd-appliance set-network <mainnet|signet|testnet4|testnet5|regtest>"
     p2p_port_for "$target" > /dev/null
 
     if [[ "$target" == "mainnet" ]]; then

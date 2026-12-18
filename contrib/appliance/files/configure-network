@@ -6,7 +6,7 @@
 # the flag systemd passes are both per-network, and a config that says signet
 # under a unit that says nothing starts a mainnet node.
 #
-#   configure-network <mainnet|signet|testnet4|testnet|regtest>
+#   configure-network <mainnet|signet|testnet4|testnet5|testnet|regtest>
 #
 # Idempotent. Does not start or stop anything; the caller owns that.
 
@@ -24,9 +24,10 @@ case "$NETWORK" in
     regtest)  CHAIN_FLAG="--chain=regtest" ;;
     # --chain has no testnet4 selector; the dedicated flag is the only way.
     testnet4) CHAIN_FLAG="--testnet4=1" ;;
+    testnet5) CHAIN_FLAG="--chain=testnet5" ;;
     *)
         echo "configure-network: unknown network '$NETWORK'" >&2
-        echo "configure-network: expected mainnet, signet, testnet4, testnet or regtest" >&2
+        echo "configure-network: expected mainnet, signet, testnet4, testnet5, testnet or regtest" >&2
         exit 2
         ;;
 esac

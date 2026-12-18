@@ -51,7 +51,9 @@
 //! snapshot loads. Different semantics, different consumer, kept in a
 //! separate module to avoid misreads.
 
-use bitcoin::{BlockHash, Network};
+use bitcoin::BlockHash;
+
+use crate::chain::Chain;
 
 /// Hardcoded snapshot anchor. See module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,25 +82,27 @@ pub struct AssumeUtxoData {
 /// Per-network anchor table. Entries are sorted by `height` ascending.
 /// Networks without anchors (signet, regtest, testnet) return empty.
 /// Computed once per call — the inner data lives in static memory.
-pub fn assumeutxo_for_network(network: Network) -> Vec<AssumeUtxoData> {
-    match network {
-        Network::Bitcoin => mainnet_anchors(),
-        _ => Vec::new(),
+pub fn assumeutxo_for_network(chain: Chain) -> Vec<AssumeUtxoData> {
+    match chain {
+        Chain::Main => mainnet_anchors(),
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            Vec::new()
+        }
     }
 }
 
 /// Look up an anchor by block hash. Returns `None` if `blockhash` is
 /// not a recognized AssumeUTXO base for `network`.
-pub fn lookup_by_blockhash(network: Network, blockhash: &BlockHash) -> Option<AssumeUtxoData> {
-    assumeutxo_for_network(network)
+pub fn lookup_by_blockhash(chain: Chain, blockhash: &BlockHash) -> Option<AssumeUtxoData> {
+    assumeutxo_for_network(chain)
         .into_iter()
         .find(|d| &d.blockhash == blockhash)
 }
 
 /// Look up an anchor by height. Useful for "do we have a snapshot
 /// available at height N?" queries from operator tooling.
-pub fn lookup_by_height(network: Network, height: u32) -> Option<AssumeUtxoData> {
-    assumeutxo_for_network(network)
+pub fn lookup_by_height(chain: Chain, height: u32) -> Option<AssumeUtxoData> {
+    assumeutxo_for_network(chain)
         .into_iter()
         .find(|d| d.height == height)
 }
@@ -117,10 +121,9 @@ fn decode_blockhash(hex_str: &str) -> BlockHash {
 }
 
 // ---------------------------------------------------------------------------
-// Mainnet — copied verbatim from Bitcoin Core master at the time of writing.
-// Reference: `bitcoin/bitcoin@HEAD:src/kernel/chainparams.cpp` —
-// `CMainParams::m_assumeutxo_data`. Keep in sync with Core's master at PR
-// review time; values must match byte-for-byte.
+// Mainnet — copied verbatim from Bitcoin Core v32.1:
+// `src/kernel/chainparams.cpp` at tag `v32.1`,
+// `CMainParams::m_assumeutxo_data`. Values must match byte-for-byte.
 // ---------------------------------------------------------------------------
 
 fn mainnet_anchors() -> Vec<AssumeUtxoData> {
@@ -165,6 +168,17 @@ fn mainnet_anchors() -> Vec<AssumeUtxoData> {
                 "e4b90ef9eae834f56c4b64d2d50143cee10ad87994c614d7d04125e2a6025050",
             ),
         },
+        // Added in Core v32.1.
+        AssumeUtxoData {
+            height: 965_000,
+            blockhash: decode_blockhash(
+                "00000000000000000001595977e6000ce56129f5c9b4073e31ccc30b90b97da9",
+            ),
+            nchaintx: 1_429_611_231,
+            hash_serialized_3: decode_sha256(
+                "4a8d794337118c0c615b574f817c7306c687584a537184b8d233df42bf477ec2",
+            ),
+        },
     ]
 }
 
@@ -174,13 +188,13 @@ mod tests {
 
     #[test]
     fn mainnet_has_at_least_one_anchor() {
-        let anchors = assumeutxo_for_network(Network::Bitcoin);
+        let anchors = assumeutxo_for_network(Chain::Main);
         assert!(!anchors.is_empty(), "mainnet should ship with anchors");
     }
 
     #[test]
     fn anchors_sorted_by_height_ascending() {
-        let anchors = assumeutxo_for_network(Network::Bitcoin);
+        let anchors = assumeutxo_for_network(Chain::Main);
         let heights: Vec<u32> = anchors.iter().map(|a| a.height).collect();
         let mut sorted = heights.clone();
         sorted.sort_unstable();
@@ -189,27 +203,26 @@ mod tests {
 
     #[test]
     fn heights_are_unique() {
-        let anchors = assumeutxo_for_network(Network::Bitcoin);
-        let heights: std::collections::HashSet<u32> =
-            anchors.iter().map(|a| a.height).collect();
+        let anchors = assumeutxo_for_network(Chain::Main);
+        let heights: std::collections::HashSet<u32> = anchors.iter().map(|a| a.height).collect();
         assert_eq!(heights.len(), anchors.len());
     }
 
     #[test]
     fn anchor_blockhashes_are_unique() {
-        let anchors = assumeutxo_for_network(Network::Bitcoin);
+        let anchors = assumeutxo_for_network(Chain::Main);
         let hashes: std::collections::HashSet<BlockHash> =
             anchors.iter().map(|a| a.blockhash).collect();
         assert_eq!(hashes.len(), anchors.len(), "duplicate anchor blockhash");
     }
 
     /// Pin EVERY mainnet anchor's full content against Bitcoin Core
-    /// master verbatim. A typo in any of the hex literals would
+    /// v32.1 verbatim (`src/kernel/chainparams.cpp` at tag `v32.1`). A typo in any of the hex literals would
     /// previously panic only on the first runtime lookup; this test
     /// catches the typo in CI before the binary ships.
     #[test]
-    fn all_mainnet_anchors_match_core_master() {
-        let anchors = assumeutxo_for_network(Network::Bitcoin);
+    fn all_mainnet_anchors_match_core_v32_1() {
+        let anchors = assumeutxo_for_network(Chain::Main);
         let expected: &[(u32, &str, u64, &str)] = &[
             (
                 840_000,
@@ -235,6 +248,12 @@ mod tests {
                 1_305_397_408,
                 "e4b90ef9eae834f56c4b64d2d50143cee10ad87994c614d7d04125e2a6025050",
             ),
+            (
+                965_000,
+                "00000000000000000001595977e6000ce56129f5c9b4073e31ccc30b90b97da9",
+                1_429_611_231,
+                "4a8d794337118c0c615b574f817c7306c687584a537184b8d233df42bf477ec2",
+            ),
         ];
         assert_eq!(
             anchors.len(),
@@ -259,11 +278,10 @@ mod tests {
 
     #[test]
     fn lookup_by_blockhash_finds_known_anchor() {
-        let hash: BlockHash =
-            "0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5"
-                .parse()
-                .unwrap();
-        let a = lookup_by_blockhash(Network::Bitcoin, &hash).expect("found");
+        let hash: BlockHash = "0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5"
+            .parse()
+            .unwrap();
+        let a = lookup_by_blockhash(Chain::Main, &hash).expect("found");
         assert_eq!(a.height, 840_000);
     }
 
@@ -274,25 +292,41 @@ mod tests {
         // entries share the same hash (also caught by
         // `anchor_blockhashes_are_unique`, but having a positive lookup
         // test in addition to the negative-uniqueness one is cheap).
-        for anchor in assumeutxo_for_network(Network::Bitcoin) {
-            let found = lookup_by_blockhash(Network::Bitcoin, &anchor.blockhash)
+        for anchor in assumeutxo_for_network(Chain::Main) {
+            let found = lookup_by_blockhash(Chain::Main, &anchor.blockhash)
                 .expect("lookup_by_blockhash must find every anchor");
             assert_eq!(found.height, anchor.height);
         }
     }
 
+    /// Core v32.1's 965,000 anchor, found both ways: a snapshot based on
+    /// this block is the one `loadtxoutset` and `--fast-start` accept.
+    #[test]
+    fn mainnet_965000_anchor_is_core_v32_1() {
+        let hash: BlockHash = "00000000000000000001595977e6000ce56129f5c9b4073e31ccc30b90b97da9"
+            .parse()
+            .unwrap();
+        let a = lookup_by_blockhash(Chain::Main, &hash).expect("965,000 anchor");
+        assert_eq!(a.height, 965_000);
+        assert_eq!(a.nchaintx, 1_429_611_231);
+        assert_eq!(
+            hex::encode(a.hash_serialized_3),
+            "4a8d794337118c0c615b574f817c7306c687584a537184b8d233df42bf477ec2"
+        );
+        assert_eq!(lookup_by_height(Chain::Main, 965_000), Some(a));
+    }
+
     #[test]
     fn lookup_by_blockhash_returns_none_for_unknown() {
-        let hash: BlockHash =
-            "0000000000000000000000000000000000000000000000000000000000000001"
-                .parse()
-                .unwrap();
-        assert!(lookup_by_blockhash(Network::Bitcoin, &hash).is_none());
+        let hash: BlockHash = "0000000000000000000000000000000000000000000000000000000000000001"
+            .parse()
+            .unwrap();
+        assert!(lookup_by_blockhash(Chain::Main, &hash).is_none());
     }
 
     #[test]
     fn non_mainnet_networks_have_no_anchors() {
-        for net in [Network::Testnet, Network::Signet, Network::Regtest] {
+        for net in [Chain::Testnet3, Chain::Signet, Chain::Regtest] {
             assert!(
                 assumeutxo_for_network(net).is_empty(),
                 "{net:?} should have no AssumeUTXO anchors"

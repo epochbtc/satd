@@ -101,6 +101,67 @@ Consequences of the single instance:
 - RocksDB keeps many SST files mmapped. Budget `LimitNOFILE=65536` at
   minimum. The systemd unit and the Docker image both pre-set this.
 
+### File descriptors
+
+At startup satd works out how many descriptors it needs, as Bitcoin Core
+does in `AppInitParameterInteraction`:
+
+```text
+needs    = 151                              base: stdio, logs, block and undo files,
+                                            RocksDB's WAL/MANIFEST/LOG, runtime
+         + maxopenfiles                     RocksDB table files (when > 0; default 2048)
+         + 8                                addnode peers
+         + max(1, bind + whitebind)         P2P listeners
+         + 1 with listenonion               Tor control
+         + 2 with nap                       attestation pulls
+         + 101 per RPC listener             plain (2 by default), TLS, read-only, read-only TLS
+         + Esplora:     listeners + esploramaxsockets
+                        (esploramaxconns + esplorasseconns if 0)
+         + Electrum:    listeners + electrummaxconns
+         + Stratum:     listeners + stratummaxconns
+         + events gRPC: 1 + eventsgrpcmaxconns
+         + streamws:    1 + streamwsmaxsockets (streamwsmaxconns if 0)
+         + MCP HTTP:    1 + 128
+         + metrics:     1 + 64, and 1 + 64 for its TLS listener
+         + 1 per ZMQ endpoint
+total    = needs + maxconnections
+```
+
+Only enabled surfaces count. When an Esplora or streamws socket cap is `0`,
+its connection caps are counted instead (for Esplora, requests in flight plus
+SSE streams): they bound the sockets holding a request or a stream, though
+not idle ones. A cap that is off with nothing to fall back on
+(`maxopenfiles=-1`, or a socket cap and its connection caps all `0`) counts
+nothing, and neither do ZMQ subscribers or an AssumeUTXO background
+chainstate.
+
+The caps in the formula (`maxopenfiles` and the connection and socket caps)
+count at their value when set on the command line or in `bitcoin.conf`. A
+cap left at its default counts only a floor of 64 (or its default, if
+smaller) toward the hard minimum. With the defaults the hard minimum is 491
+and `total` is 3,435.
+
+satd raises the soft `RLIMIT_NOFILE` to `total`, never past the hard limit,
+and then, in Core's order:
+
+1. If the result is below the hard minimum, it refuses to start with
+   `Not enough file descriptors available. X available, Y required.`
+2. `maxconnections` is lowered to what is left, if it must be, with
+   `Reducing -maxconnections from X to Y, because of system limitations.`
+3. The caps left at their defaults share what remains, each in proportion
+   to its default less its floor, and each one lowered is logged the same
+   way (`Reducing -maxopenfiles from 2048 to 288, ...`). Under a limit of
+   1,024 a default node keeps its 200 peers and runs with 288 RocksDB table
+   files and 172 Esplora sockets.
+
+The log line `Using at most N automatic connections (M file descriptors
+available)` reports the outcome. A SIGHUP keeps the startup split: caps
+still at their defaults keep their fitted values, and a raised
+`maxconnections` is fitted into the room the peers had. Unlike Core, satd
+does not refuse to start because a raised listener cap (Core's
+`-rpcmaxconnections`) is what does not fit; a cap that is set and does not
+fit fails step 1.
+
 ## Signals
 
 | Signal | Behaviour |
@@ -467,9 +528,14 @@ request that reaches into the most recent 288 blocks is clamped to them. A
 manual pruner reports `automatic_pruning: false` and no `prune_target_size`
 in `getblockchaininfo`.
 
-Indexes that scan historical blocks (`--txindex`, `--addressindex`,
-`--blockfilterindex`) require unpruned blocks. satd refuses to start
-with a conflicting combination, as Core does.
+`--txindex` requires unpruned blocks, and satd refuses to start with it
+and pruning, as Core does. `--addressindex`, `--blockfilterindex` and
+`--silentpaymentindex` run with pruning. While one of them backfills
+(`backfillindex`, running or paused), it holds a prune lock at the lowest
+height it will still read, as Core's indexes do: neither automatic pruning
+nor `pruneblockchain` deletes that block or the 10 below it. A backfill
+that needs blocks already pruned is refused with Core's "best block of the
+index goes beyond pruned data" reason; cancel it with `cancelindex`.
 
 ## Reproducible build via Nix
 
@@ -520,6 +586,7 @@ rustup and the flake read it; there is no second place to update.
 | RocksDB native code | The flake links nixpkgs's pre-built `rocksdb` (via `ROCKSDB_LIB_DIR` / `ROCKSDB_INCLUDE_DIR`) instead of the C++ tree vendored by librocksdb-sys. nixpkgs builds rocksdb portably, without `-march=native`, so CPU variance across runners does not affect the output. The trade-off is a minor version mismatch between librocksdb-sys's pinned 10.4.2 and whatever nixpkgs ships; bindings are regenerated either way, and major API drift would surface as a compile error. |
 | `cc-rs` C/C++ compiles (secp256k1, zstd, lz4) | Compiler version pinned via nixpkgs; `SOURCE_DATE_EPOCH` respected by cc-rs for any timestamped output. |
 | `libbitcoinkernel-sys` cmake build of Bitcoin Core's kernel | Compiler pinned via nixpkgs, Boost headers from nixpkgs `boost`. The vendored Core tree is not a git checkout, so Core's build-info step embeds no commit, and its `-fmacro-prefix-map` maps the source path out of `__FILE__`. |
+| The commit in a development version | A release version (`0.8.0`) embeds nothing from git. A development version (`0.8.0-pre`) reports the commit it was built from (`0.8.0-pre-abcd123`), which `build.rs` takes from `SATD_BUILD_COMMIT` or, failing that, from git. The flake's source has no `.git`, so a development build from it carries no commit unless `SATD_BUILD_COMMIT` is set; two builds of one commit report the same version either way. |
 | `OUT_DIR` paths in generated code | crane builds inside a content-addressed `/build/source`; paths are stable across hosts. |
 | jemalloc host probes | jemalloc's `configure` (built by `tikv-jemalloc-sys`, linked into `satd` only) reads the build host's virtual-address width from `cpuid`, which is 48 on most x86_64 CPUs and 57 on CPUs with 5-level paging, plus the page and hugepage sizes. Each value changes the generated code. On x86_64 the flake pins them with `JEMALLOC_SYS_WITH_LG_VADDR=48`, `JEMALLOC_SYS_WITH_LG_PAGE=12` and `JEMALLOC_SYS_WITH_LG_HUGEPAGE=21`, so the binary no longer depends on the CPU that built it. |
 | Linker build-id | `RUSTFLAGS=-C link-arg=-Wl,--build-id=none` drops the per-build random ID. |

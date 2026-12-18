@@ -1,11 +1,11 @@
 use crate::chain::state::ChainState;
 use crate::mempool::pool::Mempool;
 use crate::mining::template::create_template;
-use crate::storage::blockindex::{sub_u256, target_to_difficulty, u256_to_f64};
 use crate::rpc::util::univalue_double;
 use crate::storage::blockindex::BlockStatus;
-use crate::validation::pow::RETARGET_INTERVAL;
-use serde_json::{json, Value};
+use crate::storage::blockindex::{sub_u256, target_to_difficulty, u256_to_f64};
+use crate::validation::pow::difficulty_adjustment_interval;
+use serde_json::{Value, json};
 
 /// Core's `RPC_DESERIALIZATION_ERROR`.
 const RPC_DESERIALIZATION_ERROR: i32 = -22;
@@ -34,16 +34,22 @@ pub fn submit_block(
     // and rejects trailing bytes — a problem for the functional test
     // `interface_http.py`, which sends a 4 MB garbage payload that
     // still starts with a decodable (all-zeros) header + 0 txs.
+    //
+    // The transactions are read as Core's `UnserializeTransaction` reads them
+    // (`validation::decode`). `Block::consensus_decode` read at most
+    // `MAX_VEC_SIZE` bytes; the slice keeps that limit.
     let mut block: bitcoin::Block = {
-        use bitcoin::consensus::Decodable;
-        let mut cursor = std::io::Cursor::new(&block_bytes);
-        bitcoin::Block::consensus_decode(&mut cursor).map_err(|_| decode_failed())?
+        let limit = block_bytes
+            .len()
+            .min(bitcoin::consensus::encode::MAX_VEC_SIZE);
+        crate::validation::decode::read_block(&mut &block_bytes[..limit])
+            .map_err(|_| decode_failed())?
     };
 
     // Core runs `UpdateUncommittedBlockStructures` whenever the parent is in
     // the block index, before the block is processed.
     if let Some(parent) = chain_state.get_block_index(&block.header.prev_blockhash) {
-        fill_witness_reserved_value(&mut block, chain_state.network, parent.height + 1);
+        fill_witness_reserved_value(&mut block, chain_state.chain, parent.height + 1);
     }
 
     // Check PoW before looking up the parent, matching Core's
@@ -92,9 +98,13 @@ pub fn submit_block(
 ///
 /// Nothing in the block hash covers the coinbase witness, so this changes
 /// neither the header nor the merkle root.
-fn fill_witness_reserved_value(block: &mut bitcoin::Block, network: bitcoin::Network, height: u32) {
+fn fill_witness_reserved_value(
+    block: &mut bitcoin::Block,
+    chain: crate::chain::Chain,
+    height: u32,
+) {
     use crate::validation::block::{has_witness_commitment_output, segwit_active_at};
-    if !has_witness_commitment_output(block) || !segwit_active_at(network, height) {
+    if !has_witness_commitment_output(block) || !segwit_active_at(chain, height) {
         return;
     }
     let Some(coinbase) = block.txdata.first_mut() else {
@@ -134,7 +144,11 @@ pub(crate) fn rejection_answer(
             let invalid = chain_state
                 .get_block_index(hash)
                 .is_some_and(|entry| entry.status == BlockStatus::Invalid);
-            let answer = if invalid { "duplicate-invalid" } else { "duplicate" };
+            let answer = if invalid {
+                "duplicate-invalid"
+            } else {
+                "duplicate"
+            };
             Ok(Value::String(answer.to_string()))
         }
         E::DecodeFailed => Err((RPC_DESERIALIZATION_ERROR, e.to_string())),
@@ -174,11 +188,18 @@ pub fn generate_to_address(
     max_tries: u64,
     stop: &dyn Fn() -> bool,
 ) -> Result<Value, (i32, String)> {
-    let hashes = crate::mining::miner::mine_blocks_until(chain_state, mempool, address, nblocks, max_tries, stop)
-        .map_err(|e| match &e {
-            crate::mining::miner::MineError::BadAddress(_) => (-5, format!("Invalid address: {e}")),
-            _ => (-1, e.to_string()),
-        })?;
+    let hashes = crate::mining::miner::mine_blocks_until(
+        chain_state,
+        mempool,
+        address,
+        nblocks,
+        max_tries,
+        stop,
+    )
+    .map_err(|e| match &e {
+        crate::mining::miner::MineError::BadAddress(_) => (-5, format!("Invalid address: {e}")),
+        _ => (-1, e.to_string()),
+    })?;
 
     Ok(json!(hashes))
 }
@@ -199,14 +220,18 @@ pub fn generate_to_descriptor(
     // names `scantxoutset` — so `generatetodescriptor` refused every
     // key-based descriptor Core accepts, under the wrong code, in a message
     // about a different RPC.
-    let script = crate::rpc::descriptor::descriptor_to_coinbase_script(
-        descriptor,
-        chain_state.network,
-    )?;
+    let script =
+        crate::rpc::descriptor::descriptor_to_coinbase_script(descriptor, chain_state.network())?;
 
-    let hashes =
-        crate::mining::miner::mine_blocks_to_script_until(chain_state, mempool, script, nblocks, max_tries, stop)
-        .map_err(|e| (-1, e.to_string()))?;
+    let hashes = crate::mining::miner::mine_blocks_to_script_until(
+        chain_state,
+        mempool,
+        script,
+        nblocks,
+        max_tries,
+        stop,
+    )
+    .map_err(|e| (-1, e.to_string()))?;
 
     Ok(json!(hashes))
 }
@@ -240,18 +265,50 @@ pub fn generate_block(
 /// cannot know is current. Test chains skip both (`IsTestChain`), which keeps
 /// a lone regtest or signet miner working.
 pub fn template_gate(
-    network: bitcoin::Network,
+    chain: crate::chain::Chain,
     connections: usize,
     initial_block_download: bool,
 ) -> Result<(), (i32, String)> {
-    if network != bitcoin::Network::Bitcoin {
-        return Ok(());
+    use crate::chain::Chain;
+    match chain {
+        Chain::Main => {}
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet | Chain::Regtest => {
+            return Ok(());
+        }
     }
     if connections == 0 {
         return Err((-9, "satd is not connected!".to_string()));
     }
     if initial_block_download {
-        return Err((-10, "satd is in initial sync and waiting for blocks...".to_string()));
+        return Err((
+            -10,
+            "satd is in initial sync and waiting for blocks...".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// BIP 54's deployment name, as Core #35793 gives it (`consensuscleanup`).
+pub const CONSENSUS_CLEANUP_RULE: &str = "consensuscleanup";
+
+/// Core's refusal of a `getblocktemplate` client that does not name an
+/// active deployment which is not an optional rule (`rpc/mining.cpp`,
+/// `RPC_INVALID_PARAMETER`): with BIP 54 enforced (testnet5, regtest under
+/// `-test=bip54`) the client must list `consensuscleanup` in `rules`, since
+/// the coinbase it builds has to carry BIP 54's lock time and sequence.
+/// `client_rules` are the strings of the request's `rules` array. Other
+/// chains have no such deployment and refuse nothing here.
+pub fn check_client_rules(
+    chain: crate::chain::Chain,
+    client_rules: &[&str],
+) -> Result<(), (i32, String)> {
+    if crate::validation::pow::enforces_bip54(chain)
+        && !client_rules.contains(&CONSENSUS_CLEANUP_RULE)
+    {
+        return Err((
+            -8,
+            format!("Support for '{CONSENSUS_CLEANUP_RULE}' rule requires explicit client support"),
+        ));
     }
     Ok(())
 }
@@ -262,17 +319,27 @@ pub fn template_gate(
 /// does, and a template that fails is an error with Core's message rather
 /// than work for a miner (`mining::validity`). The script-level check follows
 /// in the background, once per tip.
-pub fn get_block_template(chain_state: &ChainState, mempool: &Mempool) -> Result<Value, (i32, String)> {
+pub fn get_block_template(
+    chain_state: &ChainState,
+    mempool: &Mempool,
+) -> Result<Value, (i32, String)> {
     use crate::mining::validity::{Check, CheckOrigin};
     let template = create_template(chain_state, mempool);
-    let outcome = crate::mining::validity::check_template(chain_state, &template, Check::Structural);
-    chain_state.template_validity().record(Check::Structural, &outcome, CheckOrigin::GetBlockTemplate);
+    let outcome =
+        crate::mining::validity::check_template(chain_state, &template, Check::Structural);
+    chain_state.template_validity().record(
+        Check::Structural,
+        &outcome,
+        CheckOrigin::GetBlockTemplate,
+    );
     if let crate::chain::state::TemplateVerdict::Invalid(reason) = &outcome.verdict {
         return Err((-1, format!("TestBlockValidity failed: {reason}")));
     }
-    chain_state.template_validity().queue_full_check_for_gbt(&template);
+    chain_state
+        .template_validity()
+        .queue_full_check_for_gbt(&template);
     let pre_segwit =
-        !crate::validation::block::segwit_active_at(chain_state.network, template.height);
+        !crate::validation::block::segwit_active_at(chain_state.chain, template.height);
     let scale = crate::validation::block::WITNESS_SCALE_FACTOR as u64;
 
     // Core's `setTxIndex`: each transaction's place in the block, the
@@ -299,7 +366,7 @@ pub fn get_block_template(chain_state: &ChainState, mempool: &Mempool) -> Result
             json!({
                 "data": hex::encode(&raw),
                 "txid": txid.to_string(),
-                "hash": ttx.tx.compute_wtxid().to_string(),
+                "hash": crate::validation::decode::wtxid(&ttx.tx).to_string(),
                 "depends": depends,
                 "fee": ttx.fee,
                 // Core reports each transaction's sigop cost so a client that
@@ -322,13 +389,18 @@ pub fn get_block_template(chain_state: &ChainState, mempool: &Mempool) -> Result
     // witness commitment (#548). Stock regtest activates segwit at genesis;
     // `-testactivationheight=segwit@N` is what makes the pre-segwit shape
     // reachable.
-    let rules: Vec<&str> = if pre_segwit {
+    let mut rules: Vec<&str> = if pre_segwit {
         vec!["csv"]
     } else {
         // Core marks segwit with `!`: a client that does not understand the
         // rule must not use the template as-is (BIP 9 / BIP 22).
         vec!["csv", "!segwit", "taproot"]
     };
+    // BIP 54 after the fixed rules, where Core lists its active versionbits
+    // deployments, with `!`: it is not an optional rule (#35793).
+    if crate::validation::pow::bip54_active_at(chain_state.chain, template.height) {
+        rules.push("!consensuscleanup");
+    }
     let mut result = json!({
         "version": template.version,
         "rules": rules,
@@ -367,15 +439,15 @@ pub fn get_block_template(chain_state: &ChainState, mempool: &Mempool) -> Result
 /// `getmininginfo.next`: the block after `tip` as Core's
 /// `NextEmptyBlockIndex` builds it — timestamped `max(MTP + 1, now)` on the
 /// node clock, with the `nBits` that timestamp requires.
-fn next_block_info(chain_state: &ChainState, tip: &crate::storage::blockindex::BlockIndexEntry) -> Value {
+fn next_block_info(
+    chain_state: &ChainState,
+    tip: &crate::storage::blockindex::BlockIndexEntry,
+) -> Value {
     let now = u32::try_from(crate::time::now_secs()).unwrap_or(u32::MAX);
     let time = now.max(crate::rpc::blockchain::block_median_time(chain_state, tip) + 1);
-    let bits = crate::validation::pow::next_bits(
-        chain_state.network,
-        tip,
-        time,
-        |hash| chain_state.get_block_index(hash),
-    )
+    let bits = crate::validation::pow::next_bits(chain_state.chain, tip, time, |hash| {
+        chain_state.get_block_index(hash)
+    })
     .unwrap_or(tip.header.bits);
     json!({
         "height": tip.height + 1,
@@ -396,13 +468,7 @@ pub fn get_mining_info(chain_state: &ChainState, mempool: &Mempool) -> Value {
         .unwrap_or(0.0);
     let hashps = get_network_hash_ps(chain_state, 120, -1).unwrap_or(0.0);
 
-    let chain = match chain_state.network {
-        bitcoin::Network::Regtest => "regtest",
-        bitcoin::Network::Testnet => "test",
-        bitcoin::Network::Testnet4 => "testnet4",
-        bitcoin::Network::Signet => "signet",
-        bitcoin::Network::Bitcoin => "main",
-    };
+    let chain = chain_state.chain.chain_name();
 
     let pooledtx = mempool.info().size;
 
@@ -470,7 +536,10 @@ pub fn get_network_hash_ps(
     height: i64,
 ) -> Result<f64, (i32, String)> {
     if nblocks < -1 || nblocks == 0 {
-        return Err((-8, "Invalid nblocks. Must be a positive number or -1.".to_string()));
+        return Err((
+            -8,
+            "Invalid nblocks. Must be a positive number or -1.".to_string(),
+        ));
     }
     let tip_height = chain_state.tip_height();
     if height < -1 || height > i64::from(tip_height) {
@@ -480,7 +549,11 @@ pub fn get_network_hash_ps(
     // Core indexes the active chain for an explicit height and takes the tip
     // otherwise; from there it walks parent pointers, which is what the rest
     // of this function does.
-    let at_height = if height >= 0 { height as u32 } else { tip_height };
+    let at_height = if height >= 0 {
+        height as u32
+    } else {
+        tip_height
+    };
     let Some(hash) = chain_state.get_block_hash_by_height(at_height) else {
         return Ok(0.0);
     };
@@ -493,7 +566,7 @@ pub fn get_network_hash_ps(
     }
 
     let mut lookup = if nblocks == -1 {
-        i64::from(pb.height % difficulty_adjustment_interval(chain_state.network) + 1)
+        i64::from(pb.height % difficulty_adjustment_interval(chain_state.chain) + 1)
     } else {
         nblocks
     };
@@ -522,18 +595,6 @@ pub fn get_network_hash_ps(
     Ok(work / f64::from(max_time - min_time))
 }
 
-/// Core's `DifficultyAdjustmentInterval()`: `nPowTargetTimespan /
-/// nPowTargetSpacing`. Two weeks of ten-minute blocks (2016) everywhere but
-/// regtest, whose timespan is one day (144, `chainparams.cpp`). Regtest never
-/// retargets, but `getnetworkhashps -1` still measures its window in these
-/// units.
-fn difficulty_adjustment_interval(network: bitcoin::Network) -> u32 {
-    match network {
-        bitcoin::Network::Regtest => 144,
-        _ => RETARGET_INTERVAL,
-    }
-}
-
 /// Handle `getblocktemplate` in proposal mode (BIP 22/23).
 ///
 /// Decodes the proposed block from `hex_data`, validates it against the
@@ -543,9 +604,9 @@ pub fn get_block_template_proposal(
     chain_state: &ChainState,
     hex_data: &str,
 ) -> Result<Value, (i32, String)> {
-    let block_bytes = hex::decode(hex_data)
-        .map_err(|_| (-22, "Block decode failed".to_string()))?;
-    let block: bitcoin::Block = bitcoin::consensus::deserialize(&block_bytes)
+    let block_bytes =
+        hex::decode(hex_data).map_err(|_| (-22, "Block decode failed".to_string()))?;
+    let block: bitcoin::Block = crate::validation::decode::deserialize_block(&block_bytes)
         .map_err(|_| (-22, "Block decode failed".to_string()))?;
 
     // Core's `BIP22ValidationResult`: a valid proposal is JSON null, an
@@ -568,9 +629,8 @@ pub fn submit_header(chain_state: &ChainState, hex_header: &str) -> Result<Value
     // Core's `submitheader` accepts the full block hex (or just the 80-byte
     // header). `bitcoin::consensus::deserialize` enforces an exact-size
     // match, so trim to the first 80 bytes.
-    let header: bitcoin::block::Header =
-        bitcoin::consensus::deserialize(&header_bytes[..80])
-            .map_err(|_| "Header decode failed".to_string())?;
+    let header: bitcoin::block::Header = bitcoin::consensus::deserialize(&header_bytes[..80])
+        .map_err(|_| "Header decode failed".to_string())?;
     chain_state
         .accept_header(&header)
         .map_err(|e| e.to_string())?;

@@ -62,6 +62,10 @@ SCOPE_FILE="$MUTANTS_OUT/scope"
 
 # The consensus-critical scope of the nightly run: script and transaction
 # evaluation, block validation and connection, chain state, and the mempool.
+# The report job in .github/workflows/mutants.yml checks out only these
+# directories (and scripts/mutants): widen its sparse-checkout with them, or
+# report.py cannot read a new directory's lines and reports every mutant in
+# it as new.
 NIGHTLY_GLOBS=(
     'consensus/src/**'
     'node/src/validation/**'
@@ -160,6 +164,10 @@ merge() {
 mode="${1:-}"
 file_args=()
 for g in "${NIGHTLY_GLOBS[@]}"; do file_args+=(--file "$g"); done
+# Test modules kept in their own files (`#[path = "..._tests.rs"]`) match the
+# globs, and cargo-mutants mutates their helper functions: a missed mutant
+# there says nothing about the code under test.
+file_args+=(--exclude '**/*_tests.rs')
 scope_args=()
 note=""
 cd "$REPO_ROOT"

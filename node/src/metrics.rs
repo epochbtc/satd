@@ -27,11 +27,11 @@
 //! once emitted, metric names and label dimensions should not change in
 //! incompatible ways.
 
-use bitcoin::Network;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
 use crate::mempool::pool::Mempool;
 use crate::net::manager::PeerManager;
@@ -49,13 +49,12 @@ pub struct MetricsContext {
     pub chain_state: Arc<ChainState>,
     pub mempool: Arc<Mempool>,
     pub peer_manager: Arc<PeerManager>,
-    pub network: Network,
+    pub chain: Chain,
     pub start_time: Instant,
     pub version: &'static str,
     /// Subscription registry handle for active-subscribers gauge.
     /// Optional so test backends without a registry still render.
-    pub addr_subs:
-        Option<Arc<crate::index::address::SubscriptionRegistry>>,
+    pub addr_subs: Option<Arc<crate::index::address::SubscriptionRegistry>>,
     /// Address-index runtime config — exposed as an `enabled` gauge
     /// so operators can confirm at a glance which DB-backed indexes
     /// are live.
@@ -86,6 +85,10 @@ pub struct MetricsContext {
     /// families are rendered only while a server is running, so a node with
     /// `--stratum=0` exports none of them rather than zeros.
     pub listeners: Option<Arc<crate::rpc::server::ServerListenerStatus>>,
+    /// The bearer-token store (`-authfile`), for the per-token usage
+    /// counters. `None` without an auth file, in which case those families
+    /// are absent.
+    pub tokens: Option<Arc<satd_auth::TokenStore>>,
 }
 
 impl MetricsContext {
@@ -107,7 +110,7 @@ impl MetricsContext {
         let net_bytes_recv = net_totals.bytes_recv();
         let ping_timeouts = net_totals.ping_timeouts();
         let uptime_secs = self.start_time.elapsed().as_secs();
-        let network_str = network_label(self.network);
+        let network_str = network_label(self.chain);
         let (rss_bytes, vm_bytes) = process_memory().unwrap_or((0, 0));
 
         // Gauges: current chain state.
@@ -224,6 +227,10 @@ impl MetricsContext {
             &[],
             peer_count_v2,
         );
+        render_peer_flags(&mut out, &self.peer_manager.peer_flag_counts());
+        render_peer_survey(&mut out, self.peer_manager.survey_metrics().as_ref());
+        render_crawl(&mut out, self.peer_manager.crawl_metrics().as_ref());
+        render_alt_slots(&mut out, &self.peer_manager.alt_slot_counts());
         metric(
             &mut out,
             "satd_net_bytes_sent_total",
@@ -295,7 +302,10 @@ impl MetricsContext {
                 "BIP 152 cmpctblock messages sent, by kind: announce (a new block pushed to a high-bandwidth peer) or getdata (an answer to MSG_CMPCT_BLOCK).",
                 "counter",
             );
-            for (kind, v) in [("announce", &cb.sent_announce), ("getdata", &cb.sent_getdata)] {
+            for (kind, v) in [
+                ("announce", &cb.sent_announce),
+                ("getdata", &cb.sent_getdata),
+            ] {
                 metric_sample(
                     &mut out,
                     "satd_net_compact_block_sent_total",
@@ -547,13 +557,16 @@ impl MetricsContext {
         let sp_complete = self.chain_state.store_ref().silent_payment_index_complete();
         let sp_cursor = self.chain_state.store_ref().read_sp_backfill_cursor();
         let sp_backfill_ratio =
-            sp_cursor.progress_ratio(crate::index::silent_payments::walk_start(self.network));
+            sp_cursor.progress_ratio(crate::index::silent_payments::walk_start(self.chain));
         let _ = writeln!(
             out,
             "# HELP satd_spindex_backfill_progress_ratio Fraction of the silent-payment-index deferred backfill completed, over the walked span [taproot activation, snapshot]. 1.0 means a deferred backfill ran to completion; 0.0 means no backfill progress and does NOT imply the index is incomplete (an index built inline from genesis needs no backfill and stays at 0.0) - read satd_spindex_synced and satd_spindex_backfill_state to tell those apart; do not alert on this gauge alone."
         );
         let _ = writeln!(out, "# TYPE satd_spindex_backfill_progress_ratio gauge");
-        let _ = writeln!(out, "satd_spindex_backfill_progress_ratio {sp_backfill_ratio}");
+        let _ = writeln!(
+            out,
+            "satd_spindex_backfill_progress_ratio {sp_backfill_ratio}"
+        );
 
         // The three gauges that make the ratio interpretable (#535).
         //
@@ -627,7 +640,10 @@ impl MetricsContext {
         // OP_RETURN pruning (plan §2.13), only on a node that strips or still
         // holds stripped blocks, so a node that never used it exports none.
         if self.chain_state.opreturn_prune_active() {
-            let examined = self.chain_state.opreturn_strip_meta().map_or(0, |m| m.next_height);
+            let examined = self
+                .chain_state
+                .opreturn_strip_meta()
+                .map_or(0, |m| m.next_height);
             // On the HTTP task: the totals as last added up, never a CF scan.
             let summary = self.chain_state.opreturn_strip_summary_last();
             metric(
@@ -689,10 +705,13 @@ impl MetricsContext {
         // Node-health gauges, rendered only when the detector task is running.
         render_health_metrics(&mut out, self.health.as_deref());
         render_assumeutxo_metrics(&mut out, &self.chain_state);
-        self.chain_state.template_validity().render_metrics(&mut out);
+        self.chain_state
+            .template_validity()
+            .render_metrics(&mut out);
 
         // Webhook delivery counters, rendered only when a hook is configured.
         render_webhook_metrics(&mut out, self.webhooks.as_deref());
+        render_token_usage(&mut out, self.tokens.as_deref());
 
         // Transaction-filtering policy metrics (design §10, PR 7c). Extracted to
         // a free function so the I8-invisibility invariant (a node with no
@@ -825,7 +844,12 @@ fn render_stratum(out: &mut String, stats: &crate::stratum::StratumStats) {
         ("rejected", &stats.shares_rejected),
         ("stale", &stats.shares_stale),
     ] {
-        metric_sample(out, "satd_stratum_shares_total", &[("result", result)], v.load(Relaxed));
+        metric_sample(
+            out,
+            "satd_stratum_shares_total",
+            &[("result", result)],
+            v.load(Relaxed),
+        );
     }
     metric(
         out,
@@ -841,7 +865,11 @@ fn render_stratum(out: &mut String, stats: &crate::stratum::StratumStats) {
         "Estimated hashrate of the connected miners, from the difficulty of the shares each had accepted over the last ten minutes.",
         "gauge",
     );
-    let _ = writeln!(out, "satd_stratum_hashrate_hashes_per_second {}", stats.miners.hashrate());
+    let _ = writeln!(
+        out,
+        "satd_stratum_hashrate_hashes_per_second {}",
+        stats.miners.hashrate()
+    );
 }
 
 /// The Core-compatible ZMQ publisher (`-zmqpub*`). Rendered only while it
@@ -915,6 +943,490 @@ fn metric(
 ) {
     metric_header(out, name, help, kind);
     metric_sample(out, name, labels, value);
+}
+
+/// `satd_peer_flagged{flag}` and `satd_peer_fingerprint{family}`: connected
+/// peers per behaviour flag and per observed implementation family, from
+/// the last evaluation. Every series is emitted, zeros included, so an
+/// alert on one never reads "no data". No addresses.
+fn render_peer_flags(out: &mut String, counts: &crate::net::flags::FlagCounts) {
+    use crate::net::fingerprint::Family;
+    use crate::net::flags::Flag;
+    metric_header(
+        out,
+        "satd_peer_flagged",
+        "Connected peers carrying each behaviour flag (C crawler, S spy, F fingerprint mismatch, A addr abuse, H height lie, N notfound pattern, T stalling).",
+        "gauge",
+    );
+    for (flag, n) in Flag::ALL.iter().zip(counts.flagged) {
+        let code = flag.code().to_string();
+        metric_sample(
+            out,
+            "satd_peer_flagged",
+            &[("flag", code.as_str())],
+            n as u64,
+        );
+    }
+    metric_header(
+        out,
+        "satd_peer_fingerprint",
+        "Connected peers by the implementation family their handshake matched; unknown when none matched.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(counts.families) {
+        metric_sample(
+            out,
+            "satd_peer_fingerprint",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+    metric_sample(
+        out,
+        "satd_peer_fingerprint",
+        &[("family", "unknown")],
+        counts.unknown as u64,
+    );
+    metric_header(
+        out,
+        "satd_peer_fingerprint_claimed",
+        "Connected peers no row matched whose user agent names this family: counted as unknown under satd_peer_fingerprint, never as the family.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(counts.claimed) {
+        metric_sample(
+            out,
+            "satd_peer_fingerprint_claimed",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+}
+
+/// The network survey (`-peersurvey`): `satd_peer_survey_enabled`, and with
+/// the survey on, its records by observed family, claimed family and fake
+/// claimed family, the closed-early ones, mismatches and v2, the survey
+/// connections and the probe outcomes this run, and with `-countryfile`
+/// its records per country. Each record is in one of the family, claimed,
+/// fake and closed-early series only. Counts only, no address.
+fn render_peer_survey(out: &mut String, m: Option<&crate::net::manager::SurveyMetrics>) {
+    use crate::net::fingerprint::Family;
+    use crate::net::survey::Probe;
+    metric(
+        out,
+        "satd_peer_survey_enabled",
+        "1 when the network survey (-peersurvey) runs.",
+        "gauge",
+        &[],
+        u64::from(m.is_some()),
+    );
+    let Some(m) = m else {
+        return;
+    };
+    metric(
+        out,
+        "satd_peer_survey_records",
+        "Addresses in the network survey's store (peersurvey.dat).",
+        "gauge",
+        &[],
+        m.records as u64,
+    );
+    metric_header(
+        out,
+        "satd_peer_survey_family",
+        "Survey records by the implementation family the handshake matched; unknown when none matched and the user agent names none.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(m.families) {
+        metric_sample(
+            out,
+            "satd_peer_survey_family",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+    metric_sample(
+        out,
+        "satd_peer_survey_family",
+        &[("family", "unknown")],
+        m.unknown as u64,
+    );
+    metric_header(
+        out,
+        "satd_peer_survey_claimed",
+        "Survey records no row matched whose user agent names this family: never counted under satd_peer_survey_family.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(m.claimed) {
+        metric_sample(
+            out,
+            "satd_peer_survey_claimed",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+    metric_header(
+        out,
+        "satd_peer_survey_fake",
+        "Survey records whose user agent names this family on a session no release of it produces (a Core user agent, version and verack only, silent through the wait): never counted under satd_peer_survey_family or satd_peer_survey_claimed.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(m.fake) {
+        metric_sample(
+            out,
+            "satd_peer_survey_fake",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+    metric(
+        out,
+        "satd_peer_survey_closed_early",
+        "Survey records whose peer closed the connection before its handshake transcript settled: no fingerprint, counted under no family.",
+        "gauge",
+        &[],
+        m.closed_early as u64,
+    );
+    metric(
+        out,
+        "satd_peer_survey_closed_early_retries",
+        "Closed-early survey records whose address has a retry scheduled.",
+        "gauge",
+        &[],
+        m.retries_pending as u64,
+    );
+    metric(
+        out,
+        "satd_peer_survey_mismatches",
+        "Survey records whose user agent names one family and handshake matches another.",
+        "gauge",
+        &[],
+        m.mismatches as u64,
+    );
+    metric(
+        out,
+        "satd_peer_survey_v2",
+        "Survey records reached over BIP 324.",
+        "gauge",
+        &[],
+        m.v2 as u64,
+    );
+    // Only with -countryfile, as the crawl's: no series at all without one.
+    if let Some(countries) = &m.countries {
+        metric_header(
+            out,
+            "satd_peer_survey_country",
+            "Survey records by country under -countryfile: an ISO 3166-1 alpha-2 code, other (every country with fewer than -crawlexportmink), unknown (an IP the file has no country for) or onion.",
+            "gauge",
+        );
+        for (country, n) in countries {
+            metric_sample(
+                out,
+                "satd_peer_survey_country",
+                &[("country", country.as_str())],
+                *n as u64,
+            );
+        }
+    }
+    metric_header(
+        out,
+        "satd_peer_survey_connections_total",
+        "Survey connections since start: completed, or failed at the dial or the handshake.",
+        "counter",
+    );
+    metric_sample(
+        out,
+        "satd_peer_survey_connections_total",
+        &[("result", "completed")],
+        m.completed,
+    );
+    metric_sample(
+        out,
+        "satd_peer_survey_connections_total",
+        &[("result", "failed")],
+        m.failed,
+    );
+    metric_header(
+        out,
+        "satd_peer_survey_probes_total",
+        "Survey probes since start, by probe and outcome (answered, silent, disconnected).",
+        "counter",
+    );
+    for (probe, row) in Probe::ALL.iter().zip(m.probe_outcomes) {
+        for (outcome, n) in ["answered", "silent", "disconnected"].iter().zip(row) {
+            metric_sample(
+                out,
+                "satd_peer_survey_probes_total",
+                &[("probe", probe.name()), ("outcome", outcome)],
+                n,
+            );
+        }
+    }
+}
+
+/// The network crawl (`-crawl`): `satd_crawl_enabled`, and with the crawl on
+/// whether it runs, its book per network, the reachable addresses per
+/// network, transport class, observed family, claimed family and fake
+/// claimed family, the closed-early ones, its sessions this run and its own
+/// traffic (apart from `satd_net_bytes_*`). Each reachable address is in
+/// one of the family, claimed, fake and closed-early series only. Counts
+/// only, no address.
+fn render_crawl(out: &mut String, m: Option<&crate::net::manager::CrawlMetrics>) {
+    use crate::net::crawlbook::Network;
+    use crate::net::crawlreport::{DIALLED, Transport};
+    use crate::net::fingerprint::Family;
+    metric(
+        out,
+        "satd_crawl_enabled",
+        "1 when the network crawl (-crawl) is on.",
+        "gauge",
+        &[],
+        u64::from(m.is_some()),
+    );
+    let Some(m) = m else {
+        return;
+    };
+    metric(
+        out,
+        "satd_crawl_running",
+        "1 when crawl sessions may start: not held (initial block download, -connect, networking off) and not stopped.",
+        "gauge",
+        &[],
+        u64::from(m.running),
+    );
+    metric(
+        out,
+        "satd_crawl_stopped",
+        "1 when the crawl stopped after a panic in one of its tasks.",
+        "gauge",
+        &[],
+        u64::from(m.stopped),
+    );
+    let a = &m.aggregate;
+    metric_header(
+        out,
+        "satd_crawl_book_entries",
+        "Addresses in the crawl's book (crawlbook.dat), by network.",
+        "gauge",
+    );
+    for (n, c) in Network::ALL.iter().zip(a.learned) {
+        metric_sample(
+            out,
+            "satd_crawl_book_entries",
+            &[("network", n.name())],
+            c as u64,
+        );
+    }
+    metric_header(
+        out,
+        "satd_crawl_reachable",
+        "Addresses with a completed crawl handshake within the reachable window (-crawlreachablefor), by network.",
+        "gauge",
+    );
+    for (n, c) in DIALLED.iter().zip(a.reachable) {
+        metric_sample(
+            out,
+            "satd_crawl_reachable",
+            &[("network", n.name())],
+            c as u64,
+        );
+    }
+    metric_header(
+        out,
+        "satd_crawl_transport",
+        "Reachable addresses by transport: v2_and_v1, v1_only, v1_v2_untried, v2_only, v2_unconfirmed.",
+        "gauge",
+    );
+    for (t, c) in Transport::ALL.iter().zip(a.transport) {
+        metric_sample(
+            out,
+            "satd_crawl_transport",
+            &[("class", t.name())],
+            c as u64,
+        );
+    }
+    metric(
+        out,
+        "satd_crawl_v2_advertised",
+        "Reachable addresses whose address was advertised with NODE_P2P_V2.",
+        "gauge",
+        &[],
+        a.v2_advertised as u64,
+    );
+    metric_header(
+        out,
+        "satd_crawl_family",
+        "Reachable addresses by the implementation family the handshake matched; unknown when none matched and the user agent names none.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(a.families) {
+        metric_sample(
+            out,
+            "satd_crawl_family",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+    metric_sample(
+        out,
+        "satd_crawl_family",
+        &[("family", "unknown")],
+        a.unknown as u64,
+    );
+    metric_header(
+        out,
+        "satd_crawl_claimed",
+        "Reachable addresses whose handshake matched no family but whose user agent names this one: never counted under satd_crawl_family.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(a.claimed) {
+        metric_sample(
+            out,
+            "satd_crawl_claimed",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+    metric_header(
+        out,
+        "satd_crawl_fake",
+        "Reachable addresses whose last crawl session named this family in its user agent on a session no release of it produces (a Core user agent, version and verack only, silent through the passive wait): never counted under satd_crawl_family or satd_crawl_claimed.",
+        "gauge",
+    );
+    for (family, n) in Family::ALL.iter().zip(a.fake) {
+        metric_sample(
+            out,
+            "satd_crawl_fake",
+            &[("family", family.name())],
+            n as u64,
+        );
+    }
+    metric(
+        out,
+        "satd_crawl_closed_early",
+        "Reachable addresses whose peer closed the last crawl session before its handshake transcript settled: no fingerprint, counted under no family.",
+        "gauge",
+        &[],
+        a.closed_early as u64,
+    );
+    metric(
+        out,
+        "satd_crawl_closed_early_retries",
+        "Crawl book addresses whose last session closed early and that have a retry scheduled.",
+        "gauge",
+        &[],
+        a.retries_pending as u64,
+    );
+    metric(
+        out,
+        "satd_crawl_mismatches",
+        "Reachable addresses whose user agent names one family and handshake matches another.",
+        "gauge",
+        &[],
+        a.mismatches as u64,
+    );
+    // Only with -countryfile: no series at all without one, rather than
+    // series that would read as no nodes anywhere.
+    if let Some(countries) = &a.countries {
+        metric_header(
+            out,
+            "satd_crawl_country",
+            "Reachable addresses by country under -countryfile: an ISO 3166-1 alpha-2 code, other (every country with fewer than -crawlexportmink), unknown (an IP the file has no country for) or onion.",
+            "gauge",
+        );
+        for (country, n) in countries {
+            metric_sample(
+                out,
+                "satd_crawl_country",
+                &[("country", country.as_str())],
+                *n as u64,
+            );
+        }
+    }
+    metric_header(
+        out,
+        "satd_crawl_sessions_total",
+        "Crawl sessions since start: a handshake completed (reached) or not.",
+        "counter",
+    );
+    metric_sample(
+        out,
+        "satd_crawl_sessions_total",
+        &[("result", "reached")],
+        m.reached,
+    );
+    metric_sample(
+        out,
+        "satd_crawl_sessions_total",
+        &[("result", "unreached")],
+        m.unreached,
+    );
+    metric_header(
+        out,
+        "satd_crawl_sessions_in_flight",
+        "Crawl sessions open, clearnet and Tor.",
+        "gauge",
+    );
+    metric_sample(
+        out,
+        "satd_crawl_sessions_in_flight",
+        &[("network", "clearnet")],
+        m.in_flight.0 as u64,
+    );
+    metric_sample(
+        out,
+        "satd_crawl_sessions_in_flight",
+        &[("network", "tor")],
+        m.in_flight.1 as u64,
+    );
+    metric(
+        out,
+        "satd_crawl_bytes_sent_total",
+        "Bytes the crawl's sessions sent, not counted in satd_net_bytes_sent_total.",
+        "counter",
+        &[],
+        m.bytes_sent,
+    );
+    metric(
+        out,
+        "satd_crawl_bytes_recv_total",
+        "Bytes the crawl's sessions received, not counted in satd_net_bytes_recv_total.",
+        "counter",
+        &[],
+        m.bytes_recv,
+    );
+}
+
+/// The alt-slots (`-altslots`): `satd_peer_alt_slots{state}`, matched,
+/// fallback and empty. Nothing with `-altslots=0`. Counts only.
+fn render_alt_slots(out: &mut String, c: &crate::net::manager::AltSlotCounts) {
+    if c.configured == 0 {
+        return;
+    }
+    metric_header(
+        out,
+        "satd_peer_alt_slots",
+        "Alt-slots (-altslots) by state: filled by a peer matching -altprefer, held by an ordinary fallback peer, or empty.",
+        "gauge",
+    );
+    metric_sample(
+        out,
+        "satd_peer_alt_slots",
+        &[("state", "matched")],
+        c.matched as u64,
+    );
+    metric_sample(
+        out,
+        "satd_peer_alt_slots",
+        &[("state", "fallback")],
+        c.fallback as u64,
+    );
+    metric_sample(
+        out,
+        "satd_peer_alt_slots",
+        &[("state", "empty")],
+        c.empty as u64,
+    );
 }
 
 /// Emit the `# HELP` / `# TYPE` pair for a metric family, once.
@@ -1077,6 +1589,38 @@ fn render_webhook_metrics(out: &mut String, metrics: Option<&WebhookMetrics>) {
                 "satd_alertwebhook_queue_depth" => c.queue_depth.load(Ordering::Relaxed),
                 _ if last == 0 => 0,
                 _ => now.saturating_sub(last),
+            };
+            metric_sample(out, name, &labels, value);
+        }
+    }
+}
+
+/// Append the per-token usage counters: requests each bearer token from
+/// `-authfile` charged to its rate budget, and how many were shed, by surface.
+/// Absent without an auth file. A row appears with a token's first request on
+/// a surface, so a family can be present with no samples.
+fn render_token_usage(out: &mut String, tokens: Option<&satd_auth::TokenStore>) {
+    let Some(usage) = tokens.and_then(|t| t.usage()) else {
+        return;
+    };
+    let rows = usage.snapshot();
+    for (name, help) in [
+        (
+            "satd_token_requests_total",
+            "Requests a bearer token charged to its rate budget, by surface; throttled ones included.",
+        ),
+        (
+            "satd_token_throttled_total",
+            "Requests from a bearer token shed for being over its rate limit, by surface.",
+        ),
+    ] {
+        metric_header(out, name, help, "counter");
+        for r in &rows {
+            let labels = [("token", &*r.token), ("surface", r.surface.as_str())];
+            let value = if name == "satd_token_requests_total" {
+                r.requests
+            } else {
+                r.throttled
             };
             metric_sample(out, name, &labels, value);
         }
@@ -1334,13 +1878,14 @@ fn escape_label(v: &str) -> String {
     s
 }
 
-fn network_label(n: Network) -> &'static str {
-    match n {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet",
-        Network::Testnet4 => "testnet4",
-        Network::Signet => "signet",
-        Network::Regtest => "regtest",
+fn network_label(chain: Chain) -> &'static str {
+    match chain {
+        Chain::Main => "mainnet",
+        Chain::Testnet3 => "testnet",
+        Chain::Testnet4 => "testnet4",
+        Chain::Testnet5 => "testnet5",
+        Chain::Signet => "signet",
+        Chain::Regtest => "regtest",
     }
 }
 
@@ -1402,7 +1947,7 @@ impl Answerer {
 pub struct StartupStatus {
     pub progress: Arc<crate::startup_progress::StartupProgress>,
     pub version: &'static str,
-    pub network: Network,
+    pub chain: Chain,
     /// `statuspage=1`. Without it `/status`, `/status.json` and `/status.js`
     /// are this listener's 404, as they are the running node's.
     pub status_page: bool,
@@ -1507,7 +2052,7 @@ async fn accept_http_limited(
                         }
                         // Back off so a persistent error (fd exhaustion)
                         // does not busy-loop a runtime worker.
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(crate::warn_budget::ACCEPT_ERROR_BACKOFF).await;
                         continue;
                     }
                 };
@@ -1678,7 +2223,7 @@ async fn accept_https(
                         if let Some(suppressed) = accept_errors.tick() {
                             tracing::warn!(error = %e, suppressed, "Metrics HTTPS accept error");
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(crate::warn_budget::ACCEPT_ERROR_BACKOFF).await;
                         continue;
                     }
                 };
@@ -1753,7 +2298,10 @@ async fn accept_https(
     listener
 }
 
-fn respond(answerer: &Answerer, req: hyper::Request<hyper::body::Incoming>) -> hyper::Response<String> {
+fn respond(
+    answerer: &Answerer,
+    req: hyper::Request<hyper::body::Incoming>,
+) -> hyper::Response<String> {
     if req.method() != hyper::Method::GET {
         return plain_response(405, "method not allowed\n");
     }
@@ -1786,7 +2334,7 @@ fn startup_response(status: &StartupStatus, path: &str) -> hyper::Response<Strin
     match path {
         "/metrics" => prometheus_response(render_startup_prometheus(status, &snap)),
         "/status" | "/status.json" | "/status.js" if status.status_page => {
-            let network = crate::status::network_label(status.network);
+            let network = crate::status::network_label(status.chain);
             match path {
                 "/status.js" => page_response(
                     "text/javascript; charset=utf-8",
@@ -1794,18 +2342,27 @@ fn startup_response(status: &StartupStatus, path: &str) -> hyper::Response<Strin
                 ),
                 "/status.json" => {
                     let view = crate::status::startup::view(&snap, status.version, network);
-                    page_response("application/json", crate::status::startup::json(&snap, &view))
+                    page_response(
+                        "application/json",
+                        crate::status::startup::json(&snap, &view),
+                    )
                 }
                 _ => {
                     let view = crate::status::startup::view(&snap, status.version, network);
-                    page_response("text/html; charset=utf-8", crate::status::render::html(&view))
+                    page_response(
+                        "text/html; charset=utf-8",
+                        crate::status::render::html(&view),
+                    )
                 }
             }
         }
         "/healthz" => plain_response(200, "ok\n"),
         "/readyz" => plain_response(
             503,
-            &format!("not ready: {}\n", crate::status::startup::not_ready_reason(&snap)),
+            &format!(
+                "not ready: {}\n",
+                crate::status::startup::not_ready_reason(&snap)
+            ),
         ),
         _ => plain_response(404, "not found\n"),
     }
@@ -1824,7 +2381,10 @@ fn render_startup_prometheus(
         "satd_build_info",
         "Build metadata. Always 1; inspect labels for version and network.",
         "gauge",
-        &[("version", status.version), ("network", network_label(status.network))],
+        &[
+            ("version", status.version),
+            ("network", network_label(status.chain)),
+        ],
         1,
     );
     metric(
@@ -1910,7 +2470,10 @@ fn status_response(ctx: &MetricsContext, path: &str) -> hyper::Response<String> 
                     crate::status::render::json(&snapshot, &view),
                 )
             } else {
-                ("text/html; charset=utf-8", crate::status::render::html(&view))
+                (
+                    "text/html; charset=utf-8",
+                    crate::status::render::html(&view),
+                )
             }
         }
     };
@@ -1941,6 +2504,154 @@ fn plain_response(status: u16, body: &str) -> hyper::Response<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A claimed family is never counted as observed, and a fake or
+    /// closed-early address neither: each has a series of its own, and
+    /// `satd_crawl_family{family="unknown"}` is what none of them names.
+    #[test]
+    fn the_crawl_metrics_keep_claimed_apart_from_observed() {
+        use crate::net::fingerprint::Family;
+        let index = |f: Family| Family::ALL.iter().position(|x| *x == f).unwrap();
+        let mut m = crate::net::manager::CrawlMetrics::default();
+        m.aggregate.families[index(Family::Btcd)] = 2;
+        m.aggregate.unknown = 3;
+        m.aggregate.claimed[index(Family::Core)] = 1;
+        m.aggregate.fake[index(Family::Core)] = 4;
+        m.aggregate.closed_early = 5;
+        m.aggregate.retries_pending = 6;
+        let mut out = String::new();
+        render_crawl(&mut out, Some(&m));
+        for line in [
+            "satd_crawl_family{family=\"core\"} 0",
+            "satd_crawl_family{family=\"btcd\"} 2",
+            "satd_crawl_family{family=\"unknown\"} 3",
+            "satd_crawl_claimed{family=\"core\"} 1",
+            "satd_crawl_claimed{family=\"btcd\"} 0",
+            "satd_crawl_fake{family=\"core\"} 4",
+            "satd_crawl_fake{family=\"btcd\"} 0",
+            "satd_crawl_closed_early 5",
+            "satd_crawl_closed_early_retries 6",
+            "# TYPE satd_crawl_closed_early_retries gauge",
+            "# TYPE satd_crawl_fake gauge",
+            "# TYPE satd_crawl_closed_early gauge",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in:\n{out}");
+        }
+        assert!(!out.contains("satd_crawl_claimed{family=\"unknown\"}"));
+        assert!(!out.contains("satd_crawl_fake{family=\"unknown\"}"));
+    }
+
+    /// `satd_peer_survey_country` carries the survey's folded totals, and
+    /// is absent without `-countryfile`, as the crawl's series is.
+    #[test]
+    fn the_survey_country_series_only_with_a_country_file() {
+        let mut m = crate::net::manager::SurveyMetrics::default();
+        let mut out = String::new();
+        render_peer_survey(&mut out, Some(&m));
+        assert!(!out.contains("satd_peer_survey_country"), "{out}");
+        m.countries = Some(
+            [("NL", 11), ("other", 2), ("unknown", 0), ("onion", 5)]
+                .into_iter()
+                .map(|(k, n)| (k.to_string(), n))
+                .collect(),
+        );
+        let mut out = String::new();
+        render_peer_survey(&mut out, Some(&m));
+        for line in [
+            "# TYPE satd_peer_survey_country gauge",
+            "satd_peer_survey_country{country=\"NL\"} 11",
+            "satd_peer_survey_country{country=\"other\"} 2",
+            "satd_peer_survey_country{country=\"unknown\"} 0",
+            "satd_peer_survey_country{country=\"onion\"} 5",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in:\n{out}");
+        }
+    }
+
+    /// `satd_crawl_country` carries the aggregate's folded totals, and is
+    /// absent without `-countryfile`.
+    #[test]
+    fn the_crawl_country_series_only_with_a_country_file() {
+        let mut m = crate::net::manager::CrawlMetrics::default();
+        let mut out = String::new();
+        render_crawl(&mut out, Some(&m));
+        assert!(!out.contains("satd_crawl_country"), "{out}");
+        m.aggregate.countries = Some(
+            [("DE", 12), ("other", 3), ("unknown", 1), ("onion", 4)]
+                .into_iter()
+                .map(|(k, n)| (k.to_string(), n))
+                .collect(),
+        );
+        let mut out = String::new();
+        render_crawl(&mut out, Some(&m));
+        for line in [
+            "# TYPE satd_crawl_country gauge",
+            "satd_crawl_country{country=\"DE\"} 12",
+            "satd_crawl_country{country=\"other\"} 3",
+            "satd_crawl_country{country=\"unknown\"} 1",
+            "satd_crawl_country{country=\"onion\"} 4",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in:\n{out}");
+        }
+    }
+
+    /// The survey's and the connected peers' metrics keep a claimed
+    /// family apart from the observed ones as the crawl's do: the record
+    /// or peer is `unknown` under the family series, and only the claimed
+    /// series names its family.
+    #[test]
+    fn the_survey_and_peer_metrics_keep_claimed_apart_from_observed() {
+        use crate::net::fingerprint::{Confidence, Family, Fingerprint};
+        let index = |f: Family| Family::ALL.iter().position(|x| *x == f).unwrap();
+        let mut m = crate::net::manager::SurveyMetrics::default();
+        m.families[index(Family::Btcd)] = 2;
+        m.unknown = 3;
+        m.claimed[index(Family::Core)] = 1;
+        m.fake[index(Family::Core)] = 4;
+        m.closed_early = 5;
+        m.retries_pending = 6;
+        let mut out = String::new();
+        render_peer_survey(&mut out, Some(&m));
+        for line in [
+            "satd_peer_survey_family{family=\"core\"} 0",
+            "satd_peer_survey_family{family=\"unknown\"} 3",
+            "satd_peer_survey_claimed{family=\"core\"} 1",
+            "satd_peer_survey_claimed{family=\"btcd\"} 0",
+            "satd_peer_survey_fake{family=\"core\"} 4",
+            "satd_peer_survey_fake{family=\"btcd\"} 0",
+            "satd_peer_survey_closed_early 5",
+            "satd_peer_survey_closed_early_retries 6",
+            "# TYPE satd_peer_survey_closed_early_retries gauge",
+            "# TYPE satd_peer_survey_fake gauge",
+            "# TYPE satd_peer_survey_closed_early gauge",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in:\n{out}");
+        }
+        assert!(!out.contains("satd_peer_survey_claimed{family=\"unknown\"}"));
+        assert!(!out.contains("satd_peer_survey_fake{family=\"unknown\"}"));
+
+        let mut counts = crate::net::flags::FlagCounts::default();
+        for fp in [
+            Fingerprint::Known(Family::Core, Confidence::Claimed),
+            Fingerprint::Known(Family::Core, Confidence::High),
+            Fingerprint::Unknown,
+        ] {
+            counts.add(&crate::net::flags::PeerFlags {
+                fingerprint: fp,
+                ..Default::default()
+            });
+        }
+        let mut out = String::new();
+        render_peer_flags(&mut out, &counts);
+        for line in [
+            "satd_peer_fingerprint{family=\"core\"} 1",
+            "satd_peer_fingerprint{family=\"unknown\"} 2",
+            "satd_peer_fingerprint_claimed{family=\"core\"} 1",
+            "satd_peer_fingerprint_claimed{family=\"satd\"} 0",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in:\n{out}");
+        }
+    }
 
     #[test]
     fn label_escaping_handles_specials() {
@@ -2076,8 +2787,7 @@ mod tests {
 
             for label in EXPECTED {
                 let expected = u64::from(label == current.label());
-                let line =
-                    format!("satd_spindex_backfill_state{{state=\"{label}\"}} {expected}\n");
+                let line = format!("satd_spindex_backfill_state{{state=\"{label}\"}} {expected}\n");
                 assert!(
                     out.contains(&line),
                     "missing or wrong series for state={label:?} while current is {current:?}:\n{out}"
@@ -2206,10 +2916,10 @@ mod tests {
 
     #[test]
     fn network_label_covers_all_mainline_networks() {
-        assert_eq!(network_label(Network::Bitcoin), "mainnet");
-        assert_eq!(network_label(Network::Testnet), "testnet");
-        assert_eq!(network_label(Network::Signet), "signet");
-        assert_eq!(network_label(Network::Regtest), "regtest");
+        assert_eq!(network_label(Chain::Main), "mainnet");
+        assert_eq!(network_label(Chain::Testnet3), "testnet");
+        assert_eq!(network_label(Chain::Signet), "signet");
+        assert_eq!(network_label(Chain::Regtest), "regtest");
     }
 
     #[test]
@@ -2243,7 +2953,9 @@ mod tests {
         // And every hook is still represented.
         for id in ["pager", "deadman", "relay"] {
             assert!(
-                out.contains(&format!("satd_alertwebhook_delivered_total{{hook=\"{id}\"}}")),
+                out.contains(&format!(
+                    "satd_alertwebhook_delivered_total{{hook=\"{id}\"}}"
+                )),
                 "missing series for {id}:\n{out}"
             );
         }
@@ -2256,23 +2968,41 @@ mod tests {
         stats.shares_accepted.store(7, Ordering::Relaxed);
         stats.shares_stale.store(1, Ordering::Relaxed);
         let peer = "127.0.0.1:4000".parse().unwrap();
-        let miner = stats.miners.register(crate::stratum::miner::MinerRecord::new("v1", peer, None, 1_000));
+        let miner = stats
+            .miners
+            .register(crate::stratum::miner::MinerRecord::new(
+                "v1", peer, None, 1_000,
+            ));
         let mut out = String::new();
         render_stratum(&mut out, &stats);
         assert_one_header_per_family(&out);
-        assert!(out.contains("satd_stratum_shares_total{result=\"accepted\"} 7"), "{out}");
-        assert!(out.contains("satd_stratum_shares_total{result=\"stale\"} 1"), "{out}");
+        assert!(
+            out.contains("satd_stratum_shares_total{result=\"accepted\"} 7"),
+            "{out}"
+        );
+        assert!(
+            out.contains("satd_stratum_shares_total{result=\"stale\"} 1"),
+            "{out}"
+        );
         assert!(out.contains("satd_stratum_miners 1"), "{out}");
-        assert!(out.contains("satd_stratum_hashrate_hashes_per_second 0"), "{out}");
+        assert!(
+            out.contains("satd_stratum_hashrate_hashes_per_second 0"),
+            "{out}"
+        );
         drop(miner);
         let mut out = String::new();
         render_stratum(&mut out, &stats);
-        assert!(out.contains("satd_stratum_miners 0"), "a disconnected miner leaves the gauge: {out}");
+        assert!(
+            out.contains("satd_stratum_miners 0"),
+            "a disconnected miner leaves the gauge: {out}"
+        );
     }
 
     #[test]
     fn core_zmq_metrics_are_valid_exposition_format() {
-        use crate::events::core_zmq::{CoreZmqNotifier, CoreZmqSocketStats, CoreZmqStatus, CoreZmqTopic};
+        use crate::events::core_zmq::{
+            CoreZmqNotifier, CoreZmqSocketStats, CoreZmqStatus, CoreZmqTopic,
+        };
         struct Socket;
         impl CoreZmqSocketStats for Socket {
             fn subscriber_count(&self) -> usize {
@@ -2295,8 +3025,14 @@ mod tests {
         let mut out = String::new();
         render_core_zmq(&mut out, &status);
         assert_one_header_per_family(&out);
-        assert!(out.contains("satd_zmq_messages_total{topic=\"rawtx\"} 2"), "{out}");
-        assert!(out.contains("satd_zmq_messages_total{topic=\"hashblock\"} 0"), "{out}");
+        assert!(
+            out.contains("satd_zmq_messages_total{topic=\"rawtx\"} 2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("satd_zmq_messages_total{topic=\"hashblock\"} 0"),
+            "{out}"
+        );
         assert!(out.contains("satd_zmq_subscribers 2"), "{out}");
         assert!(out.contains("satd_zmq_subscriber_drops_total 5"), "{out}");
         assert!(out.contains("satd_zmq_events_lagged_total 3"), "{out}");
@@ -2320,7 +3056,10 @@ mod tests {
         let m = WebhookMetrics::new();
         let mut out = String::new();
         render_webhook_metrics(&mut out, Some(&m));
-        assert!(out.is_empty(), "an empty registry must leak nothing:\n{out}");
+        assert!(
+            out.is_empty(),
+            "an empty registry must leak nothing:\n{out}"
+        );
 
         // A registered hook exports its counters, labelled by id.
         let c = m.hook("ops");
@@ -2328,9 +3067,18 @@ mod tests {
         c.dropped.store(2, Ordering::Relaxed);
         let mut out = String::new();
         render_webhook_metrics(&mut out, Some(&m));
-        assert!(out.contains(r#"satd_alertwebhook_delivered_total{hook="ops"} 7"#), "{out}");
-        assert!(out.contains(r#"satd_alertwebhook_dropped_total{hook="ops"} 2"#), "{out}");
-        assert!(out.contains(r#"satd_alertwebhook_queue_depth{hook="ops"} 0"#), "{out}");
+        assert!(
+            out.contains(r#"satd_alertwebhook_delivered_total{hook="ops"} 7"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"satd_alertwebhook_dropped_total{hook="ops"} 2"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"satd_alertwebhook_queue_depth{hook="ops"} 0"#),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2394,15 +3142,75 @@ mod tests {
     /// the whole page on a duplicate, so one careless family takes every other
     /// satd metric down with it. Prometheus's own scrape parser is lenient,
     /// which is exactly why this is worth a test rather than a scrape check.
+    #[test]
+    fn token_usage_is_rendered_per_token_and_surface() {
+        use std::io::Write as _;
+        // No auth file: no families at all.
+        let mut out = String::new();
+        render_token_usage(&mut out, None);
+        assert!(out.is_empty(), "{out}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.toml");
+        let body = format!(
+            "version = 1\n[[token]]\nid = \"site\"\nhash = \"sha256:{}\"\ncapabilities = [\"rpc:read\"]\nrate_limit = \"1/s\"\n",
+            hex::encode(satd_auth::token_digest("site-tok"))
+        );
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let store = satd_auth::TokenStore::load(&path)
+            .unwrap()
+            .with_accounting(std::sync::Arc::new(satd_auth::LocalAccounting::new()));
+
+        // Families are present before any request, with no samples.
+        let mut out = String::new();
+        render_token_usage(&mut out, Some(&store));
+        assert!(
+            out.contains("# TYPE satd_token_requests_total counter"),
+            "{out}"
+        );
+        assert!(!out.contains("satd_token_requests_total{"), "{out}");
+
+        let p = store
+            .resolve("site-tok", 0)
+            .unwrap()
+            .on_surface(satd_auth::Surface::Esplora);
+        // A 1/s bucket starts full with one unit: the second call is shed.
+        p.check_rate();
+        p.check_rate();
+        let mut out = String::new();
+        render_token_usage(&mut out, Some(&store));
+        assert_one_header_per_family(&out);
+        assert!(
+            out.contains("satd_token_requests_total{token=\"site\",surface=\"esplora\"} 2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("satd_token_throttled_total{token=\"site\",surface=\"esplora\"} 1"),
+            "{out}"
+        );
+    }
+
     fn assert_one_header_per_family(out: &str) {
         use std::collections::HashMap;
         let mut helps: HashMap<&str, usize> = HashMap::new();
         let mut types: HashMap<&str, usize> = HashMap::new();
         for line in out.lines() {
             if let Some(rest) = line.strip_prefix("# HELP ") {
-                *helps.entry(rest.split(' ').next().unwrap_or("")).or_default() += 1;
+                *helps
+                    .entry(rest.split(' ').next().unwrap_or(""))
+                    .or_default() += 1;
             } else if let Some(rest) = line.strip_prefix("# TYPE ") {
-                *types.entry(rest.split(' ').next().unwrap_or("")).or_default() += 1;
+                *types
+                    .entry(rest.split(' ').next().unwrap_or(""))
+                    .or_default() += 1;
             }
         }
         for (name, n) in helps {
@@ -2466,10 +3274,16 @@ mod tests {
         health.set_disk_free_for_test(Some(4096));
         let mut out = String::new();
         render_health_metrics(&mut out, Some(&health));
-        assert!(out.contains("satd_alert_active{kind=\"disk_low\"} 1"), "{out}");
+        assert!(
+            out.contains("satd_alert_active{kind=\"disk_low\"} 1"),
+            "{out}"
+        );
         assert!(out.contains("satd_disk_free_bytes 4096"), "{out}");
         // Unrelated conditions stay at 0.
-        assert!(out.contains("satd_alert_active{kind=\"tip_stall\"} 0"), "{out}");
+        assert!(
+            out.contains("satd_alert_active{kind=\"tip_stall\"} 0"),
+            "{out}"
+        );
     }
 
     /// The AssumeUTXO gauges: attached/rejected always, the heights only while
@@ -2484,9 +3298,15 @@ mod tests {
         let (cs, dir) = crate::chain::state::tests::make_chain_state();
         let mut out = String::new();
         render_assumeutxo_metrics(&mut out, &cs);
-        assert!(out.contains("satd_assumeutxo_background_attached 0"), "{out}");
+        assert!(
+            out.contains("satd_assumeutxo_background_attached 0"),
+            "{out}"
+        );
         assert!(out.contains("satd_assumeutxo_snapshot_rejected 0"), "{out}");
-        assert!(!out.contains("satd_assumeutxo_background_tip_height"), "{out}");
+        assert!(
+            !out.contains("satd_assumeutxo_background_tip_height"),
+            "{out}"
+        );
         assert!(!out.contains("satd_assumeutxo_snapshot_height"), "{out}");
 
         let blocks = crate::chain::state::tests::build_and_connect_chain(&cs, 3);
@@ -2503,8 +3323,14 @@ mod tests {
         let mut out = String::new();
         render_assumeutxo_metrics(&mut out, &cs);
         assert_one_header_per_family(&out);
-        assert!(out.contains("satd_assumeutxo_background_attached 1"), "{out}");
-        assert!(out.contains("satd_assumeutxo_background_tip_height 1"), "{out}");
+        assert!(
+            out.contains("satd_assumeutxo_background_attached 1"),
+            "{out}"
+        );
+        assert!(
+            out.contains("satd_assumeutxo_background_tip_height 1"),
+            "{out}"
+        );
         assert!(out.contains("satd_assumeutxo_snapshot_height 3"), "{out}");
         assert!(out.contains("satd_assumeutxo_snapshot_rejected 0"), "{out}");
 
@@ -2515,7 +3341,10 @@ mod tests {
         let mut out = String::new();
         render_assumeutxo_metrics(&mut out, &cs);
         assert!(out.contains("satd_assumeutxo_snapshot_rejected 1"), "{out}");
-        assert!(out.contains("satd_assumeutxo_background_tip_height 3"), "{out}");
+        assert!(
+            out.contains("satd_assumeutxo_background_tip_height 3"),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2527,7 +3356,10 @@ mod tests {
         // No policy ⇒ no policy metrics (byte-identical to engine-compiled-out).
         let mut out = String::new();
         render_policy_metrics(&mut out, &mp);
-        assert!(out.is_empty(), "no-policy node must emit zero policy metrics");
+        assert!(
+            out.is_empty(),
+            "no-policy node must emit zero policy metrics"
+        );
 
         // Empty-but-loaded ruleset (`version 1`) is inert (I8): still nothing —
         // this is the deep-review bug (gating on policy_snapshot() leaked it).
@@ -2549,7 +3381,9 @@ mod tests {
         let mut out3 = String::new();
         render_policy_metrics(&mut out3, &mp);
         assert!(out3.contains("satd_policy_evaluations_total"));
-        assert!(out3.contains("satd_policy_quarantined_total{rule=\"spam\",scope=\"relay+template\"}"));
+        assert!(
+            out3.contains("satd_policy_quarantined_total{rule=\"spam\",scope=\"relay+template\"}")
+        );
     }
     /// A rebuilding node's startup status, for the startup listener tests.
     fn startup_status(status_page: bool) -> Arc<StartupStatus> {
@@ -2560,7 +3394,7 @@ mod tests {
         Arc::new(StartupStatus {
             progress,
             version: "0.6.0-pre",
-            network: Network::Bitcoin,
+            chain: Chain::Main,
             status_page,
         })
     }
@@ -2575,10 +3409,13 @@ mod tests {
             .await
             .unwrap();
         let mut raw = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(10), stream.read_to_end(&mut raw))
-            .await
-            .expect("the startup server closes its connection after one response")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut raw),
+        )
+        .await
+        .expect("the startup server closes its connection after one response")
+        .unwrap();
         let raw = String::from_utf8(raw).unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         let status = head[9..12].parse().unwrap();
@@ -2607,7 +3444,9 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         // The next is dropped at accept: no answer, just EOF.
         let mut refused = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let _ = refused.write_all(b"GET /healthz HTTP/1.1\r\nHost: satd\r\n\r\n").await;
+        let _ = refused
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: satd\r\n\r\n")
+            .await;
         let mut raw = Vec::new();
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -2615,7 +3454,11 @@ mod tests {
         )
         .await
         .expect("a socket over the cap is closed");
-        assert!(raw.is_empty(), "over the cap: {:?}", String::from_utf8_lossy(&raw));
+        assert!(
+            raw.is_empty(),
+            "over the cap: {:?}",
+            String::from_utf8_lossy(&raw)
+        );
 
         // The silent socket is closed once the header budget runs out...
         let mut buf = [0u8; 16];
@@ -2623,7 +3466,10 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), silent.read(&mut buf)).await,
             Ok(Ok(0)) | Ok(Err(_))
         );
-        assert!(closed, "a silent socket must be closed after the header budget");
+        assert!(
+            closed,
+            "a silent socket must be closed after the header budget"
+        );
         // ...which frees its slot.
         let (code, _, body) = get(addr, "/healthz").await;
         assert_eq!((code, body.as_str()), (200, "ok\n"));
@@ -2648,7 +3494,10 @@ mod tests {
 
         let (code, head, body) = get(addr, "/metrics").await;
         assert_eq!(code, 200);
-        assert!(head.contains("content-type: text/plain; version=0.0.4"), "{head}");
+        assert!(
+            head.contains("content-type: text/plain; version=0.0.4"),
+            "{head}"
+        );
         for line in [
             "satd_build_info{version=\"0.6.0-pre\",network=\"mainnet\"} 1",
             "satd_startup_phase{phase=\"reindex_chainstate\"} 1",
@@ -2657,24 +3506,47 @@ mod tests {
         ] {
             assert!(body.lines().any(|l| l == line), "no `{line}` in:\n{body}");
         }
-        assert!(body.lines().any(|l| l.starts_with("satd_startup_elapsed_seconds ")), "{body}");
+        assert!(
+            body.lines()
+                .any(|l| l.starts_with("satd_startup_elapsed_seconds ")),
+            "{body}"
+        );
         // No ETA is known yet, so the series is absent rather than zero.
         assert!(!body.contains("satd_startup_eta_seconds"), "{body}");
         // One HELP/TYPE pair per family: a strict parser drops the whole page
         // on a repeat.
         for family in body.lines().filter_map(|l| l.strip_prefix("# HELP ")) {
             let name = family.split(' ').next().unwrap();
-            assert_eq!(body.matches(&format!("# HELP {name} ")).count(), 1, "{name}");
+            assert_eq!(
+                body.matches(&format!("# HELP {name} ")).count(),
+                1,
+                "{name}"
+            );
         }
 
         let (code, head, page) = get(addr, "/status").await;
         assert_eq!(code, 200);
         assert!(head.contains("content-type: text/html"), "{head}");
-        assert!(head.contains(&format!("content-security-policy: {}", STATUS_CSP.to_ascii_lowercase())), "{head}");
-        assert!(head.contains("connection: close"), "one request per connection: {head}");
+        assert!(
+            head.contains(&format!(
+                "content-security-policy: {}",
+                STATUS_CSP.to_ascii_lowercase()
+            )),
+            "{head}"
+        );
+        assert!(
+            head.contains("connection: close"),
+            "one request per connection: {head}"
+        );
         assert!(page.contains(">rebuilding chainstate<"), "the top line");
-        assert!(page.contains("412,930 of 967,870 blocks (42.7%)"), "the progress");
-        assert!(page.contains("data-s=\"chain\" hidden"), "the chain card is hidden");
+        assert!(
+            page.contains("412,930 of 967,870 blocks (42.7%)"),
+            "the progress"
+        );
+        assert!(
+            page.contains("data-s=\"chain\" hidden"),
+            "the chain card is hidden"
+        );
 
         let (code, head, body) = get(addr, "/status.json").await;
         assert_eq!(code, 200);
@@ -2730,20 +3602,31 @@ mod tests {
 
         stop.send(true).unwrap();
         let listener = first.await.unwrap();
-        assert_eq!(listener.local_addr().unwrap(), addr, "the same socket comes back");
+        assert_eq!(
+            listener.local_addr().unwrap(),
+            addr,
+            "the same socket comes back"
+        );
 
         // Nothing is accepting now; the connection still succeeds.
         let waiting = tokio::spawn(get(addr, "/readyz"));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(!waiting.is_finished(), "answered while no server held the listener");
+        assert!(
+            !waiting.is_finished(),
+            "answered while no server held the listener"
+        );
 
         let next = startup_status(true);
-        next.progress.set_phase("chain_init", "Initializing chain state...");
+        next.progress
+            .set_phase("chain_init", "Initializing chain state...");
         let (stop2, stop_rx2) = tokio::sync::watch::channel(false);
         let second = tokio::spawn(serve_startup_http(next, listener, stop_rx2));
         let (code, _, body) = waiting.await.unwrap();
         assert_eq!(code, 503);
-        assert_eq!(body, "not ready: starting: Initializing chain state...\n", "the new server answered");
+        assert_eq!(
+            body, "not ready: starting: Initializing chain state...\n",
+            "the new server answered"
+        );
         stop2.send(true).unwrap();
         second.await.unwrap();
     }

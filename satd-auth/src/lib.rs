@@ -35,6 +35,7 @@ mod operator;
 mod principal;
 mod quota;
 mod store;
+mod usage;
 mod verify;
 
 pub use capability::{Capability, CapabilitySet};
@@ -47,4 +48,5 @@ pub use quota::{
     RateDecision, RateLimiter, RatePolicy, UnlimitedAccounting, WatchLease,
 };
 pub use store::{ReloadDelta, TokenEntry, TokenStore, TokenTable, token_digest};
+pub use usage::{Surface, UsageCounters, UsageSample};
 pub use verify::Verifier;

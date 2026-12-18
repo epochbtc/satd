@@ -17,8 +17,8 @@
 # configuration the repository's LND Neutrino canary proves on every PR, so
 # the overlay is a packaging of a tested path rather than a new claim.
 #
-# LND supports mainnet, signet and regtest here. testnet4 is not offered:
-# the pinned LND release predates its testnet4 support.
+# LND supports mainnet, signet and regtest here. testnet4 and testnet5 are
+# not offered: the pinned LND release predates support for either.
 #
 # Wallet posture is deliberately a demo one: --noseedbackup creates an
 # unencrypted wallet with no seed to write down, so the stack comes up

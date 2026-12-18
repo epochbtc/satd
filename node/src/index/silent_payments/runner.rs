@@ -107,7 +107,7 @@ impl BackfillRunner {
     /// module-level definition so the runner's walk floor and the origin
     /// progress is measured from can never drift apart.
     fn walk_start(&self) -> u32 {
-        super::walk_start(self.chain.network)
+        super::walk_start(self.chain.chain)
     }
 
     /// Current progress over the walked span, as the ETA's rate meter
@@ -135,6 +135,12 @@ impl BackfillRunner {
                 cur.state.label()
             )));
         }
+
+        // The cursor, persisted Running or Paused, already holds this run's
+        // prune lock; refuse a run whose blocks went before it did (#1432).
+        self.chain
+            .check_backfill_not_pruned(crate::chain::state::PRUNE_LOCK_SP)
+            .map_err(BackfillError::Chain)?;
 
         let snapshot = self.acquire_snapshot()?;
         let cur = self.handle.cursor();
@@ -223,7 +229,10 @@ impl BackfillRunner {
                 .get_block_index(&current)
                 .ok_or_else(|| BackfillError::ReorgInvalidated {
                     height: snapshot_height,
-                    detail: format!("missing block-index entry walking back from tip {}", current),
+                    detail: format!(
+                        "missing block-index entry walking back from tip {}",
+                        current
+                    ),
                 })?;
             current = entry.header.prev_blockhash;
             h -= 1;
@@ -253,7 +262,7 @@ impl BackfillRunner {
         if cur.snapshot_height == 0 {
             return Ok(());
         }
-        let walk_start = super::walk_start(chain.network);
+        let walk_start = super::walk_start(chain.chain);
         let old_anchor = BlockHash::from_byte_array(cur.snapshot_tip_hash);
         let mut old_hashes = vec![BlockHash::all_zeros(); (cur.snapshot_height + 1) as usize];
         {
@@ -416,12 +425,10 @@ impl BackfillRunner {
             }
 
             let mut batch = StoreBatch::default();
-            if let Some(row) =
-                build_sp_row(&self.cfg, &block, block_hash, Some(&txids), &prev_map).map_err(|e| {
-                    BackfillError::Emit {
-                        height: h,
-                        detail: e.to_string(),
-                    }
+            if let Some(row) = build_sp_row(&self.cfg, &block, block_hash, Some(&txids), &prev_map)
+                .map_err(|e| BackfillError::Emit {
+                    height: h,
+                    detail: e.to_string(),
                 })?
             {
                 batch.sp_tweak_puts.push((h, row));
@@ -536,4 +543,3 @@ fn debug_delay_ms() -> u64 {
         .map(|v| v.min(5_000))
         .unwrap_or(0)
 }
-

@@ -74,7 +74,15 @@ The `GET /metrics` endpoint serves native Prometheus metrics covering P2P
 traffic, block validation times, mempool depth, and RocksDB performance. P2P
 wire volume is exported as the `satd_net_bytes_sent_total` and
 `satd_net_bytes_recv_total` counters, and peer count as
-`satd_peer_connections`. The `GET /healthz` and `GET /readyz` endpoints exist
+`satd_peer_connections`. `satd_peer_flagged{flag}` and
+`satd_peer_fingerprint{family}` count connected peers per behaviour flag and
+per implementation family ([Peer Behaviour Flags](peer-behavior.md)), and
+the `satd_peer_survey_*` series count the opt-in network survey's records,
+connections and probes ([Network survey](peer-behavior.md#network-survey)),
+the `satd_crawl_*` series the opt-in network crawl's book, reachable
+addresses, sessions and traffic ([Network Crawl](crawl.md#metrics-and-the-status-page)),
+and `satd_peer_alt_slots{state}` the alt-slots matched, held by a fallback
+or empty ([Alt-slots](peer-behavior.md#alt-slots)). The `GET /healthz` and `GET /readyz` endpoints exist
 for load balancer and orchestrator integration.
 
 See the [Packaging](packaging.md#health-and-readiness) chapter for how to wire
@@ -188,7 +196,9 @@ is 1 is the stall that
 `--statuspage=1` adds a browser page to the metrics listener, a simplified,
 single-page `sat-tui`: whether the node is syncing or ready, sync progress and
 its ETA, AssumeUTXO background validation, each index and whether a wallet can
-connect yet, the latest block, the mempool, fee estimates and peer counts. It
+connect yet, the latest block, the mempool, fee estimates, peer counts and how
+many peers carry each [behaviour flag](peer-behavior.md), and with `-crawl`
+the [network crawl](crawl.md)'s counts. It
 is off by default, and it needs `--metricsport`, since that is the listener it
 is served on.
 
@@ -433,7 +443,7 @@ setting could clear it.
 
 `alertreorgdepth` defaults to `3` on mainnet, where a reorg that deep costs real
 hashrate and invalidates transactions merchants have started treating as
-settled. Signet, testnet and testnet4 default to `10`: those chains are not
+settled. Signet, testnet, testnet4 and testnet5 default to `10`: those chains are not
 economically secured, and reorgs a few blocks deep are an ordinary consequence
 of thin, volatile hashrate rather than an incident. Defaulting them to mainnet's
 sensitivity would run `-alertnotify` for the network working as designed, and an
@@ -654,6 +664,11 @@ Per-hook counters are exported: `satd_alertwebhook_delivered_total`,
 there is no dead-letter queue),
 `_queue_depth`, and `_last_success_age_seconds`, all labelled `hook="<id>"`.
 Nothing is exported when no hook is configured.
+
+With an `-authfile`, `/metrics` also counts each bearer token's requests and
+throttles by surface (`satd_token_requests_total`,
+`satd_token_throttled_total`); see
+[Usage counters](authentication.md#usage-counters).
 
 ### Writing a receiver
 

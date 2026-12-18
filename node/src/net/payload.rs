@@ -22,6 +22,16 @@
 //! - `sendcmpct`'s high-bandwidth flag is a `bool`, which Core reads as any
 //!   byte, non-zero meaning true (`src/serialize.h:279`). rust-bitcoin
 //!   refuses a byte other than 0 or 1.
+//! - `tx`, `block`, `cmpctblock` and `blocktxn` read their transactions as
+//!   Core's `UnserializeTransaction` reads them ([`crate::validation::decode`]):
+//!   `version | 00 00 | lock_time` is a transaction with no inputs, which the
+//!   mempool or block validation then refuses, not an undecodable message.
+//! - `headers` reads each header's transaction count as a CompactSize and
+//!   ignores it (`net_processing.cpp`, `HEADERS`); rust-bitcoin reads one
+//!   byte and refuses a non-zero count.
+//! - `getblocktxn` bounds its differentially encoded indexes to 16 bits,
+//!   as Core's `DifferenceFormatter` does (`src/blockencodings.h`);
+//!   rust-bitcoin reads them as `u64`.
 //! - `feefilter`'s value is read whole, whatever it is. Core reads the
 //!   `CAmount` and then ignores a value outside `MoneyRange`
 //!   (`net_processing.cpp:5035-5045`); the handler does the same
@@ -37,13 +47,17 @@
 //!
 //! `addrv2` is read by [`crate::net::addrv2`] before a payload gets here.
 
+use bitcoin::BlockHash;
+use bitcoin::bip152::BlockTransactionsRequest;
 use bitcoin::consensus::encode::{self, Decodable};
-use bitcoin::hashes::{sha256d, Hash};
-use bitcoin::p2p::message::{CommandString, NetworkMessage};
-use bitcoin::p2p::address::Address;
-use bitcoin::p2p::message_compact_blocks::SendCmpct;
-use bitcoin::p2p::message_network::VersionMessage;
+use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::p2p::ServiceFlags;
+use bitcoin::p2p::address::Address;
+use bitcoin::p2p::message::{CommandString, NetworkMessage};
+use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock, GetBlockTxn, SendCmpct};
+use bitcoin::p2p::message_network::VersionMessage;
+
+use crate::validation::decode;
 
 /// Size of a v1 message header: magic 4, command 12, length 4, checksum 4.
 const V1_HEADER_SIZE: usize = 24;
@@ -69,7 +83,11 @@ fn read_version(payload: &[u8]) -> Result<VersionMessage, encode::Error> {
         services,
         timestamp,
         receiver,
-        sender: Address { services: ServiceFlags::NONE, address: [0; 8], port: 0 },
+        sender: Address {
+            services: ServiceFlags::NONE,
+            address: [0; 8],
+            port: 0,
+        },
         nonce: 1,
         user_agent: String::new(),
         start_height: -1,
@@ -84,7 +102,9 @@ fn read_version(payload: &[u8]) -> Result<VersionMessage, encode::Error> {
     if !r.is_empty() {
         let len = encode::VarInt::consensus_decode(&mut r)?.0;
         if len > MAX_SUBVERSION_LENGTH {
-            return Err(encode::Error::ParseFailed("version user agent over 256 bytes"));
+            return Err(encode::Error::ParseFailed(
+                "version user agent over 256 bytes",
+            ));
         }
         let len = len as usize;
         if r.len() < len {
@@ -103,24 +123,72 @@ fn read_version(payload: &[u8]) -> Result<VersionMessage, encode::Error> {
     Ok(msg)
 }
 
-/// `headers`: a count, then each header followed by a one-byte tx count
-/// that must be zero, as rust-bitcoin reads it.
+/// Core's `MAX_SIZE` (`src/serialize.h`): the range check on a CompactSize
+/// read as a size or count.
+const MAX_SIZE: u64 = 0x0200_0000;
+
+/// Core's `ReadCompactSize` with its range check (`src/serialize.h`):
+/// canonical (rust-bitcoin's `VarInt` checks that) and at most `MAX_SIZE`.
+fn read_compact_size(r: &mut &[u8]) -> Result<u64, encode::Error> {
+    let n = encode::VarInt::consensus_decode(r)?.0;
+    if n > MAX_SIZE {
+        return Err(encode::Error::ParseFailed(
+            "ReadCompactSize(): size too large",
+        ));
+    }
+    Ok(n)
+}
+
+/// `headers`, as Core's handler reads it (`net_processing.cpp`, `HEADERS`):
+/// a count, then each header followed by a CompactSize transaction count
+/// that is read and ignored ("ignore tx count; assume it is 0"). rust-bitcoin
+/// reads the count as one byte and refuses it unless it is zero.
 fn read_headers(payload: &[u8]) -> Result<Vec<bitcoin::block::Header>, encode::Error> {
     let mut r = payload;
-    let count = encode::VarInt::consensus_decode(&mut r)?.0;
+    let count = read_compact_size(&mut r)?;
     let mut out = Vec::with_capacity((count as usize).min(payload.len() / 81));
     for _ in 0..count {
         out.push(bitcoin::block::Header::consensus_decode(&mut r)?);
-        if u8::consensus_decode(&mut r)? != 0 {
-            return Err(encode::Error::ParseFailed("Headers message should not contain transactions"));
-        }
+        read_compact_size(&mut r)?;
     }
     Ok(out)
 }
 
+/// `getblocktxn`, as Core reads `BlockTransactionsRequest`
+/// (`src/blockencodings.h`): the indexes are `uint16_t`, differentially
+/// encoded, and `DifferenceFormatter::Unser` refuses a running index past
+/// 65535 ("differential value overflow"). rust-bitcoin reads them as `u64`
+/// with no such bound.
+fn read_getblocktxn(payload: &[u8]) -> Result<GetBlockTxn, encode::Error> {
+    let mut r = payload;
+    let block_hash = BlockHash::consensus_decode(&mut r)?;
+    let count = read_compact_size(&mut r)?;
+    // Each index takes at least a byte.
+    let mut indexes = Vec::with_capacity((count as usize).min(r.len()));
+    let mut shift: u64 = 0;
+    for _ in 0..count {
+        // At most MAX_SIZE plus 65536: no overflow.
+        shift += read_compact_size(&mut r)?;
+        if shift > u64::from(u16::MAX) {
+            return Err(encode::Error::ParseFailed("differential value overflow"));
+        }
+        indexes.push(shift);
+        shift += 1;
+    }
+    Ok(GetBlockTxn {
+        txs_request: BlockTransactionsRequest {
+            block_hash,
+            indexes,
+        },
+    })
+}
+
 /// Decode the payload of a message of type `command`, as Core reads it.
 /// A type no handler knows comes back as [`NetworkMessage::Unknown`].
-pub fn decode_payload(command: CommandString, payload: &[u8]) -> Result<NetworkMessage, encode::Error> {
+pub fn decode_payload(
+    command: CommandString,
+    payload: &[u8],
+) -> Result<NetworkMessage, encode::Error> {
     use NetworkMessage as M;
     Ok(match command.as_ref() {
         "version" => M::Version(read_version(payload)?),
@@ -132,7 +200,7 @@ pub fn decode_payload(command: CommandString, payload: &[u8]) -> Result<NetworkM
         "getblocks" => M::GetBlocks(read(payload)?),
         "getheaders" => M::GetHeaders(read(payload)?),
         "mempool" => M::MemPool,
-        "block" => M::Block(read(payload)?),
+        "block" => M::Block(decode::read_block(&mut &payload[..])?),
         "headers" => M::Headers(read_headers(payload)?),
         "sendheaders" => M::SendHeaders,
         "getaddr" => M::GetAddr,
@@ -142,7 +210,7 @@ pub fn decode_payload(command: CommandString, payload: &[u8]) -> Result<NetworkM
         "filterload" => M::FilterLoad(read(payload)?),
         "filteradd" => M::FilterAdd(read(payload)?),
         "filterclear" => M::FilterClear,
-        "tx" => M::Tx(read(payload)?),
+        "tx" => M::Tx(decode::read_transaction(&mut &payload[..])?),
         "getcfilters" => M::GetCFilters(read(payload)?),
         "cfilter" => M::CFilter(read(payload)?),
         "getcfheaders" => M::GetCFHeaders(read(payload)?),
@@ -156,15 +224,25 @@ pub fn decode_payload(command: CommandString, payload: &[u8]) -> Result<NetworkM
             let mut r = payload;
             let high_bandwidth = u8::consensus_decode(&mut r)?;
             let version = u64::consensus_decode(&mut r)?;
-            M::SendCmpct(SendCmpct { send_compact: high_bandwidth != 0, version })
+            M::SendCmpct(SendCmpct {
+                send_compact: high_bandwidth != 0,
+                version,
+            })
         }
-        "cmpctblock" => M::CmpctBlock(read(payload)?),
-        "getblocktxn" => M::GetBlockTxn(read(payload)?),
-        "blocktxn" => M::BlockTxn(read(payload)?),
+        "cmpctblock" => M::CmpctBlock(CmpctBlock {
+            compact_block: decode::read_header_and_short_ids(&mut &payload[..])?,
+        }),
+        "getblocktxn" => M::GetBlockTxn(read_getblocktxn(payload)?),
+        "blocktxn" => M::BlockTxn(BlockTxn {
+            transactions: decode::read_block_transactions(&mut &payload[..])?,
+        }),
         "wtxidrelay" => M::WtxidRelay,
         "addrv2" => M::AddrV2(read(payload)?),
         "sendaddrv2" => M::SendAddrV2,
-        _ => M::Unknown { command, payload: payload.to_vec() },
+        _ => M::Unknown {
+            command,
+            payload: payload.to_vec(),
+        },
     })
 }
 
@@ -174,12 +252,16 @@ pub fn decode_payload(command: CommandString, payload: &[u8]) -> Result<NetworkM
 /// header.
 pub fn decode_v1_frame(frame: &[u8]) -> Result<NetworkMessage, encode::Error> {
     if frame.len() < V1_HEADER_SIZE {
-        return Err(encode::Error::ParseFailed("v1 frame shorter than its header"));
+        return Err(encode::Error::ParseFailed(
+            "v1 frame shorter than its header",
+        ));
     }
     let (header, payload) = frame.split_at(V1_HEADER_SIZE);
     let len = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
     if payload.len() != len {
-        return Err(encode::Error::ParseFailed("v1 payload length does not match its header"));
+        return Err(encode::Error::ParseFailed(
+            "v1 payload length does not match its header",
+        ));
     }
     let hash = sha256d::Hash::hash(payload);
     if hash[..4] != header[20..24] {

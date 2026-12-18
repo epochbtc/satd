@@ -11,7 +11,7 @@ import { sdk } from '../sdk'
 export const shape = z
   .object({
     network: z
-      .enum(['mainnet', 'signet', 'testnet4', 'testnet', 'regtest'])
+      .enum(['mainnet', 'signet', 'testnet4', 'testnet5', 'testnet', 'regtest'])
       .catch('mainnet'),
     /**
      * Comma-separated names for MCP's Host allowlist, from the MCP Hostnames

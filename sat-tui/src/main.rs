@@ -1,27 +1,30 @@
+mod behavior;
+mod crawl;
 mod nap;
 mod rpc;
 mod state;
+mod survey;
 mod ui;
 
 use clap::Parser;
 use crossterm::{
     event::{self, Event, KeyCode, KeyModifiers},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
-use std::io;
 use parking_lot::Mutex;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::time::{interval, Duration};
+use tokio::time::{Duration, interval};
 
 use rpc::{RpcClient, RpcError};
 use state::{AppState, RpcFailure, ViewMode};
 
 #[derive(Parser, Debug)]
-#[command(name = "sat-tui", version, about = "Terminal dashboard for satd")]
+#[command(name = "sat-tui", version = env!("SATD_VERSION"), about = "Terminal dashboard for satd")]
 struct CliArgs {
     #[arg(long, help = "Use regtest network")]
     regtest: bool,
@@ -29,8 +32,23 @@ struct CliArgs {
     #[arg(long, help = "Use testnet network")]
     testnet: bool,
 
+    #[arg(long, help = "Use testnet4 network")]
+    testnet4: bool,
+
+    #[arg(long, help = "Use testnet5 network")]
+    testnet5: bool,
+
     #[arg(long, help = "Use signet network")]
     signet: bool,
+
+    /// Bitcoin Core's `-signetchallenge=<hex>`: a custom signet keeps its
+    /// data, and so its cookie, in `signet_<message start>`.
+    #[arg(
+        long,
+        value_name = "HEX",
+        help = "Custom signet challenge (locates its cookie)"
+    )]
+    signetchallenge: Option<String>,
 
     #[arg(long, default_value = "127.0.0.1", help = "RPC host")]
     rpcconnect: String,
@@ -55,7 +73,11 @@ struct CliArgs {
 
     /// Trust only this CA; the public roots no longer apply. A
     /// self-signed server certificate works here too, as its own anchor.
-    #[arg(long, value_name = "FILE", help = "PEM CA certificate to trust for -rpctls")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "PEM CA certificate to trust for -rpctls"
+    )]
     rpccacert: Option<PathBuf>,
 
     #[arg(long, value_name = "FILE", help = "PEM client certificate for mTLS")]
@@ -71,9 +93,22 @@ struct CliArgs {
 /// Convert single-dash flags to double-dash for clap compatibility.
 fn normalize_args(args: Vec<String>) -> Vec<String> {
     let known_flags = [
-        "regtest", "testnet", "signet", "rpcconnect", "rpcport",
-        "rpcuser", "rpcpassword", "rpccookiefile", "datadir",
-        "rpctls", "rpccacert", "rpcclientcert", "rpcclientkey",
+        "regtest",
+        "testnet",
+        "testnet4",
+        "testnet5",
+        "signet",
+        "signetchallenge",
+        "rpcconnect",
+        "rpcport",
+        "rpcuser",
+        "rpcpassword",
+        "rpccookiefile",
+        "datadir",
+        "rpctls",
+        "rpccacert",
+        "rpcclientcert",
+        "rpcclientkey",
     ];
     args.into_iter()
         .map(|arg| {
@@ -91,6 +126,53 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// The chain's data subdirectory under `-datadir`, where the cookie is: none
+/// on mainnet, and for a signet the name Bitcoin Core's `GetSignetDataDir`
+/// gives it (#1271).
+fn net_subdir(cli: &CliArgs) -> Option<String> {
+    if cli.regtest {
+        Some("regtest".into())
+    } else if cli.testnet {
+        Some("testnet3".into())
+    } else if cli.testnet4 {
+        Some("testnet4".into())
+    } else if cli.testnet5 {
+        Some("testnet5".into())
+    } else if cli.signet {
+        Some(signet_data_dir(cli.signetchallenge.as_deref()))
+    } else {
+        None
+    }
+}
+
+/// The default signet's challenge (Core's `CChainParams::SigNet`).
+const DEFAULT_SIGNET_CHALLENGE: &str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
+
+/// Bitcoin Core's `GetSignetDataDir`: `signet` without a challenge, for one
+/// that is not hex, and for the default one; otherwise `signet_` and the
+/// signet's message start in lowercase hex. Same as sat-cli's
+/// `conf::signet_data_dir` and the daemon's
+/// `node::validation::signet::signet_data_dir`.
+fn signet_data_dir(challenge_hex: Option<&str>) -> String {
+    use bitcoin::hashes::hex::FromHex;
+    use bitcoin::hashes::{Hash, sha256d};
+    let Some(bytes) = challenge_hex.and_then(|h| Vec::<u8>::from_hex(h.trim()).ok()) else {
+        return "signet".to_string();
+    };
+    if Vec::<u8>::from_hex(DEFAULT_SIGNET_CHALLENGE)
+        .ok()
+        .as_deref()
+        == Some(bytes.as_slice())
+    {
+        return "signet".to_string();
+    }
+    let digest = sha256d::Hash::hash(&bitcoin::consensus::serialize(&bytes)).to_byte_array();
+    format!(
+        "signet_{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_args: Vec<String> = std::env::args().collect();
     let normalized = normalize_args(raw_args);
@@ -100,6 +182,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         18443
     } else if cli.testnet {
         18332
+    } else if cli.testnet4 {
+        48332
+    } else if cli.testnet5 {
+        18352
     } else if cli.signet {
         38332
     } else {
@@ -117,21 +203,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_client = if let (Some(u), Some(p)) = (&cli.rpcuser, &cli.rpcpassword) {
         Arc::new(RpcClient::new(&cli.rpcconnect, rpcport, u, p, &tls)?)
     } else {
-        let cookie_path = cli.rpccookiefile.unwrap_or_else(|| {
+        let cookie_path = cli.rpccookiefile.clone().unwrap_or_else(|| {
             let base = cli.datadir.clone().unwrap_or_else(rpc::default_datadir);
-            let net_subdir = if cli.regtest {
-                "regtest"
-            } else if cli.testnet {
-                "testnet3"
-            } else if cli.signet {
-                "signet"
-            } else {
-                ""
-            };
-            if net_subdir.is_empty() {
-                base.join(".cookie")
-            } else {
-                base.join(net_subdir).join(".cookie")
+            match net_subdir(&cli) {
+                Some(sub) => base.join(sub).join(".cookie"),
+                None => base.join(".cookie"),
             }
         });
         Arc::new(RpcClient::with_cookie(
@@ -206,6 +282,7 @@ fn run_app(
                         ViewMode::Chain => ui::chain::draw(f, &st),
                         ViewMode::Nap => ui::nap::draw(f, &st),
                     }
+                    ui::peer_detail::draw(f, &st);
                 }
                 // Draw warnings modal LAST so it overlays every other view.
                 // Respects per-id dismissal so acknowledged warnings don't
@@ -220,74 +297,80 @@ fn run_app(
 
         // Handle input (50ms timeout)
         if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()? {
-                let mut st = state.lock();
-                match key.code {
-                    KeyCode::Char('q') => {
-                        if st.show_help { st.show_help = false; }
-                        else if st.show_reorgs { st.show_reorgs = false; }
-                        else { return Ok(()); }
-                    }
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            && let Event::Key(key) = event::read()?
+        {
+            let mut st = state.lock();
+            match key.code {
+                KeyCode::Char('q') => {
+                    if st.show_help {
+                        st.show_help = false;
+                    } else if st.show_reorgs {
+                        st.show_reorgs = false;
+                    } else if st.shown_peer_detail().is_some() {
+                        st.peer_detail = None;
+                    } else {
                         return Ok(());
                     }
-                    KeyCode::Char('h') | KeyCode::Char('?') => {
-                        st.show_reorgs = false;
-                        st.show_help = !st.show_help;
-                    }
-                    KeyCode::Char('r') => {
-                        st.show_help = false;
-                        st.show_reorgs = !st.show_reorgs;
-                    }
-                    KeyCode::Char('a') => {
-                        // Acknowledge & dismiss currently-visible warnings
-                        // for this session. They'll reappear if the
-                        // node clears and re-records them, or a new
-                        // id surfaces.
-                        st.dismiss_visible_warnings();
-                    }
-                    KeyCode::Char('w') => {
-                        // Re-show dismissed warnings (operator wants to
-                        // look at them again).
-                        st.dismissed_warnings.clear();
-                    }
-                    KeyCode::Esc => {
-                        if st.show_help { st.show_help = false; }
-                        if st.show_reorgs { st.show_reorgs = false; }
-                    }
-                    KeyCode::Char('1') => st.toggle_mode(ViewMode::Ibd),
-                    KeyCode::Char('2') => st.toggle_mode(ViewMode::Steady),
-                    KeyCode::Char('3') => st.toggle_mode(ViewMode::Mempool),
-                    KeyCode::Char('4') => st.toggle_mode(ViewMode::Chain),
-                    KeyCode::Char('5') => st.press_nap_key(),
-                    KeyCode::Up => match st.active_mode() {
-                        ViewMode::Mempool => {
-                            if st.selected_mempool_row > 0 {
-                                st.selected_mempool_row -= 1;
-                            }
-                        }
-                        ViewMode::Nap => st.move_nap_selection(-1),
-                        _ => {
-                            if st.selected_peer > 0 {
-                                st.selected_peer -= 1;
-                            }
-                        }
-                    },
-                    KeyCode::Down => match st.active_mode() {
-                        ViewMode::Mempool => {
-                            if st.selected_mempool_row + 1 < st.mempool_top.len() {
-                                st.selected_mempool_row += 1;
-                            }
-                        }
-                        ViewMode::Nap => st.move_nap_selection(1),
-                        _ => {
-                            if st.selected_peer + 1 < st.peers.len() {
-                                st.selected_peer += 1;
-                            }
-                        }
-                    },
-                    _ => {}
                 }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(());
+                }
+                KeyCode::Char('h') | KeyCode::Char('?') => {
+                    st.show_reorgs = false;
+                    st.show_help = !st.show_help;
+                }
+                KeyCode::Char('r') => {
+                    st.show_help = false;
+                    st.show_reorgs = !st.show_reorgs;
+                }
+                KeyCode::Char('a') => {
+                    // Acknowledge & dismiss currently-visible warnings
+                    // for this session. They'll reappear if the
+                    // node clears and re-records them, or a new
+                    // id surfaces.
+                    st.dismiss_visible_warnings();
+                }
+                KeyCode::Char('w') => {
+                    // Re-show dismissed warnings (operator wants to
+                    // look at them again).
+                    st.dismissed_warnings.clear();
+                }
+                KeyCode::Esc => {
+                    if st.show_help {
+                        st.show_help = false;
+                    } else if st.show_reorgs {
+                        st.show_reorgs = false;
+                    } else {
+                        st.peer_detail = None;
+                    }
+                }
+                KeyCode::Enter => st.open_peer_detail(),
+                KeyCode::Char('f') => st.toggle_flag_filter(),
+                KeyCode::Char('1') => st.toggle_mode(ViewMode::Ibd),
+                KeyCode::Char('2') => st.toggle_mode(ViewMode::Steady),
+                KeyCode::Char('3') => st.toggle_mode(ViewMode::Mempool),
+                KeyCode::Char('4') => st.toggle_mode(ViewMode::Chain),
+                KeyCode::Char('5') => st.press_nap_key(),
+                KeyCode::Up => match st.active_mode() {
+                    ViewMode::Mempool => {
+                        if st.selected_mempool_row > 0 {
+                            st.selected_mempool_row -= 1;
+                        }
+                    }
+                    ViewMode::Nap => st.move_nap_selection(-1),
+                    _ => st.move_peer_selection(-1),
+                },
+                KeyCode::Down => match st.active_mode() {
+                    ViewMode::Mempool => {
+                        if st.selected_mempool_row + 1 < st.mempool_top.len() {
+                            st.selected_mempool_row += 1;
+                        }
+                    }
+                    ViewMode::Nap => st.move_nap_selection(1),
+                    _ => st.move_peer_selection(1),
+                },
+                _ => {}
+            }
         }
 
         // Check stale
@@ -409,15 +492,14 @@ async fn poller(rpc: Arc<RpcClient>, state: Arc<Mutex<AppState>>) {
         }; // st dropped here, before any .await
 
         // Try getstartupinfo when main RPCs fail — satd may be loading
-        if need_startup_check
-            && let Ok(v) = rpc.get_startup_info().await {
-                let status = state::StartupStatus::from_json(&v);
-                let mut st = state.lock();
-                st.update_startup(status);
-                // getstartupinfo succeeding IS "an RPC succeeded": satd is
-                // reachable and starting, so dismiss any stale failure modal
-                // (e.g. a connect blip just before satd bound its RPC).
-                st.clear_failure();
+        if need_startup_check && let Ok(v) = rpc.get_startup_info().await {
+            let status = state::StartupStatus::from_json(&v);
+            let mut st = state.lock();
+            st.update_startup(status);
+            // getstartupinfo succeeding IS "an RPC succeeded": satd is
+            // reachable and starting, so dismiss any stale failure modal
+            // (e.g. a connect blip just before satd bound its RPC).
+            st.clear_failure();
         }
 
         // Slow polls (every ~5s = 3-4 fast ticks).
@@ -432,29 +514,70 @@ async fn poller(rpc: Arc<RpcClient>, state: Arc<Mutex<AppState>>) {
             // Index + server-status polls always run, regardless of IBD
             // state — they drive the always-visible services row, which
             // operators may force-display via key 2 even during IBD.
-            let (index_res, srv_res, netinfo_res) = tokio::join!(
+            // `getpeerbehavior` goes here too: the node judges its peers
+            // every 5 s, and the peers tables show in both IBD and steady
+            // state. So does `getpeersurvey`, whose aggregate the node keeps
+            // ready, for the Chain view, which either state can show, and
+            // `getcrawlinfo` for the same view, each with its unknown
+            // addresses' user agents.
+            let (
+                index_res,
+                srv_res,
+                netinfo_res,
+                behavior_res,
+                survey_res,
+                crawl_res,
+                agents_res,
+                survey_agents_res,
+            ) = tokio::join!(
                 rpc.get_index_info(),
                 rpc.get_server_status(),
-                rpc.get_network_info()
+                rpc.get_network_info(),
+                rpc.get_peer_behavior(),
+                rpc.get_peer_survey(),
+                rpc.get_crawl_info(),
+                rpc.get_crawl_user_agents(crawl::TOP_UNKNOWN_AGENTS),
+                rpc.get_peer_survey_user_agents(crawl::TOP_UNKNOWN_AGENTS)
             );
             {
                 let mut st = state.lock();
                 apply_poll!(st, "getsatdindexinfo", index_res, update_index_info);
                 apply_poll!(st, "getserverstatus", srv_res, update_server_status);
                 apply_poll!(st, "getnetworkinfo", netinfo_res, update_server_version);
+                st.update_peer_behavior(behavior::classify(behavior_res));
+                st.update_peer_survey(survey::classify_with_agents(survey_res, survey_agents_res));
+                st.update_crawl(crawl::classify_with_agents(crawl_res, agents_res));
             }
 
             // Heavy steady-state batch — only meaningful at chain tip.
             // Skipped during IBD because most fields would be nullish.
             if is_steady {
-                let (fees_res, mining_res, txstats_res, uptime_res, blockstats_res, mempool_summary_res, utxo_res, reorgs_res, mhist_res, policy_res) = tokio::join!(
+                let (
+                    fees_res,
+                    mining_res,
+                    txstats_res,
+                    uptime_res,
+                    blockstats_res,
+                    mempool_summary_res,
+                    utxo_res,
+                    reorgs_res,
+                    mhist_res,
+                    policy_res,
+                ) = tokio::join!(
                     rpc.estimate_fees(),
                     rpc.get_mining_info(),
                     rpc.get_chain_tx_stats(),
                     rpc.get_uptime(),
                     async {
                         let height = state.lock().blocks;
-                        if height > 0 { rpc.get_block_stats(height).await } else { Err(rpc::RpcError::Rpc { code: 0, message: "no blocks".into() }) }
+                        if height > 0 {
+                            rpc.get_block_stats(height).await
+                        } else {
+                            Err(rpc::RpcError::Rpc {
+                                code: 0,
+                                message: "no blocks".into(),
+                            })
+                        }
                     },
                     rpc.get_mempool_summary(),
                     rpc.get_tx_out_set_info(),
@@ -470,7 +593,12 @@ async fn poller(rpc: Arc<RpcClient>, state: Arc<Mutex<AppState>>) {
                     apply_poll!(st, "getchaintxstats", txstats_res, update_chain_tx_stats);
                     apply_poll!(st, "uptime", uptime_res, update_uptime);
                     apply_poll!(st, "getblockstats", blockstats_res, update_block_stats);
-                    apply_poll!(st, "getmempoolsummary", mempool_summary_res, update_mempool_dist);
+                    apply_poll!(
+                        st,
+                        "getmempoolsummary",
+                        mempool_summary_res,
+                        update_mempool_dist
+                    );
                     apply_poll!(st, "gettxoutsetinfo", utxo_res, update_utxo_info);
                     apply_poll!(st, "getreorghistory", reorgs_res, update_reorg_history);
                     apply_poll!(st, "getmempoolhistory", mhist_res, update_mempool_history);
@@ -502,7 +630,12 @@ async fn poller(rpc: Arc<RpcClient>, state: Arc<Mutex<AppState>>) {
                 if policy_loaded {
                     let quarantine_res = rpc.get_quarantine_info().await;
                     let mut st = state.lock();
-                    apply_poll!(st, "getquarantineinfo", quarantine_res, update_quarantine_info);
+                    apply_poll!(
+                        st,
+                        "getquarantineinfo",
+                        quarantine_res,
+                        update_quarantine_info
+                    );
                 } else {
                     // A ruleset removed while the rollup was failing must not
                     // leave that failure in the title bar for good.
@@ -551,9 +684,7 @@ fn resolve_failure(
     batch: Option<(RpcFailure, String)>,
 ) -> Option<(RpcFailure, String)> {
     match (cookie_error, &batch) {
-        (Some(msg), Some((RpcFailure::AuthFailed, _))) => {
-            Some((RpcFailure::CookieUnreadable, msg))
-        }
+        (Some(msg), Some((RpcFailure::AuthFailed, _))) => Some((RpcFailure::CookieUnreadable, msg)),
         _ => batch,
     }
 }
@@ -592,16 +723,15 @@ mod tests {
         let conn = RpcError::ConnectionFailed;
         let auth = RpcError::AuthFailed;
         let timeout = RpcError::Timeout;
-        let other = RpcError::Rpc { code: -1, message: "boom".into() };
+        let other = RpcError::Rpc {
+            code: -1,
+            message: "boom".into(),
+        };
 
         // AuthFailed always wins.
-        let (k, _) = classify_batch_error(&[
-            Some(&conn),
-            Some(&timeout),
-            Some(&auth),
-            Some(&other),
-        ])
-        .unwrap();
+        let (k, _) =
+            classify_batch_error(&[Some(&conn), Some(&timeout), Some(&auth), Some(&other)])
+                .unwrap();
         assert_eq!(k, RpcFailure::AuthFailed);
 
         // Without auth, ConnectionFailed wins over Timeout / Other.
@@ -634,7 +764,10 @@ mod tests {
         assert_eq!(k, RpcFailure::ConnectionFailed);
 
         // A non-(-32601) Rpc error is still surfaced as Other.
-        let internal = RpcError::Rpc { code: -32603, message: "internal".into() };
+        let internal = RpcError::Rpc {
+            code: -32603,
+            message: "internal".into(),
+        };
         let (k, _) = classify_batch_error(&[Some(&internal)]).unwrap();
         assert_eq!(k, RpcFailure::Other);
     }
@@ -681,5 +814,54 @@ mod tests {
         assert_eq!(r.unwrap().0, RpcFailure::AuthFailed);
         // No failure at all stays None.
         assert!(resolve_failure(None, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod cookie_dir_tests {
+    use super::*;
+
+    fn args(argv: &[&str]) -> CliArgs {
+        let mut v = vec!["sat-tui"];
+        v.extend_from_slice(argv);
+        CliArgs::parse_from(normalize_args(v.into_iter().map(String::from).collect()))
+    }
+
+    /// #1271: the cookie's directory per chain, a custom signet's named as
+    /// Core's `GetSignetDataDir` names it (vectors from the `message_start`
+    /// helper of Core's `test/functional/test_framework/signet.py`).
+    #[test]
+    fn the_cookie_directory_follows_the_chain() {
+        assert_eq!(net_subdir(&args(&[])), None);
+        assert_eq!(net_subdir(&args(&["-regtest"])).as_deref(), Some("regtest"));
+        assert_eq!(
+            net_subdir(&args(&["-testnet"])).as_deref(),
+            Some("testnet3")
+        );
+        assert_eq!(
+            net_subdir(&args(&["-testnet4"])).as_deref(),
+            Some("testnet4")
+        );
+        assert_eq!(
+            net_subdir(&args(&["-testnet5"])).as_deref(),
+            Some("testnet5")
+        );
+        assert_eq!(net_subdir(&args(&["-signet"])).as_deref(), Some("signet"));
+        assert_eq!(
+            net_subdir(&args(&[
+                "-signet",
+                &format!("-signetchallenge={DEFAULT_SIGNET_CHALLENGE}")
+            ]))
+            .as_deref(),
+            Some("signet")
+        );
+        assert_eq!(
+            net_subdir(&args(&["-signet", "-signetchallenge=51"])).as_deref(),
+            Some("signet_54d26fbd")
+        );
+        assert_eq!(
+            net_subdir(&args(&["-signet", "-signetchallenge="])).as_deref(),
+            Some("signet_1406e058")
+        );
     }
 }

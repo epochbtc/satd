@@ -6,6 +6,9 @@ pub mod compressed_coin;
 pub mod db;
 pub mod flatfile;
 pub mod opreturn_strip;
+#[cfg(test)]
+#[path = "opreturn_strip_store_tests.rs"]
+mod opreturn_strip_store_tests;
 pub mod profile;
 pub mod punch;
 pub mod recent_window;
@@ -13,9 +16,6 @@ pub mod rocksdb_store;
 pub mod split_store;
 #[cfg(test)]
 pub(crate) mod test_store;
-#[cfg(test)]
-#[path = "opreturn_strip_store_tests.rs"]
-mod opreturn_strip_store_tests;
 pub mod undo;
 
 use bitcoin::{BlockHash, OutPoint, Txid};
@@ -28,15 +28,14 @@ use crate::index::address::{
 #[cfg(feature = "block-filter-index")]
 use crate::index::filter::{FilterHeaderRow, FilterKey, FilterRow};
 use crate::index::outpoint_spend::SpendingRef;
-use node_index::SpentRow;
 use crate::storage::blockindex::BlockIndexEntry;
 use crate::storage::coinview::Coin;
 use crate::storage::undo::UndoData;
+use node_index::SpentRow;
 
 pub use recent_window::{
-    RECENT_WINDOW, RECENT_WINDOW_BUILD_RETRY_DELAYS, RECENT_WINDOW_LEN,
-    RECENT_WINDOW_REORG_MARGIN, RecentHeightWindow, RecentWindowBuild,
-    build_recent_window_with_retries,
+    RECENT_WINDOW, RECENT_WINDOW_BUILD_RETRY_DELAYS, RECENT_WINDOW_LEN, RECENT_WINDOW_REORG_MARGIN,
+    RecentHeightWindow, RecentWindowBuild, build_recent_window_with_retries,
 };
 
 /// Self-consistent base captured during [`Store::for_each_coin_snapshot`].
@@ -202,6 +201,12 @@ pub struct StoreBatch {
     /// connected block's filter rows.
     #[cfg(feature = "block-filter-index")]
     pub filter_removes: Vec<FilterKey>,
+    /// A disconnected block's filter and header, kept under its hash (Core's
+    /// `CopyHeightIndexToHashIndex`). Written by `disconnect_block` beside
+    /// the `filter_removes` entry for its height. Never removed: the rows
+    /// are fixed by the block and its ancestry.
+    #[cfg(feature = "block-filter-index")]
+    pub filter_hash_puts: Vec<node_filter_index::FilterHashRow>,
     /// Persist a filter-index backfill cursor advance atomically with
     /// the filter rows it describes. `None` for non-backfill writes.
     /// Mirrors `backfill_cursor_advance` for the address-index family.
@@ -301,8 +306,10 @@ impl StoreBatch {
     /// transaction, output or input) dominate it.
     pub fn index_row_count(&self) -> usize {
         #[cfg(feature = "block-filter-index")]
-        let filter_rows =
-            self.filter_puts.len() + self.filter_header_puts.len() + self.filter_removes.len();
+        let filter_rows = self.filter_puts.len()
+            + self.filter_header_puts.len()
+            + self.filter_removes.len()
+            + self.filter_hash_puts.len();
         #[cfg(not(feature = "block-filter-index"))]
         let filter_rows = 0;
         self.block_index_puts.len()
@@ -521,6 +528,9 @@ impl StoreBatch {
             self.filter_puts.extend(other.filter_puts);
             self.filter_header_puts.extend(other.filter_header_puts);
             self.filter_removes.extend(other.filter_removes);
+            // Hash-keyed rows are never removed, and two for one block
+            // carry the same bytes.
+            self.filter_hash_puts.extend(other.filter_hash_puts);
 
             // Filter-index backfill cursor advance: incoming wins.
             // Same shape as the address-index advance — the runner emits
@@ -575,7 +585,8 @@ impl StoreBatch {
             self.opreturn_strip_removes.retain(|h| !drop.contains(h));
         }
         self.opreturn_strip_puts.extend(other.opreturn_strip_puts);
-        self.opreturn_strip_removes.extend(other.opreturn_strip_removes);
+        self.opreturn_strip_removes
+            .extend(other.opreturn_strip_removes);
         // Incoming wins only when it carries a value: a later batch with no
         // meta must not erase an earlier one.
         if other.opreturn_strip_meta.is_some() {
@@ -797,6 +808,18 @@ pub trait Store: Send + Sync {
     /// [`get_tx_seq`](Self::get_tx_seq) and [`block_of_seq`](Self::block_of_seq)
     /// directly rather than scanning the block for the txid.
     fn get_tx_location(&self, txid: &Txid) -> Option<BlockHash>;
+    /// [`get_tx_location`](Self::get_tx_location), with a failed read
+    /// reported as an error rather than read as "not in the index", so a
+    /// caller can answer a server error instead of "not found".
+    /// Default: the infallible lookup.
+    fn try_get_tx_location(&self, txid: &Txid) -> Result<Option<BlockHash>, StoreError> {
+        Ok(self.get_tx_location(txid))
+    }
+    /// [`get_tx_seq`](Self::get_tx_seq), with a failed read reported as an
+    /// error. Default: the infallible lookup.
+    fn try_get_tx_seq(&self, txid: &Txid) -> Result<Option<u64>, StoreError> {
+        Ok(self.get_tx_seq(txid))
+    }
     /// Whether this store has txindex enabled.
     ///
     /// This is the `-txindex` *flag*, i.e. Core's `getrawtransaction`
@@ -853,7 +876,10 @@ pub trait Store: Send + Sync {
     /// `meta` value is not one). No default, for the reason
     /// [`Self::get_opreturn_strip`] has none: a store that forgot it would
     /// report nothing stripped.
-    fn for_each_opreturn_strip(&self, f: &mut dyn FnMut(&BlockHash, &[u8])) -> Result<(), StoreError>;
+    fn for_each_opreturn_strip(
+        &self,
+        f: &mut dyn FnMut(&BlockHash, &[u8]),
+    ) -> Result<(), StoreError>;
     /// Remove the strip family, records and meta with it; nothing when it
     /// does not exist. For a node with no record left and the option off:
     /// without the family, a release that predates it opens the datadir
@@ -1088,13 +1114,16 @@ pub trait Store: Send + Sync {
                 index: k.vout,
             })
         });
-        let spending = self.iter_addr_spending(sh).into_iter().filter_map(|(k, _)| {
-            self.get_tx_seq(&k.txid).map(|txseq| AddrRowKey {
-                txseq,
-                spending: true,
-                index: k.vin,
-            })
-        });
+        let spending = self
+            .iter_addr_spending(sh)
+            .into_iter()
+            .filter_map(|(k, _)| {
+                self.get_tx_seq(&k.txid).map(|txseq| AddrRowKey {
+                    txseq,
+                    spending: true,
+                    index: k.vin,
+                })
+            });
         let mut rows: Vec<AddrRowKey> = funding
             .chain(spending)
             .filter(|r| below.is_none_or(|b| r.txseq < b))
@@ -1195,7 +1224,10 @@ pub trait Store: Send + Sync {
     /// prefix is for. Esplora's `/tx/:txid/outspends` uses it so an
     /// N-output transaction costs one txid lookup rather than N.
     /// Default: empty.
-    fn lookup_spends_of_tx(&self, _txid: &bitcoin::Txid) -> Result<Vec<(u32, SpendingRef)>, StoreError> {
+    fn lookup_spends_of_tx(
+        &self,
+        _txid: &bitcoin::Txid,
+    ) -> Result<Vec<(u32, SpendingRef)>, StoreError> {
         Ok(Vec::new())
     }
 
@@ -1321,6 +1353,17 @@ pub trait Store: Send + Sync {
     /// Default: `None`.
     #[cfg(feature = "block-filter-index")]
     fn get_filter_header(&self, _filter_type: u8, _height: u32) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Read a disconnected block's filter and filter header, kept under its
+    /// hash (`StoreBatch::filter_hash_puts`). Default: `None`.
+    #[cfg(feature = "block-filter-index")]
+    fn get_filter_by_hash(
+        &self,
+        _filter_type: u8,
+        _block_hash: &[u8; 32],
+    ) -> Option<(Vec<u8>, [u8; 32])> {
         None
     }
 

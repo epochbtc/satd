@@ -1,28 +1,28 @@
+use crate::chain::Chain;
 use crate::chain::state::ChainState;
+use crate::http_serve::serve_http_connection;
 use crate::index::address::{AddressIndex, BackfillCommand, BackfillHandle};
 use crate::mempool::fee::FeeEstimator;
 use crate::mempool::history::MempoolHistory;
 use crate::mempool::pool::Mempool;
 use crate::net::manager::PeerManager;
+use crate::rpc::admission::{AdmissionLayer, AdmissionState};
 use crate::rpc::amounts::{
     annotate_units, default_unit, format_amount, format_feerate_sat_per_kvb,
 };
-use crate::rpc::admission::{AdmissionLayer, AdmissionState};
 use crate::rpc::auth::{AuthLayer, RpcAuth};
-use crate::rpc::compat::{CoreHttpPreludeLayer, JsonRpcCompatLayer};
 use crate::rpc::capability::{BatchRateLayer, CapabilityLayer, TokenRecheckLayer};
-use crate::http_serve::serve_http_connection;
-use crate::warn_budget::WarnBudget;
+use crate::rpc::compat::{CoreHttpPreludeLayer, JsonRpcCompatLayer};
 use crate::rpc::named_params::NamedParamsLayer;
+use crate::warn_budget::WarnBudget;
 
-use crate::rpc::params::Args;
+use crate::rpc::params::{Args, core_int};
 use crate::rpc::readonly::ReadOnlyLayer;
 use crate::rpc::{access, address, blockchain, indexes, mining, network, psbt, rawtx, util};
 use crate::storage::Store;
 use jsonrpsee::server::middleware::rpc::RpcServiceBuilder;
 use jsonrpsee::server::{
-    Methods, RpcModule, ServerBuilder, ServerConfig, ServerHandle,
-    stop_channel,
+    Methods, RpcModule, ServerBuilder, ServerConfig, ServerHandle, stop_channel,
 };
 use jsonrpsee::types::ErrorObjectOwned;
 use parking_lot::RwLock;
@@ -34,8 +34,15 @@ use tokio::sync::watch;
 
 /// The categories `help` prints, in order. `rpc_help.py::test_categories`
 /// asserts exactly this list and this order.
-const HELP_CATEGORIES: [&str; 7] =
-    ["Blockchain", "Control", "Mining", "Network", "Rawtransactions", "Util", "Zmq"];
+const HELP_CATEGORIES: [&str; 7] = [
+    "Blockchain",
+    "Control",
+    "Mining",
+    "Network",
+    "Rawtransactions",
+    "Util",
+    "Zmq",
+];
 
 /// The `help` listing: every registered method, in exactly one category.
 ///
@@ -45,6 +52,32 @@ const HELP_CATEGORIES: [&str; 7] =
 /// belongs here: an operator who cannot find a method in `help` has no way to
 /// learn it exists. satd-only methods take the category of their closest Core
 /// analogue, since Core has none to copy.
+/// `help checkcrawlnode`: satd cannot verify `requester`, so the help says
+/// who may hold the capability.
+const CHECKCRAWLNODE_HELP: &str = "checkcrawlnode \"address\" ( \"requester\" )
+
+Dial one address under the crawl's rules and report what the dial saw:
+reachable, transport (v2 or v1), family. A node v1 does not reach is tried
+once over BIP 324, so a v2-only node is reported reachable. Only when \"requester\" is given
+and equals the address's IP, the answer also carries the crawl book's
+record of the address, with the node ID the keyed crawl export gives it.
+Writes nothing to the crawl book and counts toward no crawl metric.
+At most 4 checks at once node-wide, and one check per IP every 10 minutes
+(any port; an onion: per host).
+
+Arguments:
+1. address      (string, required) ip:port, an IP (the network's port), or
+                host.onion[:port]
+2. requester    (string, optional) the IP of the visitor the caller acts for
+
+The node cannot verify \"requester\": it trusts the caller, so whoever can
+call this RPC can learn the node ID of any clearnet address by naming its
+IP. Grant crawl:check only to a site gateway's server-side token, never to
+a browser or a third party, and treat that token like the export key. The
+gateway must take the visitor's address from its own socket or from a
+trusted proxy's header, never from a header the client can set.
+";
+
 const HELP_METHODS: &[(&str, &str)] = &[
     // == Blockchain ==
     ("dumptxoutset", "Blockchain"),
@@ -69,6 +102,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("getdifficulty", "Blockchain"),
     ("getibdprogress", "Blockchain"),
     ("getmempoolancestors", "Blockchain"),
+    ("getmempoolcluster", "Blockchain"),
     ("getmempooldescendants", "Blockchain"),
     ("getmempoolentry", "Blockchain"),
     ("getmempoolhistory", "Blockchain"),
@@ -136,16 +170,26 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("getaddednodeinfo", "Network"),
     ("getaddrmaninfo", "Network"),
     ("getconnectioncount", "Network"),
+    ("getcrawlinfo", "Network"),
+    ("getcrawlnodes", "Network"),
+    ("getcrawluseragents", "Network"),
+    ("checkcrawlnode", "Network"),
+    ("fingerprintnode", "Network"),
+    ("dumpcrawlsnapshot", "Network"),
     ("getnettotals", "Network"),
     ("getnetworkinfo", "Network"),
     ("getnodeaddresses", "Network"),
     ("getorphaninfo", "Network"),
+    ("getpeerbehavior", "Network"),
+    ("getpeersurvey", "Network"),
+    ("getpeersurveyuseragents", "Network"),
     ("getpeerinfo", "Network"),
     ("listbanned", "Network"),
     ("ping", "Network"),
     ("setban", "Network"),
     ("setnetworkactive", "Network"),
     // == Rawtransactions ==
+    ("abortprivatebroadcast", "Rawtransactions"),
     ("analyzepsbt", "Rawtransactions"),
     ("combinepsbt", "Rawtransactions"),
     ("combinerawtransaction", "Rawtransactions"),
@@ -156,6 +200,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("decoderawtransaction", "Rawtransactions"),
     ("decodescript", "Rawtransactions"),
     ("finalizepsbt", "Rawtransactions"),
+    ("getprivatebroadcastinfo", "Rawtransactions"),
     ("getrawtransaction", "Rawtransactions"),
     ("joinpsbts", "Rawtransactions"),
     ("policytest", "Rawtransactions"),
@@ -201,6 +246,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("addpeeraddress", "hidden"),
     ("getrawaddrman", "hidden"),
     ("getorphantxs", "hidden"),
+    ("getmempoolfeeratediagram", "hidden"),
     // satd's test-only strip tool; registered only with `-allowteststrip`
     // on regtest.
     ("stripopreturns", "hidden"),
@@ -266,11 +312,16 @@ struct ServerListenerStatusInner {
     esplora: Option<String>,
     electrum: Option<String>,
     electrum_tls: Option<String>,
+    /// `-esploraproxybind` / `-electrumproxybind` listeners, once bound.
+    esplora_proxy: Option<Vec<String>>,
+    electrum_proxy: Option<Vec<String>>,
     stratum: Option<String>,
     stratum_tls: Option<String>,
     stratum_v2: Option<String>,
     rpc_tls: Option<String>,
     events_grpc: Option<String>,
+    /// `--events-grpc-local-bind` listeners, once bound.
+    events_grpc_local: Option<Vec<String>>,
     streamws: Option<String>,
 }
 
@@ -286,6 +337,12 @@ impl ServerListenerStatus {
     }
     pub fn set_electrum_tls(&self, bind: String) {
         self.inner.write().electrum_tls = Some(bind);
+    }
+    pub fn set_esplora_proxy(&self, binds: Vec<String>) {
+        self.inner.write().esplora_proxy = Some(binds);
+    }
+    pub fn set_electrum_proxy(&self, binds: Vec<String>) {
+        self.inner.write().electrum_proxy = Some(binds);
     }
     pub fn set_stratum(&self, bind: String) {
         self.inner.write().stratum = Some(bind);
@@ -316,6 +373,9 @@ impl ServerListenerStatus {
     pub fn set_events_grpc(&self, bind: String) {
         self.inner.write().events_grpc = Some(bind);
     }
+    pub fn set_events_grpc_local(&self, binds: Vec<String>) {
+        self.inner.write().events_grpc_local = Some(binds);
+    }
     pub fn set_streamws(&self, bind: String) {
         self.inner.write().streamws = Some(bind);
     }
@@ -331,10 +391,11 @@ impl ServerListenerStatus {
     pub fn esplora_serving(&self) -> bool {
         self.inner.read().esplora.is_some()
     }
-    /// Whether the Electrum server is bound, on its plain or TLS listener.
+    /// Whether the Electrum server is bound, on its plain, TLS or PROXY
+    /// listeners.
     pub fn electrum_serving(&self) -> bool {
         let inner = self.inner.read();
-        inner.electrum.is_some() || inner.electrum_tls.is_some()
+        inner.electrum.is_some() || inner.electrum_tls.is_some() || inner.electrum_proxy.is_some()
     }
 }
 
@@ -506,8 +567,7 @@ fn raw_outputs_sequence(raw_params: &str, index: usize) -> Option<Vec<serde_json
 
     // Use serde_json's streaming deserializer to walk the array without
     // collapsing duplicate keys: parse each element as a RawValue.
-    let elements: Vec<&serde_json::value::RawValue> =
-        serde_json::from_str(trimmed).ok()?;
+    let elements: Vec<&serde_json::value::RawValue> = serde_json::from_str(trimmed).ok()?;
     let outputs_raw = elements.get(index)?;
     let outputs_str = outputs_raw.get();
 
@@ -576,9 +636,26 @@ fn parse_btc_amount_arg(
     };
     let sat = (btc * 100_000_000.0).round();
     if !(0.0..=MAX_MONEY_SAT).contains(&sat) {
-        return Err(ErrorObjectOwned::owned(-3, "Amount out of range", None::<()>));
+        return Err(ErrorObjectOwned::owned(
+            -3,
+            "Amount out of range",
+            None::<()>,
+        ));
     }
     Ok(sat as u64)
+}
+
+/// `submitpackage`'s refusal under `-privatebroadcast`, naming the option.
+pub const PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST: &str = "Package submission is not available with -privatebroadcast: satd broadcasts single transactions privately but has no private package broadcast, and does not announce a package to every peer instead. Submit the transactions one at a time, or restart without -privatebroadcast.";
+
+/// `getprivatebroadcastinfo` and `abortprivatebroadcast` with
+/// `-privatebroadcast` off: Core v32.1's method-not-found error, its text
+/// naming satd in place of Bitcoin Core.
+pub const PRIVATE_BROADCAST_NOT_ENABLED: &str =
+    "Private broadcast is not enabled. Ensure you're running satd with -privatebroadcast=1.";
+
+fn private_broadcast_method_not_found() -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32601, PRIVATE_BROADCAST_NOT_ENABLED, None::<()>)
 }
 
 /// Core's `ParseFeeRate` (`rpc/util.cpp`): `AmountFromValue`, then a hard
@@ -599,50 +676,31 @@ fn parse_fee_rate_arg(
     Ok(rate)
 }
 
-/// Core's `IsChildWithParentsTree` (`src/policy/packages.cpp`): the package is
-/// one child and its direct parents, and no parent spends another parent.
-///
-/// The package is expected to be sorted, so the child is last.
-fn is_child_with_parents_tree(txs: &[bitcoin::Transaction]) -> bool {
-    if txs.len() < 2 {
-        return false;
-    }
-    let (parents, child) = txs.split_at(txs.len() - 1);
-    let child = &child[0];
-    let child_inputs: std::collections::HashSet<bitcoin::Txid> =
-        child.input.iter().map(|i| i.previous_output.txid).collect();
-    // Every other member must be a parent of the child…
-    let parent_txids: std::collections::HashSet<bitcoin::Txid> =
-        parents.iter().map(|t| t.compute_txid()).collect();
-    if !parent_txids.iter().all(|t| child_inputs.contains(t)) {
-        return false;
-    }
-    // …and no parent may spend another.
-    parents.iter().all(|p| {
-        !p.input
-            .iter()
-            .any(|i| parent_txids.contains(&i.previous_output.txid))
-    })
-}
-
 fn net_datadir_from(ctx: &RpcContext) -> Option<std::path::PathBuf> {
     let base = ctx
         .effective_config
         .get("datadir")
         .and_then(|v| v.as_str())
         .map(std::path::PathBuf::from)?;
-    Some(match ctx.chain_state.network {
-        bitcoin::Network::Bitcoin => base,
-        bitcoin::Network::Testnet => base.join("testnet3"),
-        bitcoin::Network::Testnet4 => base.join("testnet4"),
-        bitcoin::Network::Signet => base.join("signet"),
-        bitcoin::Network::Regtest => base.join("regtest"),
+    let chain = ctx.chain_state.chain;
+    Some(match chain {
+        Chain::Main => base,
+        Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Regtest => {
+            base.join(chain.datadir_name().expect("not mainnet"))
+        }
+        // A custom signet's own directory (#1271), as satd's config names it.
+        Chain::Signet => base.join(crate::validation::signet::signet_data_dir(
+            ctx.chain_state.signet_challenge(),
+        )),
     })
 }
 
 /// `path` as `dumptxoutset` resolves it: an absolute path as given, a
 /// relative one against the network datadir.
-fn resolve_datadir_path(ctx: &RpcContext, path: &str) -> Result<std::path::PathBuf, ErrorObjectOwned> {
+fn resolve_datadir_path(
+    ctx: &RpcContext,
+    path: &str,
+) -> Result<std::path::PathBuf, ErrorObjectOwned> {
     let p = std::path::Path::new(path);
     if p.is_absolute() {
         return Ok(p.to_path_buf());
@@ -893,7 +951,9 @@ fn parse_estimatesmartfee_options(
 /// non-loopback bind from ever running without an allowlist.
 #[allow(clippy::too_many_arguments)]
 pub async fn start(
-    bind_addrs: Vec<SocketAddr>,
+    // One per `-rpcbind`. A bind the startup listener hands over carries its
+    // socket, still bound, so the port never closes between the two (#1503).
+    binds: Vec<RpcBind>,
     allowip: Vec<crate::rpc::allowip::IpAllowEntry>,
     tls: Option<RpcTlsConfig>,
     auth: Arc<RpcAuth>,
@@ -1060,10 +1120,16 @@ pub async fn start(
 
     module.register_method("getblockhash", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
-        let height: u32 = args.required("height")?;
+        // Core: `getInt<int>`, then "Block height out of range" for a
+        // negative height as for one past the tip (rpc/blockchain.cpp).
+        let height: i32 = args.required("height")?;
         args.check()?;
         let tip = ctx.chain_state.tip_height();
-        blockchain::get_block_hash(&ctx.chain_state, height).map_err(|e| {
+        let found = match u32::try_from(height) {
+            Ok(h) => blockchain::get_block_hash(&ctx.chain_state, h),
+            Err(_) => Err("Block height out of range".to_string()),
+        };
+        found.map_err(|e| {
             crate::rpc::error::RpcError::new(-8, "rpc.input.range", e)
                 .with_suggestion(format!(
                     "Chain tip is at height {}. Request a height in [0, {}].",
@@ -1078,24 +1144,25 @@ pub async fn start(
         let mut args = Args::new(&params);
         let hash: String = args.required("blockhash")?;
         // Core defaults this to 1 and accepts a bool, where `false` means 0 --
-        // a hex string, not an object.
-        let verbosity = args.verbosity("verbosity", 1)?;
+        // a hex string, not an object. Any `int` is accepted: at or below 0
+        // is the hex string and 3 or more is verbosity 3 (rpc/blockchain.cpp
+        // `getblock`).
+        let verbosity = args.verbosity("verbosity", 1)?.max(0) as u32;
         args.check()?;
-        blockchain::get_block(&ctx.chain_state, &hash, verbosity)
-            .map_err(|e| {
-                // "Block not available (...)" errors use RPC_MISC_ERROR (-1),
-                // matching Bitcoin Core; all others (e.g. "Block not found",
-                // "Invalid block hash") use RPC_INVALID_ADDRESS_OR_KEY (-5).
-                // Unusable undo data is RPC_INTERNAL_ERROR, as in Core.
-                let code = if e.starts_with("Block not available") {
-                    -1
-                } else if e == crate::rpc::rawtx::UNDO_UNREADABLE {
-                    -32603
-                } else {
-                    -5
-                };
-                ErrorObjectOwned::owned(code, e, None::<()>)
-            })
+        blockchain::get_block(&ctx.chain_state, &hash, verbosity).map_err(|e| {
+            // "Block not available (...)" errors use RPC_MISC_ERROR (-1),
+            // matching Bitcoin Core; all others (e.g. "Block not found",
+            // "Invalid block hash") use RPC_INVALID_ADDRESS_OR_KEY (-5).
+            // Unusable undo data is RPC_INTERNAL_ERROR, as in Core.
+            let code = if e.starts_with("Block not available") {
+                -1
+            } else if e == crate::rpc::rawtx::UNDO_UNREADABLE {
+                -32603
+            } else {
+                -5
+            };
+            ErrorObjectOwned::owned(code, e, None::<()>)
+        })
     })?;
 
     module.register_method("getblockheader", |params, ctx, _extensions| {
@@ -1110,13 +1177,15 @@ pub async fn start(
     module.register_method("getblockfrompeer", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
         let hash: String = args.required("blockhash")?;
-        // Read `peer_id` raw: a negative or too-large number is a valid JSON
-        // number that maps to no peer, and Core accepts it at the
-        // deserialization layer and rejects it in the lookup ("Peer does not
-        // exist", -1). A non-number is the type error (-3).
+        // Read `peer_id` raw: Core reads it with `getInt<int64_t>`, so a
+        // negative number maps to no peer and is rejected in the lookup
+        // ("Peer does not exist", -1), while one that is not an `int64_t` is
+        // "JSON integer out of range". A non-number is the type error (-3).
         let peer_id: Option<crate::net::peer::PeerId> = match args.raw("peer_id")? {
             None => None,
-            Some(serde_json::Value::Number(n)) => Some(n.as_u64().unwrap_or(u64::MAX)),
+            Some(serde_json::Value::Number(n)) => {
+                Some(u64::try_from(core_int::<i64>(&n)?).unwrap_or(u64::MAX))
+            }
             Some(other) => {
                 return Err(ErrorObjectOwned::owned(
                     -3,
@@ -1145,8 +1214,7 @@ pub async fn start(
         // the `stats` filter with it.
         let mut args = Args::new(&params);
         let hash_or_height = match args.raw("hash_or_height")? {
-            Some(serde_json::Value::String(s)) => s,
-            Some(serde_json::Value::Number(n)) => n.to_string(),
+            Some(v @ (serde_json::Value::String(_) | serde_json::Value::Number(_))) => v,
             Some(other) => {
                 return Err(ErrorObjectOwned::owned(
                     -1,
@@ -1167,6 +1235,18 @@ pub async fn start(
         };
         let stats: Option<Vec<String>> = args.optional("stats")?;
         args.check()?;
+        // A number is a height, read as Core's `ParseHashOrHeight` reads it:
+        // `getInt<int>`, then "Target block height N is negative" or "...
+        // after current tip". A string keeps its existing path.
+        let hash_or_height = match hash_or_height {
+            serde_json::Value::Number(_) => {
+                blockchain::parse_hash_or_height(&ctx.chain_state, &hash_or_height)
+                    .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?
+                    .to_string()
+            }
+            serde_json::Value::String(s) => s,
+            _ => unreachable!("only a string or a number gets past the match above"),
+        };
 
         let all = blockchain::get_block_stats(&ctx.chain_state, &hash_or_height).map_err(|e| {
             ErrorObjectOwned::owned(blockchain::get_block_stats_error_code(&e), e, None::<()>)
@@ -1202,7 +1282,9 @@ pub async fn start(
 
     module.register_method("getchaintxstats", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
-        let nblocks: Option<u32> = args.optional("nblocks")?;
+        // Core: `getInt<int>`; a negative count, or one reaching the final
+        // block's height, is `RPC_INVALID_PARAMETER` (rpc/blockchain.cpp).
+        let nblocks: Option<i32> = args.optional("nblocks")?;
         // Core's optional second arg: the block that ends the window.
         let blockhash_str: Option<String> = args.optional("blockhash")?;
         args.check()?;
@@ -1212,8 +1294,14 @@ pub async fn start(
             })?),
             None => None,
         };
-        blockchain::get_chain_tx_stats(&ctx.chain_state, nblocks, final_blockhash)
-            .map_err(|e| ErrorObjectOwned::owned(-1, e, None::<()>))
+        blockchain::get_chain_tx_stats(&ctx.chain_state, nblocks, final_blockhash).map_err(|e| {
+            let code = if e == blockchain::INVALID_BLOCK_COUNT {
+                -8
+            } else {
+                -1
+            };
+            ErrorObjectOwned::owned(code, e, None::<()>)
+        })
     })?;
 
     module.register_method("getmempoolancestors", |params, ctx, _extensions| {
@@ -1234,14 +1322,27 @@ pub async fn start(
             .map_err(|e| ErrorObjectOwned::owned(-5, e, None::<()>))
     })?;
 
+    module.register_method("getmempoolcluster", |params, ctx, _extensions| {
+        let mut args = Args::new(&params);
+        let txid: String = args.required("txid")?;
+        args.check()?;
+        blockchain::get_mempool_cluster(&ctx.mempool, &txid)
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
+    })?;
+
+    module.register_method("getmempoolfeeratediagram", |params, ctx, _extensions| {
+        Args::new(&params).check()?;
+        Ok::<_, ErrorObjectOwned>(blockchain::get_mempool_feerate_diagram(&ctx.mempool))
+    })?;
+
     module.register_method("getmempoolentry", |params, ctx, _extensions| {
         // Accepts either a single txid string (Core-compat) or an array
         // of txids (bulk). On bulk, returns a map of txid → entry | null.
         let mut args = Args::new(&params);
         // Either shape is legitimate here, so the slot is read raw.
-        let first: serde_json::Value = args
-            .raw("txid")?
-            .ok_or_else(|| ErrorObjectOwned::owned(-1, "Missing required argument txid", None::<()>))?;
+        let first: serde_json::Value = args.raw("txid")?.ok_or_else(|| {
+            ErrorObjectOwned::owned(-1, "Missing required argument txid", None::<()>)
+        })?;
         args.check()?;
         match first {
             serde_json::Value::Array(arr) => {
@@ -1329,10 +1430,12 @@ pub async fn start(
         // Core takes a signed height so it can name the two out-of-range
         // cases apart: a negative height is "Negative block height", while a
         // value past the tip is "Blockchain is shorter...". Reading it as
-        // unsigned would collapse both into a parse error.
-        let height: i64 = args.required("height")?;
+        // unsigned would collapse both into a parse error. The type is
+        // checked here, but the `getInt<int>` conversion comes after Core's
+        // prune-mode check, so `prune_blockchain` does it.
+        let height: serde_json::Number = args.required("height")?;
         args.check()?;
-        blockchain::prune_blockchain(&ctx.chain_state, prune_mode_from(ctx), height)
+        blockchain::prune_blockchain(&ctx.chain_state, prune_mode_from(ctx), &height)
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -1354,13 +1457,16 @@ pub async fn start(
 
     module.register_method("verifychain", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
-        let check_level: u32 = args.optional_or("checklevel", 3)?;
-        let nblocks: u32 = args.optional_or("nblocks", 6)?;
+        // Core reads both with `getInt<int>`, and `VerifyDB` clamps rather
+        // than refuses: the level to [0, 4], and a depth at or below 0 (or
+        // past the tip) to the whole chain (validation.cpp).
+        let check_level: i32 = args.optional_or("checklevel", 3)?;
+        let nblocks: i32 = args.optional_or("nblocks", 6)?;
         args.check()?;
         Ok::<_, ErrorObjectOwned>(blockchain::verify_chain(
             &ctx.chain_state,
-            check_level,
-            nblocks,
+            check_level.clamp(0, 4) as u32,
+            nblocks.max(0) as u32,
         ))
     })?;
 
@@ -1475,7 +1581,7 @@ pub async fn start(
             ErrorObjectOwned::owned(-1, "Missing required argument address", None::<()>)
         })?;
         args.check()?;
-        address::get_address_balance(&ctx.address_index, &v, ctx.chain_state.network)
+        address::get_address_balance(&ctx.address_index, &v, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -1485,7 +1591,7 @@ pub async fn start(
             ErrorObjectOwned::owned(-1, "Missing required argument address", None::<()>)
         })?;
         args.check()?;
-        address::get_address_history(&ctx.address_index, &v, ctx.chain_state.network)
+        address::get_address_history(&ctx.address_index, &v, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -1495,7 +1601,7 @@ pub async fn start(
             ErrorObjectOwned::owned(-1, "Missing required argument address", None::<()>)
         })?;
         args.check()?;
-        address::get_address_utxos(&ctx.address_index, &v, ctx.chain_state.network)
+        address::get_address_utxos(&ctx.address_index, &v, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -1655,30 +1761,49 @@ pub async fn start(
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
-    module.register_method("generatetoaddress", |params, ctx, _extensions| {
+    // The generate calls build their blocks from templates, whose assembly
+    // may wait seconds for a reorg to settle (#1506), and grind the nonce:
+    // both on a blocking thread, not on a runtime worker.
+    module.register_blocking_method("generatetoaddress", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
-        let nblocks: u32 = args.required("nblocks")?;
+        // Core: `getInt<int>` for both, and a count at or below 0 mines
+        // nothing (rpc/mining.cpp `generatetoaddress`).
+        let nblocks: i32 = args.required("nblocks")?;
         let address: String = args.required("address")?;
         // Core's third argument. satd used to read two and drop whatever came
         // third, so `generatetoaddress 1 <addr> "notanumber"` mined a block
         // where Core answers -3 -- and the nonce loop it bounds had no bound
         // at all (#688).
-        let max_tries: u64 = args.optional_or("maxtries", crate::mining::miner::DEFAULT_MAX_TRIES)?;
+        let max_tries: Option<i32> = args.optional("maxtries")?;
         args.check()?;
+        // `static_cast<uint64_t>` of Core's `int`: a negative count wraps to
+        // a huge budget, as `as` sign-extends.
+        let max_tries = max_tries.map_or(crate::mining::miner::DEFAULT_MAX_TRIES, |t| t as u64);
+        let nblocks = nblocks.max(0) as u32;
         // A call still mining when the node shuts down stops at the next
         // block, so main's wait for the RPC server to drain ends.
         let stopping = || *ctx.shutdown_tx.borrow();
-        mining::generate_to_address(&ctx.chain_state, &ctx.mempool, nblocks, &address, max_tries, &stopping)
-            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
+        mining::generate_to_address(
+            &ctx.chain_state,
+            &ctx.mempool,
+            nblocks,
+            &address,
+            max_tries,
+            &stopping,
+        )
+        .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
-    module.register_method("generatetodescriptor", |params, ctx, _extensions| {
+    module.register_blocking_method("generatetodescriptor", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
-        let nblocks: u32 = args.required("num_blocks")?;
+        // Core: `Arg<int>` for the count (at or below 0 mines nothing) and
+        // `Arg<uint64_t>` for the budget (rpc/mining.cpp).
+        let nblocks: i32 = args.required("num_blocks")?;
         let descriptor: String = args.required("descriptor")?;
         let max_tries: u64 =
             args.optional_or("maxtries", crate::mining::miner::DEFAULT_MAX_TRIES)?;
         args.check()?;
+        let nblocks = nblocks.max(0) as u32;
         let stopping = || *ctx.shutdown_tx.borrow();
         mining::generate_to_descriptor(
             &ctx.chain_state,
@@ -1688,10 +1813,10 @@ pub async fn start(
             max_tries,
             &stopping,
         )
-            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
+        .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
-    module.register_method("generateblock", |params, ctx, _extensions| {
+    module.register_blocking_method("generateblock", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
         let output: String = args.required("output")?;
         let raw_txs: Option<Vec<serde_json::Value>> = args.optional("transactions")?;
@@ -1712,20 +1837,19 @@ pub async fn start(
         let coinbase_script = if output.contains('(') {
             crate::rpc::descriptor::descriptor_to_coinbase_script(
                 &output,
-                ctx.chain_state.network,
+                ctx.chain_state.network(),
             )
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?
         } else {
-            let addr: bitcoin::Address<bitcoin::address::NetworkUnchecked> = output
-                .parse()
-                .map_err(|e| {
+            let addr: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
+                output.parse().map_err(|e| {
                     ErrorObjectOwned::owned(
                         -5,
                         format!("Invalid address or descriptor: {e}"),
                         None::<()>,
                     )
                 })?;
-            addr.require_network(ctx.chain_state.network)
+            addr.require_network(ctx.chain_state.network())
                 .map_err(|e| {
                     ErrorObjectOwned::owned(
                         -5,
@@ -1743,16 +1867,39 @@ pub async fn start(
                     ErrorObjectOwned::owned(-1, "transaction must be a string", None::<()>)
                 })?;
                 if hex.len() == 64 {
-                    let txid: bitcoin::Txid = hex.parse()
-                        .map_err(|_| ErrorObjectOwned::owned(-5, format!("Transaction {hex} not in mempool."), None::<()>))?;
-                    let entry = ctx.mempool.get(&txid)
-                        .ok_or_else(|| ErrorObjectOwned::owned(-5, format!("Transaction {txid} not in mempool."), None::<()>))?;
+                    let txid: bitcoin::Txid = hex.parse().map_err(|_| {
+                        ErrorObjectOwned::owned(
+                            -5,
+                            format!("Transaction {hex} not in mempool."),
+                            None::<()>,
+                        )
+                    })?;
+                    let entry = ctx.mempool.get(&txid).ok_or_else(|| {
+                        ErrorObjectOwned::owned(
+                            -5,
+                            format!("Transaction {txid} not in mempool."),
+                            None::<()>,
+                        )
+                    })?;
                     txs.push(entry.tx.clone());
                 } else {
-                    let tx_bytes = hex::decode(hex)
-                        .map_err(|_| ErrorObjectOwned::owned(-22, format!("Transaction decode failed for {hex}"), None::<()>))?;
-                    let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&tx_bytes)
-                        .map_err(|_| ErrorObjectOwned::owned(-22, format!("Transaction decode failed for {hex}"), None::<()>))?;
+                    // Core's `DecodeHexTx` with its defaults, the extended
+                    // reading only, and its message (`generateblock`,
+                    // src/rpc/mining.cpp).
+                    let decode_failed = || {
+                        ErrorObjectOwned::owned(
+                            -22,
+                            format!(
+                                "Transaction decode failed for {hex}. {}",
+                                rawtx::AT_LEAST_ONE_INPUT
+                            ),
+                            None::<()>,
+                        )
+                    };
+                    let tx: bitcoin::Transaction = hex::decode(hex)
+                        .ok()
+                        .and_then(|bytes| rawtx::decode_hex_tx(&bytes))
+                        .ok_or_else(decode_failed)?;
                     txs.push(tx);
                 }
             }
@@ -1773,17 +1920,26 @@ pub async fn start(
         // a failure with RPC_VERIFY_ERROR (-25, `rpc/mining.cpp`); the check
         // now runs while the block is built, so keep that code for it.
         let block = crate::mining::miner::build_block_to_script(
-            &ctx.chain_state, &ctx.mempool, coinbase_script, explicit_txs,
-        ).map_err(|e| {
-            let code = if matches!(e, crate::mining::miner::MineError::TemplateInvalid(_)) { -25 } else { -1 };
+            &ctx.chain_state,
+            &ctx.mempool,
+            coinbase_script,
+            explicit_txs,
+        )
+        .map_err(|e| {
+            let code = if matches!(e, crate::mining::miner::MineError::TemplateInvalid(_)) {
+                -25
+            } else {
+                -1
+            };
             ErrorObjectOwned::owned(code, e.to_string(), None::<()>)
         })?;
 
         let hash = block.block_hash().to_string();
 
         if submit {
-            let acceptance = ctx.chain_state.accept_block(&block)
-                .map_err(|e| ErrorObjectOwned::owned(-25, format!("TestBlockValidity failed: {e}"), None::<()>))?;
+            let acceptance = ctx.chain_state.accept_block(&block).map_err(|e| {
+                ErrorObjectOwned::owned(-25, format!("TestBlockValidity failed: {e}"), None::<()>)
+            })?;
             if let Some(height) = ctx.chain_state.connected_height(&acceptance) {
                 ctx.mempool.remove_for_block(&block, height);
             }
@@ -1799,9 +1955,9 @@ pub async fn start(
         // object. When it contains `"mode": "proposal"` and `"data"`, run
         // proposal-mode validation instead of returning a new template.
         let mut args = Args::new(&params);
-        let request: Option<serde_json::Value> =
-            args.optional::<serde_json::Map<String, serde_json::Value>>("template_request")?
-                .map(serde_json::Value::Object);
+        let request: Option<serde_json::Value> = args
+            .optional::<serde_json::Map<String, serde_json::Value>>("template_request")?
+            .map(serde_json::Value::Object);
         args.check()?;
         // Core (`rpc/mining.cpp`): `mode` absent or JSON null means "template";
         // a present-but-non-string `mode`, or any string other than
@@ -1823,11 +1979,7 @@ pub async fn start(
                 .and_then(|r| r.get("data"))
                 .and_then(|d| d.as_str())
                 .ok_or_else(|| {
-                    ErrorObjectOwned::owned(
-                        -3,
-                        "Missing data String key for proposal",
-                        None::<()>,
-                    )
+                    ErrorObjectOwned::owned(-3, "Missing data String key for proposal", None::<()>)
                 })?;
             return mining::get_block_template_proposal(&ctx.chain_state, data)
                 .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>));
@@ -1836,7 +1988,7 @@ pub async fn start(
             return Err(ErrorObjectOwned::owned(-8, "Invalid mode", None::<()>));
         }
         mining::template_gate(
-            ctx.chain_state.network,
+            ctx.chain_state.chain,
             ctx.peer_manager.connection_count(),
             ctx.chain_state.is_initial_block_download(),
         )
@@ -1844,7 +1996,28 @@ pub async fn start(
         if let Some(lpval) = request.as_ref().and_then(|r| r.get("longpollid")) {
             wait_for_longpoll(&ctx, lpval).await?;
         }
-        mining::get_block_template(&ctx.chain_state, &ctx.mempool)
+        // The client's `rules`: the strings of the array, as Core's
+        // `setClientRules`.
+        let client_rules: Vec<&str> = request
+            .as_ref()
+            .and_then(|r| r.get("rules"))
+            .and_then(|r| r.as_array())
+            .map(|rules| rules.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        mining::check_client_rules(ctx.chain_state.chain, &client_rules)
+            .map_err(|(code, message)| ErrorObjectOwned::owned(code, message, None::<()>))?;
+        // On a blocking thread: assembly may wait seconds for a reorg to
+        // settle (#1506), which must not hold up a runtime worker.
+        let (chain_state, mempool) = (ctx.chain_state.clone(), ctx.mempool.clone());
+        tokio::task::spawn_blocking(move || mining::get_block_template(&chain_state, &mempool))
+            .await
+            .map_err(|e| {
+                ErrorObjectOwned::owned(
+                    -32603,
+                    format!("block template task failed: {e}"),
+                    None::<()>,
+                )
+            })?
             .map_err(|(code, message)| ErrorObjectOwned::owned(code, message, None::<()>))
     })?;
 
@@ -1858,10 +2031,12 @@ pub async fn start(
         // difficulty change" for `nblocks`, so neither can be read as an
         // unsigned type without rejecting a documented value.
         let mut args = Args::new(&params);
-        let nblocks: i64 = args.optional_or("nblocks", 120)?;
-        let height: i64 = args.optional_or("height", -1)?;
+        // Both are `Arg<int>` in Core: past `int` is "JSON integer out of
+        // range".
+        let nblocks: i32 = args.optional_or("nblocks", 120)?;
+        let height: i32 = args.optional_or("height", -1)?;
         args.check()?;
-        mining::get_network_hash_ps(&ctx.chain_state, nblocks, height)
+        mining::get_network_hash_ps(&ctx.chain_state, nblocks.into(), height.into())
             // A double, printed as Core's `UniValue::setFloat` prints it.
             .map(crate::rpc::util::univalue_double)
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
@@ -1910,30 +2085,40 @@ pub async fn start(
         let maxburnamount_sat = parse_btc_amount_arg(maxburnamount_raw.as_ref(), 0)?;
 
         // Decode the transaction for pre-submit checks.
-        let tx_bytes = hex::decode(&hex_tx)
-            .map_err(|_| ErrorObjectOwned::owned(-22, "TX decode failed", None::<()>))?;
-        let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&tx_bytes)
-            .map_err(|_| ErrorObjectOwned::owned(-22, "TX decode failed", None::<()>))?;
+        // Core's `DecodeHexTx` with its defaults, the extended reading only,
+        // and its message (`sendrawtransaction`, src/rpc/mempool.cpp).
+        let tx: bitcoin::Transaction = hex::decode(&hex_tx)
+            .ok()
+            .and_then(|bytes| rawtx::decode_hex_tx(&bytes))
+            .ok_or_else(|| ErrorObjectOwned::owned(-22, rawtx::send_decode_failed(), None::<()>))?;
 
         // maxburnamount check: Core checks each output individually — any
         // single unspendable output whose value exceeds maxburnamount is
         // rejected.
-        for txout in &tx.output {
-            if rawtx::is_burn_output(txout) && txout.value.to_sat() > maxburnamount_sat {
-                return Err(ErrorObjectOwned::owned(
-                    -25,
-                    "Unspendable output exceeds maximum configured by user (maxburnamount)",
-                    None::<()>,
-                ));
-            }
-        }
+        rawtx::check_max_burn_amount(&tx, maxburnamount_sat)
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?;
 
         // The bool is satd's `allowquarantined` in the `maxfeerate` slot, and
         // leaves the fee rate at its default.
         let maxfeerate_sat_per_kvb = match &maxfeerate_raw {
-            Some(serde_json::Value::Bool(_)) => 10_000_000,
-            other => parse_fee_rate_arg(other.as_ref(), 10_000_000)?,
+            Some(serde_json::Value::Bool(_)) => rawtx::DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB,
+            other => parse_fee_rate_arg(
+                other.as_ref(),
+                rawtx::DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB,
+            )?,
         };
+
+        // `-privatebroadcast` with no private network to send through: Core
+        // refuses here, after reading the fee rate and before its checks.
+        if ctx.peer_manager.private_broadcast_enabled()
+            && !ctx.peer_manager.private_broadcast_reachable()
+        {
+            return Err(ErrorObjectOwned::owned(
+                -1,
+                crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE,
+                None::<()>,
+            ));
+        }
 
         // Already confirmed (`-27`), and the `maxfeerate` cap.
         rawtx::send_raw_transaction_preflight(
@@ -1947,7 +2132,11 @@ pub async fn start(
         // Actually submit and broadcast.
         let result = ctx
             .peer_manager
-            .broadcast_transaction(&hex_tx, crate::mempool::pool::TxSource::Rpc, allow_quarantined)
+            .broadcast_transaction(
+                &hex_tx,
+                crate::mempool::pool::TxSource::Rpc,
+                allow_quarantined,
+            )
             .map_err(|(code, msg)| {
                 // Classify the mempool error by its code (Core taxonomy):
                 // -22 = decode failed; -25 (RPC_TRANSACTION_ERROR, in
@@ -1956,14 +2145,8 @@ pub async fn start(
                 // verdict) are both mempool acceptance failures and want the
                 // same operator advice.
                 let (category, suggestion) = match code {
-                    -22 => (
-                        "rpc.input.parse",
-                        "Transaction hex failed to decode.",
-                    ),
-                    -25 | -26 => (
-                        "mempool.rejected",
-                        "Mempool rejected the tx.",
-                    ),
+                    -22 => ("rpc.input.parse", "Transaction hex failed to decode."),
+                    -25 | -26 => ("mempool.rejected", "Mempool rejected the tx."),
                     _ => ("rpc.unknown", ""),
                 };
                 let mut err = crate::rpc::error::RpcError::new(code, category, msg);
@@ -1996,6 +2179,83 @@ pub async fn start(
         }))
     })?;
 
+    // Core v32.1's `getprivatebroadcastinfo` (`src/rpc/mempool.cpp`): the
+    // transactions tracked for private broadcast that have not come back
+    // from the network, when each was added, the send attempts it has
+    // left, and the peers it went to. One that has used up its attempts
+    // stays listed with none left. Method not found with
+    // `-privatebroadcast` off.
+    module.register_method("getprivatebroadcastinfo", |params, ctx, _extensions| {
+        if !ctx.peer_manager.private_broadcast_enabled() {
+            return Err(private_broadcast_method_not_found());
+        }
+        let mut args = Args::new(&params);
+        args.check()?;
+        let transactions: Vec<serde_json::Value> = ctx
+            .peer_manager
+            .private_broadcast_info()
+            .into_iter()
+            .map(|info| {
+                let peers: Vec<serde_json::Value> = info
+                    .peers
+                    .iter()
+                    .map(|p| {
+                        let mut o = serde_json::json!({
+                            "address": p.addr.to_string(),
+                            "sent": p.sent / 1_000_000,
+                        });
+                        if let Some(received) = p.received {
+                            o["received"] = serde_json::json!(received / 1_000_000);
+                        }
+                        o
+                    })
+                    .collect();
+                serde_json::json!({
+                    "txid": info.txid.to_string(),
+                    "wtxid": info.wtxid.to_string(),
+                    "hex": bitcoin::consensus::encode::serialize_hex(info.tx.as_ref()),
+                    "time_added": info.time_added / 1_000_000,
+                    "attempts_remaining": info.attempts_remaining,
+                    "peers": peers,
+                })
+            })
+            .collect();
+        Ok::<_, ErrorObjectOwned>(serde_json::json!({ "transactions": transactions }))
+    })?;
+
+    // Core's `abortprivatebroadcast`: stop broadcasting every queued
+    // transaction whose txid or wtxid is `id`.
+    module.register_method("abortprivatebroadcast", |params, ctx, _extensions| {
+        if !ctx.peer_manager.private_broadcast_enabled() {
+            return Err(private_broadcast_method_not_found());
+        }
+        let mut args = Args::new(&params);
+        let id: String = args.required("id")?;
+        args.check()?;
+        let id: bitcoin::Txid = crate::rpc::util::parse_hash_v(&id, "id")
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?;
+        use bitcoin::hashes::Hash as _;
+        let removed = ctx.peer_manager.private_broadcast_abort(id.as_byte_array());
+        if removed.is_empty() {
+            return Err(ErrorObjectOwned::owned(
+                -5,
+                "Transaction not in private broadcast queue. Check getprivatebroadcastinfo.",
+                None::<()>,
+            ));
+        }
+        let removed: Vec<serde_json::Value> = removed
+            .iter()
+            .map(|tx| {
+                serde_json::json!({
+                    "txid": tx.compute_txid().to_string(),
+                    "wtxid": crate::validation::decode::wtxid(tx).to_string(),
+                    "hex": bitcoin::consensus::encode::serialize_hex(tx.as_ref()),
+                })
+            })
+            .collect();
+        Ok::<_, ErrorObjectOwned>(serde_json::json!({ "removed_transactions": removed }))
+    })?;
+
     // Core's hidden `getorphantxs` (`src/rpc/mempool.cpp`): the orphanage,
     // oldest first, with the peers that announced each orphan.
     module.register_method("getorphantxs", |params, ctx, _extensions| {
@@ -2012,23 +2272,7 @@ pub async fn start(
         let orphans = ctx.peer_manager.orphanage().orphans();
         let out: Vec<serde_json::Value> = orphans
             .into_iter()
-            .map(|(tx, from)| {
-                if verbosity == 0 {
-                    return serde_json::json!(tx.compute_txid().to_string());
-                }
-                let mut o = serde_json::json!({
-                    "txid": tx.compute_txid().to_string(),
-                    "wtxid": tx.compute_wtxid().to_string(),
-                    "bytes": tx.total_size(),
-                    "vsize": tx.vsize(),
-                    "weight": tx.weight().to_wu(),
-                    "from": from,
-                });
-                if verbosity == 2 {
-                    o["hex"] = serde_json::json!(bitcoin::consensus::encode::serialize_hex(&tx));
-                }
-                o
-            })
+            .map(|(tx, from)| orphan_to_json(&tx, &from, verbosity))
             .collect();
         Ok::<_, ErrorObjectOwned>(serde_json::Value::Array(out))
     })?;
@@ -2057,16 +2301,11 @@ pub async fn start(
         let mut args = Args::new(&params);
         let txid: String = args.required("txid")?;
         // Core declares this NUM with a 0 default and accepts a bool for it.
-        let verbosity = args.verbosity("verbose", 0)?;
+        // Any `int` is accepted: at or below 0 is the hex string, and 2 or
+        // more is verbosity 2 (rpc/rawtransaction.cpp `getrawtransaction`).
+        let verbosity = args.verbosity("verbose", 0)?.clamp(0, 2) as u32;
         let blockhash: Option<String> = args.optional("blockhash")?;
         args.check()?;
-        if verbosity > 2 {
-            return Err(ErrorObjectOwned::owned(
-                -8,
-                "Invalid verbosity value",
-                None::<()>,
-            ));
-        }
         let verbose = verbosity >= 1;
         rawtx::get_raw_transaction(
             &ctx.chain_state,
@@ -2084,7 +2323,7 @@ pub async fn start(
         let hex_tx: String = args.required("hexstring")?;
         let iswitness: Option<bool> = args.optional("iswitness")?;
         args.check()?;
-        rawtx::decode_raw_transaction(&hex_tx, iswitness, ctx.chain_state.network)
+        rawtx::decode_raw_transaction(&hex_tx, iswitness, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -2161,9 +2400,9 @@ pub async fn start(
         let locktime_val: Option<u32> = match &locktime {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::Number(n)) => {
-                let v = n.as_i64().ok_or_else(|| ErrorObjectOwned::owned(
-                    -8, "Invalid parameter, locktime out of range", None::<()>,
-                ))?;
+                // `ConstructTransaction` (rpc/rawtransaction_util.cpp):
+                // `getInt<int64_t>`, then the range check.
+                let v = core_int::<i64>(n)?;
                 if !(0..=0xFFFF_FFFF_i64).contains(&v) {
                     return Err(ErrorObjectOwned::owned(
                         -8, "Invalid parameter, locktime out of range", None::<()>,
@@ -2187,12 +2426,9 @@ pub async fn start(
         let version_val: Option<u32> = match &version {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::Number(n)) => {
-                let v = n.as_u64().ok_or_else(|| ErrorObjectOwned::owned(
-                    -8, format!("Invalid parameter, version out of range({TX_VERSION_MIN}~{TX_VERSION_MAX})"), None::<()>,
-                ))?;
-                let v32 = u32::try_from(v).map_err(|_| ErrorObjectOwned::owned(
-                    -8, format!("Invalid parameter, version out of range({TX_VERSION_MIN}~{TX_VERSION_MAX})"), None::<()>,
-                ))?;
+                // `Arg<uint32_t>("version")`: a value that is not a `uint32_t`
+                // is "JSON integer out of range" before the 1~3 check.
+                let v32 = core_int::<u32>(n)?;
                 if !(TX_VERSION_MIN..=TX_VERSION_MAX).contains(&v32) {
                     return Err(ErrorObjectOwned::owned(
                         -8, format!("Invalid parameter, version out of range({TX_VERSION_MIN}~{TX_VERSION_MAX})"), None::<()>,
@@ -2210,7 +2446,7 @@ pub async fn start(
             locktime_val,
             replaceable_val,
             version_val,
-            ctx.chain_state.network,
+            ctx.chain_state.network(),
         )
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
@@ -2227,7 +2463,7 @@ pub async fn start(
         let mut args = Args::new(&params);
         let hex_script: String = args.required("hexstring")?;
         args.check()?;
-        rawtx::decode_script(&hex_script, ctx.chain_state.network)
+        rawtx::decode_script(&hex_script, ctx.chain_state.network())
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
@@ -2254,16 +2490,10 @@ pub async fn start(
         // Optional maxfeerate (AMOUNT: numeric or string, BTC/kvB, default 0.10).
         let maxfeerate_raw: Option<serde_json::Value> = args.raw("maxfeerate")?;
         args.check()?;
-        // Core's `ParseFeeRate`. The old parser silently substituted the
-        // default for anything it could not read, so a negative rate, a rate
-        // above Core's 1 BTC/kvB ceiling, and a typo all became 0.10 —
-        // exactly the values a caller passes `maxfeerate` to be protected
-        // from.
-        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
-
-        // Core (`rpc/mempool.cpp`) bounds the array before decoding anything:
-        // an empty array was accepted and answered with `[]`, and 26 became a
-        // package-level error instead of an argument error.
+        // Core (`rpc/mempool.cpp`) bounds the array before decoding anything,
+        // and before parsing `maxfeerate`: an empty array was accepted and
+        // answered with `[]`, and 26 became a package-level error instead of
+        // an argument error.
         if rawtxs.is_empty() || rawtxs.len() > crate::mempool::pool::MAX_PACKAGE_COUNT {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -2274,13 +2504,27 @@ pub async fn start(
                 None::<()>,
             ));
         }
+        // Core's `ParseFeeRate`. The old parser silently substituted the
+        // default for anything it could not read, so a negative rate, a rate
+        // above Core's 1 BTC/kvB ceiling, and a typo all became 0.10 —
+        // exactly the values a caller passes `maxfeerate` to be protected
+        // from.
+        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
 
         let mut decoded: Vec<bitcoin::Transaction> = Vec::with_capacity(rawtxs.len());
         for hex_tx in &rawtxs {
-            let tx_bytes = hex::decode(hex_tx)
-                .map_err(|_| ErrorObjectOwned::owned(-22, "TX decode failed", None::<()>))?;
-            let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&tx_bytes)
-                .map_err(|_| ErrorObjectOwned::owned(-22, "TX decode failed", None::<()>))?;
+            // Core's `DecodeHexTx` with its defaults, and its message, which
+            // quotes the hex (src/rpc/mempool.cpp).
+            let tx: bitcoin::Transaction = hex::decode(hex_tx)
+                .ok()
+                .and_then(|bytes| rawtx::decode_hex_tx(&bytes))
+                .ok_or_else(|| {
+                    ErrorObjectOwned::owned(
+                        -22,
+                        format!("TX decode failed: {hex_tx} {}", rawtx::AT_LEAST_ONE_INPUT),
+                        None::<()>,
+                    )
+                })?;
             decoded.push(tx);
         }
 
@@ -2298,7 +2542,7 @@ pub async fn start(
                 .map(|tx| {
                     serde_json::json!({
                         "txid": tx.compute_txid().to_string(),
-                        "wtxid": tx.compute_wtxid().to_string(),
+                        "wtxid": crate::validation::decode::wtxid(tx).to_string(),
                         "package-error": reason,
                     })
                 })
@@ -2317,7 +2561,7 @@ pub async fn start(
             match judged {
                 Ok((vsize, fees)) => {
                     let (vsize, fees) = (*vsize, *fees);
-                    let wtxid = tx.compute_wtxid();
+                    let wtxid = crate::validation::decode::wtxid(tx);
                     let feerate_sat_per_kvb = fees.saturating_mul(1000) / (vsize as u64).max(1);
                     if maxfeerate_sat_per_kvb > 0 && feerate_sat_per_kvb > maxfeerate_sat_per_kvb {
                         entry["allowed"] = false.into();
@@ -2329,7 +2573,13 @@ pub async fn start(
                     // effective feerate is its own modified feerate and
                     // `effective-includes` is its own wtxid.
                     entry["allowed"] = true.into();
+                    // Core's `testmempoolaccept`: `vsize` and
+                    // `vsize_adjusted` are the sigop-adjusted size,
+                    // `vsize_bip141` the BIP 141 one.
+                    entry["vsize_adjusted"] = vsize.into();
                     entry["vsize"] = vsize.into();
+                    entry["vsize_bip141"] =
+                        crate::mempool::policy::weight_to_vsize(tx.weight().to_wu()).into();
                     entry["fees"] = serde_json::json!({
                         "base": format_amount(fees, default_unit()),
                         "effective-feerate": format_amount(feerate_sat_per_kvb, default_unit()),
@@ -2358,14 +2608,15 @@ pub async fn start(
             // `wtxid` is on *every* Core result, including the refusals.
             serde_json::json!({
                 "txid": tx.compute_txid().to_string(),
-                "wtxid": tx.compute_wtxid().to_string(),
+                "wtxid": crate::validation::decode::wtxid(tx).to_string(),
             })
         };
         // Core (`validation.cpp`) reports `txn-already-known` only when one
         // of *this* transaction's outputs is still an unspent coin. satd
         // looked at output 0 alone, and also at the txindex, which finds a
         // confirmed transaction forever.
-        let already_known = |tx: &bitcoin::Transaction| rawtx::has_output_in_utxo_set(&ctx.chain_state, tx);
+        let already_known =
+            |tx: &bitcoin::Transaction| rawtx::has_output_in_utxo_set(&ctx.chain_state, tx);
 
         let mut results = Vec::new();
         if decoded.len() == 1 {
@@ -2397,7 +2648,7 @@ pub async fn start(
                 if let Some(e) = &package.package_error {
                     entry["package-error"] = e.clone().into();
                 }
-                if let Some(judged) = package.results.get(&tx.compute_wtxid())
+                if let Some(judged) = package.results.get(&crate::validation::decode::wtxid(tx))
                     && !exit_early
                 {
                     exit_early = render(tx, judged, &mut entry);
@@ -2417,10 +2668,17 @@ pub async fn start(
         let maxfeerate_raw: Option<serde_json::Value> = args.raw("maxfeerate")?;
         let maxburnamount_raw: Option<serde_json::Value> = args.raw("maxburnamount")?;
         args.check()?;
-        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
-        let maxburnamount_sat = parse_btc_amount_arg(maxburnamount_raw.as_ref(), 0)?;
-
-        // Core bounds the array before decoding anything.
+        // satd has no private package broadcast, and a node that promised
+        // private broadcast does not announce a package to every peer.
+        if ctx.peer_manager.private_broadcast_enabled() {
+            return Err(ErrorObjectOwned::owned(
+                -1,
+                PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST,
+                None::<()>,
+            ));
+        }
+        // Core bounds the array before decoding anything, and before parsing
+        // `maxfeerate` and `maxburnamount`.
         if rawtxs.is_empty() || rawtxs.len() > crate::mempool::pool::MAX_PACKAGE_COUNT {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -2431,26 +2689,28 @@ pub async fn start(
                 None::<()>,
             ));
         }
+        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
+        let maxburnamount_sat = parse_btc_amount_arg(maxburnamount_raw.as_ref(), 0)?;
 
         // Decode all transactions, applying `maxburnamount` per output as
         // Core does at decode time — an unspendable output above the ceiling
         // is an RPC error, not a per-transaction result.
         let mut txs = Vec::with_capacity(rawtxs.len());
         for hex_tx in &rawtxs {
-            let tx_bytes = hex::decode(hex_tx)
-                .map_err(|_| ErrorObjectOwned::owned(-22, "TX decode failed", None::<()>))?;
-            let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&tx_bytes)
-                .map_err(|_| ErrorObjectOwned::owned(-22, "TX decode failed", None::<()>))?;
-            for out in &tx.output {
-                if rawtx::is_burn_output(out) && out.value.to_sat() > maxburnamount_sat {
-                    return Err(ErrorObjectOwned::owned(
-                        -25,
-                        "Unspendable output exceeds maximum configured by user \
-                         (maxburnamount)",
+            // Core's `DecodeHexTx` with its defaults, and its message, which
+            // quotes the hex (src/rpc/mempool.cpp).
+            let tx: bitcoin::Transaction = hex::decode(hex_tx)
+                .ok()
+                .and_then(|bytes| rawtx::decode_hex_tx(&bytes))
+                .ok_or_else(|| {
+                    ErrorObjectOwned::owned(
+                        -22,
+                        format!("TX decode failed: {hex_tx} {}", rawtx::AT_LEAST_ONE_INPUT),
                         None::<()>,
-                    ));
-                }
-            }
+                    )
+                })?;
+            rawtx::check_max_burn_amount(&tx, maxburnamount_sat)
+                .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?;
             txs.push(tx);
         }
 
@@ -2458,7 +2718,7 @@ pub async fn start(
         // direct parents, and no parent may spend another. Without this a
         // package of unrelated transactions was accepted and judged
         // member by member, which is not what package acceptance means.
-        if txs.len() > 1 && !is_child_with_parents_tree(&txs) {
+        if txs.len() > 1 && !crate::mempool::pool::is_child_with_parents_tree(&txs) {
             return Err(ErrorObjectOwned::owned(
                 -25,
                 "package topology disallowed. not child-with-parents or parents \
@@ -2475,27 +2735,11 @@ pub async fn start(
         );
 
         // Announce any newly-accepted transactions to peers.
-        for (_wtxid, entry) in &result.tx_results {
-            if entry.get("error").is_none()
-                && entry.get("other-wtxid").is_none()
-                && let Some(txid_str) = entry.get("txid").and_then(|v| v.as_str())
-                && let Ok(txid) = txid_str.parse::<bitcoin::Txid>()
-            {
-                ctx.peer_manager.announce_tx(txid);
-            }
+        for txid in result.newly_accepted() {
+            ctx.peer_manager.announce_tx(txid);
         }
 
-        Ok::<_, ErrorObjectOwned>(serde_json::json!({
-            "package_msg": result.package_msg,
-            "tx-results": result.tx_results,
-            // Core emits this unconditionally, empty when nothing was
-            // replaced; a client that reads it had to guess.
-            "replaced-transactions": result
-                .replaced
-                .iter()
-                .map(|t| t.to_string())
-                .collect::<Vec<_>>(),
-        }))
+        Ok::<_, ErrorObjectOwned>(result.submitpackage_json())
     })?;
 
     // --- PSBT RPCs ---
@@ -2508,21 +2752,31 @@ pub async fn start(
         let inputs: Vec<serde_json::Value> = args.required("inputs")?;
         // See `createrawtransaction`: an explicit `null` is the handler's to
         // refuse, by name, not an omission.
-        let outputs: serde_json::Value = args
-            .raw_or_null("outputs")?
-            .ok_or_else(|| ErrorObjectOwned::owned(-1, "Missing required argument outputs", None::<()>))?;
-        let locktime: Option<u32> = args.optional("locktime")?;
+        let outputs: serde_json::Value = args.raw_or_null("outputs")?.ok_or_else(|| {
+            ErrorObjectOwned::owned(-1, "Missing required argument outputs", None::<()>)
+        })?;
+        // `ConstructTransaction` reads the locktime with `getInt<int64_t>`
+        // and refuses one outside `uint32_t` by name, -8.
+        let locktime: Option<i64> = args.optional("locktime")?;
         // Core's trailing pair. satd has never honoured either here, and this
         // does not start: they are read only so that the satd argument after
         // them lands in the slot a Core-shaped positional call leaves free.
+        // `version` is still read as Core's `Arg<uint32_t>`, so a value that
+        // is not one is refused as Core refuses it.
         let _replaceable: Option<serde_json::Value> = args.raw("replaceable")?;
-        let _version: Option<serde_json::Value> = args.raw("version")?;
+        let _version: Option<u32> = args.optional("version")?;
         // satd extension: `psbt_version=2` emits a BIP 370 version 2 PSBT,
         // which is what a silent payment recipient needs. It goes *after*
         // Core's arguments so that a positional call written against Core
         // keeps meaning what it meant.
         let psbt_version: Option<u32> = args.optional("psbt_version")?;
         args.check()?;
+        let locktime = match locktime {
+            None => None,
+            Some(v) => Some(u32::try_from(v).map_err(|_| {
+                ErrorObjectOwned::owned(-8, "Invalid parameter, locktime out of range", None::<()>)
+            })?),
+        };
         // Same duplicate-preserving read as `createrawtransaction`: Core
         // reaches one `ParseOutputs` from both, so both must see the same
         // sequence. `createpsbt` had no duplicate detection at all.
@@ -2534,7 +2788,7 @@ pub async fn start(
             &inputs,
             &outputs,
             locktime,
-            ctx.chain_state.network,
+            ctx.chain_state.network(),
             psbt_version,
             Some(&ctx.chain_state),
         )
@@ -2652,7 +2906,9 @@ pub async fn start(
         // Core's `include_mempool`, default true.
         let include_mempool: Option<bool> = args.optional("include_mempool")?;
         args.check()?;
-        let mempool = include_mempool.unwrap_or(true).then_some(ctx.mempool.as_ref());
+        let mempool = include_mempool
+            .unwrap_or(true)
+            .then_some(ctx.mempool.as_ref());
         blockchain::get_tx_out_view(&ctx.chain_state, mempool, &txid, vout)
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
@@ -2660,14 +2916,18 @@ pub async fn start(
     module.register_method("gettxspendingprevout", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
         let outputs: Vec<serde_json::Value> = args.required("outputs")?;
-        let options: Option<serde_json::Map<String, serde_json::Value>> = args.optional("options")?;
+        let options: Option<serde_json::Map<String, serde_json::Value>> =
+            args.optional("options")?;
         args.check()?;
         // `-txospenderindex` is served by the address index's spend rows;
         // config refuses the flag without that index.
         let index = (ctx.txospenderindex_enabled && ctx.address_index_enabled).then(|| {
             crate::index::outpoint_spend::lookups::RocksSpendIndex::new(
                 ctx.chain_state.store_ref().clone(),
-                Arc::new(crate::index::address::AddressIndexConfig { enabled: true, ..Default::default() }),
+                Arc::new(crate::index::address::AddressIndexConfig {
+                    enabled: true,
+                    ..Default::default()
+                }),
             )
         });
         crate::rpc::txospender::get_tx_spending_prevout(
@@ -2686,7 +2946,11 @@ pub async fn start(
         let hash_or_height = args.raw("hash_or_height")?;
         let use_index: Option<bool> = args.optional("use_index")?;
         args.check()?;
-        let args = blockchain::TxOutSetInfoArgs { hash_type, hash_or_height, use_index };
+        let args = blockchain::TxOutSetInfoArgs {
+            hash_type,
+            hash_or_height,
+            use_index,
+        };
         blockchain::get_tx_out_set_info_with(&ctx.chain_state, &args)
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
@@ -2696,12 +2960,8 @@ pub async fn start(
         let txids: Vec<String> = args.required("txids")?;
         let blockhash: Option<String> = args.optional("blockhash")?;
         args.check()?;
-        rawtx::get_tx_out_proof(
-            &ctx.chain_state,
-            &txids,
-            blockhash.as_deref(),
-        )
-        .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
+        rawtx::get_tx_out_proof(&ctx.chain_state, &txids, blockhash.as_deref())
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
     module.register_method("verifytxoutproof", |params, ctx, _extensions| {
@@ -2758,6 +3018,25 @@ pub async fn start(
         }
     })?;
 
+    /// Core's `ParseConfirmTarget` (src/rpc/util.cpp): `getInt<int>`, so a
+    /// fraction or a value past `int` is -1 "JSON integer out of range", then
+    /// one range error, -8, for anything below 1 or above the highest target
+    /// the estimator tracks -- negative targets included.
+    fn parse_confirm_target(
+        n: &serde_json::Number,
+        max_target: u32,
+    ) -> Result<u32, ErrorObjectOwned> {
+        let target = core_int::<i32>(n)?;
+        match u32::try_from(target) {
+            Ok(t) if (1..=max_target).contains(&t) => Ok(t),
+            _ => Err(ErrorObjectOwned::owned(
+                -8,
+                format!("Invalid conf_target, must be between 1 and {max_target}"),
+                None::<()>,
+            )),
+        }
+    }
+
     module.register_method("estimatesmartfee", |params, ctx, _extensions| {
         // Parse as raw Values for Core-compatible arg-count and type checking.
         let args: Vec<serde_json::Value> = params.parse().unwrap_or_default();
@@ -2769,10 +3048,11 @@ pub async fn start(
             ));
         }
         // Type check arg 0: must be number
-        let conf_target: u32 = match &args[0] {
-            serde_json::Value::Number(n) => n.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| ErrorObjectOwned::owned(-8, "Invalid conf_target", None::<()>))?,
+        // The value is converted after the other arguments' types are
+        // checked, as Core's `ParseConfirmTarget` runs after `RPCHelpMan`'s
+        // type checks.
+        let conf_target = match &args[0] {
+            serde_json::Value::Number(n) => n.clone(),
             other => {
                 return Err(ErrorObjectOwned::owned(
                     -3,
@@ -2817,6 +3097,9 @@ pub async fn start(
             ));
         }
 
+        // Core parses the target before the mode (rpc/fees.cpp).
+        let conf_target = parse_confirm_target(&conf_target, 1008)?;
+
         // Validate estimate_mode if provided
         if let Some(ref mode) = mode_str
             && EstimateMode::parse(Some(mode.as_str())).is_none()
@@ -2828,20 +3111,8 @@ pub async fn start(
             ));
         }
 
-        // Core validates the range (`rpc/fees.cpp`: `1 <= conf_target <=
-        // maxTarget`), and `estimaterawfee` in this same file already did.
-        // `estimatesmartfee` did not, so `conf_target: 0` reached the
-        // estimator and was answered with a feerate rather than refused.
-        if !(1..=1008).contains(&conf_target) {
-            return Err(ErrorObjectOwned::owned(
-                -8,
-                "Invalid conf_target, must be between 1 and 1008",
-                None::<()>,
-            ));
-        }
-
         let options = parse_estimatesmartfee_options(args.get(2))?;
-        let mode = EstimateMode::parse(mode_str.as_deref()).unwrap_or(EstimateMode::Historical);
+        let mode = EstimateMode::parse(mode_str.as_deref()).unwrap_or(EstimateMode::Blend);
 
         let unit = default_unit();
         let estimate = crate::mempool::estimate::estimate_smart_fee(
@@ -2911,10 +3182,11 @@ pub async fn start(
             ));
         }
         // Type check arg 0: must be number
-        let conf_target: u32 = match &args[0] {
-            serde_json::Value::Number(n) => n.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| ErrorObjectOwned::owned(-8, "Invalid conf_target", None::<()>))?,
+        // The value is converted after the other arguments' types are
+        // checked, as Core's `ParseConfirmTarget` runs after `RPCHelpMan`'s
+        // type checks.
+        let conf_target = match &args[0] {
+            serde_json::Value::Number(n) => n.clone(),
             other => {
                 return Err(ErrorObjectOwned::owned(
                     -3,
@@ -2946,14 +3218,7 @@ pub async fn start(
             None
         };
 
-        // Validate conf_target range (1..=1008)
-        if !(1..=1008).contains(&conf_target) {
-            return Err(ErrorObjectOwned::owned(
-                -8,
-                "Invalid conf_target, must be between 1 and 1008",
-                None::<()>,
-            ));
-        }
+        let conf_target = parse_confirm_target(&conf_target, 1008)?;
 
         // Core validates the threshold it is given; satd used to bind it to
         // `_threshold` and drop it, so an out-of-range value was accepted in
@@ -3018,6 +3283,10 @@ pub async fn start(
         let mode_str: Option<String> = fee_args.optional("mode")?;
         fee_args.check()?;
         let mode = EstimateMode::parse(mode_str.as_deref()).unwrap_or(EstimateMode::Blend);
+        // Core's `conservative` asks the default for its conservative side.
+        let conservative = mode_str
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("conservative"));
 
         let unit = default_unit();
         let floor_sat_per_kvb = ctx.mempool.fee_estimate_floor();
@@ -3029,8 +3298,19 @@ pub async fn start(
             // inflate the fee quote — same view the block template selects from.
             ctx.mempool.get_template_entries(),
             &ctx.fee_estimator,
+            // The mempool side is read only by `blend`.
+            (mode == EstimateMode::Blend)
+                .then(|| {
+                    crate::mempool::estimate::near_rate(
+                        &ctx.mempool,
+                        &ctx.fee_estimator,
+                        conservative,
+                    )
+                })
+                .flatten(),
             &targets,
             mode,
+            conservative,
             floor_sat_per_kvb,
         );
 
@@ -3062,9 +3342,12 @@ pub async fn start(
             "mode": sf.mode.as_str(),
             "fallback": sf.fallback,
             "mempool_weight": sf.mempool_weight,
-            "economy_feerate": format_feerate_sat_per_kvb(sf.economy_feerate_sat_per_kvb, unit),
             "thin_block": sf.thin_block,
         });
+        // Left out when there is no economy estimate (0 under a zero floor).
+        if let Some(economy) = sf.economy_feerate_sat_per_kvb {
+            response["economy_feerate"] = format_feerate_sat_per_kvb(economy, unit);
+        }
         annotate_units(&mut response, unit);
         Ok::<_, ErrorObjectOwned>(response)
     })?;
@@ -3073,6 +3356,174 @@ pub async fn start(
 
     module.register_method("getpeerinfo", |_params, ctx, _extensions| {
         Ok::<_, ErrorObjectOwned>(serde_json::json!(ctx.peer_manager.get_peer_info()))
+    })?;
+
+    // satd: each peer's behaviour record, fingerprint and flags, by id. No
+    // address; `getpeerinfo` is unchanged.
+    module.register_method("getpeerbehavior", |params, ctx, _extensions| {
+        let mut args = Args::new(&params);
+        let peer_id: Option<u64> = args.optional("peer_id")?;
+        args.check()?;
+        ctx.peer_manager
+            .get_peer_behavior(peer_id)
+            .map(serde_json::Value::from)
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(
+                    -8,
+                    format!("peer_id {} not found", peer_id.unwrap_or_default()),
+                    None::<()>,
+                )
+            })
+    })?;
+
+    // satd: the network survey (`-peersurvey`): the aggregate, and with
+    // `verbose` a row per surveyed address.
+    module.register_method("getpeersurvey", |params, ctx, _extensions| {
+        let mut args = Args::new(&params);
+        let verbose: Option<bool> = args.optional("verbose")?;
+        args.check()?;
+        Ok::<_, ErrorObjectOwned>(ctx.peer_manager.get_peer_survey(verbose.unwrap_or(false)))
+    })?;
+
+    // satd: the user agents of the survey's unknown records, the `count`
+    // most common (default 10). Peer text, so the operator's, as
+    // `getpeersurvey verbose` is; never in `getpeersurvey`'s aggregate.
+    module.register_method("getpeersurveyuseragents", |params, ctx, _extensions| {
+        use crate::net::survey::MAX_USER_AGENTS;
+        let mut args = Args::new(&params);
+        let count: u64 = args.optional_or("count", 10)?;
+        args.check()?;
+        if count > MAX_USER_AGENTS as u64 {
+            return Err(ErrorObjectOwned::owned(
+                -8,
+                format!("count out of range (0-{MAX_USER_AGENTS})"),
+                None::<()>,
+            ));
+        }
+        Ok(ctx.peer_manager.get_peer_survey_user_agents(count as usize))
+    })?;
+
+    // satd: the network crawl (`-crawl`): its state and aggregate, counts
+    // only.
+    module.register_method("getcrawlinfo", |_params, ctx, _extensions| {
+        Ok::<_, ErrorObjectOwned>(ctx.peer_manager.get_crawl_info())
+    })?;
+
+    // satd: the crawl's book, a row per address, raw addresses included;
+    // with `verbose` every field.
+    module.register_method("getcrawlnodes", |params, ctx, _extensions| {
+        let mut args = Args::new(&params);
+        let verbose: Option<bool> = args.optional("verbose")?;
+        args.check()?;
+        Ok::<_, ErrorObjectOwned>(ctx.peer_manager.get_crawl_nodes(verbose.unwrap_or(false)))
+    })?;
+
+    // satd: the user agents of the crawl's reachable unknown addresses, the
+    // `count` most common (default 10). Peer text, so the operator's, as
+    // `getcrawlnodes` is.
+    module.register_method("getcrawluseragents", |params, ctx, _extensions| {
+        use crate::net::crawlreport::MAX_USER_AGENTS;
+        let mut args = Args::new(&params);
+        let count: u64 = args.optional_or("count", 10)?;
+        args.check()?;
+        if count > MAX_USER_AGENTS as u64 {
+            // Refused rather than clamped, as `getmempoolsummary`'s `top_n`.
+            return Err(ErrorObjectOwned::owned(
+                -8,
+                format!("count out of range (0-{MAX_USER_AGENTS})"),
+                None::<()>,
+            ));
+        }
+        Ok(ctx.peer_manager.get_crawl_user_agents(count as usize))
+    })?;
+
+    // satd: a live dial of one address under the crawl's rules, and only
+    // for the requester's own address the crawl book's record and keyed
+    // node ID (`crawl:check`; see `net::crawlcheck`). Neither address is
+    // logged. `requester` is the caller's word: see CHECKCRAWLNODE_HELP.
+    module.register_async_method("checkcrawlnode", |params, ctx, _extensions| async move {
+        use crate::net::crawlcheck::CheckError;
+        let mut args = Args::new(&params);
+        let address: String = args.required("address")?;
+        let requester: Option<String> = args.optional("requester")?;
+        args.check()?;
+        let requester = match requester {
+            Some(r) => Some(r.trim().parse::<std::net::IpAddr>().map_err(|_| {
+                ErrorObjectOwned::owned(-8, "requester is not an IP address", None::<()>)
+            })?),
+            None => None,
+        };
+        ctx.peer_manager
+            .check_crawl_node(&address, requester)
+            .await
+            .map_err(|e| match e {
+                CheckError::InvalidParameter(m) => ErrorObjectOwned::owned(-8, m, None::<()>),
+                CheckError::Refused(m) => ErrorObjectOwned::owned(-1, m, None::<()>),
+                CheckError::TooSoon { retry_after_secs } => ErrorObjectOwned::owned(
+                    -1,
+                    format!("This address was checked recently: try again in {retry_after_secs} s"),
+                    Some(serde_json::json!({ "retry_after_secs": retry_after_secs })),
+                ),
+            })
+    })?;
+
+    // satd: one crawl session to the node at `address`, returned as a
+    // capture in the `contrib/peer-fingerprint/fixtures/crawl` format with
+    // the verdict beside it. Dials an address the caller chooses, so the
+    // operator's, as `addnode` is.
+    module.register_async_method("fingerprintnode", |params, ctx, _extensions| async move {
+        use crate::net::manager::FingerprintRefused;
+        let mut args = Args::new(&params);
+        let address: String = args.required("address")?;
+        args.check()?;
+        ctx.peer_manager
+            .fingerprint_node(&address)
+            .await
+            .map_err(|e| match e {
+                FingerprintRefused::BadAddress(e) => {
+                    ErrorObjectOwned::owned(-30, format!("Invalid address: {e}"), None::<()>)
+                }
+                FingerprintRefused::Off => ErrorObjectOwned::owned(
+                    -1,
+                    "fingerprintnode is off: the node cannot dial as the crawl does",
+                    None::<()>,
+                ),
+                FingerprintRefused::NotDialled(why) => ErrorObjectOwned::owned(
+                    -1,
+                    format!("The crawl would not dial this address: {why}"),
+                    None::<()>,
+                ),
+                FingerprintRefused::InFlight => ErrorObjectOwned::owned(
+                    -1,
+                    "A session to this address is under way",
+                    None::<()>,
+                ),
+                FingerprintRefused::Busy => ErrorObjectOwned::owned(
+                    -1,
+                    format!(
+                        "{} fingerprintnode sessions are under way; try again when one ends",
+                        crate::net::manager::MAX_FINGERPRINT_SESSIONS
+                    ),
+                    None::<()>,
+                ),
+            })
+    })?;
+
+    // satd: the crawl's reachable set now, shaped as a Bitnodes snapshot:
+    // keyed node IDs unless `raw`. The method takes `crawl:export`; `raw`,
+    // which lists addresses, takes `rpc:write` (checked here, where the
+    // parameter is read, after the arguments parse).
+    module.register_method("dumpcrawlsnapshot", |params, ctx, extensions| {
+        let mut args = Args::new(&params);
+        let raw: Option<bool> = args.optional("raw")?;
+        args.check()?;
+        let raw = raw.unwrap_or(false);
+        if raw {
+            crate::rpc::capability::raw_export_allowed(extensions)?;
+        }
+        ctx.peer_manager
+            .dump_crawl_snapshot(raw)
+            .map_err(|e| ErrorObjectOwned::owned(-1, e, None::<()>))
     })?;
 
     module.register_method("getconnectioncount", |_params, ctx, _extensions| {
@@ -3098,6 +3549,16 @@ pub async fn start(
         let command: String = args.optional_or("command", "onetry".to_string())?;
         let v2transport: Option<bool> = args.optional("v2transport")?;
         args.check()?;
+        // Core #35787 (`rpc/net.cpp`): checked after the command, before
+        // anything else. An empty node never resolves, and under `add` it
+        // was retried for the life of the process.
+        if matches!(command.as_str(), "add" | "remove" | "onetry") && addr_str.trim().is_empty() {
+            return Err(ErrorObjectOwned::owned(
+                -8,
+                "Error: Node address cannot be empty",
+                None::<()>,
+            ));
+        }
         if v2transport == Some(true) && !ctx.peer_manager.v2_transport_enabled() {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -3124,7 +3585,7 @@ pub async fn start(
                 // that can never resolve here (malformed, `-dns=0`,
                 // `-proxy`) is an error.
                 let resolved = match ctx.peer_manager
-                    .resolve_target_classified(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.network))
+                    .resolve_target_classified(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.chain))
                     .await
                 {
                     Ok(addr) => Some(addr),
@@ -3163,7 +3624,7 @@ pub async fn start(
                 // Core's, it is outside the outbound limits, and a peer
                 // already connected answers null.
                 let addr = ctx.peer_manager
-                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.network))
+                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.chain))
                     .await
                     .map_err(|e| ErrorObjectOwned::owned(-1, e, None::<()>))?;
                 ctx.peer_manager
@@ -3177,7 +3638,7 @@ pub async fn start(
                 // added node that has not resolved -- then by resolved
                 // address, the form satd has always accepted.
                 let addr = ctx.peer_manager
-                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.network))
+                    .resolve_peer_target(&addr_str, crate::net::peer::default_p2p_port(ctx.chain_state.chain))
                     .await
                     .ok();
                 // -24 = RPC_CLIENT_NODE_NOT_ADDED in Core.
@@ -3206,9 +3667,12 @@ pub async fn start(
         args.check()?;
         let all_info = ctx.peer_manager.get_added_node_info();
         if let Some(ref node) = filter_node {
-            let filtered: Vec<_> = all_info.into_iter().filter(|entry| {
-                entry.get("addednode").and_then(|v| v.as_str()) == Some(node.as_str())
-            }).collect();
+            let filtered: Vec<_> = all_info
+                .into_iter()
+                .filter(|entry| {
+                    entry.get("addednode").and_then(|v| v.as_str()) == Some(node.as_str())
+                })
+                .collect();
             if filtered.is_empty() {
                 // -24 = RPC_CLIENT_NODE_NOT_ADDED. Core's exact message.
                 return Err(ErrorObjectOwned::owned(
@@ -3243,7 +3707,8 @@ pub async fn start(
         let mut args = Args::new(&params);
         let subnet_str: String = args.required("subnet")?;
         let command: String = args.required("command")?;
-        let bantime: Option<u64> = args.optional("bantime")?;
+        // Core: `getInt<int64_t>`.
+        let bantime: Option<i64> = args.optional("bantime")?;
         let absolute: Option<bool> = args.optional("absolute")?;
         args.check()?;
 
@@ -3268,7 +3733,16 @@ pub async fn start(
                     // bantime is an absolute Unix timestamp. Core's guard is
                     // `banTime < GetTime()`, so a timestamp of exactly now is
                     // accepted (and expires immediately).
-                    let abs = bantime.unwrap_or_else(|| now.saturating_add(default_duration));
+                    let abs = bantime.unwrap_or_else(|| {
+                        i64::try_from(now.saturating_add(default_duration)).unwrap_or(i64::MAX)
+                    });
+                    let Ok(abs) = u64::try_from(abs) else {
+                        return Err(ErrorObjectOwned::owned(
+                            -8,
+                            "Error: Absolute timestamp is in the past",
+                            None::<()>,
+                        ));
+                    };
                     if abs < now {
                         return Err(ErrorObjectOwned::owned(
                             -8,
@@ -3278,13 +3752,13 @@ pub async fn start(
                     }
                     (now, abs)
                 } else {
-                    // bantime is a relative duration in seconds (0 = default).
-                    // Saturating: `bantime` is operator-supplied and `u64::MAX`
-                    // would otherwise panic in debug and wrap to an
-                    // already-expired ban in release.
+                    // bantime is a relative duration in seconds. Core's
+                    // `BanMan::Ban` takes one at or below 0 as the default.
+                    // Saturating: `bantime` is operator-supplied and `i64::MAX`
+                    // would otherwise overflow.
                     let duration = match bantime {
-                        Some(0) | None => default_duration,
-                        Some(d) => d,
+                        Some(d) if d > 0 => d as u64,
+                        _ => default_duration,
                     };
                     (now, now.saturating_add(duration))
                 };
@@ -3374,14 +3848,23 @@ pub async fn start(
             let threshold: u64 = args.required("threshold")?;
             args.check()?;
             let hash = hash.parse::<bitcoin::BlockHash>().map_err(|e| {
-                ErrorObjectOwned::owned(-8, format!("blockhash must be a block hash: {e}"), None::<()>)
+                ErrorObjectOwned::owned(
+                    -8,
+                    format!("blockhash must be a block hash: {e}"),
+                    None::<()>,
+                )
             })?;
             let chain_state = ctx.chain_state.clone();
-            let outcome = tokio::task::spawn_blocking(move || chain_state.strip_block(&hash, threshold))
-                .await
-                .map_err(|e| {
-                    ErrorObjectOwned::owned(-32603, format!("strip task join error: {e}"), None::<()>)
-                })?;
+            let outcome =
+                tokio::task::spawn_blocking(move || chain_state.strip_block(&hash, threshold))
+                    .await
+                    .map_err(|e| {
+                        ErrorObjectOwned::owned(
+                            -32603,
+                            format!("strip task join error: {e}"),
+                            None::<()>,
+                        )
+                    })?;
             use crate::chain::state::{StripError, StripOutcome};
             let (name, stats) = match outcome {
                 Ok(StripOutcome::NothingEligible) => ("nothing_eligible", Default::default()),
@@ -3411,7 +3894,7 @@ pub async fn start(
     }
 
     module.register_async_method("addconnection", |params, ctx, _extensions| async move {
-        if ctx.chain_state.network != bitcoin::Network::Regtest {
+        if ctx.chain_state.chain != Chain::Regtest {
             // Core throws a bare `std::runtime_error` here, which its
             // dispatcher reports as RPC_MISC_ERROR (-1).
             return Err(ErrorObjectOwned::owned(
@@ -3461,12 +3944,16 @@ pub async fn start(
         ctx.peer_manager
             .add_connection(
                 &address,
-                crate::net::peer::default_p2p_port(ctx.chain_state.network),
+                crate::net::peer::default_p2p_port(ctx.chain_state.chain),
                 conn_type,
                 v2transport,
             )
             .map_err(|e| {
-                let code = if e.starts_with("Error: Already at capacity") { -34 } else { -1 };
+                let code = if e.starts_with("Error: Already at capacity") {
+                    -34
+                } else {
+                    -1
+                };
                 ErrorObjectOwned::owned(code, e, None::<()>)
             })?;
 
@@ -3480,7 +3967,9 @@ pub async fn start(
     // functional tests use it to send types the node does not know.
     module.register_method("sendmsgtopeer", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
-        let peer_id: u64 = args.required("peer_id")?;
+        // Core: `getInt<int64_t>`; a negative id is a peer that does not
+        // exist, refused by the send below.
+        let peer_id: i64 = args.required("peer_id")?;
         let msg_type: String = args.required("msg_type")?;
         let msg: String = args.required("msg")?;
         args.check()?;
@@ -3492,10 +3981,13 @@ pub async fn start(
                 None::<()>,
             ));
         }
-        let payload = hex::decode(&msg).map_err(|_| {
-            ErrorObjectOwned::owned(-8, "Error parsing input for msg", None::<()>)
-        })?;
-        if !ctx.peer_manager.send_raw_message(peer_id, &msg_type, payload) {
+        let payload = hex::decode(&msg)
+            .map_err(|_| ErrorObjectOwned::owned(-8, "Error parsing input for msg", None::<()>))?;
+        let peer_id = u64::try_from(peer_id).unwrap_or(u64::MAX);
+        if !ctx
+            .peer_manager
+            .send_raw_message(peer_id, &msg_type, payload)
+        {
             return Err(ErrorObjectOwned::owned(
                 -1,
                 "Error: Could not send message to peer",
@@ -3512,12 +4004,17 @@ pub async fn start(
     // `i2p` and `cjdns` are valid networks that are always empty.
     module.register_method("getnodeaddresses", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
-        let count: Option<i64> = args.optional("count")?;
+        // Core: `getInt<int>`.
+        let count: Option<i32> = args.optional("count")?;
         let network: Option<String> = args.optional("network")?;
         args.check()?;
         let count = count.unwrap_or(1);
         if count < 0 {
-            return Err(ErrorObjectOwned::owned(-8, "Address count out of range", None::<()>));
+            return Err(ErrorObjectOwned::owned(
+                -8,
+                "Address count out of range",
+                None::<()>,
+            ));
         }
         let network = match network {
             None => None,
@@ -3602,9 +4099,16 @@ pub async fn start(
         } else if address.to_ascii_lowercase().ends_with(".onion")
             && crate::net::peer::onion_host_to_torv3_pubkey(&address.to_ascii_lowercase()).is_some()
         {
-            crate::net::peer::PeerAddr::Onion { host: address.to_ascii_lowercase(), port }
+            crate::net::peer::PeerAddr::Onion {
+                host: address.to_ascii_lowercase(),
+                port,
+            }
         } else {
-            return Err(ErrorObjectOwned::owned(-30, "Invalid IP address", None::<()>));
+            return Err(ErrorObjectOwned::owned(
+                -30,
+                "Invalid IP address",
+                None::<()>,
+            ));
         };
         let mut out = serde_json::Map::new();
         let success = match ctx.peer_manager.addrman_add_manual(addr, tried) {
@@ -3649,8 +4153,11 @@ pub async fn start(
         // framework disconnects, so the address slot is present but empty.
         let mut args = Args::new(&params);
         let addr_str: Option<String> = args.optional("address")?;
-        let node_id: Option<u64> = args.optional("nodeid")?;
+        // Core: `getInt<int64_t>`. A negative id names no peer, so it is
+        // "Node not found" below rather than a parse error.
+        let node_id: Option<i64> = args.optional("nodeid")?;
         args.check()?;
+        let node_id = node_id.map(|id| u64::try_from(id).unwrap_or(u64::MAX));
 
         // Core's branch conditions verbatim (rpc/net.cpp): an address that was
         // supplied at all -- including as the empty string -- takes the
@@ -3698,7 +4205,8 @@ pub async fn start(
             && let Some(serde_json::Value::String(s)) = args.last()
             && s == "trigger_internal_bug"
         {
-            let msg = "Internal bug detected: request.params[9].get_str() != \"trigger_internal_bug\"";
+            let msg =
+                "Internal bug detected: request.params[9].get_str() != \"trigger_internal_bug\"";
             return Err(ErrorObjectOwned::owned(-1, msg, None::<()>));
         }
         Ok::<_, ErrorObjectOwned>(serde_json::json!(args))
@@ -3775,6 +4283,9 @@ pub async fn start(
                 return Ok::<_, ErrorObjectOwned>(serde_json::json!(
                     "generate\n\nhas been replaced by the -generate cli option. Refer to -help for more information.\n"
                 ));
+            }
+            if cmd == "checkcrawlnode" {
+                return Ok::<_, ErrorObjectOwned>(serde_json::json!(CHECKCRAWLNODE_HELP));
             }
             if cmd == "logging" {
                 // The help text for `logging` must include the sorted list
@@ -3872,7 +4383,7 @@ pub async fn start(
     // it. The cookie/rpcauth operator has every capability, which is what lets
     // the test harness drive it.
     module.register_method("setmocktime", |params, ctx, _extensions| {
-        if !crate::time::clock_is_mockable(ctx.chain_state.network) {
+        if !crate::time::clock_is_mockable(ctx.chain_state.chain) {
             // -1 (RPC_MISC_ERROR), not -8: Core throws a bare
             // `std::runtime_error` here, which its dispatcher converts to
             // RPC_MISC_ERROR. Only the range check below is
@@ -3885,12 +4396,12 @@ pub async fn start(
             ));
         }
         let mut args = Args::new(&params);
-        let timestamp: i64 = args.required("timestamp").map_err(|e| {
-            ErrorObjectOwned::owned(-8, format!("Invalid timestamp: {}", e.message()), None::<()>)
-        })?;
+        // Core: `getInt<int64_t>`; a type error is Core's -3 and a value past
+        // `int64_t` its -1, neither rewrapped.
+        let timestamp: i64 = args.required("timestamp")?;
         args.check()?;
-        // Core's bound is the largest second representable as nanoseconds.
-        const MAX_MOCK_TIME: i64 = i64::MAX / 1_000_000_000;
+        // Core v32.1's bound (rpc/node.cpp): block timestamps are `uint32_t`.
+        const MAX_MOCK_TIME: i64 = u32::MAX as i64;
         if !(0..=MAX_MOCK_TIME).contains(&timestamp) {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -3898,12 +4409,18 @@ pub async fn start(
                 None::<()>,
             ));
         }
+        let before = crate::time::now_secs();
         // Core spells "stop mocking" as timestamp 0.
         crate::time::set_mock_time(if timestamp == 0 {
             None
         } else {
             Some(timestamp as u64)
         });
+        // Core's `SendMessages` sees the new time on its next pass, within
+        // milliseconds; the P2P manager's timers (header-download, chain-sync)
+        // would otherwise wait for its next tick.
+        ctx.peer_manager
+            .clock_moved(crate::time::now_secs().saturating_sub(before));
         Ok::<_, ErrorObjectOwned>(serde_json::Value::Null)
     })?;
 
@@ -3956,6 +4473,18 @@ pub async fn start(
         resp.insert("esplora".into(), listener(snap.esplora));
         resp.insert("electrum".into(), listener(snap.electrum));
         resp.insert("electrum_tls".into(), listener(snap.electrum_tls));
+        // The PROXY listeners: `null`, or `{"binds": [...]}`.
+        let proxy_listeners = |binds: Option<Vec<String>>| -> serde_json::Value {
+            match binds {
+                Some(b) => serde_json::json!({ "binds": b }),
+                None => serde_json::Value::Null,
+            }
+        };
+        resp.insert("esplora_proxy".into(), proxy_listeners(snap.esplora_proxy));
+        resp.insert(
+            "electrum_proxy".into(),
+            proxy_listeners(snap.electrum_proxy),
+        );
         resp.insert("stratum".into(), listener(snap.stratum));
         resp.insert("stratum_tls".into(), listener(snap.stratum_tls));
         resp.insert("stratum_v2".into(), listener(snap.stratum_v2));
@@ -3966,6 +4495,12 @@ pub async fn start(
         // also lets the streaming E2E harness discover the port without a
         // fixed-port TOCTOU.
         resp.insert("events_grpc".into(), listener(snap.events_grpc));
+        // The plain loopback listeners beside it: `null`, or
+        // `{"binds": [...]}` like the PROXY listeners above.
+        resp.insert(
+            "events_grpc_local".into(),
+            proxy_listeners(snap.events_grpc_local),
+        );
         resp.insert("streamws".into(), listener(snap.streamws));
         #[cfg(feature = "block-filter-index")]
         {
@@ -4027,13 +4562,20 @@ pub async fn start(
 
     // `getopreturnpruneinfo` (satd extension, plan §2.13): OP_RETURN pruning
     // in full. Off the async workers: it stats the block files.
-    module.register_async_method("getopreturnpruneinfo", |params, ctx, _extensions| async move {
-        Args::new(&params).check()?;
-        let chain_state = ctx.chain_state.clone();
-        tokio::task::spawn_blocking(move || crate::rpc::blockchain::opreturn_prune_json(&chain_state, true))
+    module.register_async_method(
+        "getopreturnpruneinfo",
+        |params, ctx, _extensions| async move {
+            Args::new(&params).check()?;
+            let chain_state = ctx.chain_state.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::rpc::blockchain::opreturn_prune_json(&chain_state, true)
+            })
             .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, format!("task join error: {e}"), None::<()>))
-    })?;
+            .map_err(|e| {
+                ErrorObjectOwned::owned(-32603, format!("task join error: {e}"), None::<()>)
+            })
+        },
+    )?;
 
     module.register_async_method(
         "getblockfileaudit",
@@ -4051,13 +4593,9 @@ pub async fn start(
             //      invocations from multiplying disk pressure. A second
             //      caller sees a deterministic BUSY error rather than
             //      queueing behind another minute-scale scan.
-            let guard = try_acquire_blockfile_audit(&ctx.blockfile_audit_running)
-                .ok_or_else(|| {
-                    ErrorObjectOwned::owned(
-                        -32000,
-                        "blockfile audit already running",
-                        None::<()>,
-                    )
+            let guard =
+                try_acquire_blockfile_audit(&ctx.blockfile_audit_running).ok_or_else(|| {
+                    ErrorObjectOwned::owned(-32000, "blockfile audit already running", None::<()>)
                 })?;
             let chain_state = ctx.chain_state.clone();
             let report = tokio::task::spawn_blocking(move || {
@@ -4280,20 +4818,16 @@ pub async fn start(
                     }
                 }))
             }
-            "mallocinfo" => {
-                Err(ErrorObjectOwned::owned(
-                    -8,
-                    "mallocinfo mode not available",
-                    None::<()>,
-                ))
-            }
-            other => {
-                Err(ErrorObjectOwned::owned(
-                    -8,
-                    format!("unknown mode {other}"),
-                    None::<()>,
-                ))
-            }
+            "mallocinfo" => Err(ErrorObjectOwned::owned(
+                -8,
+                "mallocinfo mode not available",
+                None::<()>,
+            )),
+            other => Err(ErrorObjectOwned::owned(
+                -8,
+                format!("unknown mode {other}"),
+                None::<()>,
+            )),
         }
     })?;
 
@@ -4382,7 +4916,7 @@ pub async fn start(
             }
         })?;
         args.check()?;
-        Ok::<_, ErrorObjectOwned>(util::validate_address(&address, ctx.chain_state.network))
+        Ok::<_, ErrorObjectOwned>(util::validate_address(&address, ctx.chain_state.network()))
     })?;
 
     module.register_method("getdescriptorinfo", |params, _ctx, _extensions| {
@@ -4418,7 +4952,7 @@ pub async fn start(
         crate::rpc::descriptor::derive_addresses(
             &descriptor,
             range.as_ref(),
-            ctx.chain_state.network,
+            ctx.chain_state.network(),
         )
         .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
@@ -4448,7 +4982,7 @@ pub async fn start(
         let message: String = args.required("message").map_err(help)?;
         args.check()?;
         let err = |code: i32, msg: &str| Err(ErrorObjectOwned::owned(code, msg.to_string(), None::<()>));
-        match message_verify(&address, &signature, &message, ctx.chain_state.network) {
+        match message_verify(&address, &signature, &message, ctx.chain_state.network()) {
             R::InvalidAddress => err(-5, "Invalid address"),
             R::AddressNoKey => err(-3, "Address does not refer to key"),
             R::MalformedSignature => err(-3, "Malformed base64 encoding"),
@@ -4463,8 +4997,13 @@ pub async fn start(
         let signature: String = args.required("signature")?;
         let message: String = args.required("message")?;
         args.check()?;
-        crate::rpc::signmessage::verify_bip322(&address, &signature, &message, ctx.chain_state.network)
-            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
+        crate::rpc::signmessage::verify_bip322(
+            &address,
+            &signature,
+            &message,
+            ctx.chain_state.network(),
+        )
+        .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
     // --- NAP publisher (satd's own; `-nap=1`) ---
@@ -4477,7 +5016,14 @@ pub async fn start(
         let descriptor: Option<String> = args.optional("descriptor")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::create(nap, &ctx.chain_state, &outpoint, &key, &value, descriptor.as_deref())
+        crate::rpc::nap::create(
+            nap,
+            &ctx.chain_state,
+            &outpoint,
+            &key,
+            &value,
+            descriptor.as_deref(),
+        )
     })?;
 
     module.register_method("submitnapattestation", |params, ctx, _extensions| {
@@ -4486,7 +5032,13 @@ pub async fn start(
         let signature: String = args.required("signature")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::submit(nap, &ctx.chain_state, &message, &signature)
+        crate::rpc::nap::submit(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &message,
+            &signature,
+        )
     })?;
 
     module.register_method("listnapattestations", |params, ctx, _extensions| {
@@ -4498,7 +5050,10 @@ pub async fn start(
     module.register_method("listnapaggregate", |params, ctx, _extensions| {
         Args::new(&params).check()?;
         let aggregator = crate::rpc::nap::aggregator_enabled(ctx.nap_aggregator.as_deref())?;
-        Ok::<_, ErrorObjectOwned>(crate::rpc::nap::list_aggregate(aggregator, &ctx.chain_state))
+        Ok::<_, ErrorObjectOwned>(crate::rpc::nap::list_aggregate(
+            aggregator,
+            &ctx.chain_state,
+        ))
     })?;
 
     // A report judges every attestation held at the tip, once per tip and
@@ -4513,7 +5068,9 @@ pub async fn start(
             crate::rpc::nap::report(aggregator.as_deref().expect("checked above"), &chain)
         })
         .await
-        .map_err(|e| ErrorObjectOwned::owned(-32603, format!("report task failed: {e}"), None::<()>))?
+        .map_err(|e| {
+            ErrorObjectOwned::owned(-32603, format!("report task failed: {e}"), None::<()>)
+        })?
     })?;
 
     module.register_async_method("replaynapsnapshot", |params, ctx, _extensions| async move {
@@ -4524,12 +5081,17 @@ pub async fn start(
         let chain = std::sync::Arc::clone(&ctx.chain_state);
         // A replay takes as many attestations as this node's own set may
         // hold, or the default if it aggregates nothing.
-        let max = ctx.nap_aggregator.as_deref().map_or(crate::nap::aggregate::DEFAULT_MAX_ATTESTATIONS, |p| {
-            p.collector().aggregate().max_attestations()
-        });
+        let max = ctx
+            .nap_aggregator
+            .as_deref()
+            .map_or(crate::nap::aggregate::DEFAULT_MAX_ATTESTATIONS, |p| {
+                p.collector().aggregate().max_attestations()
+            });
         tokio::task::spawn_blocking(move || crate::rpc::nap::report_snapshot(&chain, &path, max))
             .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, format!("replay task failed: {e}"), None::<()>))?
+            .map_err(|e| {
+                ErrorObjectOwned::owned(-32603, format!("replay task failed: {e}"), None::<()>)
+            })?
     })?;
 
     module.register_async_method("exportnapsnapshot", |params, ctx, _extensions| async move {
@@ -4541,10 +5103,16 @@ pub async fn start(
         let path = resolve_datadir_path(&ctx, &path)?;
         let chain = std::sync::Arc::clone(&ctx.chain_state);
         tokio::task::spawn_blocking(move || {
-            crate::rpc::nap::export_snapshot(aggregator.as_deref().expect("checked above"), &chain, &path)
+            crate::rpc::nap::export_snapshot(
+                aggregator.as_deref().expect("checked above"),
+                &chain,
+                &path,
+            )
         })
         .await
-        .map_err(|e| ErrorObjectOwned::owned(-32603, format!("export task failed: {e}"), None::<()>))?
+        .map_err(|e| {
+            ErrorObjectOwned::owned(-32603, format!("export task failed: {e}"), None::<()>)
+        })?
     })?;
 
     module.register_method("removenapattestation", |params, ctx, _extensions| {
@@ -4553,7 +5121,13 @@ pub async fn start(
         let key: String = args.required("key")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::remove(nap, &outpoint, &key)
+        crate::rpc::nap::remove(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &outpoint,
+            &key,
+        )
     })?;
 
     module.register_method("signmessagewithprivkey", |params, ctx, _extensions| {
@@ -4577,20 +5151,33 @@ pub async fn start(
         let privkey: String = args.required("privkey").map_err(help)?;
         let message: String = args.required("message").map_err(help)?;
         args.check()?;
-        let Some(key) = decode_secret(&privkey, ctx.chain_state.network) else {
-            return Err(ErrorObjectOwned::owned(-5, "Invalid private key", None::<()>));
+        let Some(key) = decode_secret(&privkey, ctx.chain_state.network()) else {
+            return Err(ErrorObjectOwned::owned(
+                -5,
+                "Invalid private key",
+                None::<()>,
+            ));
         };
         Ok::<_, ErrorObjectOwned>(message_sign(&key, &message))
     })?;
 
     // --- Long-polling RPCs ---
 
+    /// The `timeout` of Core's `waitfor*` calls (rpc/blockchain.cpp): an
+    /// `int` of milliseconds, and a negative one is -1 "Negative timeout".
+    fn wait_timeout_ms(timeout: i32) -> Result<u64, ErrorObjectOwned> {
+        u64::try_from(timeout)
+            .map_err(|_| ErrorObjectOwned::owned(-1, "Negative timeout", None::<()>))
+    }
+
     module.register_async_method(
         "waitforblockheight",
         |params, ctx, _extensions| async move {
             let mut args = Args::new(&params);
-            let target_height: u32 = args.required("height")?;
-            let timeout_ms: u64 = args.optional_or("timeout", 0)?;
+            // Core: `getInt<int>` for both. A height at or below the tip --
+            // any negative one included -- answers with the tip at once.
+            let target_height: i32 = args.required("height")?;
+            let timeout_ms = wait_timeout_ms(args.optional_or("timeout", 0)?)?;
             args.check()?;
             let timeout = if timeout_ms > 0 {
                 std::time::Duration::from_millis(timeout_ms)
@@ -4601,7 +5188,7 @@ pub async fn start(
 
             loop {
                 let height = ctx.chain_state.tip_height();
-                if height >= target_height {
+                if i64::from(height) >= i64::from(target_height) {
                     let hash = ctx.chain_state.tip_hash();
                     return Ok::<_, ErrorObjectOwned>(serde_json::json!({
                         "hash": hash.to_string(),
@@ -4624,7 +5211,7 @@ pub async fn start(
 
     module.register_async_method("waitfornewblock", |params, ctx, _extensions| async move {
         let mut args = Args::new(&params);
-        let timeout_ms: u64 = args.optional_or("timeout", 0)?;
+        let timeout_ms = wait_timeout_ms(args.optional_or("timeout", 0)?)?;
         args.check()?;
         let timeout = if timeout_ms > 0 {
             std::time::Duration::from_millis(timeout_ms)
@@ -4657,7 +5244,7 @@ pub async fn start(
     module.register_async_method("waitforblock", |params, ctx, _extensions| async move {
         let mut args = Args::new(&params);
         let blockhash: String = args.required("blockhash")?;
-        let timeout_ms: u64 = args.optional_or("timeout", 0)?;
+        let timeout_ms = wait_timeout_ms(args.optional_or("timeout", 0)?)?;
         args.check()?;
         let target_hash: bitcoin::BlockHash = blockhash
             .parse()
@@ -4760,8 +5347,8 @@ pub async fn start(
             "RPC methods missing from rpc::named_params::ALL_METHODS: {unenumerated:?}"
         );
     }
-    if bind_addrs.is_empty() {
-        return Err("rpc::server::start: bind_addrs is empty".into());
+    if binds.is_empty() {
+        return Err("rpc::server::start: binds is empty".into());
     }
     // `-rpcallowip` is enforced at the TCP accept boundary, so the
     // plain-HTTP path uses a manual accept loop (one per bind) rather
@@ -4772,10 +5359,10 @@ pub async fn start(
     // One shared admission budget (`-rpcthreads` / `-rpcworkqueue`) across
     // every plain-HTTP and TLS surface: a single node-wide RPC work queue.
     let admission = AdmissionState::new(rpc_threads, rpc_workqueue);
-    let mut plain_handles: Vec<ServerHandle> = Vec::with_capacity(bind_addrs.len());
-    for bind_addr in &bind_addrs {
-        let handle = spawn_plain_surface(
-            *bind_addr,
+    let mut plain_handles: Vec<ServerHandle> = Vec::with_capacity(binds.len());
+    for bind in binds {
+        let surface = spawn_plain_surface(
+            bind,
             server_cfg.clone(),
             auth.clone(),
             allowip.clone(),
@@ -4790,7 +5377,7 @@ pub async fn start(
             header_read_timeout,
         )
         .await?;
-        plain_handles.push(handle);
+        plain_handles.push(surface.into_handle());
     }
 
     let tls_handle = if let Some(tls_cfg) = tls {
@@ -4824,7 +5411,15 @@ pub async fn start(
     // runtime, behind the read-only method filter, with their own admission
     // budget and source-address allowlist.
     let readonly_handles = if let Some(ro) = readonly {
-        spawn_readonly_listeners(ro, &server_cfg, &auth, &methods, &shutdown_tx_outer, header_read_timeout).await?
+        spawn_readonly_listeners(
+            ro,
+            &server_cfg,
+            &auth,
+            &methods,
+            &shutdown_tx_outer,
+            header_read_timeout,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -4894,7 +5489,7 @@ async fn spawn_readonly_listeners(
         let (tx, rx) = tokio::sync::oneshot::channel();
         ro.api_handle.spawn(async move {
             let res = spawn_plain_surface(
-                bind_addr,
+                RpcBind::from(bind_addr),
                 server_cfg,
                 auth,
                 allowip,
@@ -4910,7 +5505,8 @@ async fn spawn_readonly_listeners(
                 None,
                 header_read_timeout,
             )
-            .await;
+            .await
+            .map(PlainSurface::into_handle);
             let _ = tx.send(res);
         });
         let handle = rx
@@ -5121,9 +5717,7 @@ async fn spawn_tls_surface(
     // accept time. The permit is handed to a task that lives as long as
     // the connection (see the spawn below), so the cap covers the
     // handshake and steady-state serving, idle keepalive included.
-    let conn_cap = std::sync::Arc::new(tokio::sync::Semaphore::new(
-        cfg.max_connections.max(1),
-    ));
+    let conn_cap = std::sync::Arc::new(tokio::sync::Semaphore::new(cfg.max_connections.max(1)));
     let max_connections = cfg.max_connections;
     // One warning budget per listener, not per function: this function
     // serves several binds, and a `static` here would let a flood on one
@@ -5268,7 +5862,8 @@ async fn spawn_tls_surface(
                 let svc = tower::service_fn(
                     move |mut req: jsonrpsee::server::HttpRequest<hyper::body::Incoming>| {
                         // See the plain accept loop: the peer, for the auth log.
-                        req.extensions_mut().insert(crate::rpc::auth::RpcPeerAddr(peer));
+                        req.extensions_mut()
+                            .insert(crate::rpc::auth::RpcPeerAddr(peer));
                         let mut rpc_svc = rpc_svc.clone();
                         Box::pin(async move {
                             tower::Service::<
@@ -5392,7 +5987,7 @@ where
 /// pass [`RPC_MAX_CONNECTIONS`], which `server_cfg` is also built from.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_plain_surface(
-    bind_addr: SocketAddr,
+    bind: RpcBind,
     server_cfg: ServerConfig,
     auth: Arc<RpcAuth>,
     allowip: Arc<Vec<crate::rpc::allowip::IpAllowEntry>>,
@@ -5418,16 +6013,86 @@ pub async fn spawn_plain_surface(
     // head within the window, and the compat layer closes one whose body does
     // not arrive within it.
     header_read_timeout: Option<Duration>,
-) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
-    // Bind synchronously so a port conflict is a startup-fatal error
-    // rather than a silently-dropped task that never accepts.
-    let tcp = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-            format!("failed to bind RPC server on {bind_addr}: {e}").into()
-        })?;
+) -> Result<PlainSurface, Box<dyn std::error::Error + Send + Sync>> {
+    let RpcBind {
+        addr: bind_addr,
+        listener,
+    } = bind;
+    let tcp = match listener {
+        // Handed over by the startup listener, still bound: a connection
+        // queued on it is accepted here, and none is ever refused.
+        Some(tcp) => tcp,
+        // Bind synchronously so a port conflict is a startup-fatal error
+        // rather than a silently-dropped task that never accepts.
+        None => tokio::net::TcpListener::bind(bind_addr).await.map_err(
+            |e| -> Box<dyn std::error::Error + Send + Sync> {
+                format!("failed to bind RPC server on {bind_addr}: {e}").into()
+            },
+        )?,
+    };
+    Ok(serve_plain_listener(
+        bind_addr,
+        tcp,
+        server_cfg,
+        auth,
+        allowip,
+        methods,
+        shutdown_rx,
+        max_connections,
+        admission,
+        bearer,
+        rpc_filter,
+        warmup,
+        header_read_timeout,
+    ))
+}
 
+/// [`spawn_plain_surface`] on a listener that is already bound.
+///
+/// The startup listener (the one with a `warmup` layer) is stopped while the
+/// node keeps running, on the hand-off to the full server, so a client may
+/// have just connected to it and be about to send its request: Core's
+/// functional-test framework, for one, polls with a new connection each try.
+/// Closing such a connection unanswered makes the client's write fail with a
+/// broken pipe, which Core's `wait_for_rpc_connection` does not retry; Core
+/// never closes one, since its HTTP server outlives the warmup. So a stop
+/// does not close the startup listener's connections: each answers its next
+/// request, `-28` as before, with `Connection: close`, and a connection that
+/// sends nothing is closed by `-rpcservertimeout`. Every other listener
+/// closes idle connections as soon as it stops.
+///
+/// Nor does the stop close the listening socket: the accept loop gives it
+/// back, still bound, and [`PlainSurface::hand_off`] passes it to the full
+/// server, so a connection still in the listen queue is answered by the full
+/// server rather than reset, and none is refused in between (#1503).
+#[allow(clippy::too_many_arguments)]
+fn serve_plain_listener(
+    bind_addr: SocketAddr,
+    tcp: tokio::net::TcpListener,
+    server_cfg: ServerConfig,
+    auth: Arc<RpcAuth>,
+    allowip: Arc<Vec<crate::rpc::allowip::IpAllowEntry>>,
+    methods: Methods,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    max_connections: usize,
+    admission: Arc<AdmissionState>,
+    bearer: Option<Arc<satd_auth::TokenStore>>,
+    rpc_filter: Option<ReadOnlyLayer>,
+    warmup: Option<crate::rpc::warmup::WarmupLayer>,
+    header_read_timeout: Option<Duration>,
+) -> PlainSurface {
     let (stop_handle, server_handle) = stop_channel();
+    // Set once the startup listener is stopped; see above.
+    let answer_then_close = warmup.is_some();
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if answer_then_close {
+        let stopped = stopped.clone();
+        let on_stop = stop_handle.clone();
+        tokio::spawn(async move {
+            on_stop.shutdown().await;
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 
     let capability_filter = bearer.as_ref().map(|_| CapabilityLayer::new());
     // Charges a batch per call against the token's rate limit; must sit
@@ -5501,7 +6166,7 @@ pub async fn spawn_plain_surface(
     // See the TLS surface: `-rpcservertimeout` bounds a stalled write too.
     let write_timeout = header_read_timeout.unwrap_or(crate::http_serve::WRITE_STALL_TIMEOUT);
     let accept_stop = stop_handle.clone();
-    tokio::spawn(async move {
+    let accept = tokio::spawn(async move {
         loop {
             let (stream, peer) = tokio::select! {
                 res = tcp.accept() => match res {
@@ -5567,6 +6232,7 @@ pub async fn spawn_plain_surface(
 
             let rpc_svc = rpc_svc.clone();
             let conn_stop = accept_stop.clone();
+            let conn_stopped = stopped.clone();
             // `service_fn` returns an explicitly boxed future so the
             // spawn site sees a `Send + 'static` future (sidesteps the
             // HRTB-inference quirk the TLS path documents).
@@ -5574,13 +6240,26 @@ pub async fn spawn_plain_surface(
                 move |mut req: jsonrpsee::server::HttpRequest<hyper::body::Incoming>| {
                     // The auth layer names the peer when it logs a failed
                     // credential, as Core does.
-                    req.extensions_mut().insert(crate::rpc::auth::RpcPeerAddr(peer));
+                    req.extensions_mut()
+                        .insert(crate::rpc::auth::RpcPeerAddr(peer));
                     let mut rpc_svc = rpc_svc.clone();
+                    let conn_stopped = conn_stopped.clone();
                     Box::pin(async move {
-                        tower::Service::<
+                        let mut resp = tower::Service::<
                             jsonrpsee::server::HttpRequest<hyper::body::Incoming>,
                         >::call(&mut rpc_svc, req)
-                        .await
+                        .await?;
+                        // Only ever set on the startup listener: the answer
+                        // to a request made after the stop ends the
+                        // connection, so the client's next one reaches the
+                        // full server.
+                        if conn_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                            resp.headers_mut().insert(
+                                hyper::header::CONNECTION,
+                                hyper::header::HeaderValue::from_static("close"),
+                            );
+                        }
+                        Ok(resp)
                     })
                         as std::pin::Pin<
                             Box<
@@ -5604,19 +6283,89 @@ pub async fn spawn_plain_surface(
             // (`http_serve::Permitted`), so it is held until the socket
             // closes, including after a WebSocket upgrade, when this serve
             // future has already completed.
-            tokio::spawn(serve_http_connection(
-                crate::http_serve::Permitted::new(
-                    crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
-                    permit,
-                ),
-                svc,
-                conn_stop.shutdown(),
-                header_read_timeout,
-            ));
+            let io = crate::http_serve::Permitted::new(
+                crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
+                permit,
+            );
+            if answer_then_close {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    std::future::pending::<()>(),
+                    header_read_timeout,
+                ));
+            } else {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    conn_stop.shutdown(),
+                    header_read_timeout,
+                ));
+            }
         }
+        // Stopped: the socket goes back to the owner, still bound.
+        tcp
     });
 
-    Ok(server_handle)
+    PlainSurface {
+        addr: bind_addr,
+        handle: server_handle,
+        accept,
+    }
+}
+
+/// One plain-HTTP RPC bind (`-rpcbind`): its address and, when the startup
+/// listener hands it over, the socket already bound to it. `None` binds the
+/// address afresh.
+pub struct RpcBind {
+    pub addr: SocketAddr,
+    pub listener: Option<tokio::net::TcpListener>,
+}
+
+impl From<SocketAddr> for RpcBind {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            listener: None,
+        }
+    }
+}
+
+/// A running plain-HTTP RPC listener: its stop handle, and its accept loop,
+/// which gives the listening socket back when it stops.
+pub struct PlainSurface {
+    addr: SocketAddr,
+    handle: ServerHandle,
+    accept: tokio::task::JoinHandle<tokio::net::TcpListener>,
+}
+
+impl PlainSurface {
+    /// The handle that stops the listener; its socket closes with the accept
+    /// loop.
+    pub fn into_handle(self) -> ServerHandle {
+        self.handle
+    }
+
+    /// Stop the listener and take its socket back, still bound, for the next
+    /// server on the same address: the startup listener's hand-off to the
+    /// full server (#1503). Until that server accepts, a new connection waits
+    /// in the listen queue rather than being refused, and one already queued
+    /// is not reset. A listener whose accept loop panicked comes back
+    /// without a socket, and the next server binds the address again.
+    pub async fn hand_off(self) -> RpcBind {
+        let _ = self.handle.stop();
+        let listener = match self.accept.await {
+            Ok(tcp) => Some(tcp),
+            Err(e) => {
+                tracing::warn!(addr = %self.addr, error = %e, "RPC accept loop ended without its listener; binding again");
+                None
+            }
+        };
+        RpcBind {
+            addr: self.addr,
+            listener,
+        }
+    }
 }
 
 /// Core's `getblocktemplate` long poll: hold the call until the tip moves
@@ -5624,18 +6373,27 @@ pub async fn spawn_plain_surface(
 /// seconds, until the mempool has changed since it. A `longpollid` that is not
 /// a `<tip hash><counter>` string watches the current tip and counter, as
 /// Core's does for testing.
-async fn wait_for_longpoll(ctx: &RpcContext, lpval: &serde_json::Value) -> Result<(), ErrorObjectOwned> {
+async fn wait_for_longpoll(
+    ctx: &RpcContext,
+    lpval: &serde_json::Value,
+) -> Result<(), ErrorObjectOwned> {
     let (watched, seq) = match lpval.as_str() {
         Some(s) => {
             let hash = s.get(..64).unwrap_or(s);
             let watched: bitcoin::BlockHash = hash.parse().map_err(|_| {
                 ErrorObjectOwned::owned(
                     -8,
-                    format!("longpollid must be of length 64 (not {}, for '{hash}')", hash.len()),
+                    format!(
+                        "longpollid must be of length 64 (not {}, for '{hash}')",
+                        hash.len()
+                    ),
                     None::<()>,
                 )
             })?;
-            (watched, s.get(64..).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0))
+            (
+                watched,
+                s.get(64..).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0),
+            )
         }
         None => (ctx.chain_state.tip_hash(), ctx.mempool.mempool_sequence()),
     };
@@ -5657,6 +6415,71 @@ async fn wait_for_longpoll(ctx: &RpcContext, lpval: &serde_json::Value) -> Resul
             check_txs_at += std::time::Duration::from_secs(10);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Core's `OrphanToJSON` (src/rpc/mempool.cpp), at `getorphantxs`'s
+/// verbosity: the txid alone at 0, the object at 1, and its hex beside it
+/// at 2.
+fn orphan_to_json<F: serde::Serialize>(
+    tx: &bitcoin::Transaction,
+    from: &F,
+    verbosity: i32,
+) -> serde_json::Value {
+    if verbosity == 0 {
+        return serde_json::json!(tx.compute_txid().to_string());
+    }
+    let mut o = serde_json::json!({
+        "txid": tx.compute_txid().to_string(),
+        "wtxid": crate::validation::decode::wtxid(tx).to_string(),
+        "bytes": tx.total_size(),
+        // Both are the BIP 141 vsize in Core; `vsize` is the deprecated one.
+        "vsize": tx.vsize(),
+        "vsize_bip141": tx.vsize(),
+        "weight": tx.weight().to_wu(),
+        "from": from,
+    });
+    if verbosity == 2 {
+        o["hex"] = serde_json::json!(bitcoin::consensus::encode::serialize_hex(tx));
+    }
+    o
+}
+
+#[cfg(test)]
+mod orphan_json_tests {
+    use super::orphan_to_json;
+
+    /// Core v32.1's `getorphantxs` carries `vsize_bip141` beside `vsize`,
+    /// both by weight alone: this spend weighs 583, so 146 vbytes, though
+    /// its 3941 sigops would make it 19705 in the mempool.
+    #[test]
+    fn an_orphan_reports_its_bip141_vsize_twice() {
+        // The heavy spend from the Core v32.1 regtest run behind
+        // `pool_sigopsize_tests`.
+        let hex = format!(
+            "{}{}{}",
+            concat!(
+                "0200000000010171cd876495f687031e323cdcac490f72a54fef709e8a2b4b9c1a9845397b90ab0000000000fdffffff",
+                "01c0d3f205000000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326001cb006351",
+            ),
+            "ae".repeat(198),
+            "685100000000",
+        );
+        let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(&hex).unwrap();
+        let o = orphan_to_json(&tx, &[7u64], 1);
+        let sizes = (&o["vsize"], &o["vsize_bip141"], &o["weight"]);
+        assert_eq!(
+            sizes,
+            (
+                &serde_json::json!(146),
+                &serde_json::json!(146),
+                &serde_json::json!(583)
+            ),
+            "{o}"
+        );
+        assert!(o.get("vsize_adjusted").is_none(), "{o}");
+        assert!(o.get("hex").is_none());
+        assert!(orphan_to_json(&tx, &[7u64], 2)["hex"].is_string());
     }
 }
 
@@ -5684,8 +6507,14 @@ mod raw_outputs_tests {
     /// Anything that is not an object keeps its ordinarily-parsed value.
     #[test]
     fn non_objects_are_left_alone() {
-        assert!(raw_outputs_sequence(r#"[[],[{"a":1}]]"#, 1).is_none(), "array");
-        assert!(raw_outputs_sequence(r#"[[],"hello"]"#, 1).is_none(), "string");
+        assert!(
+            raw_outputs_sequence(r#"[[],[{"a":1}]]"#, 1).is_none(),
+            "array"
+        );
+        assert!(
+            raw_outputs_sequence(r#"[[],"hello"]"#, 1).is_none(),
+            "string"
+        );
         assert!(raw_outputs_sequence(r#"[[]]"#, 1).is_none(), "absent");
         assert!(raw_outputs_sequence("not json", 1).is_none(), "garbage");
         assert!(raw_outputs_sequence("", 1).is_none(), "empty");
@@ -5706,7 +6535,10 @@ mod help_listing_tests {
     fn every_registered_method_has_a_help_category() {
         let listed: Vec<&str> = HELP_METHODS.iter().map(|(n, _)| *n).collect();
         let missing: Vec<&&str> = ALL_METHODS.iter().filter(|m| !listed.contains(m)).collect();
-        assert!(missing.is_empty(), "registered but absent from the help table: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "registered but absent from the help table: {missing:?}"
+        );
     }
 
     /// The other direction: the table must not name a method that is not
@@ -5719,7 +6551,10 @@ mod help_listing_tests {
             .map(|(n, _)| *n)
             .filter(|n| !ALL_METHODS.contains(n))
             .collect();
-        assert!(stray.is_empty(), "in the help table but not registered: {stray:?}");
+        assert!(
+            stray.is_empty(),
+            "in the help table but not registered: {stray:?}"
+        );
     }
 
     /// A category that is neither printed nor `hidden` silently drops its
@@ -5739,7 +6574,7 @@ mod help_listing_tests {
     /// stays out of the listing. Naming them keeps a later re-categorisation
     /// from quietly advertising a test-only dial or raw-send RPC.
     #[test]
-    fn the_hidden_commands_are_the_expected_eight() {
+    fn the_hidden_commands_are_the_expected_nine() {
         let hidden: Vec<&str> = HELP_METHODS
             .iter()
             .filter(|(_, c)| *c == "hidden")
@@ -5755,6 +6590,7 @@ mod help_listing_tests {
                 "addpeeraddress",
                 "getrawaddrman",
                 "getorphantxs",
+                "getmempoolfeeratediagram",
                 "stripopreturns",
             ]
         );
@@ -5810,7 +6646,10 @@ mod tls_surface_tests {
                 continue;
             };
             let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
-            assert!(head.starts_with("http/1.1 401"), "unexpected reply head: {head}");
+            assert!(
+                head.starts_with("http/1.1 401"),
+                "unexpected reply head: {head}"
+            );
             let body_len: usize = head
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length:"))
@@ -5877,9 +6716,13 @@ mod tls_surface_tests {
         // is provably running before the third connection is attempted;
         // without this the refusal could depend on which of the two
         // server-side handshakes the scheduler finished first.
-        let mut c1 = tls_connect(bind_addr, &cert_der).await.expect("first connection");
+        let mut c1 = tls_connect(bind_addr, &cert_der)
+            .await
+            .expect("first connection");
         probe_http(&mut c1).await;
-        let mut c2 = tls_connect(bind_addr, &cert_der).await.expect("second connection");
+        let mut c2 = tls_connect(bind_addr, &cert_der)
+            .await
+            .expect("second connection");
         probe_http(&mut c2).await;
 
         // A third is dropped pre-handshake: the client sees the socket
@@ -5904,7 +6747,10 @@ mod tls_surface_tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(admitted, "permit must be released when the connection closes");
+        assert!(
+            admitted,
+            "permit must be released when the connection closes"
+        );
 
         let _ = shutdown_tx.send(true);
         let _ = handle.stop();
@@ -5956,10 +6802,13 @@ mod tls_surface_tests {
         let bind_addr: SocketAddr = listener_status.rpc_tls().unwrap().parse().unwrap();
 
         // "u:p" in Basic auth; a fixed RFC 6455 sample key.
-        const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\n\
+        const UPGRADE: &[u8] =
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\n\
             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-        let mut ws = tls_connect(bind_addr, &cert_der).await.expect("first connection");
+        let mut ws = tls_connect(bind_addr, &cert_der)
+            .await
+            .expect("first connection");
         ws.write_all(UPGRADE).await.unwrap();
         let mut buf = [0u8; 512];
         let n = tokio::time::timeout(Duration::from_secs(5), ws.read(&mut buf))
@@ -5967,7 +6816,10 @@ mod tls_surface_tests {
             .expect("upgrade reply within 5s")
             .unwrap();
         let head = String::from_utf8_lossy(&buf[..n]);
-        assert!(head.starts_with("HTTP/1.1 101"), "the RPC listener upgrades: {head}");
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "the RPC listener upgrades: {head}"
+        );
         // Give hyper the moment it takes to hand the socket over and finish
         // the connection future -- the point at which a permit tied to that
         // future used to be released.
@@ -6028,7 +6880,11 @@ mod tls_surface_tests {
             admit_plain(outside, &allow, &conn_cap, &denied_cap),
             PlainAdmit::Drop { denied: true }
         ));
-        assert_eq!(conn_cap.available_permits(), 1, "no denied peer took the slot");
+        assert_eq!(
+            conn_cap.available_permits(),
+            1,
+            "no denied peer took the slot"
+        );
         let served = match admit_plain(inside, &allow, &conn_cap, &denied_cap) {
             PlainAdmit::Serve(p) => p,
             _ => panic!("the allowlisted client gets the slot"),
@@ -6053,7 +6909,11 @@ mod tls_surface_tests {
         let mut reply = Vec::new();
         client.read_to_end(&mut reply).await.unwrap();
         task.await.unwrap();
-        assert!(reply.is_empty(), "no reply is written: {:?}", String::from_utf8_lossy(&reply));
+        assert!(
+            reply.is_empty(),
+            "no reply is written: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
     }
 
     #[tokio::test]
@@ -6082,8 +6942,9 @@ mod tls_surface_tests {
         // An allowlist that does not name loopback, which is the ordinary
         // case: the operator lists the remote clients and relies on the
         // loopback exemption for their own CLI.
-        let allowip =
-            Arc::new(vec![crate::rpc::allowip::IpAllowEntry::parse("10.0.0.0/8").unwrap()]);
+        let allowip = Arc::new(vec![
+            crate::rpc::allowip::IpAllowEntry::parse("10.0.0.0/8").unwrap(),
+        ]);
         let handle = spawn_tls_surface(
             cfg,
             ServerConfig::default(),
@@ -6113,5 +6974,290 @@ mod tls_surface_tests {
 
         let _ = shutdown_tx.send(true);
         let _ = handle.stop();
+    }
+}
+
+#[cfg(test)]
+mod startup_handoff_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct Loading;
+    impl crate::rpc::warmup::WarmupStatus for Loading {
+        fn message(&self) -> String {
+            "Loading block index...".to_string()
+        }
+    }
+
+    /// `getblockcount` as Core's framework sends it, credentials `u:p`.
+    async fn send_request(stream: &mut TcpStream) {
+        let body = r#"{"version":"1.1","method":"getblockcount","params":[],"id":0}"#;
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+    }
+
+    /// One reply: its lower-cased head and its body.
+    async fn read_reply(stream: &mut TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("a reply within 5s")
+                .expect("a reply, not a reset");
+            assert!(n > 0, "the connection was closed without a reply");
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
+                return (head, body);
+            }
+        }
+    }
+
+    /// A client that has connected to the startup listener when it is stopped
+    /// for the hand-off to the full server is answered, not cut off: Core's
+    /// functional-test framework polls with a new connection each try and
+    /// does not retry a broken pipe. Both a fresh connection and an idle one
+    /// that has already been answered get the `-28` for their next request,
+    /// with `Connection: close`, and then the server closes them.
+    #[tokio::test]
+    async fn the_startup_listener_answers_its_connections_after_it_stops() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let handle = serve_plain_listener(
+            addr,
+            tcp,
+            ServerConfig::default(),
+            Arc::new(RpcAuth::from_user_pass("u".into(), "p".into())),
+            Arc::new(Vec::new()),
+            Methods::new(),
+            None,
+            8,
+            AdmissionState::new(4, 16),
+            None,
+            None,
+            Some(crate::rpc::warmup::WarmupLayer::new(Arc::new(Loading))),
+            Some(Duration::from_secs(30)),
+        )
+        .into_handle();
+
+        // Answered once, then idle on keep-alive.
+        let mut used = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut used).await;
+        let (head, body) = read_reply(&mut used).await;
+        assert!(body.contains("-28"), "{head}\n{body}");
+        assert!(!head.contains("connection: close"), "{head}");
+        // Connected, nothing sent yet. One accept loop takes connections off
+        // the listen backlog in order, so once a connection made after this
+        // one is answered, this one has been accepted too.
+        let mut fresh = TcpStream::connect(addr).await.unwrap();
+        let mut later = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut later).await;
+        read_reply(&mut later).await;
+        drop(later);
+
+        handle.stop().unwrap();
+
+        // The stop reaches the connections through a task of its own, so
+        // `used` may be answered once more without the close first; every
+        // answer is `-28`, and one with the close ends it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            send_request(&mut used).await;
+            let (head, body) = read_reply(&mut used).await;
+            assert!(body.contains("-28"), "used: {head}\n{body}");
+            if head.contains("connection: close") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "used: no close 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // From here on the stop is seen, so `fresh` is answered with the
+        // close on its first request.
+        send_request(&mut fresh).await;
+        let (head, body) = read_reply(&mut fresh).await;
+        assert!(body.contains("-28"), "fresh: {head}\n{body}");
+        assert!(head.contains("connection: close"), "fresh: {head}");
+        for (name, stream) in [("fresh", &mut fresh), ("used", &mut used)] {
+            let mut rest = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest))
+                .await
+                .expect("closed within 5s")
+                .unwrap_or(0);
+            assert_eq!(n, 0, "{name}: closed after the reply");
+        }
+        // The listener itself goes once the accept loop sees the stop.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(addr).await.is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the listener still accepts 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A JSON-RPC 1.1 `getblockcount` reply's result from the full server.
+    const FULL_ANSWER: &str = r#""result":7"#;
+
+    /// The startup listener on `tcp`: `-28` for everything.
+    fn startup_surface(tcp: tokio::net::TcpListener) -> PlainSurface {
+        let addr = tcp.local_addr().unwrap();
+        serve_plain_listener(
+            addr,
+            tcp,
+            ServerConfig::default(),
+            Arc::new(RpcAuth::from_user_pass("u".into(), "p".into())),
+            Arc::new(Vec::new()),
+            Methods::new(),
+            None,
+            8,
+            AdmissionState::new(4, 16),
+            None,
+            None,
+            Some(crate::rpc::warmup::WarmupLayer::new(Arc::new(Loading))),
+            Some(Duration::from_secs(30)),
+        )
+    }
+
+    /// The full server on `bind`, answering `getblockcount` with 7.
+    async fn full_surface(bind: RpcBind) -> PlainSurface {
+        let mut module = RpcModule::new(());
+        module
+            .register_method("getblockcount", |_params, _ctx, _extensions| {
+                Ok::<_, ErrorObjectOwned>(7u64)
+            })
+            .unwrap();
+        spawn_plain_surface(
+            bind,
+            ServerConfig::default(),
+            Arc::new(RpcAuth::from_user_pass("u".into(), "p".into())),
+            Arc::new(Vec::new()),
+            module.into(),
+            None,
+            8,
+            AdmissionState::new(4, 16),
+            None,
+            None,
+            None,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("the full server starts")
+    }
+
+    /// The loopback binds this host has: IPv4 always, IPv6 where it exists,
+    /// as `-rpcbind`'s defaults are.
+    async fn loopback_listeners() -> Vec<tokio::net::TcpListener> {
+        let mut listeners = vec![tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
+        if let Ok(v6) = tokio::net::TcpListener::bind("[::1]:0").await {
+            listeners.push(v6);
+        }
+        listeners
+    }
+
+    /// A connection that reaches the port during the hand-off, with nothing
+    /// accepting it, waits in the listen queue of the socket the startup
+    /// listener hands over, and the full server answers it: it is neither
+    /// reset when the startup listener stops nor refused before the full
+    /// server binds (#1503). Every bind, IPv4 and IPv6, is handed over.
+    #[tokio::test]
+    async fn a_connection_queued_at_the_hand_off_is_answered_by_the_full_server() {
+        let mut queued = Vec::new();
+        let mut binds = Vec::new();
+        for tcp in loopback_listeners().await {
+            let addr = tcp.local_addr().unwrap();
+            let startup = startup_surface(tcp);
+            let mut early = TcpStream::connect(addr).await.unwrap();
+            send_request(&mut early).await;
+            let (head, body) = read_reply(&mut early).await;
+            assert!(body.contains("-28"), "{addr}: warmup first: {head}\n{body}");
+
+            let bind = startup.hand_off().await;
+            // Nothing accepts now: the connection sits in the listen queue.
+            let mut stream = TcpStream::connect(addr)
+                .await
+                .unwrap_or_else(|e| panic!("{addr}: refused during the hand-off: {e}"));
+            send_request(&mut stream).await;
+            queued.push((addr, stream));
+            binds.push(bind);
+        }
+        // The node's remaining setup before the full server starts.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut full = Vec::new();
+        for bind in binds {
+            full.push(full_surface(bind).await);
+        }
+        for (addr, mut stream) in queued {
+            let (head, body) = read_reply(&mut stream).await;
+            assert!(body.contains(FULL_ANSWER), "{addr}: {head}\n{body}");
+        }
+        for surface in full {
+            let _ = surface.into_handle().stop();
+        }
+    }
+
+    /// A client connecting again and again across the hand-off is never
+    /// refused, and every connection it makes is answered: `-28` by the
+    /// startup listener, then the full server's answer (#1503).
+    #[tokio::test]
+    async fn connections_across_the_hand_off_are_never_refused() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let startup = startup_surface(tcp);
+
+        let prober = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let (mut refused, mut warmup, mut full) = (0u32, 0u32, 0u32);
+            while full < 5 && tokio::time::Instant::now() < deadline {
+                match TcpStream::connect(addr).await {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => refused += 1,
+                    // A reset is the other failure the hand-off must not cause.
+                    Err(e) => panic!("connect failed: {e}"),
+                    Ok(mut stream) => {
+                        send_request(&mut stream).await;
+                        let (head, body) = read_reply(&mut stream).await;
+                        if body.contains(FULL_ANSWER) {
+                            full += 1;
+                        } else {
+                            assert!(body.contains("-28"), "{head}\n{body}");
+                            warmup += 1;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (refused, warmup, full)
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let bind = startup.hand_off().await;
+        // The node's remaining setup before the full server starts.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let full_server = full_surface(bind).await;
+
+        let (refused, warmup, full) = prober.await.unwrap();
+        assert!(warmup > 0, "the startup listener answered first");
+        assert_eq!(full, 5, "the full server answered");
+        assert_eq!(refused, 0, "a connection was refused during the hand-off");
+        let _ = full_server.into_handle().stop();
     }
 }

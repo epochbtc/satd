@@ -82,6 +82,38 @@ impl WarnBudget {
     }
 }
 
+/// How long an accept loop waits after `accept` fails before it calls it
+/// again. The usual failure is the process out of file descriptors
+/// (`EMFILE`, `ENFILE`): it persists until a socket closes, and retrying at
+/// once spins a runtime worker and, logged each time, fills the disk. The
+/// P2P, HTTP and metrics listeners wait this long; the JSON-RPC, Electrum and
+/// Stratum loops back off the same way on their own.
+pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Run an accept loop: hand every accepted socket to `on_accept`, and after
+/// a failed accept log through `errors` and wait [`ACCEPT_ERROR_BACKOFF`]
+/// before the next. Returns only if `accept` does.
+pub async fn serve_accepts<S, A, F>(
+    surface: &'static str,
+    errors: &WarnBudget,
+    mut accept: impl FnMut() -> F,
+    mut on_accept: impl FnMut(S, A),
+) where
+    F: std::future::Future<Output = std::io::Result<(S, A)>>,
+{
+    loop {
+        match accept().await {
+            Ok((socket, addr)) => on_accept(socket, addr),
+            Err(e) => {
+                if let Some(suppressed) = errors.tick() {
+                    tracing::warn!(surface, error = %e, suppressed, "accept error");
+                }
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +151,38 @@ mod tests {
         assert_eq!(b.tick_at(t0), Some(0));
         assert_eq!(b.tick_at(t0 + Duration::from_millis(1)), None);
         assert_eq!(b.tick_at(t0 + Duration::from_secs(1)), Some(1));
+    }
+
+    /// A failing accept is retried after [`ACCEPT_ERROR_BACKOFF`], not at
+    /// once: 100 failures in a row take at least five seconds (#1430).
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_accept_is_retried_after_a_pause() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let budget = WarnBudget::new(5, Duration::from_secs(60));
+        let counted = calls.clone();
+        let accept = move || {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n >= 100 {
+                    // Out of failures: wait for good.
+                    std::future::pending::<()>().await;
+                }
+                tokio::task::yield_now().await;
+                Err::<((), ()), _>(std::io::Error::from_raw_os_error(24)) // EMFILE
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let looped = serve_accepts("test", &budget, accept, |(), ()| {});
+        // The loop never returns; give it a second of (paused) time.
+        let _ = tokio::time::timeout(Duration::from_secs(1), looped).await;
+        let n = calls.load(Ordering::SeqCst);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(
+            n <= 1 + (Duration::from_secs(1).as_millis() / ACCEPT_ERROR_BACKOFF.as_millis()) as u32,
+            "accept called {n} times in a second"
+        );
+        assert!(n >= 2, "the loop stopped retrying");
     }
 }

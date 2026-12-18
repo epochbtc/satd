@@ -28,8 +28,8 @@
 //! daemon: it is logged and the running config is kept.
 
 use crate::config::{self, Config};
-use node::events::core_zmq::CoreZmqTopic;
 use node::chain::state::ChainState;
+use node::events::core_zmq::CoreZmqTopic;
 use node::index::address::SubscriptionRegistry;
 use node::mempool::pool::{Mempool, MempoolConfig, PolicyReloadKind};
 use node::net::manager::PeerManager;
@@ -107,6 +107,14 @@ pub fn webhook_target_from(c: &Config) -> Option<WebhookTarget> {
 /// reflects that they take effect without a restart.
 fn consumed_from_reloaded_config(_c: &Config, _h: &ReloadHandles) {}
 
+/// Push `-maxoutboundfullrelay` and the alt-slot settings to the peer
+/// manager.
+fn apply_outbound_slots(c: &Config, h: &ReloadHandles) {
+    h.peer_manager
+        .set_max_outbound_full_relay(c.maxoutboundfullrelay);
+    h.peer_manager.set_alt_slots(c.alt_slot_config());
+}
+
 /// The entries of a peer list present in `new` but not in `old`. Only these
 /// act on a reload: existing peers are left alone, so a reload that merely
 /// appends a peer doesn't churn live connections. Removing an entry from the
@@ -176,12 +184,12 @@ fn dial_added_seednodes(old: &Config, new: &Config, h: &ReloadHandles) {
         return;
     }
     let pm = h.peer_manager.clone();
-    let network = new.network;
+    let chain = new.chain;
     let proxy = new.proxy.clone();
     // As at startup: under -proxy a host name is opened by name, as an
     // `addr-fetch` the proxy resolves, and none under -connect.
     if proxy.is_some() {
-        for (host, port) in node::net::dns::operator_seed_names(&added, network) {
+        for (host, port) in node::net::dns::operator_seed_names(&added, chain) {
             if new.automatic_outbound {
                 pm.add_addr_fetch(host, port);
             } else {
@@ -194,7 +202,7 @@ fn dial_added_seednodes(old: &Config, new: &Config, h: &ReloadHandles) {
     }
     tokio::spawn(async move {
         let seed_addrs =
-            node::net::dns::resolve_operator_seeds(&added, network, proxy.as_deref()).await;
+            node::net::dns::resolve_operator_seeds(&added, chain, proxy.as_deref()).await;
         for addr in seed_addrs {
             pm.add_peer_addr(addr.clone());
             let pm = pm.clone();
@@ -249,6 +257,12 @@ pub struct ReloadHandles {
     /// always configured, even when every threshold is 0), so a threshold
     /// change always has somewhere to land.
     pub alert_thresholds: Arc<node::health::AlertThresholds>,
+    /// The startup file-descriptor budget; a reloaded `maxconnections` is
+    /// fitted into it ([`crate::fd_budget`]).
+    pub fd_budget: crate::fd_budget::FdBudget,
+    /// The caps the startup budget shrank; a reload gives them back to any
+    /// that are still at their defaults ([`crate::fd_budget::apply`]).
+    pub fd_fitted: Vec<crate::fd_budget::FittedCap>,
     /// Unified-auth bearer-token store, present only when `authfile=` is set.
     /// Re-read on every SIGHUP independently of the rest of the config so that
     /// removing a `[[token]]` revokes it live; a re-read error keeps the
@@ -456,9 +470,9 @@ struct FieldSpec {
 ///   "reload" since they govern the reload input itself.
 /// - `profile` — a meta-key resolved into other fields at load; a profile
 ///   change is still caught field-by-field by the individual specs.
-/// - `regtest`/`testnet`/`testnet4`/`signet` — network-selection aliases; a
-///   resulting network change is reported by the `chain` spec (which diffs
-///   `network`).
+/// - `regtest`/`testnet`/`testnet4`/`testnet5`/`signet` — network-selection
+///   aliases; a resulting network change is reported by the `chain` spec
+///   (which diffs `network`).
 /// - `par` — script-verification thread count; no `Config` field.
 ///
 /// Referenced by the coverage test; `#[allow(dead_code)]` because release
@@ -474,6 +488,7 @@ const LOAD_ONLY_KEYS: &[&str] = &[
     "regtest",
     "testnet",
     "testnet4",
+    "testnet5",
     "signet",
     "par",
 ];
@@ -518,7 +533,10 @@ enum AlertfilePath {
 /// success, and an operator who has just moved the file has no reason to doubt
 /// it. The `restart!` spec reports the path change; this stops the reload line
 /// contradicting it.
-fn alertfile_disposition(configured: Option<&std::path::Path>, running: &std::path::Path) -> AlertfilePath {
+fn alertfile_disposition(
+    configured: Option<&std::path::Path>,
+    running: &std::path::Path,
+) -> AlertfilePath {
     match configured {
         None => AlertfilePath::Unconfigured,
         Some(p) if p == running => AlertfilePath::InEffect,
@@ -538,6 +556,22 @@ fn field_specs() -> Vec<FieldSpec> {
                 diff: |old, new| {
                     let o = format!("{:?}", old.$field);
                     let n = format!("{:?}", new.$field);
+                    if o != n { Some((o, n)) } else { None }
+                },
+                apply: None,
+                sensitive: false,
+            }
+        };
+    }
+    // restart-required, for a key that resolves to two fields (a per-client
+    // limit's value on the ordinary listeners and on the PROXY binds).
+    macro_rules! restart_pair {
+        ($key:expr, $a:ident, $b:ident) => {
+            FieldSpec {
+                key: $key,
+                diff: |old, new| {
+                    let o = format!("{:?}", (&old.$a, &old.$b));
+                    let n = format!("{:?}", (&new.$a, &new.$b));
                     if o != n { Some((o, n)) } else { None }
                 },
                 apply: None,
@@ -569,7 +603,11 @@ fn field_specs() -> Vec<FieldSpec> {
                 key: $key,
                 diff: |old, new| {
                     let pick = |c: &Config| -> Vec<String> {
-                        c.zmq_pub.iter().filter(|(t, _)| *t == $topic).map(|(_, a)| a.clone()).collect()
+                        c.zmq_pub
+                            .iter()
+                            .filter(|(t, _)| *t == $topic)
+                            .map(|(_, a)| a.clone())
+                            .collect()
                     };
                     let o = format!("{:?}", pick(old));
                     let n = format!("{:?}", pick(new));
@@ -644,8 +682,19 @@ fn field_specs() -> Vec<FieldSpec> {
     }
 
     vec![
-        // ---- Network / chain (one spec diffing `network`; aliases load-only) ----
-        restart!("chain", network),
+        // ---- Network / chain (one spec diffing the chain; aliases load-only) ----
+        // Reported under rust-bitcoin's network names, as before the chain
+        // had a type of its own.
+        FieldSpec {
+            key: "chain",
+            diff: |old, new| {
+                let o = format!("{:?}", old.chain.network());
+                let n = format!("{:?}", new.chain.network());
+                if o != n { Some((o, n)) } else { None }
+            },
+            apply: None,
+            sensitive: false,
+        },
         // ---- Filesystem ----
         restart!("datadir", datadir),
         restart!("blocksdir", blocksdir),
@@ -661,9 +710,15 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("logsourcelocations", log_source_locations),
         // -checkpoints is consumed once at ChainState construction.
         restart!("checkpoints", enforce_checkpoints),
-        live!("maxshutdownsecs", max_shutdown_secs, consumed_from_reloaded_config),
+        live!(
+            "maxshutdownsecs",
+            max_shutdown_secs,
+            consumed_from_reloaded_config
+        ),
         live!("debug", debug, |c, h| h.log_control.reset_to(c)),
-        live!("debugexclude", debugexclude, |c, h| h.log_control.reset_to(c)),
+        live!("debugexclude", debugexclude, |c, h| h
+            .log_control
+            .reset_to(c)),
         live!("loglevel", log_level, |c, h| h.log_control.reset_to(c)),
         // ---- RPC server ----
         restart!("rpcport", rpcport),
@@ -769,6 +824,7 @@ fn field_specs() -> Vec<FieldSpec> {
         }),
         restart!("whitebind", whitebind),
         restart!("asmap", asmap),
+        restart!("countryfile", countryfile),
         restart!("port", port),
         // The user agent rides in the version message, which is sent once per
         // connection at handshake time. A live change would apply only to
@@ -786,7 +842,10 @@ fn field_specs() -> Vec<FieldSpec> {
             key: "connect",
             diff: |old, new| {
                 let render = |c: &Config| {
-                    format!("{:?} (automatic outbound: {})", c.connect, c.automatic_outbound)
+                    format!(
+                        "{:?} (automatic outbound: {})",
+                        c.connect, c.automatic_outbound
+                    )
                 };
                 let (o, n) = (render(old), render(new));
                 if o != n { Some((o, n)) } else { None }
@@ -796,7 +855,8 @@ fn field_specs() -> Vec<FieldSpec> {
                 // gossiped addresses after an operator pinned the node to
                 // specific peers -- and still refusing to after they removed
                 // the pin.
-                h.peer_manager.set_automatic_outbound(new.automatic_outbound);
+                h.peer_manager
+                    .set_automatic_outbound(new.automatic_outbound);
                 register_added_connects(&old.connect, &new.connect, &h.peer_manager);
             })),
             sensitive: false,
@@ -807,11 +867,48 @@ fn field_specs() -> Vec<FieldSpec> {
             &h.peer_manager
         )),
         live_delta!("seednode", seednode, dial_added_seednodes),
+        // Fitted into the descriptors left at startup, as the startup value
+        // was: the limit is not raised again on a reload.
         live!("maxconnections", maxconnections, |c, h| {
-            h.peer_manager.set_max_connections(c.maxconnections)
+            let (n, note) = h.fd_budget.fit(c.maxconnections);
+            if let Some(note) = note {
+                tracing::warn!("{note}");
+            }
+            h.peer_manager.set_max_connections(n)
         }),
+        // `-maxoutboundfullrelay` and the alt-slots. Each apply pushes all of
+        // them, so the order the keys change in does not matter. A value
+        // past its limits fails `Config::from_cli`, and the whole reload is
+        // refused with the running values kept. Lowering either disconnects
+        // no peer: surplus full-relay peers go one at a time, as after IBD,
+        // and peers past a lowered `-altslots` become ordinary outbounds.
+        live!("maxoutboundfullrelay", maxoutboundfullrelay, |c, h| {
+            for w in node::net::altslots::outbound_limit_warnings(c.maxoutboundfullrelay, 0) {
+                tracing::warn!("{w}");
+            }
+            apply_outbound_slots(c, h)
+        }),
+        live!(
+            "enable-dangerously-large-outbound-peer-limit",
+            dangerous_outbound_limit,
+            consumed_from_reloaded_config
+        ),
+        live!("altslots", altslots, |c, h| {
+            for w in node::net::altslots::outbound_limit_warnings(0, c.altslots) {
+                tracing::warn!("{w}");
+            }
+            apply_outbound_slots(c, h)
+        }),
+        live!("altprefer", altprefer, apply_outbound_slots),
+        live!("altuatrust", altuatrust, apply_outbound_slots),
+        live!("altfillwait", altfillwait, apply_outbound_slots),
+        live!("altrotate", altrotate, apply_outbound_slots),
         live!("maxinboundperip", maxinboundperip, |c, h| {
             h.peer_manager.set_max_inbound_per_ip(c.maxinboundperip)
+        }),
+        live!("inboundrelaypercent", inboundrelaypercent, |c, h| {
+            h.peer_manager
+                .set_inbound_relay_percent(c.inboundrelaypercent)
         }),
         // Sizes a ring the peer manager allocates once; a resize would have to
         // decide which of the kept transactions to drop.
@@ -862,6 +959,7 @@ fn field_specs() -> Vec<FieldSpec> {
         // ---- Proxy / Tor ----
         restart!("proxy", proxy),
         restart!("proxyrandomize", proxyrandomize),
+        restart!("privatebroadcast", privatebroadcast),
         restart!("onion", onion),
         restart!("torcontrol", torcontrol),
         restart_secret!("torpassword", torpassword),
@@ -872,7 +970,23 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("stopatheight", stopatheight),
         restart!("testactivationheight", test_activation_overrides),
         restart!("vbparams", vbparams_testdummy),
-        restart!("test", regtest_bip94),
+        // `-test` carries all three switches; any changing needs a restart.
+        FieldSpec {
+            key: "test",
+            diff: |old, new| {
+                let o = format!(
+                    "{:?}",
+                    (old.regtest_bip94, old.regtest_bip54, old.test_addrman)
+                );
+                let n = format!(
+                    "{:?}",
+                    (new.regtest_bip94, new.regtest_bip54, new.test_addrman)
+                );
+                if o != n { Some((o, n)) } else { None }
+            },
+            apply: None,
+            sensitive: false,
+        },
         restart!("mocktime", mocktime),
         restart!("consensus", consensus),
         // ---- Indexing ----
@@ -882,6 +996,20 @@ fn field_specs() -> Vec<FieldSpec> {
         live!("addrindexsubscriptions", addrindexsubscriptions, |c, h| h
             .addr_sub_registry
             .set_max_subs(c.addrindexsubscriptions)),
+        live!(
+            "addrindexmaxfullrecompute",
+            addrindexmaxfullrecompute,
+            |c, h| h
+                .addr_sub_registry
+                .set_max_full_recompute(c.addrindexmaxfullrecompute)
+        ),
+        live!(
+            "addrindexfullrecomputebudget",
+            addrindexfullrecomputebudget,
+            |c, h| h
+                .addr_sub_registry
+                .set_full_recompute_budget_ms(c.addrindexfullrecomputebudget)
+        ),
         restart!("blockfilterindex", blockfilterindex),
         restart!("coinstatsindex", coinstatsindex),
         restart!("txospenderindex", txospenderindex),
@@ -931,7 +1059,11 @@ fn field_specs() -> Vec<FieldSpec> {
         }),
         // `persistmempool` only governs save-on-shutdown behavior, which reads
         // the (reassigned) running config at exit — report rather than apply.
-        live!("persistmempool", persistmempool, consumed_from_reloaded_config),
+        live!(
+            "persistmempool",
+            persistmempool,
+            consumed_from_reloaded_config
+        ),
         live!("permitbaremultisig", permitbaremultisig, |c, h| {
             h.mempool.reload_policy(mempool_config_from(c))
         }),
@@ -959,6 +1091,29 @@ fn field_specs() -> Vec<FieldSpec> {
         // The aggregator likewise.
         restart!("napaggregator", napaggregator),
         restart!("napaggregatormax", napaggregatormax),
+        // The survey's loop and store exist from startup or not at all.
+        restart!("peersurvey", peersurvey),
+        restart!("peersurveyinterval", peersurveyinterval),
+        restart!("peersurveyprobes", peersurveyprobes),
+        // The crawl's loop, book and limits exist from startup or not at
+        // all.
+        restart!("crawl", crawl),
+        restart!("crawlconcurrency", crawlconcurrency),
+        restart!("crawltorconcurrency", crawltorconcurrency),
+        restart!("crawlrate", crawlrate),
+        restart!("crawlliveness", crawlliveness),
+        restart!("crawlreachablefor", crawlreachablefor),
+        restart!("crawlmaxage", crawlmaxage),
+        restart!("crawlnet", crawlnet),
+        restart!("crawlbind", crawlbind),
+        restart!("crawlproxy", crawlproxy),
+        restart!("crawlseed", crawlseed),
+        restart!("crawluacomment", crawluacomment),
+        restart!("crawlprobes", crawlprobes),
+        restart!("crawlexportkeyfile", crawlexportkeyfile),
+        restart!("crawlexportmink", crawlexportmink),
+        // Read once at startup, like every option outside the alt-slot set.
+        restart!("peerflagpolicy", peerflagpolicy),
         // NOTE: `policyfile` is intentionally NOT a FieldSpec. Like the
         // `authfile` token store, its external file's *contents* are re-read on
         // every SIGHUP — even when the path is unchanged — by a dedicated handler
@@ -992,6 +1147,28 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("esploramaxconns", esplora_max_conns),
         restart!("esplorasseconns", esplora_sse_max_conns),
         restart!("esploramaxsockets", esplora_max_sockets),
+        restart!("esploraproxyprotocol", esplora_proxy_protocol),
+        // Each per-client limit resolves to two values, one for the PROXY
+        // binds; a change to either needs a restart.
+        restart_pair!(
+            "esploraratelimit",
+            esplora_rate_limit,
+            esplora_proxy_bind_rate_limit
+        ),
+        restart_pair!(
+            "esploramaxinflightperclient",
+            esplora_max_inflight_per_client,
+            esplora_proxy_bind_max_inflight_per_client
+        ),
+        restart_pair!(
+            "esploramaxsseperclient",
+            esplora_max_sse_per_client,
+            esplora_proxy_bind_max_sse_per_client
+        ),
+        restart!("esploraproxybind", esplora_proxy_binds),
+        restart!("esploraproxyauth", esplora_proxy_auth),
+        restart!("broadcastratelimit", broadcast_rate_limit),
+        restart!("broadcastratelimittotal", broadcast_rate_limit_total),
         restart!("esploraauth", esplora_auth),
         restart!("esploraauthbearer", esplora_auth_bearer),
         restart!("esploracookiefile", esplora_cookie_file),
@@ -1007,10 +1184,28 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("electrummtlsclientallow", electrum_mtls_client_allow),
         restart!("addrindexmaxhistory", addrindexmaxhistory),
         restart!("electrummaxconns", electrum_max_conns),
+        restart!("electrummaxconnsperip", electrum_max_conns_per_ip),
+        restart!("electrumproxyprotocol", electrum_proxy_protocol),
+        restart_pair!(
+            "electrumratelimit",
+            electrum_rate_limit,
+            electrum_proxy_bind_rate_limit
+        ),
+        restart_pair!(
+            "electrummaxsubsperclient",
+            electrum_max_subs_per_client,
+            electrum_proxy_bind_max_subs_per_client
+        ),
+        restart!("electrumproxybind", electrum_proxy_binds),
         restart!("electrummaxsubsperconn", electrum_max_subs_per_conn),
         restart!("electrumrequesttimeout", electrum_request_timeout),
+        restart!("electrumidletimeout", electrum_idle_timeout),
         restart!("electrummaxbatchrequests", electrum_max_batch_requests),
-        restart!("electrummaxbroadcastpackagetxs", electrum_max_broadcast_package_txs),
+        restart!("electrummaxreplybytes", electrum_max_reply_bytes),
+        restart!(
+            "electrummaxbroadcastpackagetxs",
+            electrum_max_broadcast_package_txs
+        ),
         restart!("electrumfeehistogramttl", electrum_fee_histogram_ttl),
         restart!("electrumbanner", electrum_banner),
         restart!("electrumservername", electrum_server_name),
@@ -1026,7 +1221,10 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("stratumaddress", stratum_address),
         restart!("stratumdifficulty", stratum_difficulty),
         restart!("stratummaxconns", stratum_max_conns),
-        restart!("stratumallowplaintextremote", stratum_allow_plaintext_remote),
+        restart!(
+            "stratumallowplaintextremote",
+            stratum_allow_plaintext_remote
+        ),
         restart!("stratumv2bind", stratum_v2_bind),
         restart!("stratumv2key", stratum_v2_key),
         restart!("stratumv2maxchannels", stratum_v2_max_channels),
@@ -1039,7 +1237,11 @@ fn field_specs() -> Vec<FieldSpec> {
             key: "prune",
             diff: |old, new| {
                 let spelled = |c: &Config| {
-                    if c.prune_manual { "1".to_string() } else { c.prune.to_string() }
+                    if c.prune_manual {
+                        "1".to_string()
+                    } else {
+                        c.prune.to_string()
+                    }
                 };
                 let (o, n) = (spelled(old), spelled(new));
                 if o != n { Some((o, n)) } else { None }
@@ -1077,10 +1279,12 @@ fn field_specs() -> Vec<FieldSpec> {
         // ---- Mining ----
         restart!("blockmaxweight", blockmaxweight),
         restart!("blockmintxfee", blockmintxfee),
+        restart!("blockversion", blockversion),
         // ---- Events ----
         restart!("eventsnodeid", events_node_id),
         restart!("eventsregion", events_region),
         restart!("eventsgrpcbind", events_grpc_bind),
+        restart!("eventsgrpclocalbind", events_grpc_local_binds),
         restart!("eventsgrpcallowremote", events_grpc_allow_remote),
         restart!("eventsgrpcauth", events_grpc_auth),
         // gRPC admission caps are applied when the sink is built at
@@ -1094,7 +1298,10 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("eventsgrpcmtls", events_grpc_mtls),
         restart!("eventsgrpcmtlsclientca", events_grpc_mtls_client_ca),
         restart!("eventsgrpcmtlsclientallow", events_grpc_mtls_client_allow),
-        restart!("eventsgrpctlshandshaketimeout", events_grpc_tls_handshake_timeout),
+        restart!(
+            "eventsgrpctlshandshaketimeout",
+            events_grpc_tls_handshake_timeout
+        ),
         restart!("eventszmqbind", events_zmq_bind),
         restart!("eventszmqhashtx", events_zmq_hashtx),
         restart!("eventszmqhashblock", events_zmq_hashblock),
@@ -1205,6 +1412,9 @@ pub fn reload_from_sighup(handles: &ReloadHandles, running: &Config) -> Config {
             return running.clone();
         }
     };
+    // The startup descriptor split: caps still at their defaults run at the
+    // values the budget fitted, so they are not reported as changed.
+    crate::fd_budget::apply(&mut new, &handles.fd_fitted);
 
     let mut applied = 0usize;
     let mut restart_required = 0usize;
@@ -1394,7 +1604,11 @@ mod tests {
         }
         // No stray keys: every classified key must be a real config key.
         let known: HashSet<&str> = config::KNOWN_CONFIG_KEYS.iter().copied().collect();
-        for k in spec_keys.iter().chain(load_only.iter()).chain(handler_reload.iter()) {
+        for k in spec_keys
+            .iter()
+            .chain(load_only.iter())
+            .chain(handler_reload.iter())
+        {
             assert!(
                 known.contains(k),
                 "{k:?} is classified but is not in KNOWN_CONFIG_KEYS"
@@ -1410,8 +1624,26 @@ mod tests {
         // A representative live key and a representative restart-only key.
         assert!(find("debug").apply.is_some(), "debug should be live");
         assert!(find("timeout").apply.is_some(), "timeout should be live");
-        assert!(find("dbcache").apply.is_none(), "dbcache should be restart-only");
-        assert!(find("rpcport").apply.is_none(), "rpcport should be restart-only");
+        assert!(
+            find("dbcache").apply.is_none(),
+            "dbcache should be restart-only"
+        );
+        assert!(
+            find("rpcport").apply.is_none(),
+            "rpcport should be restart-only"
+        );
+    }
+
+    /// `-crawlproxy` is read once, into the crawl's config at startup: a
+    /// changed value is restart-required, never applied in place.
+    #[test]
+    fn crawlproxy_is_restart_only() {
+        let specs = field_specs();
+        let spec = specs
+            .iter()
+            .find(|s| s.key == "crawlproxy")
+            .expect("crawlproxy has a FieldSpec");
+        assert!(spec.apply.is_none(), "crawlproxy is restart-only");
     }
 
     /// An external-file key whose handler binds the path at startup must have a
@@ -1427,10 +1659,9 @@ mod tests {
     fn path_bound_file_keys_report_a_path_change_as_restart_required() {
         let specs = field_specs();
         for key in ["authfile", "alertfile"] {
-            let spec = specs
-                .iter()
-                .find(|s| s.key == key)
-                .unwrap_or_else(|| panic!("{key} must have a FieldSpec, not a handler entry alone"));
+            let spec = specs.iter().find(|s| s.key == key).unwrap_or_else(|| {
+                panic!("{key} must have a FieldSpec, not a handler entry alone")
+            });
             assert!(
                 spec.apply.is_none(),
                 "{key} binds its path at startup, so a path change is restart-required"
@@ -1499,6 +1730,8 @@ mod tests {
             "seednode",
             "peerblockfilters",
             "addrindexsubscriptions",
+            "addrindexmaxfullrecompute",
+            "addrindexfullrecomputebudget",
             "persistmempool",
             "maxshutdownsecs",
             "reorgwebhook",
@@ -1538,7 +1771,10 @@ mod tests {
         assert_eq!(m.max_cluster_vsize, 10_000);
         let specs = field_specs();
         for key in ["limitclustercount", "limitclustersize"] {
-            assert!(specs.iter().find(|s| s.key == key).unwrap().apply.is_some(), "{key} is live");
+            assert!(
+                specs.iter().find(|s| s.key == key).unwrap().apply.is_some(),
+                "{key} is live"
+            );
         }
     }
 

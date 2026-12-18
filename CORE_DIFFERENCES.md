@@ -106,8 +106,9 @@ tried entry is stored at the slot Core's formulas give it (`GetTriedBucket`,
 under a random key kept in `peers.dat`. Its new table is a flat map with a
 per-group cap, so a new entry's slot is *derived* from `GetNewBucket` and
 `GetBucketPosition`, and a collision there moves to the next free slot
-rather than evicting an entry. The key is random rather than
-`-test=addrman`'s fixed one, so no slot matches Core's for the same address.
+rather than evicting an entry. The slots are hashed with SipHash rather than
+Core's `HashWriter`, so no slot matches Core's for the same address, even
+under `-test=addrman`, which fixes the key in both.
 The book holds IPv4, IPv6 and Tor v3 onion addresses, grouped as Core
 groups them (an onion by the first four bits of its key). On top of the
 per-group cap, one source's network group holds at most 64 onion entries in
@@ -245,6 +246,15 @@ index landed.
 Bitcoin Core implements BIP 157/158 indexing but the P2P serving arm is
 limited; satd's is the modern light-client path for Zeus-embedded,
 Blixt, and Mutiny.
+
+Serving is bounded over all peers as well as per peer. Core answers a
+`getcfilters` on its message thread and queues the whole reply (up to 1000
+filters) at once, bounded only by each peer's send buffer pausing further
+processing. satd reads replies off the P2P loop, at most four reads at
+once, `getcfilters` at most 256 KiB at a time, and holds BIP 157 replies
+read or queued and not yet sent to 32 MiB over all peers: once that is
+spent, further requests wait until peers drain their replies or
+disconnect. Each peer's requests are still answered in order and whole.
 
 ### BIP 352 silent-payment tweak index (`node-sp-index`)
 
@@ -441,6 +451,18 @@ No Bitcoin Core equivalent.
 These ride on top of Core-shape behavior. The Core-shape default is
 preserved; the satd extension is opt-in per request or per flag.
 
+- **Testnet5 (BIP 95) and BIP 54, ahead of a Core release** — `-testnet5`
+  follows Core #35861 and enforces BIP 54 (the consensus cleanup) as Core
+  #35793 does: its rules, reject reasons, templates, the `consensuscleanup`
+  `getblocktemplate` rule and `getdeploymentinfo` row. Neither PR is in a
+  Core release. satd's scope is narrower than #35793's: BIP 54 applies on
+  testnet5 and, on regtest, only under `-test=bip54` (#35793 makes it always
+  active on regtest). On other networks the mempool keeps Core v31's
+  policy: the legacy sigop limit refuses as `bad-txns-nonstandard-inputs`
+  (#35793: `bad-txns-legacy-sigops` everywhere), and a 64-byte transaction
+  is refused as Core v31's policy `tx-size-small` (#35793: `txn-size-64`
+  everywhere). Revisited when Core releases BIP 54.
+
 - **`-v2only`** — refuse peers that do not speak the BIP 324 v2 encrypted
   transport. Core's `-v2transport` (offer/accept v2, fall back to v1) is
   supported and on by default; `-v2only` is a satd-specific privacy lever
@@ -491,18 +513,18 @@ preserved; the satd extension is opt-in per request or per flag.
   Default error shape stays Core-compat. Category schema is
   `STABILITY_POLICY.md` Tier 2.
 
-- **`estimatefees` mempool-aware mode** — alongside the historical
-  Core-shape `estimatesmartfee`, the
-  `estimatefees` RPC simulates next-N block templates from the current
-  mempool with CPFP-aware sorting, and never errors — always returns a
-  `confidence: low|medium|high` field. Closes Core's
+- **`estimatefees` multi-target fees** — alongside the Core-shape
+  `estimatesmartfee`, the `estimatefees` RPC answers several targets at once
+  from the default estimate (`blend`), or in `mempool` mode simulates next-N
+  block templates from the current mempool with CPFP-aware sorting, and
+  never errors — always returns a `confidence: low|medium|high` field. Closes Core's
   [#11500](https://github.com/bitcoin/bitcoin/issues/11500).
 
-- **`estimatesmartfee` in Core 32.1's shape, with four departures, and an interim `auto`.** The
+- **`estimatesmartfee` in Core 32.1's shape, with five departures.** The
   arguments, the `options` type checks (`fee_rate_estimator` a string,
   `verbosity` a number), `blocks` (target 1 answered for 2, `mempool_policy`
   always 2), the floors and the no-data `errors` answer follow Core 32.1.
-  Three things do not:
+  Four things do not, and `auto` (below) is the fifth:
   - An unknown `fee_rate_estimator` value, `none` and the empty string
     included, means `auto`. Core refuses it with `-8 Invalid
     fee_rate_estimator parameter`. A client written against another
@@ -512,8 +534,8 @@ preserved; the satd extension is opt-in per request or per flag.
     as for unknown values.
   - `estimator` accompanies every `feerate`, not only under `auto`, and can
     be `floor`: the estimate was below the floor (the rolling mempool
-    minimum, `-minrelaytxfee`, and 1 sat/vB, which Core does not have), so
-    the floor set the number. Core names only `block_policy` or
+    minimum or `-minrelaytxfee`, whichever is higher, as in Core), so the
+    floor set the number. Core names only `block_policy` or
     `mempool_policy`.
   - `verbosity` 2 adds `mempool_health` (`healthy`, `insufficient_data` or
     `low_coverage`) beside Core's `mempool_health_statistics`: the verdict
@@ -529,13 +551,17 @@ preserved; the satd extension is opt-in per request or per flag.
   own format rather than Core's `fees/mempool_policy_estimator.dat`. As in
   Core, the window is cleared when no mempool comes back at startup
   (`-persistmempool=0`, or no `mempool.dat`).
-  `auto` does not yet combine the two as Core's does (Core answers the lower
-  of the two estimates, falling back to block policy). Until satd's estimator
-  rework sets the combination, `auto` with Core's estimate modes is the
-  history estimator alone. It can therefore quote higher than a Core node,
-  never lower, and under `auto` `estimator` is never `mempool_policy`.
+  `auto` combines the two differently from Core. Core answers the lower of
+  the two at every target, so its mempool side can only lower an estimate.
+  satd answers `mempool_policy` for 1 and 2 blocks while the health gate
+  passes, also when it is above `block_policy`, and `block_policy` for every
+  other target (held at or below the 2-block answer) and while the gate
+  fails; `conservative` never goes below `block_policy` at the same target.
+  A deeper target with no history yet answers the floor while the mempool
+  side answers, where Core answers its block policy error.
   satd's own `estimate_mode` values `historical`, `mempool` and `blend` are
-  still accepted, and select the source under `auto`.
+  still accepted, and select the source under `auto` (`blend` is the
+  default above).
 
 - **Structured-JSON logs** — `--log-format=json|text`. Default text for
   humans, json for production. Stable field schema, trace IDs on the
@@ -600,6 +626,43 @@ preserved; the satd extension is opt-in per request or per flag.
 - **`getibdprogress`** — IBD bitmap + per-peer tracking; richer than
   Core's `verificationprogress` scalar.
 
+- **`getpeerbehavior [peer_id]`** — per peer, by id: the implementation
+  family its handshake matches (from measured captures), behaviour flags
+  (crawler, spy, fingerprint mismatch, addr abuse, height lie, notfound
+  pattern, stalling) with their evidence, and the raw counters. Core has no
+  equivalent; `getpeerinfo` is unchanged. Flags only report.
+
+- **`getpeersurvey [verbose]` and `-peersurvey`** — an opt-in network
+  survey: one short `survey` connection at a time, outside every connection
+  budget and left out of `getpeerinfo`, to an address drawn uniformly from
+  the address book, recording the implementation family it runs in
+  `peersurvey.dat`. With `-peersurveyprobes` (on with the survey) it sends a
+  few probes Core neither punishes nor disconnects for.
+  `getpeersurveyuseragents [count]` lists the unknown records' most common
+  user agents. Core has no survey.
+
+- **`-crawl`** — an opt-in network crawl: short sessions as a declared
+  crawler (`/satd:<version>(crawler)/`, services 0, relay off), BIP 324
+  first and v1 after, one `getaddr` a day per address, kept in
+  `crawlbook.dat`, outside every connection budget and never written to the
+  address book. Supersedes `-peersurvey` while on. `getcrawlinfo` reports
+  its state and counts (no address); `getcrawlnodes [verbose]` its book,
+  raw addresses included; `getcrawluseragents [count]` the most common
+  user agents of the unknown nodes; `checkcrawlnode "address" ( "requester" )`
+  a live dial of one address, with its keyed ID only for the requester's
+  own address (`crawl:check`); `fingerprintnode "address"` one session
+  to a named node, returned as a fixture-format capture with the verdict;
+  `dumpcrawlsnapshot [raw]` a Bitnodes-shaped
+  snapshot, keyed node IDs unless `raw` (keyed: `crawl:export`). Hourly snapshots go to `crawl/`.
+  Core has no crawler.
+
+- **`-maxoutboundfullrelay` and alt-slots (`-altslots`, `-altprefer`)** —
+  the full-relay outbound count, fixed at 8 in Core, is configurable (above
+  16 only with `-enable-dangerously-large-outbound-peer-limit`, never above
+  64), and an opt-in number of those slots can be filled by peers whose
+  handshake fingerprint, user agent or services match the operator's rules.
+  With the defaults outbound selection is Core's. Core has neither.
+
 - **Native Tor v3** — `ADD_ONION` / `DEL_ONION` via control port, with
   `PROTOCOLINFO`-negotiated auth (SAFECOOKIE by default, password, or null) and
   hardcoded `.onion` seeds. No external torification daemon.
@@ -611,9 +674,9 @@ preserved; the satd extension is opt-in per request or per flag.
 - **PSBT version 2 (BIP 370) and the BIP 375 silent payment fields** —
   every PSBT method accepts a version 2 PSBT and answers with one, as
   Core does since v32 (up to v31 Core rejected any PSBT whose
-  `PSBT_GLOBAL_VERSION` was above zero). The version 0 path is
-  byte-identical to what it was, error text included, and is guarded by
-  a snapshot test. `createpsbt` and `converttopsbt` default to version 0
+  `PSBT_GLOBAL_VERSION` was above zero). Adding version 2 left the
+  version 0 path as it was, error text included; a snapshot test guards
+  it. `createpsbt` and `converttopsbt` default to version 0
   where Core v32 defaults to 2 (see `converttopsbt psbt_version` below).
   The BIP 375 silent payment fields are satd's own. Four notes for anyone
   comparing against Core.
@@ -621,9 +684,17 @@ preserved; the satd extension is opt-in per request or per flag.
   - `decodepsbt` on a version 2 PSBT returns a different shape, with
     `psbt_version`, `tx_version`, `fallback_locktime`, per-input
     `previous_txid` / `previous_vout` / `sequence`, per-output `amount`
-    and `script`, a `silent_payments` object, and an `unknown` object
-    per map. Field names follow Core v32's where it has one. `tx` and `tx_hex` appear only once every output has a
-    script: a silent payment output whose script has not been computed
+    and `script`, and a `silent_payments` object. Every field Core
+    v32.1 writes is there, in Core's shape (for both versions; `unknown`
+    is Core's, BIP 375's pairs among it). Beyond Core's, satd always
+    writes `inputs_modifiable`, `outputs_modifiable`,
+    `has_sighash_single` and `fallback_locktime` (`null` when unset),
+    and adds `locktime`, `unique_id`, `required_time_locktime` /
+    `required_height_locktime` where Core writes `time_locktime` /
+    `height_locktime`, and the silent payment fields. In both versions
+    `tx_hex` and each input's `has_utxo` and `is_final` are satd's own.
+    In version 2, `tx` (which Core does not write) and `tx_hex` appear
+    only once every output has a script: a silent payment output whose script has not been computed
     yet describes no transaction, and emitting an empty script instead
     would read as an output paying nobody.
   - `combinepsbt` **refuses** two PSBTs that give different values for
@@ -909,6 +980,22 @@ silently returning an empty or wrong answer.
   reconsiders an orphan when a block confirms one of its parents; Core
   reconsiders orphans only when a parent enters the mempool.
 
+- **Order of a block's checks** — Core's `CheckBlock` (`src/validation.cpp`)
+  runs `CheckTransaction` on every transaction straight after the coinbase
+  checks and before the legacy sigop count; `ContextualCheckBlock` then
+  checks the finality of every transaction, the BIP 34 coinbase height, the
+  witness commitment and the weight, in that order. satd runs the merkle,
+  size, coinbase, sigop, witness and weight checks first, then goes through
+  the transactions one at a time: `CheckTransaction`, finality, and for the
+  coinbase the BIP 34 height. Every block gets Core's verdict, but a block
+  with two faults can be refused for a different one: a block over the
+  sigop limit that also holds a transaction with no inputs is
+  `bad-txns-vin-empty` in Core and `bad-blk-sigops` in satd, and a coinbase
+  with the wrong height followed by such a transaction is
+  `bad-txns-vin-empty` in Core and `bad-cb-height` in satd. Only a caller
+  that reads the reason sees it: `submitblock`, a `getblocktemplate`
+  proposal, the log.
+
 - **`getblockchaininfo.size_on_disk`** — Core's figure is `blk*.dat` plus
   `rev*.dat`. satd keeps undo data in RocksDB rather than in `rev*` files, so
   its number is the block files alone and is smaller than Core's for the same
@@ -954,7 +1041,9 @@ silently returning an empty or wrong answer.
   figure, and starts evicting (and raising `mempoolminfee`) later.
   `getmempoolinfo.usage` is satd's estimate of the memory its entries occupy,
   added up from what each entry holds rather than measured from the
-  allocator, so it is a lower bound. After a reorg both trim a cluster
+  allocator, so it is a lower bound. Core v31's `getmempoolinfo.optimal`
+  (whether every cluster's linearization is known to be optimal) is not
+  reported: satd does not track that. After a reorg both trim a cluster
   that its returned transactions grow past `-limitclustercount` or
   `-limitclustersize`, the same way. Core ranks what it keeps by the
   linearizations its clusters already had; satd linearizes each cluster
@@ -967,6 +1056,29 @@ silently returning an empty or wrong answer.
   can list differently. On chains and other simple clusters they agree. The
   verbose object's keys are sorted by txid; Core's follow the same mining
   order.
+
+- **`chunkweight` and `fees.chunk`** (`getmempoolentry` and the verbose
+  mempool views) — the chunk of that same fresh linearization, so they
+  agree with Core where the order does. The fees are signed, as Core's
+  are. Admission, replacement and the `getrawmempool` order clamp a
+  modified fee a negative `prioritisetransaction` delta takes below zero
+  at zero; these two fields do not, so for such a transaction the chunk
+  they report can be larger than the one the order lists.
+
+- **`getmempoolcluster` and `getmempoolfeeratediagram`** — from that
+  same fresh linearization, with signed fees as the chunk fields have, so
+  a chunk a negative `prioritisetransaction` delta takes below zero is
+  reported negative, as Core reports it, and the diagram's cumulative fee
+  can fall. On a tangled cluster the chunks, and so the diagram's points,
+  can differ from Core's; on chains and other simple clusters they agree.
+
+- **`bip125-replaceable`** (`getmempoolentry`, `getrawmempool true`,
+  `getmempoolancestors` / `getmempooldescendants` verbose) — always present.
+  Core v32.1 writes it only under `-deprecatedrpc=bip125`
+  (`src/rpc/mempool.cpp`, `entryToJSON`), since full RBF makes every
+  transaction replaceable. satd keeps it so clients that read it don't break;
+  it reports BIP 125 signalling (the transaction or an unconfirmed ancestor)
+  as before.
 
 - **`getindexinfo` / `getsatdindexinfo`: `txindex.synced`** — reports whether
   `-txindex` is on, not whether the index covers the whole chain. satd writes
@@ -1032,6 +1144,77 @@ silently returning an empty or wrong answer.
   outbound transport. With `-proxy` set, satd reaches its DNS seeds by name
   through the proxy, as `addr-fetch` connections, as Core does; it also
   adds its built-in `.onion` seeds, which Core has no list of.
+- **Address relay of I2P and CJDNS addresses** — satd relays a fresh,
+  unsolicited address on to one or two peers as Core's `RelayAddress` does,
+  but only an IPv4, IPv6 or Tor v3 address: it does not speak I2P or CJDNS,
+  and does not pass on addresses on those networks, which Core relays even
+  when it cannot reach them.
+- **Private broadcast (`-privatebroadcast`)** — Core's design (PR #29415):
+  a local transaction is checked, kept out of the mempool and sent only over
+  short-lived connections through Tor until it comes back from the network.
+  satd follows it as Core v32.1 has it: a transaction that comes back is
+  resolved (no longer listed or retried) while its three initial sends,
+  those already under way included, still complete; the first retry comes
+  five minutes after it was added, later ones a minute after its last
+  confirmation, on a 2 to 3 minute timer; it gets at most 1,000 send
+  attempts, after which it stays listed with `attempts_remaining` 0 until
+  submitted again, which starts it over; `getprivatebroadcastinfo` has
+  `time_added` and `attempts_remaining`; the queue holds at most 10,000
+  transactions, refusing more with `-37` "Private broadcast queue is full";
+  and both RPCs answer `-32601` with the option off. Where satd differs:
+
+  - **Every local single-transaction path uses it**, not only
+    `sendrawtransaction`: Esplora `POST /tx`, Electrum
+    `blockchain.transaction.broadcast` and MCP `send_transaction` too. Core
+    has no Esplora or Electrum server; leaving them out would let them
+    announce a transaction the option promised to keep private.
+  - **Packages are refused** while it is on (`submitpackage` with `-1`,
+    Electrum `broadcast_package` with an error), naming the option. Core
+    announces a package to every peer even then.
+  - **Tor only.** satd has no I2P. Core also accepts `-listenonion` alone,
+    since its Tor controller can supply the proxy later; satd's cannot, so
+    it refuses to start unless `-proxy` or `-onion` reaches onion.
+  - **Stream isolation is forced**: every private broadcast connection gets
+    SOCKS credentials of its own whatever `-proxyrandomize` says, so satd
+    gives no warning where Core warns about `-proxyrandomize=0`.
+  - **A `getdata` with the witness flag** (`MSG_WITNESS_TX`) for the
+    announced txid is answered. Core answers only `MSG_TX` and drops a peer
+    that asks the other way, though it sends the witness form either way.
+  - **Connections are counted per transaction**: the connections to open
+    are each transaction's planned sends not yet made, less the dials and
+    connections not yet handed one. An aborted transaction takes exactly
+    its own pending connections with it. Core v32.1 still keeps one shared
+    counter, raised by each add, retry and failed handshake and lowered by
+    an abort, which its comments say can overshoot. What a peer sees is the
+    same.
+  - **The v2 fallback**: after a failed BIP 324 handshake satd dials the same
+    peer once more over v1, on a fresh circuit. Core reconnects later
+    through its reconnection list.
+  - **The target draw** weighs each address-book entry by Core's
+    `GetChance` (recent tries and failures count against it), over the
+    whole book on the chosen network, not through `addrman.Select`'s
+    buckets.
+  - **The retry timer's first pass** waits one interval; Core's runs at
+    startup, when the queue (memory only in both) is always empty.
+  - **Counts**: a private broadcast connection is listed in `getpeerinfo`
+    (`private-broadcast`) and counted by `getconnectioncount` and
+    `getnetworkinfo`'s `connections` and `connections_out`, as Core counts
+    it, but never joins the node's connected peers, so the status page and
+    the health check's outbound count leave it out.
+  - **Access**: `getprivatebroadcastinfo` and `abortprivatebroadcast` are
+    kept off the read-only listener and need `rpc:write`: the queue names
+    the node's own transactions and the peers they went to.
+  - **Policy quarantine holds**: a transaction drawing a relay-scope
+    quarantine verdict, or already pooled under one, is refused with the
+    rule named and never broadcast; `allowquarantined` does not apply, as
+    nothing is pooled to hold. Core has no quarantine.
+  - **The method-not-found text** with the option off names satd
+    ("Ensure you're running satd with -privatebroadcast=1.") where Core's
+    names Bitcoin Core.
+  - **Errors**: when no private network is reachable at the moment of a
+    submission, `sendrawtransaction` and MCP fail with Core's `-1` and its
+    text; Esplora answers 400 and Electrum an error, each `mempool reject:`
+    and the same text. Nothing falls back to clearnet.
 - **RPC help text** — satd has no equivalent of Core's `RPCHelpMan`, so
   `help <command>` returns the command's name rather than a signature and
   argument descriptions. Two things follow from that, both deliberate:
@@ -1062,17 +1245,23 @@ default behavior set the corresponding flag.
 | Electrum server | not present | off | Off by default; enable with `--electrum=1`. |
 | Stratum server | not present | off | Off by default; enable with `--stratum=1`. |
 | Block-filter index | off | off | Matches Core; enable with `--blockfilterindex=basic`. |
-| `--peerblockfilters` | off | off | Matches Core; opt in to advertise `NODE_COMPACT_FILTERS`. |
+| `--peerblockfilters` | off | off | Default matches Core; opt in to advertise `NODE_COMPACT_FILTERS`. Turning it on also turns on the block-filter index (next row). |
+| `--peerblockfilters` without `--blockfilterindex` | refuses to start: `Cannot set -peerblockfilters without -blockfilterindex.` | turns the index on (`blockfilterindex=basic`) and logs `peerblockfilters is enabled; auto-enabling --blockfilterindex=basic`; refuses to start only when the index is explicitly off (`blockfilterindex=0`) | Serving filters needs the index, and an operator who asked for one has asked for the other. A Core `bitcoin.conf` that sets both starts unchanged. |
+| `getblockfilter` for a block reorged out while the filter index was off (or before 0.8.0, which first kept filters by block hash) | `-32603 Filter not found. This error is unexpected and indicates index corruption.`: the block is still `BLOCK_VALID_SCRIPTS`, and its hash row is missing | `-5 Filter not found. Block was not connected to active chain.` | The index is not corrupt; it never held that block's filter. A block on the active chain with no filter still gets `-32603`. |
 | `--mempoolfullrbf` | on (Core v28+) | on | Matches Core post-v28. |
 | Outbound full-relay target during initial block download | 8, whatever the sync state (`MAX_OUTBOUND_FULL_RELAY_CONNECTIONS`) | 64 while the tip is more than 24 blocks behind the best header (or no header is known yet, on a node still at genesis), 8 otherwise | More peers to download blocks from in parallel. Once the node leaves IBD it disconnects the surplus one peer per 10-second reconnect pass, in the order of Core's `EvictExtraOutboundPeers` (least recent block announcement first; manual, block-relay-only and chain-sync-protected peers and the only peer on a network are kept). Automatic outbound peers keep Core's one-per-network-group rule throughout; on regtest, addresses that are not publicly routable, which Core's address book never holds, are outside that rule. While the target is 64 the node opens no extra peer to reach a network it has none on, which Core does every 5 minutes on average at its target of 8, nor its 2 block-relay-only peers, which Core opens once its 8 full-relay peers are up. |
-| Block checkpoints (`-checkpoints`) | removed in v30, which keeps the option only to warn that it has no effect; headers presync guards against low-work header floods instead | on: mainnet and the default signet carry built-in checkpoints, a block at a checkpoint height must match it, and a new header forking below the highest checkpoint in the block index is refused as `bad-fork-prior-to-checkpoint` and its sender banned, as in Core up to v29. `-checkpoints=0` turns both off | satd has no headers presync yet, so the v29 rule is what stops a peer filling the block index with early-chain headers that cost almost nothing to mine. It does not cover testnet4, regtest or a custom signet, which have no checkpoints. |
+| Block checkpoints (`-checkpoints`) | removed in v30, which keeps the option only to warn that it has no effect; headers presync guards against low-work header floods instead | on: mainnet and the default signet carry built-in checkpoints, a block at a checkpoint height must match it, and a new header forking below the highest checkpoint in the block index is refused as `bad-fork-prior-to-checkpoint` and its sender discouraged, as in Core up to v29. `-checkpoints=0` turns both off | satd keeps Core v29's rule alongside headers presync, which it now runs as Core does (#1132). |
+| Clock more than two hours behind the block a headers presync would start from | logs `Failure when attempting to initiate headers sync: System clock is more than 120 minutes behind chain start MTP` and aborts the process (`TryLowWorkHeadersSync`) | logs the same error and shuts down cleanly | The node stops either way until its clock is fixed; a clean shutdown flushes the datadir first. |
 | Invalid header in a `cmpctblock` | penalised for most classes of header invalidity (`MaybePunishNodeForBlock` with `via_compact_block`) | ignored, never penalised | A compact block is pushed, not requested, and a header that fails validation leaves no state behind; the block is simply not reconstructed. A `headers` message is still penalised as in Core. |
 | `cmpctblock` prefill (`-cmpctblockprefill`) | not available (proposed in #35558) | off; opt in | An extension Core does not ship yet. With it on, a block is announced with the transactions this node lacked when it arrived prefilled, up to `-cmpctblockprefillbytes` (default 8192); receivers need nothing new, since BIP 152 already requires accepting any well-formed prefill. Off, satd prefills the coinbase only, as Core does. |
 | `sendheaders` to an outbound peer | once the peer has shown a block past the minimum chain work (`MaybeSendSendHeaders`) | in the handshake | satd answers a block `inv` with a `getdata` for the block before it has the header, where Core sends `getheaders`, so a peer that mines while satd syncs from it would hand it blocks out of order until header announcements start. Inbound peers are sent it on Core's condition, and every peer at most once. |
 | A block whose parent is unknown | refused as `prev-blk-not-found`, nothing kept, and the sender discouraged (`MaybePunishNodeForBlock`) | kept until its parent connects if this node asked for it, otherwise dropped; the sender is asked for headers and not penalised | Because a block `inv` is answered with a `getdata` (row above), a block the node asked for can arrive before the parent it is still learning about, and keeping it saves fetching it again. A kept block must carry valid proof of work within the network's limit and be at most 4,000,000 bytes; at most 4 are kept per peer and 64 (32 MB) in all, the oldest going first, each for at most 5 minutes. |
 | Compact block reconstructions per block | at most three, unless we requested the block from the sender | at most three, always | satd's tip-following fetch asks every peer for a missing block, so Core's "requested from this peer" exemption would cover nearly every peer. The full block that request asked for still arrives; a sender we asked for a `cmpctblock` is asked for the full block instead. |
+| Refused relayed transactions kept for compact-block reconstruction (`-blockreconstructionextratxn`) | every first-time refusal under 100 kB except a witness-stripped one (`TxDownloadManagerImpl::MempoolRejectedTx`) | the same, except a transaction that fails the consensus script flags or spends more than its inputs is not kept | Such a transaction can only fill a slot in a block that is itself invalid, so keeping it buys nothing and lets invalid relay push useful entries out of the 100-slot pool. It changes which entries the pool holds, never which blocks are accepted. |
 | WebSocket upgrade by an `-rpcwhitelist`-restricted user | not applicable (Core serves no WebSocket) | refused with HTTP 403 | satd's JSON-RPC listeners accept WebSocket, and calls over an open WebSocket do not pass the layer that checks a user's method list, so a restricted user may not open one. Unrestricted users, and bearer tokens (scoped by their capabilities, not by `-rpcwhitelist`), are unaffected. `-rpcdisableauth` cannot be combined with an allowlist: that surface authenticates no user to restrict. |
 | `-txospenderindex` | a background index of its own | the address index's spend rows; needs `--addressindex` (on by default) | No second index to build or store. Those rows follow the active chain as blocks connect and disconnect, so after `invalidateblock` `gettxspendingprevout` stops naming a spender in the disconnected block at once; Core's index still names it until the next block connects and the index rewinds. |
+| A `bitcoin.conf` value that does not parse as the option's type (`maxmempool=300MB`, `rpcthreads=four`) | read leniently: `GetIntArg` takes the leading integer (`300`) and a non-number as `0` | refused at startup, naming the key and the value | A typo in a limit or a port should not start the node on a setting nobody asked for. Command-line values are refused too, as before. |
+| A `bitcoin.conf` key qualified with a prefix that names no network (`regetst.rpcport=`) | split off as a section of that name, never read, with the warning `Section [regetst] is not recognized` | refused as an unknown key | A typo'd network would otherwise leave the setting silently unread. A line without `=` is refused as in Core; satd's hint for a `no…` line is `use <key>=0`, since the file takes no `no` negation. |
 | `--listenonion` | on (no-op without Tor) | off (on if `-torcontrol` set) | Core defaults it on, but it's a silent no-op unless a Tor control port is reachable; satd defaults it off to avoid dialing the control port on every boot. When on, satd creates a v3 hidden service via `-torcontrol` (default `127.0.0.1:9051`). An explicit `-torcontrol` implies `-listenonion=1`; `-listenonion=0` forces it off. |
 | Whom our onion is announced to | a peer on any network: `GetReachabilityFrom` ranks an onion local address `REACH_DEFAULT` for an IPv4 or IPv6 peer, so a node with no routable clearnet address of its own hands its onion to clearnet peers | only a peer whose link keeps our IP from it: in on the onion listener, or out through the proxy (to an onion, or to a routable address under `-proxy`) | A clearnet peer would receive the onion over a connection from our own IP, which ties the hidden service to that IP. For the same reason a `getaddr` reply never carries one of our own addresses (the advertised onion, or an `-externalip` IP), which Core does not filter. Nothing to set: the onion still spreads, through the onion peers that also answer clearnet `getaddr`s. |
 | `-discover` (announcing the address a peer sees us at) | on, unless `-externalip`, `-proxy` or `-listen=0` turns it off (`InitParameterInteraction`); also adds routable `-bind` and interface addresses; picks the peer's report over a known address one time in two (or eight) | off; opt in. Only the peer-reported address (`GetLocalAddrForPeer`), only to outbound clearnet peers, only when no `-externalip` covers the peer's IP family, never on a link through the proxy; no interface or `-bind` discovery | Announcing the clearnet IP publishes it to every crawler that asks, so it is the operator's choice, not a default. A proxied peer sees the proxy's exit, not us. An announced address joins our own, so `getaddr` never hands it out. |

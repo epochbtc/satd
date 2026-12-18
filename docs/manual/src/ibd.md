@@ -41,6 +41,54 @@ pipeline that keeps the network, the disk, and the CPU busy at the same time.
 Network I/O, block pre-processing, script verification, and chainstate writes
 overlap instead of running one after another.
 
+### Header sync
+
+While the best header is more than a day old, headers come from one peer,
+preferably an outbound one, as in Bitcoin Core. That peer has 15 minutes, plus
+1 ms for each header still expected, to bring the best header within a day of
+now. If it doesn't, and another outbound or `noban` peer could take over, it
+is disconnected (a `noban` peer only loses the sync), and another peer takes
+the sync over. No `getheaders` goes out on a timer. Header sync continues
+from each `headers` reply, and after IBD new headers come from block
+announcements.
+
+Two of Core's checks keep the node's view of the chain honest:
+
+- An outbound full-relay or block-relay-only peer whose best block has less
+  work than our tip for 20 minutes is sent one `getheaders`. If it has not
+  shown that much work 2 minutes later, it is disconnected. Up to four
+  full-relay peers that have shown our tip's work are exempt.
+- When the tip has not moved for 30 minutes and no block is being
+  downloaded, the node opens one extra full-relay outbound peer, checked
+  every 10 minutes. Once that peer has connected, the full-relay peer that
+  least recently announced a block is disconnected, as for any surplus
+  outbound peer. Not under `-connect`.
+
+### Header presync
+
+As in Bitcoin Core, a header chain is stored only once it has shown enough
+work: the larger of the network's minimum chain work (`-minimumchainwork`
+overrides it) and the tip's work less 144 blocks' worth. A `headers` message
+below that is ignored if it is not full. A full one starts a *presync* with
+the peer: the headers are checked and their work summed, and only a salted
+one-bit commitment every few hundred headers is kept. Once the chain reaches
+the threshold, the node downloads the same headers again, checks them
+against the commitments, and stores them. A fresh node therefore downloads
+the header chain twice. `getpeerinfo` reports a presync's height as
+`presynced_headers`, and the log shows `Pre-synchronizing blockheaders,
+height: N (~P%)` during IBD. Headers from a `noban` peer skip the check.
+
+The same threshold applies to blocks. A block or `cmpctblock` whose header
+claims less work is ignored, header included. A block the node did not ask
+for is stored only if its chain has at least the tip's work, it is no more
+than 288 blocks above the tip, and its chain has the minimum chain work;
+otherwise only its header is indexed. Both rules are Core's.
+
+If the clock is more than two hours behind the block a presync would start
+from, the node logs `Failure when attempting to initiate headers sync:
+System clock is more than 120 minutes behind chain start MTP` and shuts down
+cleanly. Core aborts at this point.
+
 ## AssumeUTXO fast sync
 
 AssumeUTXO makes a node usable in minutes instead of days. The node loads a
@@ -77,6 +125,10 @@ the background. satd's implementation is shipped and Bitcoin Core-compatible.
 
 At load, satd verifies the snapshot file against a hardcoded anchor hash. A
 tampered or wrong-height snapshot is rejected no matter where it came from.
+As in Core, the snapshot's base block must also be on the best header chain:
+a base header that is part of an invalid chain, or one a competing header
+chain with more work has outrun, is refused before any coin is read. In the
+second case, sync without AssumeUTXO.
 satd hosts no snapshots and does no P2P snapshot fetch; the operator names a
 trusted `https://` source or a local file. The historical chain is still fully
 validated in the background. AssumeUTXO shortens the time to a usable node; it
@@ -91,8 +143,8 @@ does not skip validation.
 
 satd hosts none, and does not name one for you. The anchors compiled into
 the binary decide which snapshots are loadable at all — currently mainnet
-heights 840,000, 880,000, 910,000 and 935,000, copied verbatim from Bitcoin
-Core's `m_assumeutxo_data`. Signet, testnet and regtest have no anchors, so
+heights 840,000, 880,000, 910,000, 935,000 and 965,000, copied verbatim from
+Bitcoin Core v32.1's `m_assumeutxo_data`. Signet, testnet and regtest have no anchors, so
 fast-start is mainnet-only.
 
 Several people publish the `utxo-<height>.dat` files Core's `dumptxoutset`
@@ -126,7 +178,7 @@ accepts three forms. The third is a satd extension.
 
 | Value | Meaning | Compat |
 |---|---|---|
-| `-assumevalid=<blockhash>` | Skip script verification for that block's ancestors, under Core's conditions (below). A per-network default ships in the binary, as in Core: mainnet height 840,000, signet 218,000, and Core's own defaults for testnet4 (123,613) and testnet3 (4,842,348). | Core |
+| `-assumevalid=<blockhash>` | Skip script verification for that block's ancestors, under Core's conditions (below). A per-network default ships in the binary: Bitcoin Core v32.1's, mainnet height 966,143, testnet3 5,128,859, testnet4 151,604 and signet 321,295. Testnet5, a custom signet and regtest have none. | Core |
 | `-assumevalid=0` | Verify everything; no skipping. | Core |
 | `-assumevalid=all` | Skip script verification for blocks older than a cutoff age; verify recent and new blocks in full. The cutoff is `-assumevalidage` (default 86400 s, 24 h). | satd extension |
 
@@ -174,7 +226,7 @@ These flags bound or accelerate IBD. Full defaults and semantics are in the
 
 | Flag | Default | Notes |
 |---|---|---|
-| `-dbcache=<MB\|auto>` | 450 | Write-cache size. `auto` (satd) starts a controller that resizes the RocksDB block cache and CoinCache against `/proc/meminfo` pressure. Core's `-dbcache` is a static number only. |
+| `-dbcache=<MB\|auto>` | 450 | Write-cache size. `auto` (satd) starts a controller that resizes the RocksDB block cache and CoinCache against `/proc/meminfo` pressure, clamped to the node's memory cgroup limit. Core's `-dbcache` is a static number only. |
 | `-par=<n>` | unset | Script-verification threads (Core name). satd's connect path manages its own parallelism, so `-par` does not size it directly. When `-shadowworkers` is unset, a positive `-par` value is used as the shadow-verification worker count; otherwise the default of 4 applies. |
 | `-prefetchworkers=<n>` | CPU cores | (satd) IBD block-prefetch worker threads. |
 | `-maxahead=<n\|N%\|all>` | 50000 | (satd) How many blocks IBD may stage ahead of the connect tip. |
@@ -310,6 +362,9 @@ makes them easy to miss when they are the tool you need.
 
 Invalidating drives a reorg away from the named block and everything descended
 from it. `reconsiderblock` clears the mark and re-activates the best chain.
+Either way, a block on the best remaining chain that fails validation is
+marked invalid with its descendants, and the next-best chain is tried, until
+one connects or none is left that beats the current tip.
 
 ### Startup integrity checks
 

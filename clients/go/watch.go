@@ -96,12 +96,13 @@ func (c *Client) Watch(ctx context.Context) (*WatchHandle, *Stream, error) {
 		cancel()
 		return nil, nil, fromStatus(err)
 	}
-	if err := c.checkCompat(md); err != nil {
+	recv, err := c.openCheck(md, sc.Recv)
+	if err != nil {
 		cancel()
 		return nil, nil, err
 	}
 	h := &WatchHandle{stream: sc, sendLock: make(chan struct{}, 1)}
-	return h, &Stream{recv: sc.Recv, cancel: cancel, head: headCursorFromMD(md)}, nil
+	return h, &Stream{recv: recv, cancel: cancel, head: headCursorFromMD(md)}, nil
 }
 
 // Close stops sending on the watch stream. The server tears the stream (and its

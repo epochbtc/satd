@@ -81,26 +81,64 @@ six-block window is kept in `fees/mempool_health.dat` across restarts, and
 cleared when no mempool comes back at startup (`-persistmempool=0`, or no
 `mempool.dat`), so the estimator waits for six new blocks, as Core's does.
 
-Every answer is floored at the rolling mempool minimum, `-minrelaytxfee` and 1
-sat/vB, whichever is highest. Four things differ from Core: an unknown
+Every answer is floored at the rolling mempool minimum or `-minrelaytxfee`
+(0.1 sat/vB by default), whichever is higher, as in Core 32, so a quiet
+market can quote less than 1 sat/vB. Four things differ from Core: an unknown
 `fee_rate_estimator` value means `auto` rather than an error, an unknown key in
 `options` is ignored rather than refused, `estimator` is on every answer and
 can be `floor`, meaning the floor set the number, and `mempool_health` reports
-the health verdict. See
-`CORE_DIFFERENCES.md`.
+the health verdict. `auto` also combines the two estimators differently, as
+described next. See `CORE_DIFFERENCES.md`.
 
-The mode argument accepts Core's `economical` / `conservative` / `unset`
-vocabulary, all of which use the history estimator. It also accepts satd's
-own `historical` / `mempool` / `blend` values, which select the source when
-`fee_rate_estimator` is `auto`.
+### The default estimate
+
+Under `auto` with Core's `economical` / `conservative` / `unset`, or satd's
+`blend`, the answer combines the two estimators:
+
+- **1 and 2 blocks**, while the health gate passes: the `mempool_policy`
+  answer, the template percentile, or the floor when the queue does not fill
+  that much of a block. It follows the queue as it is now.
+- **Every other target**, and every target while the gate fails: the
+  `block_policy` answer, held at or below the 2-block answer, so a longer wait
+  never costs more.
+- **`conservative`** never answers below `block_policy` at the same target.
+- A target with no history while the mempool side answers gets the floor,
+  where Core answers its block policy error.
+
+`block_policy` is satd's chain-history estimator. For each block it keeps the
+**hurdle**, the feerate at the 10th percentile of the block's weight over
+transactions paying at least the relay floor: roughly what it took to get into
+that block. It keeps the last 3,200 blocks' hurdles, in memory and in
+`fees/fee_history.dat`. For a target of N blocks, each run of N blocks is a
+window whose outcome is its lowest hurdle. The estimate keeps the windows that
+began in a fee market like today's (the median hurdle of the few blocks before
+them within ×1.25 of the recent median, and at least the 200 closest) and takes
+a high quantile of their outcomes: 99.9% at 1 block, then 95% (`economical`)
+or 97.5% (`conservative`). This is the analog-window method of
+[rbitcoin](https://github.com/reardencode/rbitcoin)'s fee estimator
+(`docs/mempool-fee-estimation.md`), reimplemented. Until a target has 2,000
+windows it takes a plain quantile over the windows it has, and before it has
+one, a fixed percentile of recent confirmed feerates. The health gate and the
+template percentile are Bitcoin Core 32's (`mempool_policy` above).
+
+Core 32.1's `auto` answers the lower of its two estimators at every target, so
+its mempool side can only lower an estimate. satd's sets the 1- and 2-block
+answer, up or down.
+
+satd's `historical` mode is `block_policy` alone and `mempool` is satd's
+ungated mempool simulator, under `auto`.
 
 satd also adds an `estimatefees [targets] [mode]` method (default mode
-`blend`, default targets `[1, 3, 6, 12, 24]`). It simulates the next N
-block templates from the current mempool, with ancestor-feerate
-(CPFP-aware) package sorting. It never hard-errors; it always returns a
-result. The response maps each target to a `{feerate, confidence}` pair,
+`blend`, default targets `[1, 3, 6, 12, 24]`). In `blend` mode it answers the
+default estimate (economical) for every target, the same numbers as Esplora
+`/fee-estimates`, Electrum `blockchain.estimatefee`, the MCP fee tool and the
+status page. In `mempool` mode it simulates the next N block templates from the
+current mempool, with ancestor-feerate (CPFP-aware) package sorting. It never
+hard-errors; it always returns a result. The response maps each target to a `{feerate, confidence}` pair,
 where `confidence` is `high | medium | low`, and includes a feerate
-histogram. This is the basis for Core's
+histogram and an `economy_feerate`, a cheap rate between the floor and
+twice the floor. Under `-minrelaytxfee=0` with an empty rolling minimum
+that range is 0, which is no estimate, so `economy_feerate` is left out. This is the basis for Core's
 [#11500](https://github.com/bitcoin/bitcoin/issues/11500).
 
 ## Mempool subscription stream
@@ -217,8 +255,8 @@ The RPCs read such a block through its strip record:
 *   A stripped transaction, in `getblock` 2 and 3 and verbose
     `getrawtransaction`, has its real `txid` and `hash`, no `hex`, and
     `"opreturn_stripped": true`. Each stripped output's `scriptPubKey` reads as
-    the bare `OP_RETURN` it keeps (`asm` `OP_RETURN`, `hex` `6a`, type
-    `nulldata`), plus `"stripped_size"`, the original length. Fees and
+    the bare `OP_RETURN` it keeps (`asm` `OP_RETURN`, `desc` `raw(6a)`, `hex`
+    `6a`, type `nulldata`), plus `"stripped_size"`, the original length. Fees and
     prevouts come from undo data and are unchanged.
 *   `getrawtransaction` hex, and `gettxspendingprevout`'s `spendingtx`, refuse
     a stripped transaction with `-1 Transaction data not available (OP_RETURN
@@ -275,6 +313,57 @@ with `-napaggregator=1`. `getnapreport` reports the weight behind each value
 of each key in the collected set, and `replaynapsnapshot` the same for a
 snapshot that `exportnapsnapshot` wrote. They have a chapter of their own:
 [Node Attestation (NAP)](nap.md).
+
+## Peer behaviour
+
+`getpeerbehavior [peer_id]` reports, per peer and by id only, which
+implementation its handshake matches, the behaviour flags it carries with
+the numbers behind each, and the raw counters they are judged from.
+`getpeerinfo` is unchanged. See [Peer Behaviour Flags](peer-behavior.md).
+
+`getpeersurvey [verbose]` reports the opt-in network survey (`-peersurvey`):
+the share of each implementation family among the addresses it reached,
+the families claimed by user agent alone, the fake and closed-early
+records, how many closed-early addresses have a retry pending or none
+left, mismatches, BIP 324 share and the busiest autonomous systems. With
+`verbose`, one row per address (a closed-early one with its retry count
+and next due time), so its output holds peer addresses.
+`getpeersurveyuseragents [count]` lists the user agents of the records it
+counts as unknown, the `count` most common with the rest summed; peer
+text, so operator control. See
+[Network survey](peer-behavior.md#network-survey).
+
+`getcrawlinfo` reports the opt-in network crawl (`-crawl`): whether it runs
+or why it is held, the limits in force, the size of its book, its sessions
+and traffic, and its count of the reachable network by network, transport
+(including nodes that speak BIP 324 only) and implementation family, with
+the families claimed by user agent alone and the fake and closed-early
+nodes counted apart, and how many closed-early addresses have a retry
+pending or none left, and the last completed census pass (every node
+reached during one walk of the whole book) with the progress of the pass
+under way. Counts only. `getcrawlnodes [verbose]` returns one row per address in the crawl's
+book (a closed-early one with its retry count and next due time), so its
+output holds raw peer addresses; it is operator control.
+`getcrawluseragents [count]` lists the user agents of the reachable nodes
+the crawl counts as unknown, the `count` most common (default 10, at most
+100) with the rest summed; peer text, so operator control too.
+`checkcrawlnode "address" ( "requester" )` dials one address under the
+crawl's rules and reports reachability, transport and family; only for the
+requester's own address does it add the crawl's record and keyed node ID.
+It writes nothing to the crawl book and needs the `crawl:check` capability
+(implied by `rpc:write`), which belongs only on a gateway's server-side
+token: the node trusts the requester it is given.
+`fingerprintnode "address"` makes one crawl session to the node named and
+returns satd's verdict (with the nearest fingerprint row and what of it
+the session did not show) and a capture in the
+`contrib/peer-fingerprint/fixtures/crawl` format, naming no address; it
+dials as the crawl does, with the crawl on or off, and is operator control.
+`dumpcrawlsnapshot [raw]` returns the crawl's reachable set shaped as a
+Bitnodes snapshot: keyed by default (clearnet nodes by an HMAC node ID, no
+address or port), raw addresses only with `raw=true`. The keyed form needs
+the `crawl:export` capability (implied by `rpc:write`), so a site's gateway
+can publish the crawl without node control; `raw=true` needs `rpc:write`. See
+[Network Crawl](crawl.md).
 
 ## BIP 322 message verification
 
@@ -438,34 +527,47 @@ the silent payment fields are satd's own.
       { "scan_key": "02…", "ecdh_share": "03…", "dleq_proof": "…" }
     ]
   },
-  "unknown": { },                      // global pairs satd does not recognise
+  "global_xpubs": [ ],                 // as in Core, also in version 0
+  "proprietary": [ ],
+  "unknown": { },                      // the global pairs Core does not read, BIP 375's included
   "inputs": [
     {
       "previous_txid": "…",
       "previous_vout": 0,
       "sequence": 4294967293,
-      "witness_utxo": { "amount": 0.001, "scriptPubKey": { "hex": "0014…" } },
-      "has_utxo": true,
+      "witness_utxo": {
+        "amount": 0.001,
+        "scriptPubKey": { "asm": "0 …", "desc": "addr(…)#…", "hex": "0014…", "address": "bc1q…", "type": "witness_v0_keyhash" }
+      },
+      "has_utxo": true,                // satd's own, also in version 0
       "is_final": false,
       "sp_shares": [
         { "scan_key": "02…", "ecdh_share": "03…", "dleq_proof": "…" }
       ],
-      "unknown": { }
+      "unknown": { "1d02…": "03…" }    // only when the input has pairs Core does not read
     }
   ],
   "outputs": [
     {
       "amount": 0.0009,
-      "script": { "hex": "5120…" },    // absent while it has not been computed
+      "script": { "asm": "1 …", "desc": "rawtr(…)#…", "hex": "5120…", "address": "bc1p…", "type": "witness_v1_taproot" },  // absent while it has not been computed
       "silent_payment": { "scan_key": "02…", "spend_key": "03…", "label": 3 },
-      "unknown": { }
+      "unknown": { "0902…": "…" }      // only when the output has pairs Core does not read
     }
   ],
-  "tx": { }, "tx_hex": "…",            // only when every output has a script
+  "tx": { "txid": "…", "vin": [ ], "vout": [ ] }, "tx_hex": "…",  // only when every output has a script; `tx` is decoderawtransaction's shape
   "unique_id": "…",                    // BIP 370's identifier for this PSBT
-  "fee": 0.0001                        // as in version 0: null unless every input's UTXO is known
+  "fee": 0.0001                        // as in version 0: absent unless every input's UTXO is known
 }
 ```
+
+Each input and output also carries the fields Core's `decodepsbt` writes
+when the PSBT has them, in Core's shape and for both versions:
+`non_witness_utxo`, `partial_signatures` (an object from public key to
+signature), `sighash` (a name such as `"ALL|ANYONECANPAY"`, or `""` for a
+value Core cannot name), `bip32_derivs`, the four preimage maps, the
+`taproot_*` fields, the `musig2_*` fields and `proprietary`. `tx_hex`,
+`has_utxo` and `is_final` are satd's own and appear in version 0 too.
 
 An output's `script` is **absent**, not empty, while a silent payment
 script is still being computed. The two mean different things, and a

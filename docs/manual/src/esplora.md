@@ -39,14 +39,28 @@ Last verified against routes: 2026-05-05.
 | `--esplorauserpass=<user:pass>` | (none) | Static credentials, used only when `--esploraauth=userpass`. |
 | `--esploracookiefile=<path>` | (auto) | Override the cookie-file path when `--esploraauth=cookie`. The default is the same `.cookie` file the JSON-RPC server uses. |
 | `--esploracors=<origin>` | (none) | Repeat for multiple origins. Use `*` for any origin. |
-| `--esplorarequesttimeout=<seconds>` | `30` | Per-request timeout, answered with 503; also the TLS handshake budget and how long a keep-alive connection may sit idle between requests before it is closed. `0` leaves idle connections open, and the TLS handshake then gets 30 s. |
+| `--esplorarequesttimeout=<seconds>` | `30` | Per-request timeout, answered with 503 and the body `Request timed out after <n>s`; also the TLS handshake budget, how long a keep-alive connection may sit idle between requests before it is closed, and how long a `POST /tx` body may take to arrive (answered with 408; the body is read before the request takes a `--esploramaxconns` slot). `0` leaves idle connections open, and the TLS handshake then gets 30 s. |
 | `--esploramaxconns=<n>` | `256` | Cap on concurrent in-flight requests. `0` disables the cap. The address and scripthash routes do their reads on a blocking thread; a read still running after its request timed out keeps counting against this cap until it ends. Does not bound long-lived SSE streams; see [Live updates](#live-updates-server-sent-events). |
 | `--esplorasseconns=<n>` | same as `--esploramaxconns` | Hard cap on simultaneously open SSE streams (`/blocks/sse`, `/address/:addr/sse`, `/scripthash/:hash/sse`). Each open stream holds a permit until the client disconnects; over-cap connections receive 503. `0` disables the cap. |
 | `--esploramaxsockets=<n>` | `1024` | Hard cap on open sockets across both Esplora listeners, counted at accept, idle keep-alive connections included. Over the cap a socket is closed at accept. `--esploramaxconns` bounds requests in flight and never sees a socket that sends nothing; this does. `0` disables. A keep-alive connection idle for longer than `--esplorarequesttimeout` is closed. |
+| `--esploraproxyprotocol=<bool>` | `0` | Read a PROXY protocol header (v1 or v2) at the start of every connection, on the plain and TLS listeners (before TLS), and apply the per-client limits to the client it names. Only a loopback peer may connect; a connection with no valid header within 5 seconds is closed. See [Behind an onion service or a reverse proxy](#behind-an-onion-service-or-a-reverse-proxy). |
+| `--esploraproxybind=<addr:port>` | none | An extra listener that requires a PROXY protocol header on every connection, as `--esploraproxyprotocol=1` does for the others: loopback peers only, the header within 5 seconds, the per-client limits keyed on the client it names. Must be a loopback address. Repeat for several. The other listeners are unchanged. See [A PROXY listener beside the others](#a-proxy-listener-beside-the-others). |
+| `--esploraproxyauth=<inherit\|none>` | `inherit` | Auth on the `--esploraproxybind` listeners: `inherit` applies the server's (`--esploraauth`, `--esploraauthbearer`), `none` serves them without credentials while the other listeners keep theirs. `none` requires `--esploraproxybind`. |
+| `--esploraratelimit=<n>` | `50` with `--esploraproxyprotocol=1` or on a `--esploraproxybind` listener, else `0` | Requests a second one client may send, with 20 seconds' worth (1,000 at the default) at once. Past it: `429 Too Many Requests` with `Retry-After`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--esploramaxinflightperclient=<n>` | `16` with `--esploraproxyprotocol=1` or on a `--esploraproxybind` listener, else `0` | Requests one client may have in flight at once, counted from before its body is read until its response head is ready. Past it: `429` with `Retry-After: 1`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--esploramaxsseperclient=<n>` | `8` with `--esploraproxyprotocol=1` or on a `--esploraproxybind` listener, else `0` | SSE streams one client may hold open. Past it: `429` with `Retry-After: 1`. Loopback clients are exempt unless they come through a PROXY listener. `0` disables. |
+| `--broadcastratelimit=<n>` | `30` | Transactions a minute one client may broadcast through `POST /tx` and Electrum's broadcast methods together, with a minute's worth at once. Every attempt counts, including one the mempool refuses or that does not decode. Past it: `429` with `Retry-After`. Loopback clients are exempt unless they come through a PROXY listener, so the node's own wallet and tools are not limited. `0` disables. |
+| `--broadcastratelimittotal=<n>` | `300` | Transactions a minute all those clients together may broadcast through Esplora and Electrum. `0` disables. |
 
 `POST /tx` has a fixed 1 MiB body limit at the route layer. A witness-heavy
 400 KB raw transaction hex-encodes to about 800 KB, so 1 MiB leaves margin and
 stays well under any consensus block limit. There is no flag to change this.
+
+`POST /tx` applies `sendrawtransaction`'s default limits, which a request
+cannot change: a transaction paying more than 0.10 BTC/kvB, or sending any
+value to an unspendable output (`OP_RETURN`), is refused with 400 and
+`mempool reject: ` followed by Bitcoin Core's reason. Use
+`sendrawtransaction` with `maxfeerate` or `maxburnamount` to send one.
 
 Esplora requires `--addressindex=1` (auto-enabled if not set; see the
 address-index docs) and `--txindex=1` (auto-enabled by the reconciliation in
@@ -76,18 +90,20 @@ address-index docs) and `--txindex=1` (auto-enabled by the reconciliation in
 | GET | `/block/:hash/txs/:start_index` | JSON: 25 txs starting at `start_index`, which must be a multiple of 25 (400 otherwise). At or past the end of the block: 404 `start index out of range`. |
 | GET | `/block/:hash/txid/:index` | `text/plain`: txid at the given block-tx index. |
 | GET | `/block/:hash/txids` | JSON: array of every txid in the block. |
+| GET | `/block/:hash/txs/summary` | JSON: one `[txid, fee, weight, value]` array per transaction in block order, the coinbase first with fee 0. Fee and total output value in sats, BIP 141 weight. An extension, not in upstream Esplora, matching rbitcoin's Esplora. 404 for a block that is unknown, not on the best chain, or pruned. |
 
 ### Transaction
 
 | Method | URL | Returns |
 |---|---|---|
-| GET | `/tx/:txid` | JSON: full tx (`vin`/`vout`/`status`/`fee`). 404 if unknown. |
-| GET | `/tx/:txid/status` | JSON: `{confirmed, block_height?, block_hash?, block_time?}`. |
+| GET | `/tx/:txid` | JSON: full tx (`vin`/`vout`/`status`/`fee`/`sigops`). 404 if unknown. |
+| GET | `/tx/:txid/status` | JSON: `{confirmed, block_height?, block_hash?, block_time?}`. A txid that is neither confirmed nor in the mempool answers `{"confirmed":false}`, as Blockstream's electrs and mempool.space do; the other `/tx/:txid` routes are 404 for it. |
 | GET | `/tx/:txid/hex` | `text/plain`: hex-encoded serialized tx. |
 | GET | `/tx/:txid/raw` | `application/octet-stream`: raw tx bytes. |
 | POST | `/tx` | Body: hex-encoded tx. Returns the txid as plain text on accept. Bad hex or a mempool reject returns 400. With bearer auth, the token must hold `rpc:submit` (or `rpc:write`) as well as `esplora:read`; a read-only token gets 403. |
 | GET | `/tx/:txid/outspend/:vout` | JSON: `{spent, txid?, vin?, status?}`. |
 | GET | `/tx/:txid/outspends` | JSON: array of outspends, one per output, vout-ordered. |
+| GET | `/txs/outspends?txids=<txid>,<txid>,...` | JSON: one array per txid, in request order, each the array `/tx/:txid/outspends` returns. At most 50 txids: more is 400 `Too many txids requested`; no `txids`, or an empty one, is 400 `No txids specified`. A txid that is malformed or unknown gets `[]` in its place; one given twice is answered twice. A request of more than one txid whose answers would hold over 100,000 outputs in all (about one largest transaction's worth) is 400 `Too many outputs requested` (rbitcoin has no such limit). An extension, not in upstream Esplora, matching rbitcoin's Esplora. |
 | GET | `/tx/:txid/merkle-proof` | JSON: `{block_height, merkle: [hex...], pos}`. |
 | GET | `/tx/:txid/merkleblock-proof` | `text/plain`: hex-encoded P2P MerkleBlock for the given tx. |
 
@@ -105,11 +121,13 @@ format differs from Electrum's.
 | GET | `/address/:address/txs/chain` <br> `/scripthash/:hash/txs/chain` | JSON: 25 confirmed txs, newest first. |
 | GET | `/address/:address/txs/chain/:last_seen_txid` <br> `/scripthash/:hash/txs/chain/:last_seen_txid` | JSON: next 25 confirmed txs strictly older than `last_seen_txid`. Unknown cursor returns an empty array, not 404. |
 | GET | `/address/:address/txs/mempool` <br> `/scripthash/:hash/txs/mempool` | JSON: up to 50 mempool txs, in the order this node admitted them. No paging. |
+| GET | `/address/:address/txs/summary` <br> `/scripthash/:hash/txs/summary` | JSON: the `/txs/chain` page as compact rows `{txid, value, height, time, tx_position}`: 25 confirmed txs, newest first. `value` is the script's net sats in the tx (received less spent, signed), `height` and `time` the confirming block's, `tx_position` the tx's index in it. `?after_txid=<txid>` pages like the path cursor. An extension, not in upstream Esplora, matching rbitcoin's Esplora. |
+| GET | `/address/:address/txs/summary/:last_seen_txid` <br> `/scripthash/:hash/txs/summary/:last_seen_txid` | JSON: the next 25 rows strictly older than `last_seen_txid`; an empty array after the oldest. A cursor not in the script's confirmed history is 422 `after_txid not found`. Same extension. |
 | GET | `/address/:address/utxo` <br> `/scripthash/:hash/utxo` | JSON: live UTXOs (confirmed + mempool funding) with `{txid, vout, value, status}`. |
 
 Wrong-network addresses return 400, as do malformed addresses and bad
-scripthash hex (non-hex characters or wrong length). The stats, `utxo` and
-`sse` routes also return 400 `Too many history entries` for a script with
+scripthash hex (non-hex characters or wrong length). The stats, `utxo`,
+`txs/summary` and `sse` routes also return 400 `Too many history entries` for a script with
 more than 200,000 confirmed transactions; see
 [High-history scripts](#compatibility-statement).
 
@@ -149,9 +167,136 @@ stream holds a permit until the client disconnects. This cap is distinct from
 the request-handling cap, which does not bound long-lived streaming bodies.
 Over-cap connections receive 503 immediately at the SSE entry point.
 
+With `--esploramaxsseperclient` (on by default behind a PROXY listener), one
+client may hold that many streams; the next is answered with `429`. A
+stream's slot is held for as long as the stream is open.
+
 A subscriber that lags the broadcast channel skips ahead: the broadcast never
 panics but can drop intermediate events. On reconnect, refresh state through
 the standard endpoints (`/address/:addr` or `/blocks/tip/{hash,height}`).
+
+## Behind an onion service or a reverse proxy
+
+A Tor onion service, HAProxy or nginx in front of Esplora forwards every
+client from loopback, so without more the server cannot tell them apart:
+one visitor can take every `--esploramaxconns` slot and every SSE stream.
+With `--esploraproxyprotocol=1` the proxy sends a
+[PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)
+header (version 1 or 2) at the start of each connection naming the client,
+and the per-client limits count that client:
+
+| Limit | Default with `--esploraproxyprotocol=1` |
+|---|---|
+| `--esploraratelimit` | 50 requests a second, 1,000 at once |
+| `--esploramaxinflightperclient` | 16 requests in flight |
+| `--esploramaxsseperclient` | 8 SSE streams |
+| `--broadcastratelimit` | 30 `POST /tx` a minute, shared with Electrum |
+
+Each flag set explicitly wins. A refusal is `429 Too Many Requests` with a
+`Retry-After` header in seconds. The server-wide caps stay the ceiling over
+all clients together: `--esploramaxsockets`, `--esploramaxconns`,
+`--esplorasseconns` and `--broadcastratelimittotal`.
+
+With the option on, the header is read only from a loopback peer: a
+connection from any other address is closed at accept, since anyone who can
+reach the listener directly could name any client they liked. A connection
+that sends no valid header within 5 seconds is closed. The option applies to
+both listeners, so a client on the same host must also come through the
+proxy; bind the listeners to loopback. Without the option nothing changes:
+no header is read and loopback clients are not limited.
+
+For a Tor onion service, `HiddenServiceExportCircuitID haproxy` names each
+Tor circuit by an address in `fc00:dead:beef:4dad::/64` (the circuit id in
+the low 32 bits); each such address is its own client, and other IPv6
+addresses are counted per /64. In `torrc`:
+
+```text
+HiddenServiceDir ~/.tor/satd-esplora
+HiddenServicePort 80 127.0.0.1:3000
+HiddenServiceExportCircuitID haproxy
+```
+
+and in `bitcoin.conf`:
+
+```ini
+esplorabind=127.0.0.1:3000
+esploraproxyprotocol=1
+```
+
+`HiddenServiceExportCircuitID` applies to every port of the onion service,
+so one that also forwards to the Electrum server needs
+`electrumproxyprotocol=1` too. Tor Browser keeps one circuit per site for a
+while, so a visitor is usually one client; a client that opens new circuits
+on purpose is slowed rather than stopped, and the server-wide caps and Tor's
+own `HiddenServiceMaxStreams` and proof-of-work defense bound the rest. A
+web gateway in front of Esplora that forwards several visitors over one
+connection should send the header per visitor's connection, or apply its own
+per-visitor limits.
+
+### A PROXY listener beside the others
+
+`--esploraproxyprotocol=1` covers every listener of the server, so local
+applications already using the existing listener, with their credentials,
+would have to go through the proxy too. `--esploraproxybind=<addr:port>`
+instead opens an extra listener for the proxy alone, and leaves the others
+exactly as they were: no header read there, loopback still exempt, the same
+auth.
+
+A `--esploraproxybind` listener follows the same rules as
+`--esploraproxyprotocol=1`: only a loopback peer may connect, a connection
+without a valid header within 5 seconds is closed, and the per-client limits
+count the client the header names. Those limits take the defaults in the
+table above (50 requests a second, 16 in flight, 8 SSE streams) unless set
+explicitly, while the other listeners keep theirs (off, unless set).
+`--broadcastratelimit` applies to its clients as to any client that is not
+local. The listener is plain HTTP: a Tor onion service already encrypts the
+connection. Its address must be a loopback address and must differ from the
+other listeners'; satd refuses to start otherwise.
+
+The PROXY listener shares everything else with the server: its routes, the
+`--esploraprefix`, the `--esploracors` origins, and the server-wide caps
+(`--esploramaxsockets`, `--esploramaxconns`, `--esplorasseconns`,
+`--broadcastratelimittotal`), which count all listeners together. Only its
+auth can differ, with `--esploraproxyauth`:
+
+- `inherit` (the default) applies the server's auth, `--esploraauth` and
+  `--esploraauthbearer`, as on the other listeners.
+- `none` serves the PROXY listener without credentials, for a wallet
+  behind an onion service, which sends none, while the other listeners
+  still demand theirs. `POST /tx` is open there too, bounded by
+  `--broadcastratelimit` per client and `--broadcastratelimittotal`.
+
+The plain listener always opens, on `--esplorabind` or its default, so an
+added PROXY listener never takes it away from the applications using it.
+
+A node whose local applications use Esplora with credentials, and which
+also serves it to wallets over an onion service, in `torrc`:
+
+```text
+HiddenServiceDir ~/.tor/satd-esplora
+HiddenServicePort 80 127.0.0.1:3010
+HiddenServiceExportCircuitID haproxy
+```
+
+and in `bitcoin.conf`:
+
+```ini
+# The existing listener, unchanged: local applications with a password.
+esplorabind=127.0.0.1:3000
+esploraauth=userpass
+esplorauserpass=app:change-me
+# The onion service's listener: a PROXY header required, no credentials.
+esploraproxybind=127.0.0.1:3010
+esploraproxyauth=none
+```
+
+The same node can serve Electrum on the same onion service with a second
+`HiddenServicePort` line, for example `HiddenServicePort 50001
+127.0.0.1:50011`, and `electrumproxybind=127.0.0.1:50011`
+(see the Electrum chapter's
+[A PROXY listener beside the others](electrum.md#a-proxy-listener-beside-the-others)).
+`HiddenServiceExportCircuitID` covers every port of the onion service, and
+each port then reaches a PROXY listener, so no other option is needed.
 
 ## Wire-shape gotchas
 
@@ -190,6 +335,15 @@ the standard endpoints (`/address/:addr` or `/blocks/tip/{hash,height}`).
 - **`fee` field on tx JSON.** `null` when at least one prevout cannot be
   resolved (for example, txindex disabled or the previous tx pruned). `Some(0)`
   for coinbase. Otherwise `sum_inputs - sum_outputs`.
+- **`sigops` field on tx JSON.** The transaction's BIP 141 sigop cost, as
+  Bitcoin Core's `GetTransactionSigOpCost` counts it and block validation
+  limits it: 4 for each legacy sigop (an `OP_CHECKSIG` in a scriptSig or an
+  output script; a bare multisig opcode counts 20), 4 for each sigop of a
+  P2SH redeem script, 1 for a P2WPKH input, 1 for each sigop of a P2WSH
+  witness script, nothing for a taproot spend. A coinbase has its legacy
+  sigops. An input whose previous output cannot be resolved adds nothing, so
+  when `fee` is `null` the cost may be short. An extension, not in upstream
+  Esplora, matching rbitcoin's Esplora.
 - **Mempool UTXOs in `/utxo`.** Outputs created by mempool transactions appear
   with `status.confirmed: false` and no block fields. Outputs spent in the
   mempool are excluded.
@@ -207,7 +361,10 @@ On a node running with `pruneopreturn`
   reads as the bare `OP_RETURN` it keeps: `scriptpubkey` `"6a"`,
   `scriptpubkey_asm` `"OP_RETURN"`, `scriptpubkey_type` `"op_return"`, plus
   `"scriptpubkey_stripped_size"`, the original length. The `txid`, sizes,
-  values and fee are the original's.
+  values and fee are the original's. `sigops` is counted over the stored
+  scripts. That is the original cost for any standard `OP_RETURN` output,
+  since pushed data never counts; sigop opcodes that a non-standard stripped
+  script held outside its pushes are not counted.
 - **Raw bytes are refused** with 404: `/block/:hash/raw` with
   `block data not available (OP_RETURN data stripped)`, and `/tx/:txid/hex` and
   `/tx/:txid/raw` with `transaction data not available (OP_RETURN data
@@ -252,6 +409,12 @@ the blocks the answer covers, so the request is run again at the new tip. One
 that a disconnect interrupts eight times in a row answers 503
 `chain view moved` with no tip headers.
 
+A reorg is not over for these routes until its disconnected transactions
+have been offered back to the mempool: until then a spend it took out of the
+chain is in neither, and its coin would read as unspent. A request arriving
+then waits for that to finish, up to half a second, and otherwise answers 503
+`chain view moved`.
+
 The mempool part of an answer (unconfirmed transactions, mempool stats and
 UTXOs, mempool spends) is read as it is when the request reads it.
 
@@ -269,9 +432,11 @@ curl "http://127.0.0.1:3000/address/bc1q.../utxo?asof=00000000000000000002a7c4..
 | `/address/:address` <br> `/scripthash/:hash` | `chain_stats` over blocks up to and including it; `mempool_stats` all zero. |
 | `.../txs` | The confirmed transactions only, newest first; `?after_txid=` pages them. |
 | `.../txs/chain[/:last_seen_txid]` | The confirmed transactions up to it. |
+| `.../txs/summary[/:last_seen_txid]` | The rows of the confirmed transactions up to it. |
 | `.../utxo` | Outputs funded up to it and not spent up to it, all confirmed. |
-| `/tx/:txid/status` | `confirmed: true` if it confirmed up to it, `confirmed: false` if later; 404 if only in the mempool. |
+| `/tx/:txid/status` | `confirmed: true` if it confirmed up to it, `confirmed: false` if later; 404 if only in the mempool or unknown. |
 | `/tx/:txid/outspend/:vout` <br> `/tx/:txid/outspends` | Spent only by a spend confirmed up to it; a later or mempool spend leaves the output unspent. 404 for a transaction only in the mempool. |
+| `/txs/outspends?txids=` | Each txid as `/tx/:txid/outspends` answers as of it; `[]` for a transaction only in the mempool. |
 
 The mempool is never part of the answer. The
 [chain-tip headers](#chain-tip-headers) name the asof block and its height.
@@ -372,11 +537,14 @@ blockstream.info and mempool.space within these constraints:
   confirmed part of `/address/:addr/txs` (with or without `?after_txid=`) read
   the history from the cursor down and stop once the page is complete, so a
   page costs about the same however long the history is. `/address/:addr`
-  (the stats) and `/address/:addr/utxo` read the script's whole history, so
+  (the stats), `/address/:addr/utxo` and `/address/:addr/txs/summary[/:cursor]`
+  (whose values are summed from the history rows, a spent output's amount
+  being in the row that funded it) read the script's whole history, so
   they are capped: a script whose confirmed history holds more than 200,000
   transactions gets 400 `Too many history entries (more than 200000
-  transactions)`, as mempool.space's electrs answers above its history
-  limit. Opening `/address/:addr/sse` or `/scripthash/:hash/sse` for such a
+  transactions)`. The wording is Blockstream electrs' history-cap error;
+  mempool.space's electrs words its cap differently (`Too many history
+  transactions (>N)`). Opening `/address/:addr/sse` or `/scripthash/:hash/sse` for such a
   script gets the same 400: its status is not recomputed above the cap, so
   the stream would carry no events, and a stream already open for a script
   that grows past the cap stops receiving them. The refusal counts the history's transactions and stops at the

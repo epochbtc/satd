@@ -15,6 +15,7 @@ export const networks = {
   mainnet: 'Mainnet',
   signet: 'Signet',
   testnet4: 'Testnet4',
+  testnet5: 'Testnet5',
   testnet: 'Testnet3',
   regtest: 'Regtest',
 } as const
@@ -30,6 +31,7 @@ export const p2pPorts: Record<Network, number> = {
   mainnet: 8333,
   signet: 38333,
   testnet4: 48333,
+  testnet5: 18353,
   testnet: 18333,
   regtest: 18444,
 }

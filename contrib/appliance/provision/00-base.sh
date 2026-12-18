@@ -111,7 +111,7 @@ table inet filter {
 		udp dport 5353 accept
 
 		# Bitcoin P2P.
-		tcp dport { 8333, 38333, 48333, 18333, 18444 } accept
+		tcp dport { 8333, 38333, 48333, 18353, 18333, 18444 } accept
 
 		# The container overlays talk to a natively-run satd through the
 		# docker bridge gateway, which is this host — so their packets

@@ -50,8 +50,8 @@ MCP uses the [unified auth system](authentication.md):
 - **Loopback default.** With `--mcpauth` off, the server performs no
   per-request auth check. This mode is valid only for a loopback bind.
 - **Bearer.** `--mcpauth` (which requires `--authfile`) demands
-  `Authorization: Bearer <token>` resolving to a principal that holds the
-  `mcp:*` capability. Otherwise the server returns `401` with
+  `Authorization: Bearer <token>` resolving to a principal that holds
+  `mcp:*` or `mcp:read`. Otherwise the server returns `401` with
   `WWW-Authenticate: Bearer`. The token's rate limit applies; a throttled
   request gets `429` with `Retry-After`.
 - **Remote exposure is gated.** A non-loopback `--mcpbind` requires
@@ -68,10 +68,35 @@ MCP uses the [unified auth system](authentication.md):
   is refused.** The option is additive — loopback stays allowed, and no value
   empties the list.
 
-A single capability, `mcp:*`, gates all of MCP. There is no read-only versus
-mutating split, so any token with `mcp:*` can call every tool.
+Two capabilities gate MCP:
 
-## Posture: MCP is not read-only
+- **`mcp:*`** grants every tool.
+- **`mcp:read`** grants the read-only profile: the tools that answer
+  questions about the chain, the mempool, fees, node attestations and the
+  network's makeup. It is meant for a token
+  you hand to someone else, up to the public. It leaves out every tool that
+  acts (`sign_transaction`, `send_transaction`, `generate_blocks`,
+  `manage_peer`), that shows other people's addresses (`get_peer_info`,
+  `get_ban_list`), or that shows your machine or setup (`get_peer_behavior`,
+  a row per connected peer, `get_config`,
+  `get_policy_info`, which names the ruleset's file, `get_system_info` and
+  `get_metrics_snapshot`), or that costs the node far more than the request
+  costs the caller (`get_utxo_set_stats`, which flushes the coin cache to
+  disk on every call, and `get_block_template`). `psbt_workflow` and
+  `create_transaction` stay in: satd holds no keys, so neither signs
+  anything.
+
+A tool an `mcp:read` token may not use is invisible to it: `tools/list`
+leaves it out, and calling it gets the same `tool not found` error as a name
+no tool has. `mcp:*` implies `mcp:read`. Without `--mcpauth` the loopback
+client gets every tool.
+
+Give a token you hand to the public a `rate_limit` (see
+[the authfile](authentication.md#the-authfile)). A token without one is
+unlimited, and the read-only tools still include ones that walk the whole
+mempool or return a full block.
+
+## Posture: `mcp:*` is not read-only
 
 MCP exposes state-changing tools: `send_transaction` broadcasts to the
 network, `generate_blocks` mines and connects blocks on regtest, and
@@ -79,7 +104,8 @@ network, `generate_blocks` mines and connects blocks on regtest, and
 construction and signing tools also mutate what the client can do with funds.
 
 Treat an `mcp:*` token as a privileged credential. Keep the listener
-loopback-bound unless both auth and TLS are in front of it.
+loopback-bound unless both auth and TLS are in front of it, and give anyone
+who only needs to ask questions an `mcp:read` token instead.
 
 ## Connecting a client
 
@@ -103,8 +129,8 @@ satd --datadir=/path/to/node --mcp --mcpport=18888
 
 The server is then reachable at `http://127.0.0.1:18888/`.
 
-For remote use, add TLS and auth, and issue a token that holds the `mcp:*`
-capability:
+For remote use, add TLS and auth, and issue a token that holds `mcp:read`
+(or `mcp:*` for a client you trust with every tool):
 
 ```sh
 satd --datadir=/path/to/node --mcp --mcpport=18888 \
@@ -208,6 +234,9 @@ The server registers the following tools. Each returns a text result.
 - `get_peer_info`: connected peers. Param: `summary` (default true).
 - `manage_peer`: mutating; `add` / `disconnect` / `ban` / `unban`. Params: `action`, `address`.
 - `get_ban_list`: banned peers with timestamps and reasons.
+- `get_peer_behavior`: each connected peer's behaviour record, fingerprint and flags (`getpeerbehavior`); no addresses. Param: `peer_id` for one peer. Not in `mcp:read`.
+- `get_crawl_info`: the network crawl's state and its counts of reachable nodes by family, network, v2, AS and country (`getcrawlinfo`). Counts only. See [Network crawl](crawl.md).
+- `get_peer_survey`: the passive survey's aggregate (`getpeersurvey` without `verbose`). The per-address rows are not offered over MCP. See [Peer behaviour](peer-behavior.md).
 
 ### Transaction construction (mutating)
 - `create_transaction`: build an unsigned raw tx. Params: `inputs`, `outputs`, `locktime`.
@@ -228,3 +257,9 @@ The server registers the following tools. Each returns a text result.
 - `get_utxo`: single UTXO by `txid`/`vout` (null if spent).
 - `get_utxo_set_stats`: total UTXOs, total value, best block.
 - `validate_address`: parse and classify an address (P2PKH/P2SH/P2WPKH/P2WSH/P2TR); returns script hex and witness info.
+
+### Node attestations (NAP)
+Both need the aggregator (`-napaggregator=1`) and answer an error without
+it. See [Node attestations](nap.md#aggregating).
+- `get_nap_report`: `getnapreport`: for each key, every value attested, the coin weight behind it, its share of the attesting weight and of the supply, its concentration and the coins' age, at the tip. Computed once per tip and set.
+- `list_nap_aggregate`: the attestations that count, in `listnapaggregate`'s order and shape, a page at a time. Params: `limit` (default 100, max 1000), and `after_outpoint` with `after_key` from the previous page's `next` (null on the last page). Unlike `listnapaggregate`, a row has no `source`: that is the address of the peer it was collected from (`local` for the node's own publisher).

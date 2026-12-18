@@ -80,6 +80,9 @@ jobs:
           # Dedicated cache scope so this never races / pollutes the
           # per-arch scopes release.yml uses (docker-ci-* vs amd64/arm64).
           cache-from: type=gha,scope=docker-ci-${{ matrix.slug }}
+          # The commit a `-pre` build reports in its version. The push step
+          # below passes the same value, so it stays a cache hit.
+          build-args: SATD_BUILD_COMMIT=${{ github.event.pull_request.head.sha || github.sha }}
           # Saved from master only. A pull request reads master's layers, but
           # the ones it writes are visible to that PR alone, and at ~0.6 GB a
           # run they pushed the repository past its 10 GB Actions cache limit,
@@ -156,6 +159,7 @@ jobs:
           # No cache-to: the build step already populated the scope, and a
           # second writer would just race it.
           cache-from: type=gha,scope=docker-ci-${{ matrix.slug }}
+          build-args: SATD_BUILD_COMMIT=${{ github.event.pull_request.head.sha || github.sha }}
           provenance: false
 
       - name: Export digest

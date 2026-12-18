@@ -26,7 +26,13 @@ use std::time::Duration;
 pub const MAX_HISTORY_ENTRIES: usize = node_index::DEFAULT_MAX_HISTORY_ENTRIES;
 pub const MAX_HEADERS_PER_REQUEST: u32 = 2016;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// How long a connection may go without sending a request before it is
+/// closed: ElectrumX's `SESSION_TIMEOUT` default.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_CONNS: usize = 64;
+/// Connections one IPv4 address or IPv6 /64 may hold at once: Fulcrum's
+/// `max_clients_per_ip` default.
+pub const DEFAULT_MAX_CONNS_PER_IP: usize = 12;
 /// Per-connection scripthash subscription cap. A desktop wallet
 /// subscribes, on one connection, to every address it has ever used plus
 /// the gap-limit window on both chains, for every wallet it has open, so a
@@ -49,6 +55,22 @@ pub const DEFAULT_MAX_SUBS_PER_CONN: usize = 10_000;
 /// confirmed transactions. 345 is Fulcrum's `max_batch` default: it clears
 /// Sparrow's largest page and still bounds the work one line can schedule.
 pub const DEFAULT_MAX_BATCH_REQUESTS: usize = 345;
+/// Most bytes a batch reply may hold. The batch's answers are serialized
+/// one at a time, and once their total passes this the server stops
+/// dispatching and answers the batch with one `response too large` error,
+/// as ElectrumX answers a reply over its `MAX_SEND`. Without it one line
+/// of 345 `blockchain.transaction.get` calls for a multi-megabyte
+/// transaction made the server build gigabytes of hex.
+///
+/// 16 MiB clears the largest pages a wallet sends with room to spare: a
+/// `blockchain.transaction.get_merkle` answer is about 1 KB (a dozen
+/// 32-byte hashes in hex), so Sparrow's page of 250 is about 250 KB; a
+/// page of 100 history or transaction answers for an ordinary wallet is
+/// well under 1 MB, which is ElectrumX's default `MAX_SEND`. It also
+/// clears twice over a batch carrying the hex of one transaction of the
+/// largest possible size (4 MB, 8 MB in hex). A connection then holds at
+/// most this much plus the one answer that crossed it.
+pub const DEFAULT_MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// Max txs in a single `blockchain.transaction.broadcast_package`
 /// call. electrs accepts up to ~25 (matching Bitcoin Core's
 /// `MAX_PACKAGE_COUNT`).
@@ -57,6 +79,22 @@ pub const DEFAULT_MAX_BROADCAST_PACKAGE_TXS: usize = 25;
 /// uses 10 seconds. Wallets that poll this every 10s naturally
 /// see one rebuild per poll cycle.
 pub const DEFAULT_FEE_HISTOGRAM_TTL_SECS: u64 = 10;
+/// `-electrumratelimit`'s default with `-electrumproxyprotocol=1`: requests
+/// a second one client key may send, each request in a batch counted. A
+/// wallet's first sync sends a few thousand requests; the bucket holds
+/// [`RATE_BURST_SECS`] seconds' worth (2,000), so a sync of that size runs
+/// at full speed and one larger is held to 100 a second. `0` (the default
+/// without PROXY protocol) turns it off.
+pub const DEFAULT_PROXY_RATE_LIMIT: u32 = 100;
+/// How many seconds' worth of `-electrumratelimit` a client may send at once.
+pub const RATE_BURST_SECS: u32 = 20;
+/// `-electrummaxsubsperclient`'s default with `-electrumproxyprotocol=1`:
+/// scripthash subscriptions one client key may hold across all its
+/// connections. One connection's cap (`-electrummaxsubsperconn`), so one
+/// large wallet still loads, but a client opening more connections gets no
+/// more of the server-wide registry (`-addrindexsubscriptions`). `0` (the
+/// default without PROXY protocol) turns it off.
+pub const DEFAULT_PROXY_MAX_SUBS_PER_CLIENT: usize = DEFAULT_MAX_SUBS_PER_CONN;
 
 /// Configuration available to method handlers + transport.
 ///
@@ -65,9 +103,12 @@ pub const DEFAULT_FEE_HISTOGRAM_TTL_SECS: u64 = 10;
 /// reaching back through an `Arc`.
 #[derive(Debug, Clone)]
 pub struct ElectrumConfig {
-    /// `host:port` to bind. Defaults to loopback on the standard
-    /// Electrum plain-TCP port (50001).
-    pub bind: SocketAddr,
+    /// `host:port` to bind the plain-TCP listener. Defaults to loopback on
+    /// the standard Electrum plain-TCP port (50001). `None` opens no plain
+    /// listener: the daemon leaves it out when `-electrumproxybind` is given
+    /// without `-electrumbind`, so only the PROXY listeners (and the TLS
+    /// one, if any) are open.
+    pub bind: Option<SocketAddr>,
     /// Server name reported by `server.version` and
     /// `server.features.server_version`. `None` reports
     /// `satd-electrs-electrumx-compatible/<version>`.
@@ -118,6 +159,14 @@ pub struct ElectrumConfig {
     /// `subscription_cap`-style JSON-RPC error so the client knows
     /// to retry — same shape `romanz/electrs` uses.
     pub max_conns: usize,
+    /// Most connections one IPv4 address or IPv6 /64 may hold at once, over
+    /// the plain and TLS listeners together, as Fulcrum's
+    /// `max_clients_per_ip` (which counts single addresses; IPv6 is grouped
+    /// by /64 here, as ElectrumX groups sessions by subnet). A
+    /// connection past it is closed at accept and takes no `max_conns`
+    /// slot. Loopback is exempt (Fulcrum's default exclusion), since onion
+    /// clients all arrive from the local Tor daemon. `0` disables it.
+    pub max_conns_per_ip: usize,
     /// Per-connection scripthash subscription cap (PR-4 enforces).
     pub max_subs_per_conn: usize,
     /// Wall-clock timeout per inbound request. The request runs on the
@@ -126,9 +175,19 @@ pub struct ElectrumConfig {
     /// the connection keeps its slot (`max_conns`) until that work ends
     /// (review-round-1 M2).
     pub request_timeout: Duration,
+    /// How long a connection may go without completing a request line
+    /// before the server closes it, as ElectrumX's `SESSION_TIMEOUT`. A
+    /// subscription notification sent to the client does not count, nor does
+    /// part of a line, so neither a silent client nor one that trickles bytes
+    /// keeps its `max_conns` slot. `None` leaves idle connections open.
+    pub idle_timeout: Option<Duration>,
     /// Max requests in a single JSON-RPC batch. Excess batches are
     /// rejected with `bad_request` (review-round-1 M5).
     pub max_batch_requests: usize,
+    /// Most bytes one batch reply may hold. A batch whose answers pass it
+    /// stops being dispatched and is answered with one
+    /// `response too large` error instead (#1413).
+    pub max_reply_bytes: usize,
     /// Max txs in a single `blockchain.transaction.broadcast_package`
     /// call. Excess packages are rejected (review-round-1 M5).
     pub max_broadcast_package_txs: usize,
@@ -136,12 +195,44 @@ pub struct ElectrumConfig {
     /// M5). The first call after expiry rebuilds; subsequent calls
     /// within the window return the cached JSON.
     pub fee_histogram_ttl: Duration,
+    /// `-electrumproxyprotocol`: read a PROXY protocol header (v1 or v2)
+    /// at the start of every connection on both listeners, before TLS, and
+    /// key the per-client limits on the client it names. Only a loopback
+    /// peer may connect; one that sends no valid header within
+    /// [`node::proxy_protocol::HEADER_TIMEOUT`] is closed. With it on,
+    /// `max_conns_per_ip` counts the header's client and nothing is exempt.
+    pub proxy_protocol: bool,
+    /// `-electrumratelimit`: requests a second one client key may send
+    /// (each request in a batch counted), with [`RATE_BURST_SECS`] seconds'
+    /// worth at once. A request past it is answered with an error and not
+    /// run. Local clients (loopback, not through a PROXY listener) are
+    /// exempt. `0` disables.
+    pub rate_limit: u32,
+    /// `-electrummaxsubsperclient`: scripthash subscriptions one client key
+    /// may hold across its connections. Local clients are exempt. `0`
+    /// disables.
+    pub max_subs_per_client: usize,
+    /// `-electrumproxybind`: extra plain-TCP listeners that require a PROXY
+    /// protocol header on every connection, whatever `proxy_protocol` says,
+    /// with the same rules (loopback peers only, the header within
+    /// [`node::proxy_protocol::HEADER_TIMEOUT`], `max_conns_per_ip` counting
+    /// the header's client). The other listeners are unchanged by them.
+    pub proxy_binds: Vec<SocketAddr>,
+    /// `-electrumratelimit` on the `proxy_binds` listeners: the explicit
+    /// value, else [`DEFAULT_PROXY_RATE_LIMIT`].
+    pub proxy_bind_rate_limit: u32,
+    /// `-electrummaxsubsperclient` on the `proxy_binds` listeners: the
+    /// explicit value, else [`DEFAULT_PROXY_MAX_SUBS_PER_CLIENT`].
+    pub proxy_bind_max_subs_per_client: usize,
+    /// The broadcast limit Electrum shares with Esplora
+    /// (`-broadcastratelimit`, `-broadcastratelimittotal`). `None` disables.
+    pub broadcast_limiter: Option<std::sync::Arc<node::client_limits::BroadcastLimiter>>,
 }
 
 impl Default for ElectrumConfig {
     fn default() -> Self {
         Self {
-            bind: "127.0.0.1:50001".parse().unwrap(),
+            bind: Some("127.0.0.1:50001".parse().unwrap()),
             tls_bind: None,
             tls_cert_path: None,
             tls_key_path: None,
@@ -154,11 +245,21 @@ impl Default for ElectrumConfig {
             max_history_entries: MAX_HISTORY_ENTRIES,
             max_headers_per_request: MAX_HEADERS_PER_REQUEST,
             max_conns: DEFAULT_MAX_CONNS,
+            max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
             max_subs_per_conn: DEFAULT_MAX_SUBS_PER_CONN,
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+            idle_timeout: Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)),
             max_batch_requests: DEFAULT_MAX_BATCH_REQUESTS,
+            max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             max_broadcast_package_txs: DEFAULT_MAX_BROADCAST_PACKAGE_TXS,
             fee_histogram_ttl: Duration::from_secs(DEFAULT_FEE_HISTOGRAM_TTL_SECS),
+            proxy_protocol: false,
+            rate_limit: 0,
+            max_subs_per_client: 0,
+            proxy_binds: Vec::new(),
+            proxy_bind_rate_limit: DEFAULT_PROXY_RATE_LIMIT,
+            proxy_bind_max_subs_per_client: DEFAULT_PROXY_MAX_SUBS_PER_CLIENT,
+            broadcast_limiter: None,
         }
     }
 }

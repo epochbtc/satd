@@ -121,6 +121,7 @@ impl RpcAuth {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(perms))?;
             std::fs::rename(&tmp, &path)?;
+            crate::durable::sync_parent_dir(&path);
         }
         #[cfg(not(unix))]
         {
@@ -287,7 +288,9 @@ impl BearerSession {
     /// The token's principal as the store has it now, or `None` once the
     /// token is removed or expired.
     pub fn current(&self) -> Option<satd_auth::Principal> {
-        self.store.resolve_digest(&self.digest, now_unix())
+        self.store
+            .resolve_digest(&self.digest, now_unix())
+            .map(|p| p.on_surface(satd_auth::Surface::Rpc))
     }
 }
 
@@ -397,7 +400,8 @@ where
             // handshake is the gate. Treat the caller as the full-capability
             // operator so the downstream capability filter (if any) is a no-op.
             if auth.is_disabled() {
-                req.extensions_mut().insert(satd_auth::Principal::operator());
+                req.extensions_mut()
+                    .insert(satd_auth::Principal::operator());
                 return inner.call(req).await;
             }
 
@@ -423,7 +427,9 @@ where
                     let mut scratch = String::new();
                     match satd_auth::Credential::from_authorization(h, &mut scratch) {
                         Some(satd_auth::Credential::Bearer { token }) => {
-                            let p = store.resolve(token, now_unix())?;
+                            let p = store
+                                .resolve(token, now_unix())?
+                                .on_surface(satd_auth::Surface::Rpc);
                             session = Some(BearerSession::new(
                                 store.clone(),
                                 satd_auth::token_digest(token),
@@ -481,7 +487,9 @@ where
                             .map_or_else(|| "an unknown address".to_string(), |p| p.0.to_string());
                         if let Some(suppressed) = failed_auth_log.tick() {
                             if suppressed == 0 {
-                                tracing::warn!("ThreadRPCServer incorrect password attempt from {peer}");
+                                tracing::warn!(
+                                    "ThreadRPCServer incorrect password attempt from {peer}"
+                                );
                             } else {
                                 tracing::warn!(
                                     suppressed,

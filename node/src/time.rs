@@ -67,6 +67,29 @@ pub fn now_secs() -> u64 {
     }
 }
 
+/// `secs` since the epoch as Core's `FormatISO8601DateTime` prints it,
+/// `2026-11-19T08:15:00Z`.
+pub fn format_iso8601(secs: u64) -> String {
+    // Days to a civil date: Howard Hinnant's `civil_from_days`.
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 /// The node's current time in microseconds since the epoch: the mock (whole
 /// seconds) if one is installed, otherwise the system clock. Core times its
 /// ping round trips and schedules its keepalive on this clock.
@@ -84,13 +107,17 @@ pub fn now_micros() -> u64 {
 ///
 /// Core gates on `Params().IsMockableChain()`, and only regtest sets
 /// `m_is_mockable_chain = true` (`src/kernel/chainparams.cpp`); main, testnet3,
-/// testnet4 and signet all set it false. This is the whole of the safety
+/// testnet4, testnet5 and signet all set it false. This is the whole of the safety
 /// argument for shipping a clock-moving RPC, so it is a named function with a
 /// test rather than an inline comparison: on any other network a caller with
 /// RPC access could move block-timestamp acceptance, mempool expiry, and the
 /// IBD tip-age test.
-pub fn clock_is_mockable(network: bitcoin::Network) -> bool {
-    matches!(network, bitcoin::Network::Regtest)
+pub fn clock_is_mockable(chain: crate::chain::Chain) -> bool {
+    use crate::chain::Chain;
+    match chain {
+        Chain::Regtest => true,
+        Chain::Main | Chain::Testnet3 | Chain::Testnet4 | Chain::Testnet5 | Chain::Signet => false,
+    }
 }
 
 /// Install (`Some`) or clear (`None`) the mock clock.
@@ -119,6 +146,16 @@ pub static CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
+
+    /// Core's `FormatISO8601DateTime`, including a leap day and the epoch.
+    #[test]
+    fn iso8601_matches_cores_format() {
+        assert_eq!(format_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso8601(1_296_688_602), "2011-02-02T23:16:42Z");
+        assert_eq!(format_iso8601(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_iso8601(1_798_761_599), "2026-12-31T23:59:59Z");
+    }
 
     /// These tests share one process-global clock, so they run as one test to
     /// keep them from racing each other.
@@ -158,9 +195,8 @@ mod tests {
     /// `m_is_mockable_chain`.
     #[test]
     fn only_regtest_has_a_mockable_clock() {
-        use bitcoin::Network;
-        assert!(clock_is_mockable(Network::Regtest));
-        for n in [Network::Bitcoin, Network::Testnet, Network::Testnet4, Network::Signet] {
+        assert!(clock_is_mockable(Chain::Regtest));
+        for n in [Chain::Main, Chain::Testnet3, Chain::Testnet4, Chain::Signet] {
             assert!(!clock_is_mockable(n), "{n:?} must not accept setmocktime");
         }
     }

@@ -5,10 +5,12 @@
 //! The daemon's rules this mirrors (`satd/src/config.rs`):
 //!
 //! - **Chain:** a command-line selector (`-chain=`, `-regtest`, `-testnet`,
-//!   `-testnet4`, `-signet`) wins; otherwise the file's global-scope `chain=`
-//!   or a bare `regtest=1` / `testnet=1` / `testnet4=1` / `signet=1`. More
-//!   than one selector on either side is an error.
-//! - **Sections:** `[main]`, `[test]`, `[testnet4]`, `[signet]`, `[regtest]`.
+//!   `-testnet4`, `-testnet5`, `-signet`) wins; otherwise the file's
+//!   global-scope `chain=` or a bare `regtest=1` / `testnet=1` /
+//!   `testnet4=1` / `testnet5=1` / `signet=1`. More than one selector on
+//!   either side is an error.
+//! - **Sections:** `[main]`, `[test]`, `[testnet4]`, `[testnet5]`,
+//!   `[signet]`, `[regtest]`.
 //!   A key in the active chain's section beats the same key in the global
 //!   scope, and within one scope the **first** occurrence wins (Bitcoin Core's
 //!   config-file precedence). A top-level `rpcport=` applies on every chain,
@@ -32,6 +34,7 @@ pub enum Chain {
     Main,
     Test,
     Testnet4,
+    Testnet5,
     Signet,
     Regtest,
 }
@@ -43,10 +46,11 @@ impl Chain {
             "main" | "mainnet" | "bitcoin" => Ok(Chain::Main),
             "test" | "testnet" | "testnet3" => Ok(Chain::Test),
             "testnet4" => Ok(Chain::Testnet4),
+            "testnet5" => Ok(Chain::Testnet5),
             "signet" => Ok(Chain::Signet),
             "regtest" => Ok(Chain::Regtest),
             other => Err(format!(
-                "unknown chain {other:?}. Accepted values: main, test, testnet4, signet, regtest."
+                "unknown chain {other:?}. Accepted values: main, test, testnet4, testnet5, signet, regtest."
             )),
         }
     }
@@ -57,6 +61,7 @@ impl Chain {
             Chain::Main => "main",
             Chain::Test => "test",
             Chain::Testnet4 => "testnet4",
+            Chain::Testnet5 => "testnet5",
             Chain::Signet => "signet",
             Chain::Regtest => "regtest",
         }
@@ -68,6 +73,7 @@ impl Chain {
             Chain::Main => None,
             Chain::Test => Some("testnet3"),
             Chain::Testnet4 => Some("testnet4"),
+            Chain::Testnet5 => Some("testnet5"),
             Chain::Signet => Some("signet"),
             Chain::Regtest => Some("regtest"),
         }
@@ -78,6 +84,7 @@ impl Chain {
             Chain::Main => 8332,
             Chain::Test => 18332,
             Chain::Testnet4 => 48332,
+            Chain::Testnet5 => 18352,
             Chain::Signet => 38332,
             Chain::Regtest => 18443,
         }
@@ -87,7 +94,7 @@ impl Chain {
     pub fn signer_name(self) -> &'static str {
         match self {
             Chain::Main => "main",
-            Chain::Test | Chain::Testnet4 => "test",
+            Chain::Test | Chain::Testnet4 | Chain::Testnet5 => "test",
             Chain::Signet => "signet",
             Chain::Regtest => "regtest",
         }
@@ -124,10 +131,17 @@ impl ConfFile {
                 section = Some(line[1..line.len() - 1].trim().to_string());
                 continue;
             }
-            let (key, value) = match line.split_once('=') {
-                Some((k, v)) => (trim(k), trim(v)),
-                None => (line.clone(), "1".to_string()),
+            // A line without `=` is a parse error, as in Core (and satd).
+            let Some((key, value)) = line.split_once('=') else {
+                let mut err = format!("parse error on line {}: {line}", idx + 1);
+                if let Some(base) = line.strip_prefix("no").filter(|b| !b.is_empty()) {
+                    err.push_str(&format!(
+                        ", if you intended to specify a negated option, use {base}=0 instead"
+                    ));
+                }
+                return Err(err);
             };
+            let (key, value) = (trim(key), trim(value));
             if used_hash && key.contains("rpcpassword") {
                 return Err(format!(
                     "parse error on line {}, using # in rpcpassword can be ambiguous and \
@@ -135,8 +149,21 @@ impl ConfFile {
                     idx + 1
                 ));
             }
-            let map = match &section {
-                Some(s) => file.sections.entry(s.clone()).or_default(),
+            // `regtest.rpcport=` outside a section is `rpcport=` in
+            // `[regtest]`, as Core's `InterpretKey` reads it. Inside a
+            // section, or with a prefix that names no network (as satd), the
+            // key keeps its dot and, being unknown, is ignored.
+            const NETWORKS: &[&str] =
+                &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
+            let (scope, key) = match (&section, key.split_once('.')) {
+                (None, Some((prefix, rest))) if NETWORKS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
+                }
+                (None, Some(("", rest))) => (None, rest.to_string()),
+                _ => (section.clone(), key),
+            };
+            let map = match scope {
+                Some(s) => file.sections.entry(s).or_default(),
                 None => &mut file.global,
             };
             map.entry(key).or_default().push(value);
@@ -148,9 +175,9 @@ impl ConfFile {
     /// unreadable or unparseable one is.
     pub fn read(path: &Path) -> Result<Option<Self>, String> {
         match std::fs::read_to_string(path) {
-            Ok(s) => Self::parse(&s).map(Some).map_err(|e| {
-                format!("Error reading configuration file {}: {e}", path.display())
-            }),
+            Ok(s) => Self::parse(&s)
+                .map(Some)
+                .map_err(|e| format!("Error reading configuration file {}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("cannot read {}: {e}", path.display())),
         }
@@ -180,6 +207,7 @@ impl ConfFile {
             ("regtest", Chain::Regtest),
             ("testnet", Chain::Test),
             ("testnet4", Chain::Testnet4),
+            ("testnet5", Chain::Testnet5),
             ("signet", Chain::Signet),
         ] {
             let on = self
@@ -191,7 +219,7 @@ impl ConfFile {
                 match bare {
                     Some(prev) if prev != chain => {
                         return Err("config file selects more than one chain; set only one of \
-                             regtest/testnet/testnet4/signet (or use chain=)"
+                             regtest/testnet/testnet4/testnet5/signet (or use chain=)"
                             .to_string());
                     }
                     _ => bare = Some(chain),
@@ -208,8 +236,48 @@ impl ConfFile {
     }
 }
 
+/// The default signet's challenge (Core's `CChainParams::SigNet`).
+const DEFAULT_SIGNET_CHALLENGE: &str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
+
+/// A signet's data directory name, Bitcoin Core's `GetSignetDataDir`
+/// (`src/chainparamsbase.cpp`), which `bitcoin-cli` uses to find the cookie
+/// too: `signet` without a challenge, for one that is not hex, and for the
+/// default challenge; otherwise `signet_` and the signet's message start
+/// (the first four bytes of the double SHA-256 of the serialized challenge)
+/// in lowercase hex. The daemon's copy is
+/// `node::validation::signet::signet_data_dir`.
+pub fn signet_data_dir(challenge_hex: Option<&str>) -> String {
+    use bitcoin::hashes::hex::FromHex;
+    use bitcoin::hashes::{Hash, sha256d};
+    let Some(bytes) = challenge_hex.and_then(|h| Vec::<u8>::from_hex(h.trim()).ok()) else {
+        return "signet".to_string();
+    };
+    if Vec::<u8>::from_hex(DEFAULT_SIGNET_CHALLENGE)
+        .ok()
+        .as_deref()
+        == Some(bytes.as_slice())
+    {
+        return "signet".to_string();
+    }
+    let digest = sha256d::Hash::hash(&bitcoin::consensus::serialize(&bytes));
+    let start = &digest.to_byte_array()[..4];
+    format!("signet_{}", hex::encode(start))
+}
+
+/// A config-file boolean, read as satd's `conf_bool` reads it: Core's
+/// `InterpretBool` (empty is true, otherwise the leading integer is nonzero,
+/// so `2` and `2x` are true and `abc` is false) plus `true` and `yes`. An
+/// empty `regtest=` selects regtest in both binaries.
 fn is_true(v: &str) -> bool {
-    matches!(v, "1" | "true" | "yes")
+    if matches!(v, "true" | "yes") || v.is_empty() {
+        return true;
+    }
+    let s = v.trim_start();
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].bytes().any(|b| b != b'0')
 }
 
 /// What the command line said, before the config file is consulted.
@@ -219,12 +287,19 @@ pub struct CliConn {
     pub regtest: bool,
     pub testnet: bool,
     pub testnet4: bool,
+    pub testnet5: bool,
     pub signet: bool,
     pub rpcconnect: Option<String>,
     pub rpcport: Option<u16>,
+    /// `-rpcurl` gives the endpoint: the file's `rpcconnect` and `rpcport`
+    /// are then not read at all, so a bad value there cannot get in the way.
+    pub rpcurl: bool,
     pub rpcuser: Option<String>,
     pub rpcpassword: Option<String>,
     pub rpccookiefile: Option<PathBuf>,
+    /// `-signetchallenge`: a custom signet's data directory is named after
+    /// it, so the cookie is found there.
+    pub signetchallenge: Option<String>,
 }
 
 impl CliConn {
@@ -238,6 +313,7 @@ impl CliConn {
             (self.regtest, Chain::Regtest),
             (self.testnet, Chain::Test),
             (self.testnet4, Chain::Testnet4),
+            (self.testnet5, Chain::Testnet5),
             (self.signet, Chain::Signet),
         ] {
             if on {
@@ -246,7 +322,8 @@ impl CliConn {
         }
         if picked.len() > 1 {
             return Err(
-                "Invalid combination of -regtest, -signet, -testnet, -testnet4 and -chain. \
+                "Invalid combination of -regtest, -signet, -testnet, -testnet4, -testnet5 and \
+                 -chain. \
                  Can use at most one."
                     .to_string(),
             );
@@ -283,18 +360,23 @@ pub fn resolve(
 ) -> Result<Conn, String> {
     let chain = match cli.chain()? {
         Some(c) => c,
-        None => conf.map(ConfFile::chain).transpose()?.flatten().unwrap_or(Chain::Main),
+        None => conf
+            .map(ConfFile::chain)
+            .transpose()?
+            .flatten()
+            .unwrap_or(Chain::Main),
     };
     let from_file = |key: &str| conf.and_then(|c| c.get(chain, key)).map(str::to_string);
 
     let host = cli
         .rpcconnect
         .clone()
-        .or_else(|| from_file("rpcconnect"))
+        .or_else(|| (!cli.rpcurl).then(|| from_file("rpcconnect")).flatten())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
     let port = match cli.rpcport {
         Some(p) => p,
+        None if cli.rpcurl => chain.default_rpc_port(),
         None => match from_file("rpcport") {
             Some(v) => v
                 .parse::<u16>()
@@ -306,6 +388,13 @@ pub fn resolve(
     };
 
     let net_datadir = match chain.subdir() {
+        Some(_) if chain == Chain::Signet => {
+            let challenge = cli
+                .signetchallenge
+                .clone()
+                .or_else(|| from_file("signetchallenge"));
+            base_datadir.join(signet_data_dir(challenge.as_deref()))
+        }
         Some(sub) => base_datadir.join(sub),
         None => base_datadir.to_path_buf(),
     };
@@ -361,7 +450,12 @@ mod tests {
 
     fn resolve_str(cli: &CliConn, body: &str) -> Result<Conn, String> {
         let conf = ConfFile::parse(body)?;
-        resolve(cli, Some(&conf), Path::new("/d"), PathBuf::from("/d/bitcoin.conf"))
+        resolve(
+            cli,
+            Some(&conf),
+            Path::new("/d"),
+            PathBuf::from("/d/bitcoin.conf"),
+        )
     }
 
     /// The flat file Warnet's chart renders for a node image whose version it
@@ -376,6 +470,20 @@ mod tests {
         assert_eq!(c.chain, Chain::Regtest);
         assert_eq!(c.port, 18443);
         assert_eq!(c.creds, Creds::UserPass("user".into(), "gn0cchi".into()));
+    }
+
+    #[test]
+    fn rpcurl_does_not_read_the_files_endpoint() {
+        let body = "regtest=1\nrpcconnect=node.example\nrpcport=notaport\nrpcpassword=p\n";
+        assert!(resolve_str(&CliConn::default(), body).is_err());
+        let cli = CliConn {
+            rpcurl: true,
+            ..Default::default()
+        };
+        let c = resolve_str(&cli, body).unwrap();
+        assert_eq!(c.host, "127.0.0.1");
+        assert_eq!(c.port, Chain::Regtest.default_rpc_port());
+        assert_eq!(c.creds, Creds::UserPass(String::new(), "p".into()));
     }
 
     #[test]
@@ -439,18 +547,120 @@ mod tests {
         assert_eq!(c.creds, Creds::Cookie(PathBuf::from("/abs/c")));
     }
 
+    /// #1271: parity with Core's `GetSignetDataDir`, the names computed with
+    /// the `message_start` helper of Core's
+    /// `test/functional/test_framework/signet.py`.
+    #[test]
+    fn signet_data_dir_matches_core() {
+        assert_eq!(signet_data_dir(None), "signet");
+        assert_eq!(signet_data_dir(Some(DEFAULT_SIGNET_CHALLENGE)), "signet");
+        assert_eq!(signet_data_dir(Some("zz")), "signet");
+        assert_eq!(signet_data_dir(Some("51")), "signet_54d26fbd");
+        assert_eq!(signet_data_dir(Some("")), "signet_1406e058");
+        let multisig = format!("512102{}51ae", "11".repeat(32));
+        assert_eq!(signet_data_dir(Some(&multisig)), "signet_93abaa9b");
+        assert_eq!(signet_data_dir(Some(&"6a".repeat(300))), "signet_a9503e92");
+        assert_eq!(
+            signet_data_dir(Some(&"6a".repeat(70_000))),
+            "signet_3c08542a"
+        );
+    }
+
+    /// #1271: a custom signet's cookie is in its own directory, with the
+    /// challenge from the command line or from the file's `[signet]`
+    /// section, as `bitcoin-cli` finds it.
+    #[test]
+    fn a_custom_signets_cookie_is_in_its_own_directory() {
+        let cookie = |cli: &CliConn, body: &str| resolve_str(cli, body).unwrap().creds;
+        assert_eq!(
+            cookie(
+                &CliConn::default(),
+                "signet=1
+"
+            ),
+            Creds::Cookie(PathBuf::from("/d/signet/.cookie"))
+        );
+        assert_eq!(
+            cookie(
+                &CliConn::default(),
+                "signet=1
+[signet]
+signetchallenge=51
+"
+            ),
+            Creds::Cookie(PathBuf::from("/d/signet_54d26fbd/.cookie"))
+        );
+        let cli = CliConn {
+            signet: true,
+            signetchallenge: Some("51".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cookie(&cli, ""),
+            Creds::Cookie(PathBuf::from("/d/signet_54d26fbd/.cookie"))
+        );
+        // The command line beats the file.
+        assert_eq!(
+            cookie(
+                &cli,
+                "[signet]
+signetchallenge=00
+"
+            ),
+            Creds::Cookie(PathBuf::from("/d/signet_54d26fbd/.cookie"))
+        );
+        // Off signet the challenge names nothing.
+        assert_eq!(
+            cookie(
+                &CliConn::default(),
+                "regtest=1
+signetchallenge=51
+"
+            ),
+            Creds::Cookie(PathBuf::from("/d/regtest/.cookie"))
+        );
+    }
+
+    /// A chain selector reads as satd's `conf_bool` reads it (#1500): an
+    /// empty `regtest=` selects regtest, as it does in satd and Core.
+    #[test]
+    fn a_chain_selector_reads_like_satds_booleans() {
+        for (body, chain) in [
+            ("regtest=\n", Chain::Regtest),
+            ("signet=2\n", Chain::Signet),
+            ("testnet4=1x\n", Chain::Testnet4),
+            ("regtest=true\n", Chain::Regtest),
+            ("regtest=yes\n", Chain::Regtest),
+            ("regtest=abc\n", Chain::Main),
+            ("regtest=-0\n", Chain::Main),
+            ("regtest=no\n", Chain::Main),
+        ] {
+            assert_eq!(
+                resolve_str(&CliConn::default(), body).unwrap().chain,
+                chain,
+                "{body:?}"
+            );
+        }
+    }
+
     #[test]
     fn chain_selection_from_the_file() {
         for (body, chain) in [
             ("chain=signet\n", Chain::Signet),
             ("testnet4=1\n", Chain::Testnet4),
+            ("testnet5=1\n", Chain::Testnet5),
+            ("chain=testnet5\n", Chain::Testnet5),
             ("testnet=1\n", Chain::Test),
             ("regtest=0\n", Chain::Main),
             ("", Chain::Main),
             // A selector inside a section is not a selector.
             ("[regtest]\nregtest=1\n", Chain::Main),
         ] {
-            assert_eq!(resolve_str(&CliConn::default(), body).unwrap().chain, chain, "{body:?}");
+            assert_eq!(
+                resolve_str(&CliConn::default(), body).unwrap().chain,
+                chain,
+                "{body:?}"
+            );
         }
         assert!(resolve_str(&CliConn::default(), "regtest=1\nsignet=1\n").is_err());
         assert!(resolve_str(&CliConn::default(), "chain=main\nregtest=1\n").is_err());
@@ -469,6 +679,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resolve_str(&cli, "").unwrap().port, 48332);
+        let cli = CliConn {
+            testnet5: true,
+            ..Default::default()
+        };
+        let c = resolve_str(&cli, "").unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Testnet5, 18352));
+        assert_eq!(Chain::Testnet5.subdir(), Some("testnet5"));
+        assert_eq!(Chain::Testnet5.section(), "testnet5");
     }
 
     #[test]
@@ -480,14 +698,16 @@ mod tests {
         };
         let e = resolve_str(&cli, "").unwrap_err();
         assert!(e.contains("Can use at most one"), "{e}");
-        assert!(resolve_str(
-            &CliConn {
-                chain: Some("nope".into()),
-                ..Default::default()
-            },
-            ""
-        )
-        .is_err());
+        assert!(
+            resolve_str(
+                &CliConn {
+                    chain: Some("nope".into()),
+                    ..Default::default()
+                },
+                ""
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -500,12 +720,15 @@ mod tests {
     fn rpcconnect_from_the_file() {
         let c = resolve_str(&CliConn::default(), "rpcconnect=tank0\n").unwrap();
         assert_eq!(c.host, "tank0");
-        assert_eq!(resolve_str(&CliConn::default(), "").unwrap().host, "127.0.0.1");
+        assert_eq!(
+            resolve_str(&CliConn::default(), "").unwrap().host,
+            "127.0.0.1"
+        );
     }
 
     #[test]
-    fn comments_and_bare_keys() {
-        let body = "# a comment\nregtest\nrpcport=9\nrpcpassword=ab\n";
+    fn comments_are_skipped() {
+        let body = "# a comment\nregtest=1\nrpcport=9\nrpcpassword=ab\n";
         let c = resolve_str(&CliConn::default(), body).unwrap();
         assert_eq!((c.chain, c.port), (Chain::Regtest, 9));
         assert_eq!(c.creds, Creds::UserPass(String::new(), "ab".into()));
@@ -526,7 +749,10 @@ mod tests {
     /// Core refuses an `rpcpassword` line holding a `#`, as the daemon does.
     #[test]
     fn a_hash_on_an_rpcpassword_line_is_refused() {
-        for body in ["rpcpassword=a#b\n", "rpcuser=u\n[main]\nrpcpassword=p # old\n"] {
+        for body in [
+            "rpcpassword=a#b\n",
+            "rpcuser=u\n[main]\nrpcpassword=p # old\n",
+        ] {
             let err = resolve_str(&CliConn::default(), body).unwrap_err();
             assert!(
                 err.contains("using # in rpcpassword can be ambiguous and should be avoided"),
@@ -539,7 +765,40 @@ mod tests {
     fn conf_path_rules() {
         let d = Path::new("/d");
         assert_eq!(conf_path(None, d), PathBuf::from("/d/bitcoin.conf"));
-        assert_eq!(conf_path(Some(Path::new("x.conf")), d), PathBuf::from("/d/x.conf"));
-        assert_eq!(conf_path(Some(Path::new("/e/x.conf")), d), PathBuf::from("/e/x.conf"));
+        assert_eq!(
+            conf_path(Some(Path::new("x.conf")), d),
+            PathBuf::from("/d/x.conf")
+        );
+        assert_eq!(
+            conf_path(Some(Path::new("/e/x.conf")), d),
+            PathBuf::from("/e/x.conf")
+        );
+    }
+
+    #[test]
+    fn a_line_without_equals_is_a_parse_error() {
+        let err = ConfFile::parse("regtest=1\nserver\n").unwrap_err();
+        assert_eq!(err, "parse error on line 2: server");
+        let err = ConfFile::parse("nolisten\n").unwrap_err();
+        assert_eq!(
+            err,
+            "parse error on line 1: nolisten, if you intended to specify a negated \
+             option, use listen=0 instead"
+        );
+    }
+
+    #[test]
+    fn a_network_qualified_key_applies_on_its_network_only() {
+        let body = "regtest=1\nregtest.rpcport=19005\nmain.rpcport=19006\n";
+        let c = resolve_str(&CliConn::default(), body).unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Regtest, 19005));
+        let c = resolve_str(&CliConn::default(), "main.rpcport=19006\n").unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Main, 19006));
+        // Inside a section the prefix is not split off; the key is unknown.
+        let c = resolve_str(&CliConn::default(), "[main]\nregtest.rpcport=19007\n").unwrap();
+        assert_eq!(c.port, 8332);
+        // A prefix that names no network is not split off either.
+        let c = resolve_str(&CliConn::default(), "regetst.rpcport=19008\n").unwrap();
+        assert_eq!(c.port, 8332);
     }
 }

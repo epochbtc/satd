@@ -8,11 +8,16 @@
 //! pipeline continues to speak `NetworkMessage` without knowing the link
 //! is encrypted.
 //!
-//! The v2 wire protocol and cryptography are provided by the rust-bitcoin
-//! [`bip324`] crate (same `bitcoin 0.32` / `secp256k1 0.29` it shares with
-//! the rest of satd). This module wraps that crate rather than
-//! reimplementing the ElligatorSwift handshake, the garbage/decoy dance,
-//! or the ChaCha20-Poly1305 packet cipher.
+//! The v2 handshake and cryptography are provided by the rust-bitcoin
+//! [`bip324`] crate (the same `secp256k1 0.29` the rest of satd uses).
+//! This module wraps that crate rather than reimplementing the
+//! ElligatorSwift handshake, the garbage/decoy dance, or the
+//! ChaCha20-Poly1305 packet cipher. The message encoding inside a packet
+//! (short IDs) is satd's own, as Core's `V2Transport` does it.
+//!
+//! The handshake takes the chain's message start as bytes, not a
+//! rust-bitcoin network: it salts the session keys, so a chain rust-bitcoin
+//! does not know (testnet5) or a custom signet needs its own.
 //!
 //! The handshake driver ([`responder_handshake`] / [`initiator_handshake`])
 //! is a tokio port of the crate's synchronous `bip324::io` reference
@@ -20,8 +25,8 @@
 //! the peer manager; the initiator (outbound) path and the operator
 //! toggles follow in later PRs of the v2 stack.
 
+use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::NetworkMessage;
-use bitcoin::Network;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -33,8 +38,8 @@ use tokio::net::TcpStream;
 use crate::net::stats::PeerStats;
 
 use bip324::{
-    CipherSession, GarbageResult, Handshake, InboundCipher, Initialized, OutboundCipher, PacketType,
-    ReceivedKey, Role, VersionResult,
+    CipherSession, GarbageResult, Handshake, InboundCipher, Initialized, OutboundCipher,
+    PacketType, ReceivedKey, Role, VersionResult,
 };
 
 /// Length of an ElligatorSwift public key in bytes.
@@ -77,7 +82,26 @@ pub enum V2CodecError {
 /// consensus-encoded payload. This is *not* yet a wire packet; the cipher
 /// adds the length prefix, header byte, and authentication tag.
 pub fn encode_message(msg: NetworkMessage) -> Vec<u8> {
-    bip324::serde::serialize(msg)
+    use bitcoin::consensus::Encodable;
+    // Core's `V2Transport::SetMessageToSend`: a type with a short ID is sent
+    // by it, any other in long form.
+    let command = msg.command();
+    let mut buffer = Vec::new();
+    match V2_MESSAGE_IDS
+        .iter()
+        .position(|name| !name.is_empty() && *name == command.as_ref())
+    {
+        Some(id) => buffer.push(u8::try_from(id).expect("29 short IDs fit a byte")),
+        None => {
+            buffer.push(0);
+            command
+                .consensus_encode(&mut buffer)
+                .expect("encoding to a Vec never fails");
+        }
+    }
+    msg.consensus_encode(&mut buffer)
+        .expect("encoding to a Vec never fails");
+    buffer
 }
 
 /// Decode BIP 324 v2 packet "contents" back into a [`NetworkMessage`].
@@ -112,8 +136,10 @@ pub fn decode_message(contents: &[u8]) -> Result<NetworkMessage, V2CodecError> {
     use bitcoin::p2p::message::CommandString;
     let (command, payload) = match contents[0] {
         0 => (
-            <CommandString as bitcoin::consensus::Decodable>::consensus_decode(&mut &contents[1..13])
-                .map_err(|e| V2CodecError::Deserialize(e.to_string()))?,
+            <CommandString as bitcoin::consensus::Decodable>::consensus_decode(
+                &mut &contents[1..13],
+            )
+            .map_err(|e| V2CodecError::Deserialize(e.to_string()))?,
             &contents[13..],
         ),
         id => match V2_MESSAGE_IDS.get(usize::from(id)) {
@@ -121,10 +147,15 @@ pub fn decode_message(contents: &[u8]) -> Result<NetworkMessage, V2CodecError> {
                 CommandString::try_from_static(name).expect("short ID names fit a command"),
                 &contents[1..],
             ),
-            _ => return Err(V2CodecError::Deserialize(format!("unknown short message id {id}"))),
+            _ => {
+                return Err(V2CodecError::Deserialize(format!(
+                    "unknown short message id {id}"
+                )));
+            }
         },
     };
-    crate::net::payload::decode_payload(command, payload).map_err(|e| V2CodecError::Deserialize(e.to_string()))
+    crate::net::payload::decode_payload(command, payload)
+        .map_err(|e| V2CodecError::Deserialize(e.to_string()))
 }
 
 /// BIP 324's short message-type ID for `addrv2`.
@@ -133,10 +164,35 @@ const ADDRV2_SHORT_ID: u8 = 28;
 /// Core's `V2_MESSAGE_IDS` (`src/net.cpp:917`): the message type each BIP 324
 /// short ID stands for, indexed by ID. IDs 29-32 are assigned but unused.
 const V2_MESSAGE_IDS: [&str; 29] = [
-    "", "addr", "block", "blocktxn", "cmpctblock", "feefilter", "filteradd", "filterclear",
-    "filterload", "getblocks", "getblocktxn", "getdata", "getheaders", "headers", "inv",
-    "mempool", "merkleblock", "notfound", "ping", "pong", "sendcmpct", "tx", "getcfilters",
-    "cfilter", "getcfheaders", "cfheaders", "getcfcheckpt", "cfcheckpt", "addrv2",
+    "",
+    "addr",
+    "block",
+    "blocktxn",
+    "cmpctblock",
+    "feefilter",
+    "filteradd",
+    "filterclear",
+    "filterload",
+    "getblocks",
+    "getblocktxn",
+    "getdata",
+    "getheaders",
+    "headers",
+    "inv",
+    "mempool",
+    "merkleblock",
+    "notfound",
+    "ping",
+    "pong",
+    "sendcmpct",
+    "tx",
+    "getcfilters",
+    "cfilter",
+    "getcfheaders",
+    "cfheaders",
+    "getcfcheckpt",
+    "cfcheckpt",
+    "addrv2",
 ];
 
 /// The message type of v2 packet contents, for a log line: the short ID's
@@ -343,9 +399,23 @@ async fn send_v2<S: AsyncWrite + Unpin>(
     Ok(packet.len())
 }
 
+/// What the remote sent inside the v2 handshake before its first message:
+/// how a crawl session tells implementations' transports apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct V2Greeting {
+    /// Garbage bytes before its terminator (BIP 324 allows 0 to 4095).
+    pub garbage_len: u16,
+    /// Decoy packets before its version packet.
+    pub decoys: u32,
+    /// The length of its version packet's contents (empty under BIP 324
+    /// as written).
+    pub version_len: u32,
+}
+
 /// Drive a full BIP 324 v2 handshake to completion on `stream`, returning
-/// the established cipher session and any bytes read past the remote's
-/// version packet (carried into the steady-state read path).
+/// the established cipher session, any bytes read past the remote's
+/// version packet (carried into the steady-state read path), and what the
+/// remote sent before it.
 ///
 /// `prefetch` is bytes already consumed off the socket that belong to the
 /// front of the remote's ElligatorSwift key — used by the responder, which
@@ -356,12 +426,25 @@ async fn send_v2<S: AsyncWrite + Unpin>(
 /// with random local garbage and no decoy packets.
 async fn drive_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    network: Network,
+    magic: Magic,
     role: Role,
     prefetch: &[u8],
     peer: u64,
-) -> io::Result<(CipherSession, Vec<u8>)> {
-    let handshake = Handshake::new(network, role).map_err(handshake_io_err)?;
+) -> io::Result<(CipherSession, Vec<u8>, V2Greeting)> {
+    drive_handshake_with(stream, magic, role, prefetch, peer, None).await
+}
+
+/// [`drive_handshake`], sending `decoys` before our version packet: for
+/// tests, since satd sends none.
+async fn drive_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    magic: Magic,
+    role: Role,
+    prefetch: &[u8],
+    peer: u64,
+    decoys: Option<&[&[u8]]>,
+) -> io::Result<(CipherSession, Vec<u8>, V2Greeting)> {
+    let handshake = Handshake::new(magic.to_bytes(), role).map_err(handshake_io_err)?;
 
     // Send our ElligatorSwift public key and garbage. The garbage is
     // authenticated as the version packet's AAD, so it lives until then.
@@ -381,10 +464,10 @@ async fn drive_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream.read_exact(&mut their_key[prefetch.len()..]).await?;
     let handshake = handshake.receive_key(their_key).map_err(handshake_io_err)?;
 
-    // Send our garbage terminator + version packet (no decoys).
-    let mut version_buf = vec![0u8; Handshake::<ReceivedKey>::send_version_len(None)];
+    // Send our garbage terminator + version packet (no decoys outside tests).
+    let mut version_buf = vec![0u8; Handshake::<ReceivedKey>::send_version_len(decoys)];
     let handshake = handshake
-        .send_version(&mut version_buf, None)
+        .send_version(&mut version_buf, decoys)
         .map_err(handshake_io_err)?;
     stream.write_all(&version_buf).await?;
     stream.flush().await?;
@@ -422,6 +505,11 @@ async fn drive_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     // Process packets after the garbage terminator until the version
     // packet completes the handshake; decoys advance the cipher and loop.
     let mut leftover: Vec<u8> = garbage_buf[consumed..].to_vec();
+    let mut greeting = V2Greeting {
+        garbage_len: u16::try_from(consumed.saturating_sub(GARBAGE_TERMINATOR_LEN))
+            .unwrap_or(u16::MAX),
+        ..V2Greeting::default()
+    };
     loop {
         let len_bytes = read_exact_buffered(stream, &mut leftover, LENGTH_FIELD_LEN).await?;
         let packet_len = received_garbage
@@ -438,8 +526,15 @@ async fn drive_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             .receive_version(&mut packet)
             .map_err(handshake_io_err)?
         {
-            VersionResult::Complete { cipher } => return Ok((cipher, leftover)),
-            VersionResult::Decoy(h) => received_garbage = h,
+            VersionResult::Complete { cipher } => {
+                greeting.version_len =
+                    u32::try_from(packet_len.saturating_sub(MIN_PACKET_LEN)).unwrap_or(u32::MAX);
+                return Ok((cipher, leftover, greeting));
+            }
+            VersionResult::Decoy(h) => {
+                greeting.decoys = greeting.decoys.saturating_add(1);
+                received_garbage = h;
+            }
         }
     }
 }
@@ -449,40 +544,58 @@ async fn drive_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 /// has counted them. Handshake bytes are counted into `counters`.
 pub async fn responder_handshake(
     stream: &mut TcpStream,
-    network: Network,
+    magic: Magic,
     prefetch: &[u8],
     peer: u64,
     counters: Option<&Arc<PeerStats>>,
 ) -> io::Result<(CipherSession, Vec<u8>)> {
-    counted_handshake(stream, network, Role::Responder, prefetch, peer, counters).await
+    let (cipher, leftover, _) =
+        counted_handshake(stream, magic, Role::Responder, prefetch, peer, counters).await?;
+    Ok((cipher, leftover))
 }
 
 /// Run the initiator (outbound) side of a v2 handshake.
 pub async fn initiator_handshake(
     stream: &mut TcpStream,
-    network: Network,
+    magic: Magic,
     peer: u64,
     counters: Option<&Arc<PeerStats>>,
 ) -> io::Result<(CipherSession, Vec<u8>)> {
-    counted_handshake(stream, network, Role::Initiator, &[], peer, counters).await
+    let (cipher, leftover, _) = initiator_handshake_observed(stream, magic, peer, counters).await?;
+    Ok((cipher, leftover))
+}
+
+/// [`initiator_handshake`], with what the remote sent before its first
+/// message.
+pub async fn initiator_handshake_observed(
+    stream: &mut TcpStream,
+    magic: Magic,
+    peer: u64,
+    counters: Option<&Arc<PeerStats>>,
+) -> io::Result<(CipherSession, Vec<u8>, V2Greeting)> {
+    counted_handshake(stream, magic, Role::Initiator, &[], peer, counters).await
 }
 
 async fn counted_handshake(
     stream: &mut TcpStream,
-    network: Network,
+    magic: Magic,
     role: Role,
     prefetch: &[u8],
     peer: u64,
     counters: Option<&Arc<PeerStats>>,
-) -> io::Result<(CipherSession, Vec<u8>)> {
-    let mut counted = CountingStream { inner: stream, counters };
-    let (cipher, leftover) = drive_handshake(&mut counted, network, role, prefetch, peer).await?;
+) -> io::Result<(CipherSession, Vec<u8>, V2Greeting)> {
+    let mut counted = CountingStream {
+        inner: stream,
+        counters,
+    };
+    let (cipher, leftover, greeting) =
+        drive_handshake(&mut counted, magic, role, prefetch, peer).await?;
     // Bytes read past the version packet belong to the next packet, which
     // the steady-state reader counts whole when it frames it.
     if let Some(c) = counters {
         c.discount_recv(leftover.len());
     }
-    Ok((cipher, leftover))
+    Ok((cipher, leftover, greeting))
 }
 
 /// Encrypted v2 P2P connection (pre-split).
@@ -517,7 +630,7 @@ impl V2Connection {
     /// peer, v2 included, which is indistinguishable from "no session" — so
     /// the check the field exists for silently could not be made.
     pub fn session_id(&self) -> [u8; 32] {
-        *self.cipher.id()
+        *self.cipher.id().as_bytes()
     }
 
     /// Wrap a socket and an established cipher session. `leftover` is any
@@ -560,7 +673,13 @@ impl V2Connection {
     /// (handshake) path, counted once counters are attached.
     pub async fn send(&mut self, msg: NetworkMessage) -> io::Result<()> {
         let cmd = msg.cmd();
-        let n = send_v2(&mut self.stream, self.cipher.outbound(), msg, self.counters.as_ref()).await?;
+        let n = send_v2(
+            &mut self.stream,
+            self.cipher.outbound(),
+            msg,
+            self.counters.as_ref(),
+        )
+        .await?;
         if let Some(c) = &self.counters {
             c.attribute_sent(cmd, n);
         }
@@ -595,7 +714,13 @@ impl V2Writer {
     /// (ciphertext-framed) bytes if counters are set.
     pub async fn send(&mut self, msg: NetworkMessage) -> io::Result<()> {
         let cmd = msg.cmd();
-        let n = send_v2(&mut self.stream, &mut self.cipher, msg, self.counters.as_ref()).await?;
+        let n = send_v2(
+            &mut self.stream,
+            &mut self.cipher,
+            msg,
+            self.counters.as_ref(),
+        )
+        .await?;
         if let Some(c) = &self.counters {
             c.attribute_sent(cmd, n);
         }
@@ -605,6 +730,11 @@ impl V2Writer {
     /// Attach the per-peer byte/activity counters.
     pub fn set_counters(&mut self, counters: Arc<PeerStats>) {
         self.counters = Some(counters);
+    }
+
+    /// Close our side of the connection (a TCP FIN).
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.stream.shutdown().await
     }
 }
 
@@ -632,13 +762,13 @@ impl V2Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::p2p::Magic;
     use bitcoin::p2p::message::NetworkMessage;
-    use bitcoin::Network;
     use tokio::net::TcpListener;
 
     /// The 1-byte short IDs are defined by BIP 324. Pin a representative
-    /// set so a future `bip324` bump that changed the mapping would fail
-    /// here rather than silently break wire compatibility.
+    /// set so a change to the table fails here rather than silently
+    /// breaking wire compatibility.
     #[test]
     fn short_ids_match_bip324() {
         assert_eq!(encode_message(NetworkMessage::Ping(0))[0], 18);
@@ -649,6 +779,35 @@ mod tests {
         // Unoptimized types use the zero-byte + 12-ASCII-command form.
         assert_eq!(encode_message(NetworkMessage::Verack)[0], 0);
         assert_eq!(encode_message(NetworkMessage::SendHeaders)[0], 0);
+        // Every short ID round-trips through the table.
+        assert_eq!(encode_message(NetworkMessage::Inv(Vec::new()))[0], 14);
+        assert_eq!(
+            encode_message(NetworkMessage::AddrV2(Vec::new()))[0],
+            ADDRV2_SHORT_ID
+        );
+        assert_eq!(encode_message(NetworkMessage::Headers(Vec::new())), [13, 0]);
+        let mut long = vec![0u8];
+        long.extend_from_slice(b"version\0\0\0\0\0");
+        assert!(
+            encode_message(NetworkMessage::Version(
+                bitcoin::p2p::message_network::VersionMessage::new(
+                    bitcoin::p2p::ServiceFlags::NONE,
+                    0,
+                    bitcoin::p2p::Address::new(
+                        &"127.0.0.1:1".parse().unwrap(),
+                        bitcoin::p2p::ServiceFlags::NONE
+                    ),
+                    bitcoin::p2p::Address::new(
+                        &"127.0.0.1:1".parse().unwrap(),
+                        bitcoin::p2p::ServiceFlags::NONE
+                    ),
+                    0,
+                    String::new(),
+                    0,
+                )
+            ))
+            .starts_with(&long)
+        );
     }
 
     #[test]
@@ -691,13 +850,12 @@ mod tests {
     }
 
     /// v2 messages are read as Core reads them (`net::payload`): by short
-    /// ID and in long form, past fields the `bip324` decoder refuses.
+    /// ID and in long form, past fields rust-bitcoin's decoder refuses.
     #[test]
     fn v2_messages_are_read_as_core_reads_them() {
         // `sendcmpct` (short ID 20) with a flag byte of 2: Core reads true.
         let mut sendcmpct = vec![20u8, 2];
         sendcmpct.extend_from_slice(&2u64.to_le_bytes());
-        assert!(bip324::serde::deserialize(&sendcmpct).is_err(), "bip324 refuses it");
         assert_eq!(
             decode_message(&sendcmpct).unwrap(),
             NetworkMessage::SendCmpct(bitcoin::p2p::message_compact_blocks::SendCmpct {
@@ -718,19 +876,23 @@ mod tests {
         version.extend_from_slice(&7u64.to_le_bytes());
         version.extend_from_slice(&[3, b'/', b'x', b'/']);
         version.extend_from_slice(&42i32.to_le_bytes());
-        assert!(bip324::serde::deserialize(&version).is_err(), "bip324 refuses it");
-        let NetworkMessage::Version(v) = decode_message(&version).unwrap() else { panic!("not version") };
-        assert_eq!((v.nonce, v.user_agent.as_str(), v.start_height, v.relay), (7, "/x/", 42, true));
+        let NetworkMessage::Version(v) = decode_message(&version).unwrap() else {
+            panic!("not version")
+        };
+        assert_eq!(
+            (v.nonce, v.user_agent.as_str(), v.start_height, v.relay),
+            (7, "/x/", 42, true)
+        );
         version.extend_from_slice(&[0, 0xee, 0xee]);
-        let NetworkMessage::Version(v) = decode_message(&version).unwrap() else { panic!("not version") };
+        let NetworkMessage::Version(v) = decode_message(&version).unwrap() else {
+            panic!("not version")
+        };
         assert!(!v.relay);
 
-        // A long-form `ping`: Core takes the type by name; `bip324` reads
-        // it as unknown.
+        // A long-form `ping`: Core takes the type by name.
         let mut ping = vec![0u8];
         ping.extend_from_slice(b"ping\0\0\0\0\0\0\0\0");
         ping.extend_from_slice(&5u64.to_le_bytes());
-        assert!(matches!(bip324::serde::deserialize(&ping), Ok(NetworkMessage::Unknown { .. })));
         assert_eq!(decode_message(&ping).unwrap(), NetworkMessage::Ping(5));
 
         // An unknown short ID is refused, and so skipped, as Core rejects it.
@@ -756,7 +918,10 @@ mod tests {
 
     /// Seal `contents` as one genuine packet, bypassing the encoder.
     async fn send_contents(conn: &mut V2Connection, contents: &[u8]) {
-        let packet = conn.cipher.outbound().encrypt_to_vec(contents, PacketType::Genuine, None);
+        let packet = conn
+            .cipher
+            .outbound()
+            .encrypt_to_vec(contents, PacketType::Genuine, None);
         conn.stream.write_all(&packet).await.unwrap();
     }
 
@@ -765,13 +930,18 @@ mod tests {
     /// dropped. Now its addresses arrive, and so do the messages after it.
     #[tokio::test]
     async fn a_v2_addrv2_with_a_high_service_bit_arrives_whole() {
-        let (mut server, mut client, _, _) = counted_pair(Network::Regtest).await;
+        let (mut server, mut client, _, _) = counted_pair(Magic::REGTEST).await;
         let mut contents = vec![ADDRV2_SHORT_ID];
         contents.extend_from_slice(&crate::net::addrv2::payload_with_service_bit_26());
         send_contents(&mut client, &contents).await;
         client.send(NetworkMessage::Ping(9)).await.unwrap();
-        let NetworkMessage::AddrV2(addrs) = server.recv().await.unwrap() else { panic!("not addrv2") };
-        let ips: Vec<_> = addrs.iter().map(|a| a.socket_addr().unwrap().ip().to_string()).collect();
+        let NetworkMessage::AddrV2(addrs) = server.recv().await.unwrap() else {
+            panic!("not addrv2")
+        };
+        let ips: Vec<_> = addrs
+            .iter()
+            .map(|a| a.socket_addr().unwrap().ip().to_string())
+            .collect();
         assert_eq!(ips, ["1.2.3.4", "5.6.7.8", "9.9.9.9"]);
         assert_eq!(server.recv().await.unwrap(), NetworkMessage::Ping(9));
     }
@@ -781,7 +951,7 @@ mod tests {
     /// and the connection kept, as Core keeps it.
     #[tokio::test]
     async fn a_v2_connection_survives_an_undecodable_packet() {
-        let (mut server, mut client, _, _) = counted_pair(Network::Regtest).await;
+        let (mut server, mut client, _, _) = counted_pair(Magic::REGTEST).await;
         // `ping` (short ID 18) with a 3-byte payload: too short for its nonce.
         send_contents(&mut client, &[18, 1, 2, 3]).await;
         // An ID BIP 324 leaves unassigned.
@@ -811,7 +981,7 @@ mod tests {
     async fn v2_handshake_over_tcp_round_trip() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let net = Network::Bitcoin;
+        let net = Magic::BITCOIN;
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -819,7 +989,7 @@ mod tests {
             // (which are the start of the initiator's ellswift key here).
             let mut first = [0u8; 4];
             sock.read_exact(&mut first).await.unwrap();
-            let (cipher, leftover) = drive_handshake(&mut sock, net, Role::Responder, &first, 0)
+            let (cipher, leftover, _) = drive_handshake(&mut sock, net, Role::Responder, &first, 0)
                 .await
                 .unwrap();
             let mut conn = V2Connection::new(sock, cipher, leftover);
@@ -833,7 +1003,9 @@ mod tests {
         });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let (cipher, leftover) = initiator_handshake(&mut client, net, 0, None).await.unwrap();
+        let (cipher, leftover) = initiator_handshake(&mut client, net, 0, None)
+            .await
+            .unwrap();
         let mut conn = V2Connection::new(client, cipher, leftover);
 
         conn.send(NetworkMessage::Ping(7)).await.unwrap();
@@ -846,7 +1018,7 @@ mod tests {
 
     /// A handshake pair over loopback, each side counting into its own stats.
     async fn counted_pair(
-        net: Network,
+        net: Magic,
     ) -> (V2Connection, V2Connection, Arc<PeerStats>, Arc<PeerStats>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -855,21 +1027,86 @@ mod tests {
         let ss = server_stats.clone();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let (cipher, leftover) =
-                responder_handshake(&mut sock, net, &[], 1, Some(&ss)).await.unwrap();
+            let (cipher, leftover) = responder_handshake(&mut sock, net, &[], 1, Some(&ss))
+                .await
+                .unwrap();
             V2Connection::new(sock, cipher, leftover)
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let (cipher, leftover) =
-            initiator_handshake(&mut client, net, 2, Some(&client_stats)).await.unwrap();
+        let (cipher, leftover) = initiator_handshake(&mut client, net, 2, Some(&client_stats))
+            .await
+            .unwrap();
         let client = V2Connection::new(client, cipher, leftover);
         (server.await.unwrap(), client, server_stats, client_stats)
+    }
+
+    /// The initiator reports what the responder sent before its first
+    /// message: satd's own garbage (the bytes it sent less its key, the
+    /// terminator and its 20-byte empty version packet), no decoy, and an
+    /// empty version packet.
+    #[tokio::test]
+    async fn the_initiator_reports_the_responders_greeting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_stats = PeerStats::new(crate::net::stats::NetTotals::new());
+        let ss = server_stats.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (cipher, leftover) =
+                responder_handshake(&mut sock, Magic::REGTEST, &[], 1, Some(&ss))
+                    .await
+                    .unwrap();
+            V2Connection::new(sock, cipher, leftover)
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (_, _, greeting) = initiator_handshake_observed(&mut client, Magic::REGTEST, 2, None)
+            .await
+            .unwrap();
+        let _server = server.await.unwrap();
+        assert_eq!(greeting.decoys, 0);
+        assert_eq!(greeting.version_len, 0);
+        assert_eq!(
+            u64::from(greeting.garbage_len),
+            server_stats.bytes_sent() - 100,
+            "{greeting:?}"
+        );
+    }
+
+    /// Decoy packets before the version packet are counted.
+    #[tokio::test]
+    async fn the_initiator_counts_the_responders_decoys() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let decoys: [&[u8]; 2] = [b"decoy", b""];
+            drive_handshake_with(
+                &mut sock,
+                Magic::REGTEST,
+                Role::Responder,
+                &[],
+                1,
+                Some(&decoys),
+            )
+            .await
+            .unwrap()
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (_, _, greeting) = initiator_handshake_observed(&mut client, Magic::REGTEST, 2, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            (greeting.decoys, greeting.version_len),
+            (2, 0),
+            "{greeting:?}"
+        );
     }
 
     /// Every byte one side of the handshake writes, the other counts as read.
     #[tokio::test]
     async fn handshake_bytes_are_counted_on_both_sides() {
-        let (_server, _client, server_stats, client_stats) = counted_pair(Network::Regtest).await;
+        let (_server, _client, server_stats, client_stats) = counted_pair(Magic::REGTEST).await;
         assert!(client_stats.bytes_sent() > 64, "at least the key went out");
         assert_eq!(server_stats.bytes_recv(), client_stats.bytes_sent());
         assert_eq!(client_stats.bytes_recv(), server_stats.bytes_sent());
@@ -883,13 +1120,13 @@ mod tests {
     async fn handshake_sends_random_length_garbage() {
         let mut sent = Vec::new();
         for _ in 0..8 {
-            let (_server, _client, server_stats, client_stats) =
-                counted_pair(Network::Regtest).await;
+            let (_server, _client, server_stats, client_stats) = counted_pair(Magic::REGTEST).await;
             sent.push(server_stats.bytes_sent());
             sent.push(client_stats.bytes_sent());
         }
         assert!(
-            sent.iter().all(|n| (100..=100 + MAX_GARBAGE_LEN as u64).contains(n)),
+            sent.iter()
+                .all(|n| (100..=100 + MAX_GARBAGE_LEN as u64).contains(n)),
             "handshake sizes out of range: {sent:?}"
         );
         assert!(
@@ -904,7 +1141,7 @@ mod tests {
     /// message type; the packet framing around it must not be refused.
     #[tokio::test]
     async fn a_four_megabyte_message_fits_a_v2_packet() {
-        let (mut server, mut client, _, _) = counted_pair(Network::Regtest).await;
+        let (mut server, mut client, _, _) = counted_pair(Magic::REGTEST).await;
         let msg = NetworkMessage::Unknown {
             command: bitcoin::p2p::message::CommandString::try_from_static("unknown").unwrap(),
             payload: vec![0xab; 4_000_000],
@@ -932,14 +1169,14 @@ mod tests {
             sock.read_exact(&mut key).await.unwrap();
             // Respond as a v1 peer would: a message starting with the
             // network magic (padded to a full ellswift-key read).
-            let magic = bitcoin::p2p::Magic::from(Network::Bitcoin).to_bytes();
+            let magic = Magic::BITCOIN.to_bytes();
             let mut reply = magic.to_vec();
             reply.extend_from_slice(&[0u8; 60]);
             let _ = sock.write_all(&reply).await;
         });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let result = initiator_handshake(&mut client, Network::Bitcoin, 0, None).await;
+        let result = initiator_handshake(&mut client, Magic::BITCOIN, 0, None).await;
         assert!(
             result.is_err(),
             "v2 initiator handshake must fail against a v1 peer"

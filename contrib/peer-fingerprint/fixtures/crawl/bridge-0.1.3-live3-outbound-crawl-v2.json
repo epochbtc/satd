@@ -1,0 +1,110 @@
+{
+  "capture_format": 1,
+  "shape": "crawl",
+  "label": "bridge-0.1.3-live3-outbound-crawl-v2",
+  "implementation": "bridge",
+  "implementation_version": "0.1.3",
+  "network": "main",
+  "connection": "outbound",
+  "peer_state": null,
+  "recorder": {
+    "getaddr_wait_s": 90.0,
+    "greeting": "crawl",
+    "passive_wait_s": 10.0,
+    "probe_wait_s": 5.0,
+    "protocol_version": 70016,
+    "relay": false,
+    "services": 0,
+    "start_height": 978268,
+    "user_agent": "/satd:0.8.0-pre(crawler)/"
+  },
+  "transport": "v2",
+  "v2_attempted": true,
+  "v2_failure": null,
+  "v2_transport": {
+    "decoys_after_handshake": null,
+    "decoys_before_version": [],
+    "garbage_len": 0,
+    "message_ids": null,
+    "version_packet_hex": null,
+    "version_packet_len": 0
+  },
+  "version": {
+    "protocol_version": 70016,
+    "relay": false,
+    "services": 7176,
+    "services_hex": "0000000000001c08",
+    "start_height": 978267,
+    "timestamp_skew_s": 1,
+    "trailing_bytes": null,
+    "user_agent": "/bridge:0.1.3/"
+  },
+  "commands": [
+    "version",
+    "verack"
+  ],
+  "getaddr": null,
+  "addr_after_getaddr": [],
+  "received": [
+    {
+      "command": "version",
+      "fields": {
+        "protocol_version": 70016,
+        "relay": false,
+        "services": 7176,
+        "services_hex": "0000000000001c08",
+        "start_height": 978267,
+        "timestamp_skew_s": 1,
+        "trailing_bytes": null,
+        "user_agent": "/bridge:0.1.3/"
+      },
+      "len": 133,
+      "phase": "handshake",
+      "t_ms": 368
+    },
+    {
+      "command": "verack",
+      "len": 33,
+      "phase": "handshake",
+      "t_ms": 368
+    },
+    {
+      "command": "inv",
+      "len": 58,
+      "phase": "getaddr",
+      "t_ms": 101724
+    }
+  ],
+  "sent": [
+    {
+      "command": "version",
+      "phase": "handshake",
+      "t_ms": 0
+    },
+    {
+      "command": "wtxidrelay",
+      "phase": "handshake",
+      "t_ms": 368
+    },
+    {
+      "command": "sendaddrv2",
+      "phase": "handshake",
+      "t_ms": 368
+    },
+    {
+      "command": "verack",
+      "phase": "handshake",
+      "t_ms": 368
+    },
+    {
+      "command": "getaddr",
+      "phase": "getaddr",
+      "t_ms": 10370
+    }
+  ],
+  "probes": [],
+  "closed_by_peer": null,
+  "error": null,
+  "session": 1,
+  "live": true
+}

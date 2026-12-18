@@ -11,6 +11,11 @@ use crate::storage::undo::UndoData;
 use crate::storage::{Store, StoreBatch, StoreError, WriteMode};
 use node_index::SpendingRef;
 
+/// Disconnected blocks' filter and header by `(filter_type, block_hash)`.
+#[cfg(feature = "block-filter-index")]
+type FilterByHash =
+    parking_lot::RwLock<std::collections::HashMap<(u8, [u8; 32]), (Vec<u8>, [u8; 32])>>;
+
 /// In-memory storage backend for testing.
 pub struct InMemoryStore {
     /// Counts `flush_durable` calls. Shared (`Arc`) so tests can keep a
@@ -47,6 +52,9 @@ pub struct InMemoryStore {
     filter: parking_lot::RwLock<std::collections::HashMap<FilterKey, Vec<u8>>>,
     #[cfg(feature = "block-filter-index")]
     filter_header: parking_lot::RwLock<std::collections::HashMap<FilterKey, [u8; 32]>>,
+    /// Disconnected blocks' filter rows by `(filter_type, block_hash)`.
+    #[cfg(feature = "block-filter-index")]
+    filter_by_hash: FilterByHash,
     #[cfg(feature = "block-filter-index")]
     filter_complete: parking_lot::RwLock<bool>,
     #[cfg(feature = "block-filter-index")]
@@ -107,6 +115,8 @@ impl InMemoryStore {
             filter: parking_lot::RwLock::new(std::collections::HashMap::new()),
             #[cfg(feature = "block-filter-index")]
             filter_header: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            #[cfg(feature = "block-filter-index")]
+            filter_by_hash: Default::default(),
             // Match the RocksDb default: tests that drive the filter index
             // and want a complete marker stamp it explicitly via
             // `mark_block_filter_index_complete`.
@@ -297,6 +307,12 @@ impl Store for InMemoryStore {
                     fh.insert(row.key, row.header);
                 }
             }
+            if !batch.filter_hash_puts.is_empty() {
+                let mut fb = self.filter_by_hash.write();
+                for row in batch.filter_hash_puts {
+                    fb.insert((row.filter_type, row.block_hash), (row.filter, row.header));
+                }
+            }
             if !batch.filter_removes.is_empty() {
                 let mut f = self.filter.write();
                 let mut fh = self.filter_header.write();
@@ -374,7 +390,10 @@ impl Store for InMemoryStore {
         Ok(())
     }
 
-    fn for_each_opreturn_strip(&self, f: &mut dyn FnMut(&BlockHash, &[u8])) -> Result<(), StoreError> {
+    fn for_each_opreturn_strip(
+        &self,
+        f: &mut dyn FnMut(&BlockHash, &[u8]),
+    ) -> Result<(), StoreError> {
         for (hash, record) in self.opreturn_strip.read().iter() {
             f(hash, record);
         }
@@ -435,10 +454,8 @@ impl Store for InMemoryStore {
         // For deterministic iteration order (matching Core's key sort),
         // collect into a sorted vector before yielding. Tests use this
         // backend so consistency with the RocksDB path matters.
-        let mut entries: Vec<(OutPoint, Coin)> = coins
-            .iter()
-            .map(|(op, c)| (*op, c.clone()))
-            .collect();
+        let mut entries: Vec<(OutPoint, Coin)> =
+            coins.iter().map(|(op, c)| (*op, c.clone())).collect();
         drop(coins);
         entries.sort_by(|(a, _), (b, _)| {
             let ak = crate::storage::coinview::outpoint_to_key(a);
@@ -479,10 +496,7 @@ impl Store for InMemoryStore {
     /// it is always live. The window's top is the highest coin height.
     fn utxo_recent_heights(&self) -> Option<crate::storage::RecentHeightWindow> {
         use bitcoin::hashes::Hash as _;
-        let tip = self
-            .get_tip()
-            .map(|h| h.to_byte_array())
-            .unwrap_or([0; 32]);
+        let tip = self.get_tip().map(|h| h.to_byte_array()).unwrap_or([0; 32]);
         let mut window = crate::storage::RecentHeightWindow::empty(tip);
         for coin in self.coins.read().values() {
             window.add_one(coin.height);
@@ -546,6 +560,7 @@ impl Store for InMemoryStore {
         {
             self.filter.write().clear();
             self.filter_header.write().clear();
+            self.filter_by_hash.write().clear();
             *self.filter_complete.write() = true;
         }
         *self.tip.write() = None;
@@ -568,6 +583,7 @@ impl Store for InMemoryStore {
         {
             self.filter.write().clear();
             self.filter_header.write().clear();
+            self.filter_by_hash.write().clear();
             *self.filter_complete.write() = true;
         }
         *self.tip.write() = None;
@@ -615,9 +631,7 @@ impl Store for InMemoryStore {
                 ))
             })
             .collect();
-        rows.sort_by(|(a, _), (b, _)| {
-            (a.height, a.txid, a.vout).cmp(&(b.height, b.txid, b.vout))
-        });
+        rows.sort_by(|(a, _), (b, _)| (a.height, a.txid, a.vout).cmp(&(b.height, b.txid, b.vout)));
         rows
     }
 
@@ -700,9 +714,7 @@ impl Store for InMemoryStore {
                 },
             ));
         }
-        rows.sort_by(|(a, _), (b, _)| {
-            (a.height, a.txid, a.vin).cmp(&(b.height, b.txid, b.vin))
-        });
+        rows.sort_by(|(a, _), (b, _)| (a.height, a.txid, a.vin).cmp(&(b.height, b.txid, b.vin)));
         rows
     }
 
@@ -819,7 +831,6 @@ impl Store for InMemoryStore {
     fn get_filter(&self, filter_type: u8, height: u32) -> Option<Vec<u8>> {
         self.filter
             .read()
-            
             .get(&FilterKey {
                 filter_type,
                 height,
@@ -828,10 +839,21 @@ impl Store for InMemoryStore {
     }
 
     #[cfg(feature = "block-filter-index")]
+    fn get_filter_by_hash(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Option<(Vec<u8>, [u8; 32])> {
+        self.filter_by_hash
+            .read()
+            .get(&(filter_type, *block_hash))
+            .cloned()
+    }
+
+    #[cfg(feature = "block-filter-index")]
     fn get_filter_header(&self, filter_type: u8, height: u32) -> Option<[u8; 32]> {
         self.filter_header
             .read()
-            
             .get(&FilterKey {
                 filter_type,
                 height,
@@ -898,9 +920,7 @@ mod tests {
     fn write_batch_remove_wins_for_put_remove_pairs() {
         let store = InMemoryStore::new();
         let mk_op = |seed: u8| OutPoint {
-            txid: Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::from_byte_array(
-                [seed; 32],
-            )),
+            txid: Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::from_byte_array([seed; 32])),
             vout: 0,
         };
         let mk_coin = |amount: u64| Coin {

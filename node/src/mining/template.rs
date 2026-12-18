@@ -78,7 +78,8 @@ pub struct BlockTemplate {
 
 /// The earliest timestamp a template for a block at `height` advertises,
 /// as Core's `GetMinimumTime` (src/node/miner.cpp) computes it: one past the
-/// tip's median time past, raised at the first block of a retarget period to
+/// tip's median time past, raised at the first block of a retarget period
+/// (`interval`, Core's `DifficultyAdjustmentInterval()`: 144 on regtest) to
 /// `MAX_TIMEWARP` seconds before the parent (`parent_time`).
 ///
 /// That floor is BIP 94's timewarp rule, which testnet4 enforces (and regtest
@@ -86,14 +87,71 @@ pub struct BlockTemplate {
 /// applies it on every network, and so does this, so a miner that honours
 /// `mintime` builds a block that passes the rule wherever it is enforced. Without the floor in `mintime`, a testnet4
 /// miner that stamps a retarget block at the advertised `mintime` builds one
-/// that fails `check_difficulty` as a timewarp.
-fn minimum_time(median_time_past: u32, height: u32, parent_time: u32) -> u32 {
-    use crate::validation::pow::{MAX_TIMEWARP, RETARGET_INTERVAL};
-    let min_time = median_time_past + 1;
-    if height.is_multiple_of(RETARGET_INTERVAL) {
-        min_time.max(parent_time.saturating_sub(MAX_TIMEWARP))
+/// that fails `check_difficulty` as a timewarp. BIP 54's own bound on that
+/// block (two hours) is looser, so the same floor serves testnet5.
+///
+/// `period_first_time` is the timestamp of the first block of the period
+/// when the block is its last (`height % interval == interval - 1`) on a
+/// chain that enforces BIP 54: the block may not be stamped before it
+/// (`time-negative-interval`), so neither is the floor. Core raises the floor
+/// there on every network; satd only where BIP 54 is enforced, so the other
+/// networks' templates do not change (see [`period_first_time`]).
+fn minimum_time(
+    median_time_past: u32,
+    height: u32,
+    parent_time: u32,
+    interval: u32,
+    period_first_time: Option<u32>,
+) -> u32 {
+    use crate::validation::pow::MAX_TIMEWARP;
+    let mut min_time = median_time_past + 1;
+    if height.is_multiple_of(interval) {
+        min_time = min_time.max(parent_time.saturating_sub(MAX_TIMEWARP));
+    }
+    if let Some(first) = period_first_time {
+        min_time = min_time.max(first);
+    }
+    min_time
+}
+
+/// The first block's timestamp of the retarget period a block at `height`
+/// on `tip` ends, when it ends one on a chain that enforces BIP 54 (Core's
+/// `GetMinimumTime`, the Murch-Zawy floor). `None` anywhere else, and when
+/// the ancestor cannot be found: the block is then judged by `accept_block`,
+/// which fails closed on the same missing entry.
+fn period_first_time(
+    chain_state: &ChainState,
+    tip: &crate::storage::blockindex::BlockIndexEntry,
+    height: u32,
+) -> Option<u32> {
+    use crate::validation::pow::{ancestor_at, bip54_active_at, difficulty_adjustment_interval};
+    let interval = difficulty_adjustment_interval(chain_state.chain);
+    if !bip54_active_at(chain_state.chain, height) || height % interval != interval - 1 {
+        return None;
+    }
+    ancestor_at(tip, height + 1 - interval, &|hash: &BlockHash| {
+        chain_state.get_block_index(hash)
+    })
+    .ok()
+    .map(|first| first.header.time)
+}
+
+/// BIP 54 (rule 5) at height 1 and above: a coinbase's `nLockTime` is the
+/// height before its block's, and its input's `nSequence` is not final, so
+/// the lock time is enforced.
+pub const BIP54_COINBASE_SEQUENCE: u32 = 0xffff_fffe;
+
+/// The coinbase `(nLockTime, nSequence)` a template gives a block at
+/// `height` on `chain`: under BIP 54 (testnet5, regtest with `-test=bip54`)
+/// the height before and [`BIP54_COINBASE_SEQUENCE`], as Core's
+/// `CreateNewBlock` sets them; elsewhere `(0, 0xffffffff)`, as satd always
+/// has. Core uses the BIP 54 pair on every network; satd keeps the other
+/// networks' coinbases unchanged.
+pub fn coinbase_lock(chain: crate::chain::Chain, height: u32) -> (u32, u32) {
+    if crate::validation::pow::bip54_active_at(chain, height) {
+        (height - 1, BIP54_COINBASE_SEQUENCE)
     } else {
-        min_time
+        (0, u32::MAX)
     }
 }
 
@@ -214,7 +272,13 @@ pub fn create_template(chain_state: &ChainState, mempool: &Mempool) -> BlockTemp
 /// there is nothing in it to be wrong. What the Stratum server hands out while
 /// the node's own templates are failing their validity check.
 pub fn create_coinbase_only_template(chain_state: &ChainState, mempool: &Mempool) -> BlockTemplate {
-    assemble_template(chain_state, mempool, false, block_min_tx_fee(), block_max_weight())
+    assemble_template(
+        chain_state,
+        mempool,
+        false,
+        block_min_tx_fee(),
+        block_max_weight(),
+    )
 }
 
 /// [`create_template`] with an explicit `-blockmintxfee` floor.
@@ -229,23 +293,71 @@ pub fn create_template_with_floor(
 /// [`create_template`] with an explicit `-blockmintxfee` floor and
 /// `-blockmaxweight` cap, so tests need not depend on, or disturb, the
 /// process-wide values.
+///
+/// Waits up to [`TEMPLATE_SETTLE_WAIT`] in all for reorgs to settle, so
+/// it blocks the calling thread for as long: call it from a blocking thread,
+/// never from an async runtime worker.
+///
+/// [`TEMPLATE_SETTLE_WAIT`]: crate::chain::state::TEMPLATE_SETTLE_WAIT
 pub fn create_template_with_limits(
     chain_state: &ChainState,
     mempool: &Mempool,
     block_min_tx_fee: u64,
     block_max_weight: usize,
 ) -> BlockTemplate {
-    if let Some(template) = chain_state.coherent_read(|| {
-        assemble_template(chain_state, mempool, true, block_min_tx_fee, block_max_weight)
-    }) {
+    create_template_settling_within(
+        chain_state,
+        mempool,
+        block_min_tx_fee,
+        block_max_weight,
+        crate::chain::state::TEMPLATE_SETTLE_WAIT,
+    )
+}
+
+/// [`create_template_with_limits`] waiting up to `settle_wait` for a reorg's
+/// settling window to close, so tests need not wait the full limit.
+pub(crate) fn create_template_settling_within(
+    chain_state: &ChainState,
+    mempool: &Mempool,
+    block_min_tx_fee: u64,
+    block_max_weight: usize,
+    settle_wait: std::time::Duration,
+) -> BlockTemplate {
+    // Outside a reorg's settling window too: the transactions a reorg
+    // disconnected are back in the mempool only once it closes, and a
+    // template assembled inside it would leave them out (#1455). A long
+    // reorg is waited out for longer than other readers wait (#1506): giving
+    // up here hands out work without fees.
+    let assemble = || {
+        chain_state.coherent_read(|| {
+            assemble_template(
+                chain_state,
+                mempool,
+                true,
+                block_min_tx_fee,
+                block_max_weight,
+            )
+        })
+    };
+    if let Some(template) = chain_state
+        .settled_read_within(settle_wait, assemble)
+        .flatten()
+    {
         return template;
     }
     tracing::warn!(
         target: "mining::template",
-        "chain advanced during every template assembly attempt; \
-         emitting a coinbase-only template rather than one assembled across two chains"
+        "chain moved during every template assembly attempt, or a reorg stayed \
+         unsettled past the wait; emitting a coinbase-only template rather than \
+         one assembled across two chains"
     );
-    assemble_template(chain_state, mempool, false, block_min_tx_fee, block_max_weight)
+    assemble_template(
+        chain_state,
+        mempool,
+        false,
+        block_min_tx_fee,
+        block_max_weight,
+    )
 }
 
 /// One assembly pass. `include_mempool` false yields a coinbase-only template.
@@ -259,7 +371,7 @@ fn assemble_template(
     let tip_hash = chain_state.tip_hash();
     let tip_entry = chain_state.get_block_index(&tip_hash).unwrap();
     let height = tip_entry.height + 1;
-    let subsidy = crate::chain::connect::block_subsidy(chain_state.network, height);
+    let subsidy = crate::chain::connect::block_subsidy(chain_state.chain, height);
 
     // The (height, MTP) this block will be validated under — the MTP
     // context of `height` is the 11 blocks strictly below it, i.e. the
@@ -269,8 +381,16 @@ fn assemble_template(
     // Template assembly is scope-filtered: transactions quarantined `on
     // template` are held but never mined by this node (design §2.4/§3), so
     // they are not candidates.
-    let entries = if include_mempool { mempool.get_template_entries() } else { Vec::new() };
-    let Selection { transactions, total_weight, total_fees } = select_transactions(
+    let entries = if include_mempool {
+        mempool.get_template_entries()
+    } else {
+        Vec::new()
+    };
+    let Selection {
+        transactions,
+        total_weight,
+        total_fees,
+    } = select_transactions(
         chain_state,
         entries,
         height,
@@ -298,7 +418,13 @@ fn assemble_template(
     // Saturating keeps the value in range so the future-block check can do its
     // job on it.
     let now = u32::try_from(crate::time::now_secs()).unwrap_or(u32::MAX);
-    let min_time = minimum_time(template_mtp, height, tip_entry.header.time);
+    let min_time = minimum_time(
+        template_mtp,
+        height,
+        tip_entry.header.time,
+        crate::validation::pow::difficulty_adjustment_interval(chain_state.chain),
+        period_first_time(chain_state, &tip_entry, height),
+    );
     let cur_time = std::cmp::max(now, min_time);
 
     // Difficulty for a block at `cur_time` on this tip — the same computation
@@ -311,12 +437,9 @@ fn assemble_template(
     // A failure means an ancestor the node should hold is missing. Reusing
     // the tip's bits keeps the template well-formed; the block it yields is
     // judged by `accept_block`, which fails closed on the same missing entry.
-    let bits = crate::validation::pow::next_bits(
-        chain_state.network,
-        &tip_entry,
-        cur_time,
-        |hash| chain_state.get_block_index(hash),
-    )
+    let bits = crate::validation::pow::next_bits(chain_state.chain, &tip_entry, cur_time, |hash| {
+        chain_state.get_block_index(hash)
+    })
     .unwrap_or_else(|e| {
         tracing::warn!(
             target: "mining::template",
@@ -331,10 +454,12 @@ fn assemble_template(
 
     // reads them instead of assembling a template of its own.
 
-    LAST_BLOCK_NUM_TXS.store(transactions.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    LAST_BLOCK_NUM_TXS.store(
+        transactions.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     LAST_BLOCK_WEIGHT.store(total_weight as u64, std::sync::atomic::Ordering::Relaxed);
-
 
     // `-blockversion` overrides the computed version on regtest only, as
     // Core's `CreateNewBlock` does under `MineBlocksOnDemand()`.
@@ -419,7 +544,11 @@ pub fn compute_witness_commitment(txs: &[TemplateTx]) -> [u8; 32] {
     // Coinbase wtxid = 0x00...00, then wtxids of included transactions
     let mut hashes: Vec<[u8; 32]> = vec![[0u8; 32]];
     for ttx in txs {
-        hashes.push(ttx.tx.compute_wtxid().to_raw_hash().to_byte_array());
+        hashes.push(
+            crate::validation::decode::wtxid(&ttx.tx)
+                .to_raw_hash()
+                .to_byte_array(),
+        );
     }
     let witness_root = merkle_root(&hashes);
 
@@ -459,8 +588,13 @@ struct Selection {
 /// candidate rather than only the modified ones.
 #[derive(Clone, Copy)]
 struct Package {
-    /// Modified fee (fee + `fee_delta`, floored at zero per transaction).
-    fee: u64,
+    /// Modified fee (fee + `fee_delta`), signed. A `prioritisetransaction`
+    /// delta below a transaction's fee makes its share negative, and that
+    /// negative share counts against every package it is in, as Core's
+    /// signed `CAmount`/`FeeFrac` chunk fees do (`src/node/miner.cpp`,
+    /// `src/util/feefrac.h`, v32.1). Wide enough that summing a package's
+    /// per-transaction `i64` fees cannot overflow.
+    fee: i128,
     weight: u64,
     sigops: u64,
 }
@@ -469,7 +603,7 @@ struct Package {
 /// matches the candidate's current version only while its package is
 /// unchanged; a stale key is skipped when popped.
 struct Ranked {
-    fee: u64,
+    fee: i128,
     weight: u64,
     txid: bitcoin::Txid,
     idx: usize,
@@ -492,8 +626,10 @@ impl Ord for Ranked {
     /// Core's `CompareTxMemPoolEntryByAncestorFee` (`src/txmempool.h`), so the
     /// result does not depend on hash-map iteration order.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let a = self.fee as u128 * other.weight as u128;
-        let b = other.fee as u128 * self.weight as u128;
+        // |fee| < 2^63 per transaction times at most 2^32 of them, times a
+        // weight under 2^32: well inside i128.
+        let a = self.fee * other.weight as i128;
+        let b = other.fee * self.weight as i128;
         a.cmp(&b)
             .then_with(|| other.txid.cmp(&self.txid))
             .then_with(|| other.version.cmp(&self.version))
@@ -543,8 +679,11 @@ fn select_transactions(
     use std::collections::{BinaryHeap, HashMap};
 
     let n = entries.len();
-    let index: HashMap<bitcoin::Txid, usize> =
-        entries.iter().enumerate().map(|(i, (txid, _))| (*txid, i)).collect();
+    let index: HashMap<bitcoin::Txid, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (txid, _))| (*txid, i))
+        .collect();
 
     // Parents among the candidates, and whether each candidate can be mined
     // at all if its parents are.
@@ -586,7 +725,13 @@ fn select_transactions(
                 break;
             };
             if bip68_enforced
-                && !Mempool::bip68_satisfied(chain_state, input.sequence.0, prev_height, height, template_mtp)
+                && !Mempool::bip68_satisfied(
+                    chain_state,
+                    input.sequence.0,
+                    prev_height,
+                    height,
+                    template_mtp,
+                )
             {
                 minable[i] = false;
                 break;
@@ -638,7 +783,10 @@ fn select_transactions(
     let own = |i: usize| -> Package {
         let e = &entries[i].1;
         Package {
-            fee: (e.fee as i64).saturating_add(e.fee_delta).max(0) as u64,
+            // Signed, like Core's `CTxMemPoolEntry::GetModifiedFee`: flooring
+            // a deprioritised parent at zero let a child that does not cover
+            // its delta pull both into the block (#1274).
+            fee: i128::from(e.fee as i64) + i128::from(e.fee_delta),
             // Core's adjusted weight ranks the package and is what the block
             // limit test adds (`TestChunkBlockLimits`); the block's running
             // total below adds each transaction's own weight, as Core's does.
@@ -651,7 +799,7 @@ fn select_transactions(
             let mut p = own(i);
             for &a in &ancestors[i] {
                 let q = own(a);
-                p.fee = p.fee.saturating_add(q.fee);
+                p.fee += q.fee;
                 p.weight = p.weight.saturating_add(q.weight);
                 p.sigops = p.sigops.saturating_add(q.sigops);
             }
@@ -662,7 +810,13 @@ fn select_transactions(
     let mut version = vec![0u32; n];
     let mut heap: BinaryHeap<Ranked> = (0..n)
         .filter(|&i| minable[i])
-        .map(|i| Ranked { fee: package[i].fee, weight: package[i].weight, txid: entries[i].0, idx: i, version: 0 })
+        .map(|i| Ranked {
+            fee: package[i].fee,
+            weight: package[i].weight,
+            txid: entries[i].0,
+            idx: i,
+            version: 0,
+        })
         .collect();
 
     let mut in_block = vec![false; n];
@@ -687,11 +841,14 @@ fn select_transactions(
         }
         let pkg = package[i];
         // `-blockmintxfee`, on the package: a zero-fee parent rides in on its
-        // child's fee, and only a package paying nothing is left out. This is
-        // the best package left, so nothing after it clears the floor either.
-        if block_min_tx_fee > 0
-            && crate::mempool::policy::fee_rate_sat_per_kvb(pkg.fee, pkg.weight) < block_min_tx_fee
-        {
+        // child's fee, and only a package paying less than the floor is left
+        // out. This is the best package left, so nothing after it clears the
+        // floor either. The comparison is Core's signed one (v32.1
+        // `addChunks`: `ByRatio{chunk_feerate_vsize} < ByRatio{block_min_fee_rate}`),
+        // fee/vsize against floor/1000, so a package whose modified fee is
+        // negative stops selection even with the floor at zero.
+        let pkg_vsize = crate::mempool::policy::weight_to_vsize(pkg.weight);
+        if pkg.fee * 1000 < i128::from(block_min_tx_fee) * i128::from(pkg_vsize) {
             break;
         }
         // Both limits refuse a package that would *reach* them, not only one
@@ -716,10 +873,17 @@ fn select_transactions(
         // ancestors than its descendant, so ordering by ancestor count is a
         // valid block order (Core's `SortForBlock`); the txid breaks ties so
         // the order is deterministic.
-        let mut members: Vec<usize> = ancestors[i].iter().copied().filter(|&a| !in_block[a]).collect();
+        let mut members: Vec<usize> = ancestors[i]
+            .iter()
+            .copied()
+            .filter(|&a| !in_block[a])
+            .collect();
         members.push(i);
         members.sort_by(|&a, &b| {
-            ancestors[a].len().cmp(&ancestors[b].len()).then_with(|| entries[a].0.cmp(&entries[b].0))
+            ancestors[a]
+                .len()
+                .cmp(&ancestors[b].len())
+                .then_with(|| entries[a].0.cmp(&entries[b].0))
         });
         for &m in &members {
             in_block[m] = true;
@@ -745,7 +909,7 @@ fn select_transactions(
                     continue;
                 }
                 let q = &mut package[d];
-                q.fee = q.fee.saturating_sub(p.fee);
+                q.fee -= p.fee;
                 q.weight = q.weight.saturating_sub(p.weight);
                 q.sigops = q.sigops.saturating_sub(p.sigops);
                 version[d] = version[d].wrapping_add(1);
@@ -770,15 +934,25 @@ fn select_transactions(
         .map(|m| {
             let (_, e) = entries[m].take().expect("each candidate is selected once");
             total_fees += e.fee;
-            TemplateTx { tx: e.tx, fee: e.fee, weight: e.weight, sigop_cost: e.sigop_cost }
+            TemplateTx {
+                tx: e.tx,
+                fee: e.fee,
+                weight: e.weight,
+                sigop_cost: e.sigop_cost,
+            }
         })
         .collect();
-    Selection { transactions, total_weight, total_fees }
+    Selection {
+        transactions,
+        total_weight,
+        total_fees,
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::chain::Chain;
     use crate::chain::state::AssumeValid;
     use crate::storage::db::InMemoryStore;
     use crate::storage::flatfile::FlatFileManager;
@@ -789,25 +963,41 @@ pub(crate) mod tests {
     fn minimum_time_is_one_past_the_median_off_a_retarget_height() {
         // Parent stamped far ahead of the median: only a retarget height
         // brings it into play.
-        assert_eq!(minimum_time(1_700_000_000, 2015, 1_700_010_000), 1_700_000_001);
-        assert_eq!(minimum_time(1_700_000_000, 2017, 1_700_010_000), 1_700_000_001);
+        assert_eq!(
+            minimum_time(1_700_000_000, 2015, 1_700_010_000, 2016, None),
+            1_700_000_001
+        );
+        assert_eq!(
+            minimum_time(1_700_000_000, 2017, 1_700_010_000, 2016, None),
+            1_700_000_001
+        );
     }
 
     #[test]
     fn minimum_time_at_a_retarget_height_is_at_most_600_s_before_the_parent() {
         use crate::storage::blockindex::{BlockIndexEntry, BlockStatus};
-        use crate::validation::pow::check_difficulty;
         use crate::validation::ValidationError;
+        use crate::validation::pow::check_difficulty;
 
         let mtp = 1_700_000_000;
         let parent_time = mtp + 10_000;
         for height in [2016, 4032] {
-            assert_eq!(minimum_time(mtp, height, parent_time), parent_time - 600);
+            assert_eq!(
+                minimum_time(mtp, height, parent_time, 2016, None),
+                parent_time - 600
+            );
         }
         // The median already above the floor wins.
-        assert_eq!(minimum_time(mtp, 2016, mtp + 300), mtp + 1);
+        assert_eq!(minimum_time(mtp, 2016, mtp + 300, 2016, None), mtp + 1);
         // A parent stamped before 600 s past the epoch does not underflow.
-        assert_eq!(minimum_time(0, 2016, 100), 1);
+        assert_eq!(minimum_time(0, 2016, 100, 2016, None), 1);
+        // Regtest's period is 144 blocks: 144 is a period start there and
+        // not on the other networks.
+        assert_eq!(
+            minimum_time(mtp, 144, parent_time, 144, None),
+            parent_time - 600
+        );
+        assert_eq!(minimum_time(mtp, 144, parent_time, 2016, None), mtp + 1);
 
         // On testnet4 a block stamped at the advertised minimum passes BIP 94,
         // where one stamped at the median plus one is a timewarp.
@@ -823,12 +1013,18 @@ pub(crate) mod tests {
             chainwork: [0u8; 32],
         };
         let mut header = parent_header;
-        header.time = minimum_time(mtp, 2016, parent_time);
-        let res = check_difficulty(&header, &parent, Network::Testnet4, |_| None);
-        assert!(!matches!(res, Err(ValidationError::TimewarpAttack)), "got {res:?}");
+        header.time = minimum_time(mtp, 2016, parent_time, 2016, None);
+        let res = check_difficulty(&header, &parent, Chain::Testnet4, |_| None);
+        assert!(
+            !matches!(res, Err(ValidationError::TimewarpAttack)),
+            "got {res:?}"
+        );
         header.time = mtp + 1;
-        let res = check_difficulty(&header, &parent, Network::Testnet4, |_| None);
-        assert!(matches!(res, Err(ValidationError::TimewarpAttack)), "got {res:?}");
+        let res = check_difficulty(&header, &parent, Chain::Testnet4, |_| None);
+        assert!(
+            matches!(res, Err(ValidationError::TimewarpAttack)),
+            "got {res:?}"
+        );
     }
 
     #[test]
@@ -836,7 +1032,19 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("satd-template-test-{}", std::process::id()));
         let store = Box::new(InMemoryStore::new());
         let flat_files = FlatFileManager::new(&dir.join("blocks")).unwrap();
-        let cs = ChainState::new(store, flat_files, Network::Regtest, Box::new(NoopVerifier), AssumeValid::Disabled, 450, 4, Default::default(), Default::default(), Default::default()).unwrap();
+        let cs = ChainState::new(
+            store,
+            flat_files,
+            Chain::Regtest,
+            Box::new(NoopVerifier),
+            AssumeValid::Disabled,
+            450,
+            4,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
         let mp = Mempool::new(1_000_000, 0);
 
         let template = create_template(&cs, &mp);
@@ -862,14 +1070,18 @@ pub(crate) mod tests {
         let tx = tx_spending(confirmed_prev(0xB2), 50_000, 0x42, 0xffff_ffff, 0);
         mp.insert_tx_weighted_for_test(tx, 100, 400, QuarantineScope::acting());
 
-        let subsidy = crate::chain::connect::block_subsidy(cs.network, cs.tip_height() + 1);
+        let subsidy = crate::chain::connect::block_subsidy(cs.chain, cs.tip_height() + 1);
         let script = bitcoin::ScriptBuf::new();
 
         // The mempool has a fee-paying transaction, so the ordinary template
         // claims strictly more than the subsidy.
         let mined = crate::mining::miner::build_block_to_script(&cs, &mp, script.clone(), None)
             .expect("template block");
-        let normal_claim: u64 = mined.txdata[0].output.iter().map(|o| o.value.to_sat()).sum();
+        let normal_claim: u64 = mined.txdata[0]
+            .output
+            .iter()
+            .map(|o| o.value.to_sat())
+            .sum();
         assert!(
             normal_claim > subsidy,
             "fixture should have a fee-paying mempool tx: {normal_claim} vs {subsidy}"
@@ -879,7 +1091,11 @@ pub(crate) mod tests {
         let generated =
             crate::mining::miner::build_block_to_script(&cs, &mp, script, Some(Vec::new()))
                 .expect("generateblock-style block");
-        let claim: u64 = generated.txdata[0].output.iter().map(|o| o.value.to_sat()).sum();
+        let claim: u64 = generated.txdata[0]
+            .output
+            .iter()
+            .map(|o| o.value.to_sat())
+            .sum();
         assert_eq!(
             claim, subsidy,
             "an explicit transaction list must claim the subsidy alone, not the \
@@ -904,7 +1120,8 @@ pub(crate) mod tests {
         mp.insert_tx_weighted_for_test(tx, 100, 400, QuarantineScope::acting());
 
         let full = assemble_template(&cs, &mp, true, DEFAULT_BLOCK_MIN_TX_FEE, MAX_BLOCK_WEIGHT);
-        let fallback = assemble_template(&cs, &mp, false, DEFAULT_BLOCK_MIN_TX_FEE, MAX_BLOCK_WEIGHT);
+        let fallback =
+            assemble_template(&cs, &mp, false, DEFAULT_BLOCK_MIN_TX_FEE, MAX_BLOCK_WEIGHT);
 
         // Without this the comparison below is vacuous: an empty mempool makes
         // both templates transaction-free and the fallback proves nothing.
@@ -925,7 +1142,7 @@ pub(crate) mod tests {
         assert_eq!(fallback.bits, full.bits);
         assert_eq!(
             fallback.coinbase_value,
-            crate::chain::connect::block_subsidy(cs.network, fallback.height),
+            crate::chain::connect::block_subsidy(cs.chain, fallback.height),
             "no fees, so the coinbase is exactly the subsidy -- a miner that \
              pays itself more than this produces an invalid block",
         );
@@ -954,6 +1171,15 @@ pub(crate) mod tests {
         coins: &[(bitcoin::OutPoint, crate::storage::coinview::Coin)],
         verifier: Box<dyn crate::validation::script::ScriptVerifier>,
     ) -> (ChainState, Mempool, std::path::PathBuf) {
+        make_funded_chain_env(Chain::Regtest, coins, verifier)
+    }
+
+    /// [`make_funded_template_env_with`] on `chain`.
+    pub(crate) fn make_funded_chain_env(
+        chain: Chain,
+        coins: &[(bitcoin::OutPoint, crate::storage::coinview::Coin)],
+        verifier: Box<dyn crate::validation::script::ScriptVerifier>,
+    ) -> (ChainState, Mempool, std::path::PathBuf) {
         use crate::storage::Store as _;
         let dir = std::env::temp_dir().join(format!(
             "satd-template-test-{}-{}",
@@ -975,14 +1201,15 @@ pub(crate) mod tests {
         let cs = ChainState::new(
             store,
             flat_files,
-            Network::Regtest,
+            chain,
             verifier,
             AssumeValid::Disabled,
             450,
-        4,
-        Default::default(),
-        Default::default(),
-            Default::default(),)
+            4,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
         .unwrap();
         let mp = Mempool::new(1_000_000, 0);
         (cs, mp, dir)
@@ -1000,6 +1227,87 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// BIP 54's last block of a period may not precede the period's first:
+    /// the floor rises to that block's time when it is given, and only then.
+    #[test]
+    fn minimum_time_at_a_periods_last_block_is_its_first_blocks_time() {
+        let mtp = 1_700_000_000;
+        assert_eq!(minimum_time(mtp, 2015, mtp, 2016, Some(mtp + 50)), mtp + 50);
+        // The median above it wins.
+        assert_eq!(minimum_time(mtp, 2015, mtp, 2016, Some(mtp - 50)), mtp + 1);
+        assert_eq!(minimum_time(mtp, 2015, mtp, 2016, None), mtp + 1);
+    }
+
+    #[test]
+    fn the_coinbase_is_timelocked_to_the_height_before_under_bip54_only() {
+        assert_eq!(
+            coinbase_lock(Chain::Testnet5, 1),
+            (0, BIP54_COINBASE_SEQUENCE)
+        );
+        assert_eq!(
+            coinbase_lock(Chain::Testnet5, 5_000),
+            (4_999, BIP54_COINBASE_SEQUENCE)
+        );
+        for chain in [
+            Chain::Main,
+            Chain::Testnet3,
+            Chain::Testnet4,
+            Chain::Signet,
+            Chain::Regtest,
+        ] {
+            assert_eq!(coinbase_lock(chain, 5_000), (0, u32::MAX), "{chain:?}");
+        }
+    }
+
+    /// A testnet5 template builds a block that passes every `connect_block`
+    /// rule but proof of work (`TestBlockValidity`), so BIP 54's coinbase
+    /// rules among them; the same block with the coinbase lock time or
+    /// sequence of the other networks does not. `getblocktemplate` says so
+    /// in its rules.
+    #[test]
+    fn a_testnet5_template_block_passes_bip54() {
+        use crate::chain::state::TemplateVerdict;
+        let (cs, mp, dir) = make_funded_chain_env(Chain::Testnet5, &[], Box::new(NoopVerifier));
+        let template = create_template(&cs, &mp);
+        assert_eq!(template.height, 1);
+        let block = crate::mining::miner::unsolved_block(
+            &cs,
+            &template,
+            &bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            template.coinbase_value,
+            Vec::new(),
+        );
+        assert_eq!(block.txdata[0].lock_time.to_consensus_u32(), 0);
+        assert_eq!(block.txdata[0].input[0].sequence.0, 0xffff_fffe);
+        assert!(matches!(
+            cs.check_template_block(&block, false),
+            TemplateVerdict::Valid
+        ));
+        let mut final_sequence = block.clone();
+        final_sequence.txdata[0].input[0].sequence = bitcoin::Sequence::MAX;
+        final_sequence.header.merkle_root = final_sequence.compute_merkle_root().unwrap();
+        match cs.check_template_block(&final_sequence, false) {
+            TemplateVerdict::Invalid(reason) => {
+                assert!(reason.contains("bad-cb-sequence"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let gbt = crate::rpc::mining::get_block_template(&cs, &mp).unwrap();
+        assert_eq!(
+            gbt["rules"],
+            serde_json::json!(["csv", "!segwit", "taproot", "!consensuscleanup"])
+        );
+        let (rcs, rmp, rdir) = make_template_env();
+        let gbt = crate::rpc::mining::get_block_template(&rcs, &rmp).unwrap();
+        assert_eq!(
+            gbt["rules"],
+            serde_json::json!(["csv", "!segwit", "taproot"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+
     #[test]
     fn test_witness_commitment_emitted_for_witness_free_template() {
         // Core emits `default_witness_commitment` on every post-segwit
@@ -1010,12 +1318,18 @@ pub(crate) mod tests {
         let template = create_template(&cs, &mp);
         assert!(template.transactions.is_empty());
         let hex = compute_witness_commitment_hex(&template.transactions);
-        assert!(hex.starts_with("6a24aa21a9ed"), "commitment script header: {hex}");
+        assert!(
+            hex.starts_with("6a24aa21a9ed"),
+            "commitment script header: {hex}"
+        );
         assert_eq!(hex.len(), 38 * 2, "OP_RETURN + 36-byte push: {hex}");
 
         // getblocktemplate carries it (segwit is active from 0 on regtest).
         let gbt = crate::rpc::mining::get_block_template(&cs, &mp).unwrap();
-        assert_eq!(gbt["default_witness_commitment"].as_str(), Some(hex.as_str()));
+        assert_eq!(
+            gbt["default_witness_commitment"].as_str(),
+            Some(hex.as_str())
+        );
     }
 
     #[test]
@@ -1024,7 +1338,7 @@ pub(crate) mod tests {
 
         let template = create_template(&cs, &mp);
         let expected_subsidy =
-            crate::chain::connect::block_subsidy(Network::Regtest, template.height);
+            crate::chain::connect::block_subsidy(Chain::Regtest, template.height);
         // With empty mempool, coinbase_value should equal the subsidy alone
         assert_eq!(template.coinbase_value, expected_subsidy);
         assert_eq!(template.coinbase_value, 50 * 100_000_000);
@@ -1125,8 +1439,16 @@ pub(crate) mod tests {
         mp.set_sigop_cost_for_test(&under, MAX_BLOCK_SIGOPS_COST - COINBASE_SIGOPS_RESERVE - 1);
 
         let template = create_template(&cs, &mp);
-        let txids: Vec<_> = template.transactions.iter().map(|t| t.tx.compute_txid()).collect();
-        assert_eq!(txids, vec![under], "only the transaction that stays under 80,000 fits");
+        let txids: Vec<_> = template
+            .transactions
+            .iter()
+            .map(|t| t.tx.compute_txid())
+            .collect();
+        assert_eq!(
+            txids,
+            vec![under],
+            "only the transaction that stays under 80,000 fits"
+        );
         let total: u64 = template.transactions.iter().map(|t| t.sigop_cost).sum();
         assert!(total + COINBASE_SIGOPS_RESERVE < MAX_BLOCK_SIGOPS_COST);
 
@@ -1145,7 +1467,10 @@ pub(crate) mod tests {
         let parent_txid =
             mp.insert_tx_weighted_for_test(parent, 100, 400, QuarantineScope::acting());
         let child = tx_spending(
-            bitcoin::OutPoint { txid: parent_txid, vout: 0 },
+            bitcoin::OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
             40_000,
             0x32,
             0xffff_ffff,
@@ -1160,8 +1485,14 @@ pub(crate) mod tests {
             .iter()
             .map(|t| t.tx.compute_txid())
             .collect();
-        let p = order.iter().position(|t| *t == parent_txid).expect("parent mined");
-        let c = order.iter().position(|t| *t == child_txid).expect("child mined");
+        let p = order
+            .iter()
+            .position(|t| *t == parent_txid)
+            .expect("parent mined");
+        let c = order
+            .iter()
+            .position(|t| *t == child_txid)
+            .expect("child mined");
         assert!(
             p < c,
             "parent must precede the child it funds (order: {order:?})"
@@ -1183,10 +1514,16 @@ pub(crate) mod tests {
             parent,
             100,
             400,
-            QuarantineScope { relay: false, template: true },
+            QuarantineScope {
+                relay: false,
+                template: true,
+            },
         );
         let child = tx_spending(
-            bitcoin::OutPoint { txid: parent_txid, vout: 0 },
+            bitcoin::OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
             40_000,
             0x34,
             0xffff_ffff,
@@ -1201,7 +1538,10 @@ pub(crate) mod tests {
             .iter()
             .map(|t| t.tx.compute_txid())
             .collect();
-        assert!(!mined.contains(&parent_txid), "quarantined parent is not mined");
+        assert!(
+            !mined.contains(&parent_txid),
+            "quarantined parent is not mined"
+        );
         assert!(
             !mined.contains(&child_txid),
             "child of an unmined mempool parent must be dropped with it"
@@ -1225,8 +1565,7 @@ pub(crate) mod tests {
         let nonfinal_txid =
             mp.insert_tx_weighted_for_test(nonfinal, 50_000, 400, QuarantineScope::acting());
         let fine = tx_spending(confirmed_prev(0xA4), 50_000, 0x36, 0xffff_ffff, 0);
-        let fine_txid =
-            mp.insert_tx_weighted_for_test(fine, 100, 400, QuarantineScope::acting());
+        let fine_txid = mp.insert_tx_weighted_for_test(fine, 100, 400, QuarantineScope::acting());
 
         let template = create_template(&cs, &mp);
         let mined: std::collections::HashSet<_> = template
@@ -1269,7 +1608,10 @@ pub(crate) mod tests {
             !mined.contains(&orphan_txid),
             "a spend of a nonexistent coin must never be templated"
         );
-        assert!(mined.contains(&fine_txid), "the resolvable one is unaffected");
+        assert!(
+            mined.contains(&fine_txid),
+            "the resolvable one is unaffected"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1325,7 +1667,10 @@ pub(crate) mod tests {
         let parent_txid =
             mp.insert_tx_weighted_for_test(parent, 100, 400, QuarantineScope::acting());
         let child = tx_spending(
-            bitcoin::OutPoint { txid: parent_txid, vout: 0 },
+            bitcoin::OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
             40_000,
             0x3C,
             1,
@@ -1357,18 +1702,36 @@ pub(crate) mod tests {
         let (cs, mp, dir) = make_template_env();
 
         let acting = mp.insert_scoped_for_test(1, 100, QuarantineScope::acting());
-        let relay_only =
-            mp.insert_scoped_for_test(2, 100, QuarantineScope { relay: true, template: false });
+        let relay_only = mp.insert_scoped_for_test(
+            2,
+            100,
+            QuarantineScope {
+                relay: true,
+                template: false,
+            },
+        );
         // High fee rate — if scope were ignored it would sort to the top.
-        let template_only =
-            mp.insert_scoped_for_test(3, 100_000, QuarantineScope { relay: false, template: true });
+        let template_only = mp.insert_scoped_for_test(
+            3,
+            100_000,
+            QuarantineScope {
+                relay: false,
+                template: true,
+            },
+        );
 
         let template = create_template(&cs, &mp);
-        let mined: std::collections::HashSet<_> =
-            template.transactions.iter().map(|t| t.tx.compute_txid()).collect();
+        let mined: std::collections::HashSet<_> = template
+            .transactions
+            .iter()
+            .map(|t| t.tx.compute_txid())
+            .collect();
 
         assert!(mined.contains(&acting), "acting tx is mined");
-        assert!(mined.contains(&relay_only), "on-relay tx is still mineable by us");
+        assert!(
+            mined.contains(&relay_only),
+            "on-relay tx is still mineable by us"
+        );
         assert!(
             !mined.contains(&template_only),
             "on-template tx is excluded even at a far higher fee rate"
@@ -1399,7 +1762,10 @@ pub(crate) mod tests {
 
         let template = create_template_with_floor(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE);
         assert!(
-            !template.transactions.iter().any(|t| t.tx.compute_txid() == txid),
+            !template
+                .transactions
+                .iter()
+                .any(|t| t.tx.compute_txid() == txid),
             "a spend of an immature coinbase reached the template"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1425,7 +1791,10 @@ pub(crate) mod tests {
 
         let template = create_template_with_floor(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE);
         assert!(
-            template.transactions.iter().any(|t| t.tx.compute_txid() == txid),
+            template
+                .transactions
+                .iter()
+                .any(|t| t.tx.compute_txid() == txid),
             "an ordinary confirmed spend was not selected"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1447,16 +1816,28 @@ pub(crate) mod tests {
         let at_txid = mp.insert_tx_weighted_for_test(at, 500, 400, QuarantineScope::acting());
 
         let template = create_template_with_floor(&cs, &mp, 5_000);
-        let mined: std::collections::HashSet<_> =
-            template.transactions.iter().map(|t| t.tx.compute_txid()).collect();
-        assert!(!mined.contains(&below_txid), "a transaction under the floor was mined");
-        assert!(mined.contains(&at_txid), "a transaction at the floor was not mined");
+        let mined: std::collections::HashSet<_> = template
+            .transactions
+            .iter()
+            .map(|t| t.tx.compute_txid())
+            .collect();
+        assert!(
+            !mined.contains(&below_txid),
+            "a transaction under the floor was mined"
+        );
+        assert!(
+            mined.contains(&at_txid),
+            "a transaction at the floor was not mined"
+        );
 
         // With the floor off, both are mined — the exclusion above is the
         // floor and not some other selection rule.
         let template = create_template_with_floor(&cs, &mp, 0);
-        let mined: std::collections::HashSet<_> =
-            template.transactions.iter().map(|t| t.tx.compute_txid()).collect();
+        let mined: std::collections::HashSet<_> = template
+            .transactions
+            .iter()
+            .map(|t| t.tx.compute_txid())
+            .collect();
         assert!(mined.contains(&below_txid) && mined.contains(&at_txid));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1484,7 +1865,10 @@ pub(crate) mod tests {
 
         let template = create_template_with_floor(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE);
         assert!(
-            template.transactions.iter().any(|t| t.tx.compute_txid() == txid),
+            template
+                .transactions
+                .iter()
+                .any(|t| t.tx.compute_txid() == txid),
             "the default template floor stranded a transaction the mempool holds"
         );
 
@@ -1494,7 +1878,10 @@ pub(crate) mod tests {
         let free_txid = mp.insert_tx_weighted_for_test(free, 0, 400, QuarantineScope::acting());
         let template = create_template_with_floor(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE);
         assert!(
-            !template.transactions.iter().any(|t| t.tx.compute_txid() == free_txid),
+            !template
+                .transactions
+                .iter()
+                .any(|t| t.tx.compute_txid() == free_txid),
             "a transaction paying nothing was mined"
         );
 
@@ -1514,7 +1901,10 @@ pub(crate) mod tests {
         let parent_txid = parent.compute_txid();
         mp.insert_tx_weighted_for_test(parent, 0, 400, QuarantineScope::acting());
         let child = tx_spending(
-            bitcoin::OutPoint { txid: parent_txid, vout: 0 },
+            bitcoin::OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
             40_000,
             0x56,
             0xffff_ffff,
@@ -1526,9 +1916,15 @@ pub(crate) mod tests {
         // The package is 10_000 sats over 200 vbytes = 50_000 sat/kvB; the
         // parent alone is 0.
         let template = create_template_with_floor(&cs, &mp, 5_000);
-        let mined: std::collections::HashSet<_> =
-            template.transactions.iter().map(|t| t.tx.compute_txid()).collect();
-        assert!(mined.contains(&parent_txid), "the zero-fee parent was dropped");
+        let mined: std::collections::HashSet<_> = template
+            .transactions
+            .iter()
+            .map(|t| t.tx.compute_txid())
+            .collect();
+        assert!(
+            mined.contains(&parent_txid),
+            "the zero-fee parent was dropped"
+        );
         assert!(mined.contains(&child_txid), "the paying child was stranded");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1550,7 +1946,14 @@ pub(crate) mod tests {
 
     /// Insert a transaction spending `prev` with the given fee, weight and
     /// sigop cost; returns its txid.
-    fn put(mp: &Mempool, prev: bitcoin::OutPoint, tag: u8, fee: u64, weight: usize, sigops: u64) -> bitcoin::Txid {
+    fn put(
+        mp: &Mempool,
+        prev: bitcoin::OutPoint,
+        tag: u8,
+        fee: u64,
+        weight: usize,
+        sigops: u64,
+    ) -> bitcoin::Txid {
         use crate::mempool::pool::QuarantineScope;
         let tx = tx_spending(prev, 10_000, tag, 0xffff_ffff, 0);
         let txid = mp.insert_tx_weighted_for_test(tx, fee, weight, QuarantineScope::acting());
@@ -1565,7 +1968,11 @@ pub(crate) mod tests {
     }
 
     fn mined(template: &BlockTemplate) -> Vec<bitcoin::Txid> {
-        template.transactions.iter().map(|t| t.tx.compute_txid()).collect()
+        template
+            .transactions
+            .iter()
+            .map(|t| t.tx.compute_txid())
+            .collect()
     }
 
     /// Every transaction in the template comes after each of its parents that
@@ -1587,7 +1994,9 @@ pub(crate) mod tests {
     /// (62.5 sat/WU) beats the fillers (10 sat/WU) and goes in first.
     #[test]
     fn a_cpfp_child_lifts_its_parent_into_a_full_block() {
-        let fillers: Vec<_> = (0..4u8).map(|i| (confirmed_prev(0x60 + i), coin_at(0))).collect();
+        let fillers: Vec<_> = (0..4u8)
+            .map(|i| (confirmed_prev(0x60 + i), coin_at(0)))
+            .collect();
         let mut coins = fillers.clone();
         coins.push((confirmed_prev(0x6F), coin_at(0)));
         let (cs, mp, dir) = make_funded_template_env(&coins);
@@ -1615,7 +2024,9 @@ pub(crate) mod tests {
     /// brought in half a block of the parent and pushed three fillers out.
     #[test]
     fn a_rich_child_of_a_heavy_cheap_parent_ranks_by_its_package() {
-        let fillers: Vec<_> = (0..4u8).map(|i| (confirmed_prev(0x50 + i), coin_at(0))).collect();
+        let fillers: Vec<_> = (0..4u8)
+            .map(|i| (confirmed_prev(0x50 + i), coin_at(0)))
+            .collect();
         let mut coins = fillers.clone();
         coins.push((confirmed_prev(0x5F), coin_at(0)));
         let (cs, mp, dir) = make_funded_template_env(&coins);
@@ -1629,11 +2040,17 @@ pub(crate) mod tests {
 
         let template = create_template(&cs, &mp);
         let txs = mined(&template);
-        assert!(!txs.contains(&parent) && !txs.contains(&child), "the poor package displaced fillers");
+        assert!(
+            !txs.contains(&parent) && !txs.contains(&child),
+            "the poor package displaced fillers"
+        );
         for t in &filler_txids {
             assert!(txs.contains(t), "filler {t} left out");
         }
-        assert_eq!(template.coinbase_value - crate::chain::connect::block_subsidy(Network::Regtest, 1), 4 * 9_980_000);
+        assert_eq!(
+            template.coinbase_value - crate::chain::connect::block_subsidy(Chain::Regtest, 1),
+            4 * 9_980_000
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1643,7 +2060,9 @@ pub(crate) mod tests {
     /// package clears `-blockmintxfee`; the parent alone would not.
     #[test]
     fn a_zero_fee_parent_and_its_paying_child_are_both_mined_in_a_full_block() {
-        let fillers: Vec<_> = (0..4u8).map(|i| (confirmed_prev(0x80 + i), coin_at(0))).collect();
+        let fillers: Vec<_> = (0..4u8)
+            .map(|i| (confirmed_prev(0x80 + i), coin_at(0)))
+            .collect();
         let mut coins = fillers.clone();
         coins.push((confirmed_prev(0x8F), coin_at(0)));
         let (cs, mp, dir) = make_funded_template_env(&coins);
@@ -1656,7 +2075,10 @@ pub(crate) mod tests {
 
         let template = create_template_with_floor(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE);
         let txs = mined(&template);
-        assert!(txs.contains(&parent) && txs.contains(&child), "the anchor pair was left out: {txs:?}");
+        assert!(
+            txs.contains(&parent) && txs.contains(&child),
+            "the anchor pair was left out: {txs:?}"
+        );
         assert_topological(&template);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1667,7 +2089,9 @@ pub(crate) mod tests {
     /// With the block full it loses to the fillers.
     #[test]
     fn a_low_fee_child_is_not_dragged_in_by_its_parent() {
-        let fillers: Vec<_> = (0..4u8).map(|i| (confirmed_prev(0xA0 + i), coin_at(0))).collect();
+        let fillers: Vec<_> = (0..4u8)
+            .map(|i| (confirmed_prev(0xA0 + i), coin_at(0)))
+            .collect();
         let mut coins = fillers.clone();
         coins.push((confirmed_prev(0xAF), coin_at(0)));
         let (cs, mp, dir) = make_funded_template_env(&coins);
@@ -1681,8 +2105,109 @@ pub(crate) mod tests {
 
         let txs = mined(&create_template(&cs, &mp));
         assert!(txs.contains(&parent));
-        assert!(!txs.contains(&child), "the 0.01 sat/WU child displaced a filler");
+        assert!(
+            !txs.contains(&child),
+            "the 0.01 sat/WU child displaced a filler"
+        );
         assert_eq!(txs.len(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `prioritisetransaction` delta below a parent's fee makes the parent's
+    /// modified fee negative, and Core keeps it signed (`GetModifiedFee`,
+    /// summed into a signed `FeeFrac` chunk fee). A child whose fee does not
+    /// cover that delta leaves the pair's package negative, so Core's
+    /// template holds neither, even with `-blockmintxfee=0` (#1274). Flooring
+    /// the parent's share at zero let the child's fee pull both in.
+    #[test]
+    fn a_child_that_does_not_cover_its_parents_negative_delta_leaves_both_out() {
+        let (cs, mp, dir) = make_funded_template_env(&[
+            (confirmed_prev(0xE0), coin_at(0)),
+            (confirmed_prev(0xE1), coin_at(0)),
+        ]);
+        let parent = put(&mp, confirmed_prev(0xE0), 0xE2, 1_000, 400, 0);
+        let child = put(&mp, out0(parent), 0xE3, 50_000, 400, 0);
+        // Must-include control: unrelated and paying.
+        let control = put(&mp, confirmed_prev(0xE1), 0xE4, 5_000, 400, 0);
+        mp.prioritise_transaction(&parent, -100_000).unwrap();
+
+        let subsidy = crate::chain::connect::block_subsidy(Chain::Regtest, 1);
+        for floor in [DEFAULT_BLOCK_MIN_TX_FEE, 0] {
+            let template = create_template_with_floor(&cs, &mp, floor);
+            let txs = mined(&template);
+            assert!(
+                !txs.contains(&parent),
+                "floor {floor}: the deprioritised parent was mined"
+            );
+            assert!(
+                !txs.contains(&child),
+                "floor {floor}: the child of an uncovered parent was mined"
+            );
+            assert_eq!(txs, vec![control], "floor {floor}");
+            assert_eq!(template.coinbase_value, subsidy + 5_000, "floor {floor}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The control for the case above: a child that does cover its parent's
+    /// negative delta takes both in. The coinbase claims the transactions'
+    /// actual fees, never the modified ones, and each template entry reports
+    /// its actual fee (Core's `vTxFees` is `entry.GetFee()`).
+    #[test]
+    fn a_child_covering_its_parents_negative_delta_mines_both_at_actual_fees() {
+        let (cs, mp, dir) = make_funded_template_env(&[
+            (confirmed_prev(0xE5), coin_at(0)),
+            (confirmed_prev(0xE6), coin_at(0)),
+        ]);
+        let parent = put(&mp, confirmed_prev(0xE5), 0xE7, 1_000, 400, 0);
+        let child = put(&mp, out0(parent), 0xE8, 200_000, 400, 0);
+        let control = put(&mp, confirmed_prev(0xE6), 0xE9, 5_000, 400, 0);
+        mp.prioritise_transaction(&parent, -100_000).unwrap();
+
+        let template = create_template_with_floor(&cs, &mp, 0);
+        let txs = mined(&template);
+        assert!(
+            txs.contains(&parent) && txs.contains(&child),
+            "the covered pair was left out: {txs:?}"
+        );
+        assert!(txs.contains(&control));
+        assert_topological(&template);
+        // The pair is (1_000 - 100_000 + 200_000) / 200 vB = 505 sat/vB, ahead
+        // of the control's 50.
+        assert_eq!(txs, vec![parent, child, control]);
+        let fees: Vec<u64> = template.transactions.iter().map(|t| t.fee).collect();
+        assert_eq!(fees, vec![1_000, 200_000, 5_000]);
+        let subsidy = crate::chain::connect::block_subsidy(Chain::Regtest, 1);
+        assert_eq!(template.coinbase_value, subsidy + 1_000 + 200_000 + 5_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lone transaction deprioritised below zero is left out even with the
+    /// floor off: Core's `ByRatio` comparison is signed, so a negative chunk
+    /// feerate is below a zero `-blockmintxfee`. A zero-fee transaction is
+    /// not below it and still goes in.
+    #[test]
+    fn a_negative_modified_fee_is_below_a_zero_floor() {
+        let (cs, mp, dir) = make_funded_template_env(&[
+            (confirmed_prev(0xEA), coin_at(0)),
+            (confirmed_prev(0xEB), coin_at(0)),
+        ]);
+        let negative = put(&mp, confirmed_prev(0xEA), 0xEC, 1_000, 400, 0);
+        let free = put(&mp, confirmed_prev(0xEB), 0xED, 0, 400, 0);
+        mp.prioritise_transaction(&negative, -1_001).unwrap();
+
+        let txs = mined(&create_template_with_floor(&cs, &mp, 0));
+        assert!(
+            !txs.contains(&negative),
+            "a negative modified fee was mined at floor 0"
+        );
+        assert!(
+            txs.contains(&free),
+            "a zero-fee transaction was left out at floor 0"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1718,13 +2243,26 @@ pub(crate) mod tests {
         ]);
         // Each half fits; the package does not.
         let heavy_parent = put(&mp, confirmed_prev(0xD0), 0xD3, 1, ROOM / 2 + 1_000, 0);
-        let heavy_child = put(&mp, out0(heavy_parent), 0xD4, 900_000_000, ROOM / 2 + 1_000, 0);
+        let heavy_child = put(
+            &mp,
+            out0(heavy_parent),
+            0xD4,
+            900_000_000,
+            ROOM / 2 + 1_000,
+            0,
+        );
         let light = put(&mp, confirmed_prev(0xD1), 0xD5, 1_000, 400, 0);
         let light2 = put(&mp, confirmed_prev(0xD2), 0xD6, 1_000, 400, 0);
 
         let txs = mined(&create_template(&cs, &mp));
-        assert!(!txs.contains(&heavy_child), "a package over the block weight was mined");
-        assert!(txs.contains(&light) && txs.contains(&light2), "selection stopped at the heavy package");
+        assert!(
+            !txs.contains(&heavy_child),
+            "a package over the block weight was mined"
+        );
+        assert!(
+            txs.contains(&light) && txs.contains(&light2),
+            "selection stopped at the heavy package"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1740,7 +2278,10 @@ pub(crate) mod tests {
 
         let template = create_template(&cs, &mp);
         let total: u64 = template.transactions.iter().map(|t| t.sigop_cost).sum();
-        assert!(total + COINBASE_SIGOPS_RESERVE < MAX_BLOCK_SIGOPS_COST, "template carries {total} sigop cost");
+        assert!(
+            total + COINBASE_SIGOPS_RESERVE < MAX_BLOCK_SIGOPS_COST,
+            "template carries {total} sigop cost"
+        );
         let txs = mined(&template);
         assert!(txs.contains(&parent));
         assert!(!txs.contains(&child));
@@ -1770,12 +2311,20 @@ pub(crate) mod tests {
             tx
         };
         let acting = crate::mempool::pool::QuarantineScope::acting;
-        let e = mp.insert_tx_weighted_for_test(two_outputs(confirmed_prev(0xF1), 0xF5), 1, 400, acting());
+        let e = mp.insert_tx_weighted_for_test(
+            two_outputs(confirmed_prev(0xF1), 0xF5),
+            1,
+            400,
+            acting(),
+        );
         let f = put(&mp, out0(e), 0xF6, 1, 400, 0);
         let g = put(&mp, bitcoin::OutPoint { txid: e, vout: 1 }, 0xF8, 1, 400, 0);
         let d_tx = {
             let mut tx = tx_spending(out0(f), 1_000, 0xF7, 0xffff_ffff, 0);
-            tx.input.push(bitcoin::TxIn { previous_output: out0(g), ..tx.input[0].clone() });
+            tx.input.push(bitcoin::TxIn {
+                previous_output: out0(g),
+                ..tx.input[0].clone()
+            });
             tx
         };
         let d = mp.insert_tx_weighted_for_test(d_tx, 80_000, 400, acting());
@@ -1814,22 +2363,42 @@ pub(crate) mod tests {
     /// (188,000); a fourth would make 248,000.
     #[test]
     fn a_template_keeps_to_a_configured_block_max_weight() {
-        let coins: Vec<_> = (0..4u8).map(|i| (confirmed_prev(0x20 + i), coin_at(0))).collect();
+        let coins: Vec<_> = (0..4u8)
+            .map(|i| (confirmed_prev(0x20 + i), coin_at(0)))
+            .collect();
         let (cs, mp, dir) = make_funded_template_env(&coins);
         for (i, (prev, _)) in coins.iter().enumerate() {
             // Distinct fees give a deterministic order; all well above the floor.
-            put(&mp, *prev, 0x30 + i as u8, 600_000 - i as u64 * 1_000, 60_000, 0);
+            put(
+                &mp,
+                *prev,
+                0x30 + i as u8,
+                600_000 - i as u64 * 1_000,
+                60_000,
+                0,
+            );
         }
 
         let capped = create_template_with_limits(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE, 200_000);
-        assert_eq!(capped.transactions.len(), 3, "three fit under the cap, a fourth does not");
+        assert_eq!(
+            capped.transactions.len(),
+            3,
+            "three fit under the cap, a fourth does not"
+        );
         let weight: usize = capped.transactions.iter().map(|t| t.weight).sum();
-        assert!(weight + COINBASE_WEIGHT_RESERVE < 200_000, "template weighs {weight} + the reserve");
-        assert_eq!(select_with_cap(&cs, &mp, 200_000).total_weight, COINBASE_WEIGHT_RESERVE + 180_000);
+        assert!(
+            weight + COINBASE_WEIGHT_RESERVE < 200_000,
+            "template weighs {weight} + the reserve"
+        );
+        assert_eq!(
+            select_with_cap(&cs, &mp, 200_000).total_weight,
+            COINBASE_WEIGHT_RESERVE + 180_000
+        );
 
         // The same mempool at the default cap takes all four: the three above
         // are the cap's doing, not some other rule's.
-        let uncapped = create_template_with_limits(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE, MAX_BLOCK_WEIGHT);
+        let uncapped =
+            create_template_with_limits(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE, MAX_BLOCK_WEIGHT);
         assert_eq!(uncapped.transactions.len(), 4);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1847,11 +2416,34 @@ pub(crate) mod tests {
             (confirmed_prev(0x24), coin_at(0)),
             (confirmed_prev(0x25), coin_at(0)),
         ]);
-        let exact = put(&mp, confirmed_prev(0x24), 0x34, 920_000, CAP - COINBASE_WEIGHT_RESERVE, 0);
-        let under = put(&mp, confirmed_prev(0x25), 0x35, 900_000, CAP - COINBASE_WEIGHT_RESERVE - 1, 0);
+        let exact = put(
+            &mp,
+            confirmed_prev(0x24),
+            0x34,
+            920_000,
+            CAP - COINBASE_WEIGHT_RESERVE,
+            0,
+        );
+        let under = put(
+            &mp,
+            confirmed_prev(0x25),
+            0x35,
+            900_000,
+            CAP - COINBASE_WEIGHT_RESERVE - 1,
+            0,
+        );
 
-        let txs = mined(&create_template_with_limits(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE, CAP));
-        assert_eq!(txs, vec![under], "only the transaction that stays under the cap fits, not {exact}");
+        let txs = mined(&create_template_with_limits(
+            &cs,
+            &mp,
+            DEFAULT_BLOCK_MIN_TX_FEE,
+            CAP,
+        ));
+        assert_eq!(
+            txs,
+            vec![under],
+            "only the transaction that stays under the cap fits, not {exact}"
+        );
         assert_eq!(select_with_cap(&cs, &mp, CAP).total_weight, CAP - 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1867,15 +2459,27 @@ pub(crate) mod tests {
         assert_eq!(clamp_block_max_weight(100), COINBASE_WEIGHT_RESERVE);
         assert_eq!(clamp_block_max_weight(0), COINBASE_WEIGHT_RESERVE);
         assert_eq!(clamp_block_max_weight(200_000), 200_000);
-        assert_eq!(clamp_block_max_weight(MAX_BLOCK_WEIGHT + 1), MAX_BLOCK_WEIGHT);
+        assert_eq!(
+            clamp_block_max_weight(MAX_BLOCK_WEIGHT + 1),
+            MAX_BLOCK_WEIGHT
+        );
 
         let (cs, mp, dir) = make_funded_template_env(&[(confirmed_prev(0x26), coin_at(0))]);
         put(&mp, confirmed_prev(0x26), 0x36, 50_000, 400, 0);
         let cap = clamp_block_max_weight(100);
         let template = create_template_with_limits(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE, cap);
-        assert!(template.transactions.is_empty(), "a 400 WU transaction fit under a 100 WU cap");
-        assert_eq!(template.coinbase_value, crate::chain::connect::block_subsidy(Network::Regtest, 1));
-        assert_eq!(select_with_cap(&cs, &mp, cap).total_weight, COINBASE_WEIGHT_RESERVE);
+        assert!(
+            template.transactions.is_empty(),
+            "a 400 WU transaction fit under a 100 WU cap"
+        );
+        assert_eq!(
+            template.coinbase_value,
+            crate::chain::connect::block_subsidy(Chain::Regtest, 1)
+        );
+        assert_eq!(
+            select_with_cap(&cs, &mp, cap).total_weight,
+            COINBASE_WEIGHT_RESERVE
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1891,8 +2495,14 @@ pub(crate) mod tests {
     fn selection_gives_up_after_1000_failures_at_cores_delta() {
         const CAP: usize = 100_000;
         const HEAVY: u32 = 1_001;
-        let outpoint = |tag: u8, vout: u32| bitcoin::OutPoint { txid: confirmed_prev(tag).txid, vout };
-        let mut coins = vec![(outpoint(0x27, 0), coin_at(0)), (outpoint(0x28, 0), coin_at(0))];
+        let outpoint = |tag: u8, vout: u32| bitcoin::OutPoint {
+            txid: confirmed_prev(tag).txid,
+            vout,
+        };
+        let mut coins = vec![
+            (outpoint(0x27, 0), coin_at(0)),
+            (outpoint(0x28, 0), coin_at(0)),
+        ];
         coins.extend((0..HEAVY).map(|v| (outpoint(0x29, v), coin_at(0))));
         let (cs, mp, dir) = make_funded_template_env(&coins);
 
@@ -1906,8 +2516,17 @@ pub(crate) mod tests {
         // 400 WU at 2.5 sat/WU: ranked last, and fits.
         let light = put(&mp, outpoint(0x28, 0), 0x38, 1_000, 400, 0);
 
-        let txs = mined(&create_template_with_limits(&cs, &mp, DEFAULT_BLOCK_MIN_TX_FEE, CAP));
-        assert_eq!(txs, vec![filler, light], "selection gave up before the package that fits");
+        let txs = mined(&create_template_with_limits(
+            &cs,
+            &mp,
+            DEFAULT_BLOCK_MIN_TX_FEE,
+            CAP,
+        ));
+        assert_eq!(
+            txs,
+            vec![filler, light],
+            "selection gave up before the package that fits"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

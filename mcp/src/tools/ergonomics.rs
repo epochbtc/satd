@@ -39,9 +39,9 @@ pub fn get_metrics_snapshot(ctx: &McpContext) -> String {
         chain_state: ctx.chain_state.clone(),
         mempool: ctx.mempool.clone(),
         peer_manager: ctx.peer_manager.clone(),
-        network: ctx.network,
+        chain: ctx.chain_state.chain,
         start_time: ctx.start_time,
-        version: env!("CARGO_PKG_VERSION"),
+        version: node::VERSION,
         // Mirror the HTTP `/metrics` path: report the node's real
         // address-index state, not a hardcoded "disabled" / zero.
         addr_subs: ctx.addr_subs.clone(),
@@ -54,6 +54,9 @@ pub fn get_metrics_snapshot(ctx: &McpContext) -> String {
         // The MCP context holds no Stratum handle, so the `satd_stratum_*`
         // families are absent here; the HTTP endpoint has them.
         listeners: None,
+        // Per-token usage names the auth file's token ids: operator-only, so
+        // it stays on the HTTP endpoint and out of an MCP client's reach.
+        tokens: None,
     };
     let body = metrics_ctx.render_prometheus();
     let result = json!({
@@ -81,9 +84,9 @@ pub fn get_readiness(ctx: &McpContext) -> String {
         chain_state: ctx.chain_state.clone(),
         mempool: ctx.mempool.clone(),
         peer_manager: ctx.peer_manager.clone(),
-        network: ctx.network,
+        chain: ctx.chain_state.chain,
         start_time: ctx.start_time,
-        version: env!("CARGO_PKG_VERSION"),
+        version: node::VERSION,
         addr_subs: None,
         addr_enabled: false,
         sp_enabled: false,
@@ -94,6 +97,9 @@ pub fn get_readiness(ctx: &McpContext) -> String {
         webhooks: None,
         status: None,
         listeners: None,
+        // Per-token usage names the auth file's token ids: operator-only, so
+        // it stays on the HTTP endpoint and out of an MCP client's reach.
+        tokens: None,
     };
     let (ready, reason) = match metrics_ctx.is_ready() {
         Ok(()) => (true, None),

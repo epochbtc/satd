@@ -53,7 +53,7 @@ Network flag for `satd@<instance>` is resolved in this order:
    with no explicit env var.
 
 Recognized values: `mainnet`, `signet`, `testnet`, `testnet3`,
-`testnet4`, `regtest`. **Anything else fails fast at start** — a
+`testnet4`, `testnet5`, `regtest`. **Anything else fails fast at start** — a
 typo like `satd@singet` will refuse to start rather than silently
 launch mainnet under the wrong datadir name.
 
