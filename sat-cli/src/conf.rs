@@ -131,10 +131,17 @@ impl ConfFile {
                 section = Some(line[1..line.len() - 1].trim().to_string());
                 continue;
             }
-            let (key, value) = match line.split_once('=') {
-                Some((k, v)) => (trim(k), trim(v)),
-                None => (line.clone(), "1".to_string()),
+            // A line without `=` is a parse error, as in Core (and satd).
+            let Some((key, value)) = line.split_once('=') else {
+                let mut err = format!("parse error on line {}: {line}", idx + 1);
+                if let Some(base) = line.strip_prefix("no").filter(|b| !b.is_empty()) {
+                    err.push_str(&format!(
+                        ", if you intended to specify a negated option, use {base}=0 instead"
+                    ));
+                }
+                return Err(err);
             };
+            let (key, value) = (trim(key), trim(value));
             if used_hash && key.contains("rpcpassword") {
                 return Err(format!(
                     "parse error on line {}, using # in rpcpassword can be ambiguous and \
@@ -142,8 +149,21 @@ impl ConfFile {
                     idx + 1
                 ));
             }
-            let map = match &section {
-                Some(s) => file.sections.entry(s.clone()).or_default(),
+            // `regtest.rpcport=` outside a section is `rpcport=` in
+            // `[regtest]`, as Core's `InterpretKey` reads it. Inside a
+            // section, or with a prefix that names no network (as satd), the
+            // key keeps its dot and, being unknown, is ignored.
+            const NETWORKS: &[&str] =
+                &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
+            let (scope, key) = match (&section, key.split_once('.')) {
+                (None, Some((prefix, rest))) if NETWORKS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
+                }
+                (None, Some(("", rest))) => (None, rest.to_string()),
+                _ => (section.clone(), key),
+            };
+            let map = match scope {
+                Some(s) => file.sections.entry(s).or_default(),
                 None => &mut file.global,
             };
             map.entry(key).or_default().push(value);
@@ -244,8 +264,20 @@ pub fn signet_data_dir(challenge_hex: Option<&str>) -> String {
     format!("signet_{}", hex::encode(start))
 }
 
+/// A config-file boolean, read as satd's `conf_bool` reads it: Core's
+/// `InterpretBool` (empty is true, otherwise the leading integer is nonzero,
+/// so `2` and `2x` are true and `abc` is false) plus `true` and `yes`. An
+/// empty `regtest=` selects regtest in both binaries.
 fn is_true(v: &str) -> bool {
-    matches!(v, "1" | "true" | "yes")
+    if matches!(v, "true" | "yes") || v.is_empty() {
+        return true;
+    }
+    let s = v.trim_start();
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].bytes().any(|b| b != b'0')
 }
 
 /// What the command line said, before the config file is consulted.
@@ -259,6 +291,9 @@ pub struct CliConn {
     pub signet: bool,
     pub rpcconnect: Option<String>,
     pub rpcport: Option<u16>,
+    /// `-rpcurl` gives the endpoint: the file's `rpcconnect` and `rpcport`
+    /// are then not read at all, so a bad value there cannot get in the way.
+    pub rpcurl: bool,
     pub rpcuser: Option<String>,
     pub rpcpassword: Option<String>,
     pub rpccookiefile: Option<PathBuf>,
@@ -336,11 +371,12 @@ pub fn resolve(
     let host = cli
         .rpcconnect
         .clone()
-        .or_else(|| from_file("rpcconnect"))
+        .or_else(|| (!cli.rpcurl).then(|| from_file("rpcconnect")).flatten())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
     let port = match cli.rpcport {
         Some(p) => p,
+        None if cli.rpcurl => chain.default_rpc_port(),
         None => match from_file("rpcport") {
             Some(v) => v
                 .parse::<u16>()
@@ -434,6 +470,20 @@ mod tests {
         assert_eq!(c.chain, Chain::Regtest);
         assert_eq!(c.port, 18443);
         assert_eq!(c.creds, Creds::UserPass("user".into(), "gn0cchi".into()));
+    }
+
+    #[test]
+    fn rpcurl_does_not_read_the_files_endpoint() {
+        let body = "regtest=1\nrpcconnect=node.example\nrpcport=notaport\nrpcpassword=p\n";
+        assert!(resolve_str(&CliConn::default(), body).is_err());
+        let cli = CliConn {
+            rpcurl: true,
+            ..Default::default()
+        };
+        let c = resolve_str(&cli, body).unwrap();
+        assert_eq!(c.host, "127.0.0.1");
+        assert_eq!(c.port, Chain::Regtest.default_rpc_port());
+        assert_eq!(c.creds, Creds::UserPass(String::new(), "p".into()));
     }
 
     #[test]
@@ -571,6 +621,28 @@ signetchallenge=51
         );
     }
 
+    /// A chain selector reads as satd's `conf_bool` reads it (#1500): an
+    /// empty `regtest=` selects regtest, as it does in satd and Core.
+    #[test]
+    fn a_chain_selector_reads_like_satds_booleans() {
+        for (body, chain) in [
+            ("regtest=\n", Chain::Regtest),
+            ("signet=2\n", Chain::Signet),
+            ("testnet4=1x\n", Chain::Testnet4),
+            ("regtest=true\n", Chain::Regtest),
+            ("regtest=yes\n", Chain::Regtest),
+            ("regtest=abc\n", Chain::Main),
+            ("regtest=-0\n", Chain::Main),
+            ("regtest=no\n", Chain::Main),
+        ] {
+            assert_eq!(
+                resolve_str(&CliConn::default(), body).unwrap().chain,
+                chain,
+                "{body:?}"
+            );
+        }
+    }
+
     #[test]
     fn chain_selection_from_the_file() {
         for (body, chain) in [
@@ -655,8 +727,8 @@ signetchallenge=51
     }
 
     #[test]
-    fn comments_and_bare_keys() {
-        let body = "# a comment\nregtest\nrpcport=9\nrpcpassword=ab\n";
+    fn comments_are_skipped() {
+        let body = "# a comment\nregtest=1\nrpcport=9\nrpcpassword=ab\n";
         let c = resolve_str(&CliConn::default(), body).unwrap();
         assert_eq!((c.chain, c.port), (Chain::Regtest, 9));
         assert_eq!(c.creds, Creds::UserPass(String::new(), "ab".into()));
@@ -701,5 +773,32 @@ signetchallenge=51
             conf_path(Some(Path::new("/e/x.conf")), d),
             PathBuf::from("/e/x.conf")
         );
+    }
+
+    #[test]
+    fn a_line_without_equals_is_a_parse_error() {
+        let err = ConfFile::parse("regtest=1\nserver\n").unwrap_err();
+        assert_eq!(err, "parse error on line 2: server");
+        let err = ConfFile::parse("nolisten\n").unwrap_err();
+        assert_eq!(
+            err,
+            "parse error on line 1: nolisten, if you intended to specify a negated \
+             option, use listen=0 instead"
+        );
+    }
+
+    #[test]
+    fn a_network_qualified_key_applies_on_its_network_only() {
+        let body = "regtest=1\nregtest.rpcport=19005\nmain.rpcport=19006\n";
+        let c = resolve_str(&CliConn::default(), body).unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Regtest, 19005));
+        let c = resolve_str(&CliConn::default(), "main.rpcport=19006\n").unwrap();
+        assert_eq!((c.chain, c.port), (Chain::Main, 19006));
+        // Inside a section the prefix is not split off; the key is unknown.
+        let c = resolve_str(&CliConn::default(), "[main]\nregtest.rpcport=19007\n").unwrap();
+        assert_eq!(c.port, 8332);
+        // A prefix that names no network is not split off either.
+        let c = resolve_str(&CliConn::default(), "regetst.rpcport=19008\n").unwrap();
+        assert_eq!(c.port, 8332);
     }
 }

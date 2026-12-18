@@ -5,7 +5,9 @@
 pub mod adaptive_cache;
 pub mod bip322;
 pub mod chain;
+pub mod client_limits;
 pub mod diskspace;
+pub mod durable;
 pub mod events;
 pub mod health;
 pub mod http_serve;
@@ -18,6 +20,7 @@ pub mod mining;
 pub mod nap;
 pub mod net;
 pub mod perf;
+pub mod proxy_protocol;
 pub mod rebuild_marker;
 pub mod rpc;
 pub mod shutdown;
@@ -31,6 +34,9 @@ pub mod time;
 pub mod validation;
 pub mod warn_budget;
 pub mod warnings;
+
+#[cfg(test)]
+mod reorg_readd_fixture;
 
 /// The version this build reports: the Cargo.toml version, and for a
 /// development version (`-pre`) the commit it was built from, abbreviated

@@ -148,6 +148,10 @@ subtle = { workspace = true }
 # crypto-provider conflict documented on the `electrum-client` dep above.
 tonic = { workspace = true }
 tokio-stream = { workspace = true }
+# A loopback port that refuses connections yet stays reserved (bound, never
+# listening) for the crawl tests: std's TcpListener always listens. Already in
+# the graph through tokio, so this adds no crate.
+socket2 = "0.6"
 # An independent ZMQ subscriber for the Core-compatible `-zmqpub*` tests
 # (tests/zmq.rs). Already in the graph through satd-events' `zmq` feature.
 zeromq = { workspace = true }

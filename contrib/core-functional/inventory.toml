@@ -596,8 +596,8 @@ status = "run"
 [[test]]
 file = "p2p_blockfilters.py"
 status = "skip"
-reason = "feature-missing"
-note = "measured 2026-09-16: the L60 999-block sync now completes; the test runs to the filter checks and fails 'filter not found for non-active block'. IBD throughput is one fsync per block (#539), which left the sync a few seconds inside the 60s wait. Follow-up: hash-keyed block filters, then #539"
+reason = "core-difference"
+note = "measured 2026-12-03: every filter check passes, the stale-block requests included (hash-keyed filters, #1428); fails at L270, where -peerblockfilters without -blockfilterindex must refuse to start ('Cannot set -peerblockfilters without -blockfilterindex.'). satd turns the index on instead, by design (CORE_DIFFERENCES.md, behavioral defaults: '--peerblockfilters without --blockfilterindex', #1501). Everything before L270 passes; the one check after it (L273, '-blockfilterindex=abc') is not reached, though satd refuses that value with Core's text ('Unknown -blockfilterindex value abc.'). The harness cannot excuse one assertion without patching Core's script, so the row stays skip"
 
 [[test]]
 file = "p2p_blocksonly.py"
@@ -790,25 +790,21 @@ status = "run"
 file = "p2p_private_broadcast.py"
 status = "skip"
 reason = "feature-missing"
-note = "measured 2026-09-15: startup refuses -i2psam; the test uses -privatebroadcast (Core v31) and satd targets Core v30 compatibility, see CORE_DIFFERENCES.md"
+note = "starts with -i2psam: satd has no I2P (CORE_DIFFERENCES.md, private broadcast: Tor only). -privatebroadcast itself is implemented"
 
 [[test]]
 file = "p2p_private_broadcast_cap.py"
 status = "skip"
 reason = "feature-missing"
-note = "measured 2026-11-03 at v32.1: starts nodes with -privatebroadcast, which satd refuses. Follow-up: private broadcast"
+note = "starts with -i2psam to make a private network reachable: satd has no I2P. The queue cap it tests (10,000, -37 \"Private broadcast queue is full\") is implemented and unit-tested"
 
 [[test]]
 file = "p2p_private_broadcast_completion.py"
-status = "skip"
-reason = "feature-missing"
-note = "measured 2026-11-03 at v32.1: starts nodes with -privatebroadcast, which satd refuses. Follow-up: private broadcast"
+status = "run"
 
 [[test]]
 file = "p2p_private_broadcast_retry_v1.py"
-status = "skip"
-reason = "feature-missing"
-note = "measured 2026-09-15: startup refuses -privatebroadcast (Core v31); satd targets Core v30 compatibility, see CORE_DIFFERENCES.md"
+status = "run"
 
 [[test]]
 file = "p2p_seednode.py"
@@ -926,9 +922,7 @@ status = "run"
 
 [[test]]
 file = "rpc_getblockfilter.py"
-status = "skip"
-reason = "feature-missing"
-note = "measured 2026-09-15: L46 getblockfilter answers -5 'filter not found for non-active block': the filter index is keyed by height, not hash. Follow-up: hash-keyed block filters"
+status = "run"
 
 [[test]]
 file = "rpc_getblockfrompeer.py"

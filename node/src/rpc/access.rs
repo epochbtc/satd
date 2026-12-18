@@ -233,8 +233,18 @@ pub fn classify(method: &str) -> Option<RpcAccess> {
         // test harnesses, not a consumer read
         | "syncwithvalidationinterfacequeue"
         // NAP: what this node publishes to its peers is the operator's call.
+        // Off the read-only listener; a bearer token submits with
+        // `nap:submit` (which `rpc:write` implies) and removes with
+        // `rpc:write`.
         | "submitnapattestation"
         | "removenapattestation"
+        // Private broadcast: the queue holds the node's own transactions and
+        // the addresses each went to, which is what the option hides; and
+        // an abort undoes an operator's submission. Off the read-only
+        // listener (which takes submissions) and away from read-only
+        // tokens.
+        | "getprivatebroadcastinfo"
+        | "abortprivatebroadcast"
         // The network survey's records: with `verbose`, the address of every
         // peer the survey reached. An operator's diagnostic, kept off the
         // read-only listener and away from read-only tokens.
@@ -354,6 +364,8 @@ mod tests {
             "getblockfrompeer",
             "getpeersurvey",
             "getpeersurveyuseragents",
+            "getprivatebroadcastinfo",
+            "abortprivatebroadcast",
             "getcrawlnodes",
             "getcrawluseragents",
             "checkcrawlnode",

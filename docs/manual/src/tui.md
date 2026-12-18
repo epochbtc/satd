@@ -244,7 +244,14 @@ Mempool (left half):
 Fees (right half), fee tier estimates from `estimatefees`
 (mempool.space convention):
 
-- **High**: next-block target (1-block confirmation).
+- **High**: next-block target (1-block confirmation), shown as
+  `default / median`, for example `5.0 / 6.0`. The first figure is the
+  node's default answer, the rate at the 75% point of the projected next
+  block (Core's economical); the second is its `conservative` answer, the
+  block's median (or the recent-blocks estimate when that is higher),
+  close to what mempool.space quotes as high priority.
+  The bar is the default. A node that gives no median shows the default
+  alone.
 - **Medium**: about 30 minutes (3-block target).
 - **Low**: about 1 hour (6-block target).
 - **None**: economy / min-relay floor.
@@ -517,7 +524,13 @@ Network survey:
   blocks) followed by its claimed ones (dark shade): those no handshake
   row matched whose user agent names the family. `unknown` is a handshake
   that matched no family under a user agent that names none. Fake and
-  closed-early addresses (below) are in no bar.
+  closed-early addresses (below) are in no family's bar.
+- **(fake)** and **(closed early)**: after the family bars, a red row for the
+  fake addresses and a grey one for the closed-early addresses, in
+  parentheses because neither is a family or a user agent, each
+  with its count and share, where there are any. They are in the
+  address count, so with them the shares add up to 100 %. A node from
+  before these counts gets neither row.
 - **non-Core**: the share whose handshake matched a family other than
   Core's. Core's forks, Knots among them, share its networking code and
   count as Core; `unknown` and claimed families are not counted.
@@ -592,9 +605,15 @@ Network crawl:
 - The crawl's state: **running**; **held**, with each reason (initial
   block download, `-connect`, networking off), when no session may
   start; or **stopped**, after a panic in a crawl task.
-- `21,000 reachable`: the addresses with a completed handshake inside
-  the liveness window (`-crawlliveness`), the crawl's count of the
-  reachable network.
+- `23,400 in census`: the nodes of the last completed
+  [census pass](./crawl.md#census-passes), every node reached during one
+  pass over the whole book; the bars below and the Crawl detail panel
+  count the same nodes. Before a pass completes it reads
+  `21,000 reachable`, the addresses with a completed handshake inside the
+  reachable window (`-crawlreachablefor`), and the counts are of those.
+- With a census, one line: the pass the counts are of and how long it
+  took, the live count (reachable within `-crawlreachablefor`), and how far
+  the pass under way is, as `pass 3, 4.4 h; live 7,241; pass 4 25 %`.
 - One bar per family, the 8 largest, then "other", each with its count
   after the name and its share of the reachable addresses, and the **non-Core** share, counted as in
   the survey row. As in the survey row, a bar is the family's observed
@@ -602,7 +621,9 @@ Network crawl:
   row matched whose user agent names the family (`claimed` in
   `getcrawlinfo`); the share is of both. The `unknown` bar holds only the
   addresses no family is named for, and fake and closed-early addresses
-  are in no bar. The non-Core share counts observed families only.
+  are in no family's bar: each has a row of its own after the family
+  bars where there are any, as in the survey row, since the reachable
+  count includes them. The non-Core share counts observed families only.
 - **unknown user agents**: the five most common user agents of the
   addresses in the `unknown` bar, each with its count, then `other` for
   the rest; `(none)` for an address with no observation yet, `(empty)`

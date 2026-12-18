@@ -1570,6 +1570,92 @@ async fn grpc_auth_matrix() {
     );
 }
 
+/// `--events-grpc-local-bind` beside a TLS main listener: the local listener
+/// is reported by `getserverstatus` as `events_grpc_local`, serves plain h2c
+/// under the same bearer auth, and carries the live stream, while the main
+/// listener keeps refusing plain h2c (it still terminates TLS). A node
+/// without the flag reports `events_grpc_local: null`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_local_bind_serves_plain_beside_a_tls_listener() {
+    let fixture = write_authfile(&[TokenSpec {
+        id: "sub",
+        token: "tok-local",
+        capabilities: &["stream:subscribe"],
+        rate_limit: None,
+        watch_quota: None,
+    }]);
+    let tls_dir = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+    let cert_path = tls_dir.path().join("events.crt");
+    let key_path = tls_dir.path().join("events.key");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    let sn = start_streaming_args(
+        vec![
+            format!("--authfile={}", fixture.authfile.display()),
+            "--events-grpc-auth=1".into(),
+            format!("--events-grpc-tls-cert={}", cert_path.display()),
+            format!("--events-grpc-tls-key={}", key_path.display()),
+            "--events-grpc-local-bind=127.0.0.1:0".into(),
+        ],
+        vec![],
+    )
+    .await;
+    let status = tokio::task::block_in_place(|| sn.node.rpc_call("getserverstatus")).unwrap();
+    let binds = &status["result"]["events_grpc_local"]["binds"];
+    let local_port: u16 = binds[0]
+        .as_str()
+        .and_then(|b| b.rsplit_once(':'))
+        .and_then(|(_, p)| p.parse().ok())
+        .unwrap_or_else(|| panic!("events_grpc_local not reported: {status}"));
+    assert_eq!(binds.as_array().map(Vec::len), Some(1), "{status}");
+    assert_ne!(local_port, sn.grpc_port());
+
+    // Same auth on the local listener: no token is refused.
+    let mut anon = GrpcStreamClient::try_connect_with_token(local_port, None)
+        .await
+        .expect("tcp connect");
+    assert!(
+        anon.try_subscribe(0).await.is_err(),
+        "anonymous Subscribe refused on the local listener"
+    );
+
+    // A stream:subscribe token opens a live stream over plain h2c.
+    let mut client = GrpcStreamClient::connect_with_token(local_port, "tok-local").await;
+    let mut stream = client.subscribe(0, None).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let rpc = sn.node.rpc_handle();
+    let addr = mine_addr(0x23);
+    tokio::task::spawn_blocking(move || rpc.mine(1, &addr))
+        .await
+        .unwrap();
+    let ev = next_event_matching(&mut stream, 15, |b| matches!(b, Body::Chain(_))).await;
+    assert!(matches!(ev.body, Some(Body::Chain(_))));
+
+    // The main listener still speaks only TLS: plain h2c gets no stream.
+    let main_port = sn.grpc_port();
+    let plain_main = async {
+        let mut c = GrpcStreamClient::try_connect_with_token(main_port, Some("tok-local"))
+            .await
+            .ok()?;
+        c.try_subscribe(0).await.ok()
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), plain_main)
+            .await
+            .ok()
+            .flatten()
+            .is_none(),
+        "plain h2c must not be served on the TLS main listener"
+    );
+
+    // Without the flag nothing changes: no local listener is reported.
+    let plain = start_streaming_args(vec![], vec![]).await;
+    let status = tokio::task::block_in_place(|| plain.node.rpc_call("getserverstatus")).unwrap();
+    assert!(status["result"]["events_grpc_local"].is_null(), "{status}");
+    assert!(status["result"]["events_grpc"]["bind"].is_string());
+}
+
 /// WS events auth: missing token rejected at the upgrade, valid token accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_auth_matrix() {

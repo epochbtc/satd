@@ -412,9 +412,11 @@ fn a_stored_copy_that_fails_check_block_is_refused_and_reported() {
     // times start from now), so a fixed byte would be no change in one run
     // of 256.
     let at = spans[1].offset + 6;
-    let flipped = on_disk(&cs, &hash)[at] ^ 0xff;
+    let original = on_disk(&cs, &hash);
+    let flipped = original[at] ^ 0xff;
     write_on_disk(&cs, &hash, at, &[flipped]);
     let before = on_disk(&cs, &hash);
+    assert_ne!(before, original, "fixture: the stored copy is corrupted");
 
     match cs.strip_block(&hash, THRESHOLD) {
         Err(StripError::Corrupt { detail, .. }) => {

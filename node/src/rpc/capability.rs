@@ -92,6 +92,11 @@ fn required_capability(method: &str) -> Capability {
         // `raw=true` (addresses) to a principal without `rpc:write`
         // ([`raw_export_allowed`]). `rpc:write` implies it.
         "dumpcrawlsnapshot" => Capability::CrawlExport,
+        // One signed NAP attestation, verified before it is stored or
+        // relayed: its own capability, so a site's gateway can submit its
+        // visitors' attestations without node control. Removing one and the
+        // snapshot methods stay `rpc:write`. `rpc:write` implies it.
+        "submitnapattestation" => Capability::NapSubmit,
         _ => match classify(method) {
             Some(RpcAccess::Read) => Capability::RpcRead,
             // Handing a transaction to the mempool is its own capability so a
@@ -979,6 +984,75 @@ mod tests {
         ] {
             let (svc, dispatched) = filter();
             let rp = svc.call(req_with(method, Some(token(export)))).await;
+            assert!(rp.is_error(), "{method}");
+            assert_eq!(dispatched.load(Ordering::SeqCst), 0, "{method}");
+        }
+    }
+
+    /// `submitnapattestation` takes `nap:submit`, which `rpc:write`
+    /// implies: a read-only, submit or crawl token is refused (naming the
+    /// capability); a NAP submit token and a write token reach it. A NAP
+    /// submit token reaches nothing else: no read, not the other NAP
+    /// methods, no control.
+    #[tokio::test]
+    async fn submitnapattestation_takes_nap_submit() {
+        assert_eq!(
+            required_capability("submitnapattestation"),
+            Capability::NapSubmit
+        );
+        let token = |caps: CapabilitySet| {
+            Principal::token(
+                Arc::from("t"),
+                caps,
+                None,
+                None,
+                Principal::operator().accounting().clone(),
+            )
+        };
+        let nap = CapabilitySet::EMPTY.with(Capability::NapSubmit);
+        let check = CapabilitySet::EMPTY.with(Capability::CrawlCheck);
+        let export = CapabilitySet::EMPTY.with(Capability::CrawlExport);
+        let write = CapabilitySet::EMPTY.with(Capability::RpcWrite);
+        for denied in [
+            read_only_token(),
+            submit_token(),
+            token(check),
+            token(export),
+        ] {
+            let (svc, dispatched) = filter();
+            let rp = svc
+                .call(req_with("submitnapattestation", Some(denied)))
+                .await;
+            assert!(rp.is_error());
+            assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+            let text = rp.as_json().get().to_string();
+            assert!(
+                text.contains("-32004") && text.contains("nap:submit"),
+                "{text}"
+            );
+        }
+        for caps in [nap, write] {
+            let (svc, dispatched) = filter();
+            let rp = svc
+                .call(req_with("submitnapattestation", Some(token(caps))))
+                .await;
+            assert!(rp.is_success(), "{caps:?}: {}", rp.as_json().get());
+            assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+        }
+        for method in [
+            "getblockcount",
+            "listnapattestations",
+            "getnapreport",
+            "removenapattestation",
+            "exportnapsnapshot",
+            "replaynapsnapshot",
+            "createnapattestation",
+            "sendrawtransaction",
+            "checkcrawlnode",
+            "stop",
+        ] {
+            let (svc, dispatched) = filter();
+            let rp = svc.call(req_with(method, Some(token(nap)))).await;
             assert!(rp.is_error(), "{method}");
             assert_eq!(dispatched.load(Ordering::SeqCst), 0, "{method}");
         }

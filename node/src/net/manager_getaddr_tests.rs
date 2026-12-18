@@ -870,3 +870,129 @@ fn discover_skips_hidden_links_bad_reports_and_yields_to_externalip() {
     let got: Vec<SocketAddr> = a.iter().filter_map(|(_, x)| x.socket_addr().ok()).collect();
     assert_eq!(got, vec![external], "-externalip wins over the report");
 }
+
+/// An `addr` message entry from inbound peer `id` at `peer_ip`, dated
+/// `time`, with the addr permission so the rate limit stays out of the way.
+fn gossip(pm: &PeerManager, id: PeerId, peer_ip: [u8; 4], entries: &[(u32, SocketAddr)]) {
+    use bitcoin::p2p::{Address, ServiceFlags};
+    if !pm.peers.read().contains_key(&id) {
+        let mut info = peer(id, SocketAddr::from((peer_ip, 50000)), Direction::Inbound);
+        info.permissions.addr = true;
+        std::mem::forget(add_peer(pm, info));
+    }
+    let msg = NetworkMessage::Addr(
+        entries
+            .iter()
+            .map(|(t, a)| {
+                (
+                    *t,
+                    Address::new(a, ServiceFlags::NETWORK | ServiceFlags::WITNESS),
+                )
+            })
+            .collect(),
+    );
+    pm.handle_message(id, msg, InFlight::adopt(None));
+}
+
+fn book_seen(pm: &PeerManager, a: SocketAddr) -> u64 {
+    pm.addrman
+        .read()
+        .get(&PeerAddr::Socket(a))
+        .expect("in the book")
+        .last_seen
+}
+
+/// #1421: an address is dated by the time its `addr` entry gave it, less
+/// Core's two-hour penalty for one heard of from another peer; a time in
+/// the future, or before 1973, reads as five days ago; a self-announcement
+/// takes no penalty. Perturbation: date entries `now` again and the
+/// three-day-old address reads as just seen.
+#[test]
+fn a_gossiped_address_keeps_the_time_the_message_gave_it() {
+    const H: u64 = 60 * 60;
+    const D: u64 = 24 * H;
+    let (pm, _dir) = mk_pm();
+    let now = now_unix_secs();
+    let old = SocketAddr::from(([1, 2, 3, 4], 8333));
+    let future = SocketAddr::from(([1, 3, 3, 4], 8333));
+    let ancient = SocketAddr::from(([1, 4, 3, 4], 8333));
+    let own = SocketAddr::from(([1, 5, 3, 4], 8333));
+    gossip(
+        &pm,
+        1,
+        [9, 9, 9, 9],
+        &[
+            ((now - 3 * D) as u32, old),
+            ((now + 20 * 60) as u32, future),
+            (99_999_999, ancient),
+        ],
+    );
+    gossip(&pm, 2, [1, 5, 3, 4], &[((now - 3 * D) as u32, own)]);
+    let near = |got: u64, want: u64| got.abs_diff(want) <= 5;
+    assert!(near(book_seen(&pm, old), now - 3 * D - 2 * H));
+    assert!(near(book_seen(&pm, future), now - 5 * D - 2 * H));
+    assert!(near(book_seen(&pm, ancient), now - 5 * D - 2 * H));
+    assert!(near(book_seen(&pm, own), now - 3 * D));
+}
+
+/// #1421: a known address's time moves forward only once an announcement
+/// is past the update interval, an hour for an address seen in the last
+/// day and a day otherwise, and never back. Perturbation: always take the
+/// newer time and the half-hour step moves it.
+#[test]
+fn a_known_address_is_refreshed_only_past_the_update_interval() {
+    const H: u64 = 60 * 60;
+    const D: u64 = 24 * H;
+    let (pm, _dir) = mk_pm();
+    let now = now_unix_secs();
+    let a = SocketAddr::from(([1, 2, 3, 4], 8333));
+    // Self-announced, so no penalty muddies the arithmetic.
+    let src = [1, 2, 3, 4];
+    gossip(&pm, 1, src, &[((now - 2 * H) as u32, a)]);
+    assert_eq!(book_seen(&pm, a), now - 2 * H);
+    // Half an hour newer, online: inside the one-hour interval.
+    gossip(&pm, 1, src, &[((now - 90 * 60) as u32, a)]);
+    assert_eq!(book_seen(&pm, a), now - 2 * H);
+    // Older: never back.
+    gossip(&pm, 1, src, &[((now - 5 * H) as u32, a)]);
+    assert_eq!(book_seen(&pm, a), now - 2 * H);
+    // Past the interval: moves.
+    gossip(&pm, 1, src, &[(now as u32, a)]);
+    assert_eq!(book_seen(&pm, a), now);
+
+    // Offline (announced over a day ago): a day's interval.
+    let b = SocketAddr::from(([1, 7, 3, 4], 8333));
+    let src_b = [1, 7, 3, 4];
+    gossip(&pm, 3, src_b, &[((now - 10 * D) as u32, b)]);
+    gossip(&pm, 3, src_b, &[((now - 9 * D - 2 * H) as u32, b)]);
+    assert_eq!(book_seen(&pm, b), now - 10 * D);
+    gossip(&pm, 3, src_b, &[((now - 8 * D) as u32, b)]);
+    assert_eq!(book_seen(&pm, b), now - 8 * D);
+}
+
+/// A gossiped IPv4-mapped IPv6 address is the IPv4 address, one book entry
+/// per host, as Core's `CNetAddr` holds it. rust-bitcoin reads a legacy
+/// `addr` entry so already; an `addrv2` `IPv6` entry it does not.
+/// Perturbation: drop the normalization and the mapped form gets an entry
+/// of its own.
+#[test]
+fn a_gossiped_mapped_address_is_its_ipv4_address() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message};
+    let (pm, _dir) = mk_pm();
+    gossip(&pm, 1, [9, 9, 9, 9], &[]);
+    let v4 = std::net::Ipv4Addr::new(1, 2, 3, 4);
+    let msg = NetworkMessage::AddrV2(vec![AddrV2Message {
+        time: now_unix_secs() as u32,
+        services: bitcoin::p2p::ServiceFlags::NETWORK,
+        addr: AddrV2::Ipv6(v4.to_ipv6_mapped()),
+        port: 8333,
+    }]);
+    pm.handle_message(1, msg, InFlight::adopt(None));
+    let book = pm.addrman.read();
+    assert!(
+        book.get(&PeerAddr::Socket(SocketAddr::from((v4, 8333))))
+            .is_some()
+    );
+    let mapped = SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), 8333);
+    assert!(book.get(&PeerAddr::Socket(mapped)).is_none());
+}

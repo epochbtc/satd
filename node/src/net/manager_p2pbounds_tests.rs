@@ -166,6 +166,8 @@ fn headers_past_max_headers_results_are_misbehaviour() {
             let mut h = genesis;
             h.prev_blockhash = parent;
             h.time = genesis.time + 1 + i;
+            // Past the BIP 34/65/66 heights a version-1 header is invalid.
+            h.version = bitcoin::block::Version::from_consensus(4);
             while crate::validation::pow::check_proof_of_work(&h).is_err() {
                 h.nonce += 1;
             }
@@ -948,6 +950,372 @@ mod bip157 {
         index.open();
     }
 
+    /// A complete index whose every filter is `.0` bytes long: mainnet's
+    /// recent filters run to about 20-30 KB.
+    struct SizedFilters(usize);
+
+    impl FilterIndex for SizedFilters {
+        fn filter_at(&self, _: u8, h: u32) -> Result<Vec<u8>, IndexError> {
+            Ok(vec![h as u8; self.0])
+        }
+        fn header_at(&self, _: u8, _: u32) -> Result<[u8; 32], IndexError> {
+            Ok([0u8; 32])
+        }
+        fn headers_range(&self, _: u8, _: u32, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn checkpoints_to(&self, _: u8, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn is_complete(&self) -> bool {
+            true
+        }
+    }
+
+    /// Bytes queued to peers `ids` and not yet written.
+    fn queued_to(pm: &PeerManager, ids: impl IntoIterator<Item = PeerId>) -> usize {
+        ids.into_iter()
+            .filter_map(|id| pm.peer_sender(id))
+            .map(|s| s.queue().queued_bytes())
+            .sum()
+    }
+
+    /// Many peers each ask for more filters than a send buffer holds and
+    /// stop reading. Between them they hold no more than the reply budget;
+    /// before it, each held a send buffer and a chunk, without limit over
+    /// all peers (#1454). Another peer's request then waits rather than
+    /// adding to that, and is answered once stalled peers go.
+    #[tokio::test]
+    async fn stalled_peers_are_held_to_the_reply_budget() {
+        use crate::net::filter_serve::FILTER_REPLY_BUDGET;
+        let (pm, _dir) = mk_pm();
+        pm.set_filter_index(Arc::new(SizedFilters(25_000)), true);
+        // 60 filters of 25 KB: 1.5 MB a reply, more than a send buffer.
+        let chain = mine_big(&pm, 60, 1);
+        let stalled: Vec<PeerId> = (1..=40).collect();
+        // Never read: the write loop never takes anything off.
+        let mut rxs = Vec::new();
+        for &id in &stalled {
+            rxs.push(add_peer(&pm, id, addr(id as u8), 256));
+            deliver(&pm, id, cfilters(1, chain[59]));
+        }
+        assert_eq!(pm.filter_queues.budget_total(), FILTER_REPLY_BUDGET);
+        until("the stalled peers use the budget up", || {
+            pm.filter_queues.budget_in_use() + 2 * 256 * 1024 > FILTER_REPLY_BUDGET
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = queued_to(&pm, stalled.iter().copied());
+        assert!(
+            held <= FILTER_REPLY_BUDGET,
+            "{held} bytes queued to stalled peers, over the {FILTER_REPLY_BUDGET}-byte budget"
+        );
+        assert!(
+            held > FILTER_REPLY_BUDGET / 2,
+            "the budget, not something else, is what stopped them: {held}"
+        );
+
+        let mut light = add_peer(&pm, 100, addr(100), 256);
+        deliver(&pm, 100, cfheaders(1, chain[59]));
+        let early = tokio::time::timeout(Duration::from_millis(300), light.recv()).await;
+        assert!(early.is_err(), "served from a spent budget: {early:?}");
+
+        // Stalled peers go one at a time. The budget is handed out in the
+        // order it was asked for, so the stalled peers still waiting take
+        // what the first to go free; once they have their fill, the light
+        // client's request is answered.
+        let mut gone = 0;
+        let answer = loop {
+            assert!(gone < stalled.len(), "never answered");
+            pm.disconnect_peer(stalled[gone], "test");
+            gone += 1;
+            if let Ok(msg) = tokio::time::timeout(Duration::from_millis(500), light.recv()).await {
+                break msg.expect("the queue is open");
+            }
+            assert!(queued_to(&pm, stalled.iter().copied()) <= FILTER_REPLY_BUDGET);
+        };
+        match answer {
+            NetworkMessage::CFHeaders(h) => assert_eq!(h.filter_hashes.len(), 60),
+            other => panic!("expected cfheaders, got {other:?}"),
+        }
+        assert!(
+            gone < stalled.len(),
+            "answered while stalled peers still hold the budget ({gone} gone)"
+        );
+        assert!(queued_to(&pm, stalled.iter().copied()) <= FILTER_REPLY_BUDGET);
+
+        // The budget comes back as peers go.
+        for &id in &stalled[gone..] {
+            pm.disconnect_peer(id, "test");
+        }
+        pm.peer_sender(100).unwrap().queue().sent(usize::MAX);
+        until("the budget is given back", || {
+            pm.filter_queues.budget_in_use() == 0
+        })
+        .await;
+    }
+
+    /// Peers spend the budget while each is still under its send-buffer
+    /// limit, so every worker parks waiting for more with part of the
+    /// budget in hand; then the peers read again. What they drain goes back
+    /// to the budget while the workers wait, and every reply completes
+    /// without a peer leaving. Parked workers never gave back what drained,
+    /// so serving stopped until a peer disconnected.
+    #[tokio::test]
+    async fn parked_workers_give_back_what_their_peers_drain() {
+        use crate::net::filter_serve::{FilterQueues, MIN_FILTER_REPLY_BUDGET};
+        let (pm, _dir) = mk_pm();
+        let chain = mine_big(&pm, 200, 1);
+        let queues = FilterQueues::with_limits(4, MIN_FILTER_REPLY_BUDGET);
+        let mut peers = Vec::new();
+        for id in 1..=4 as PeerId {
+            let (tx, rx) = mpsc::channel::<NetworkMessage>(256);
+            let sender = crate::net::send_queue::PeerSender::from(tx);
+            let queue = sender.queue().clone();
+            let job = crate::net::filter_serve::FilterJob {
+                request: crate::net::filter_serve::FilterRequest {
+                    kind: crate::net::filter_serve::FilterRequestKind::CFilters,
+                    filter_type: 0,
+                    start_height: 1,
+                    stop_height: 200,
+                    stop_hash: chain[199],
+                },
+                index: Arc::new(SizedFilters(25_000)),
+                ticket: crate::net::filter_serve::Ticket {
+                    in_flight: InFlight::adopt(None),
+                    hold: crate::net::filter_serve::ReadHold::adopt(None),
+                },
+            };
+            queues
+                .push(id, job, &pm.chain_state, || Some(sender))
+                .unwrap();
+            peers.push((rx, queue));
+        }
+        until("the budget is spent", || {
+            queues.budget_in_use() + 256 * 1024 > queues.budget_total()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            peers.iter().all(|(_, q)| !q.over_limit()),
+            "every peer is under its own limit: the workers wait on the budget"
+        );
+
+        // Every peer reads again: each gets all 200 filters.
+        let readers: Vec<_> = peers
+            .into_iter()
+            .map(|(mut rx, queue)| {
+                tokio::spawn(async move {
+                    for _ in 0..200 {
+                        let msg = reply(&mut rx).await;
+                        queue.sent(queued_size(&msg));
+                    }
+                })
+            })
+            .collect();
+        for r in readers {
+            r.await.expect("every reply completes");
+        }
+        until("the budget is given back", || queues.budget_in_use() == 0).await;
+    }
+
+    /// A peer that reads its replies gives its part of the budget back as
+    /// they are written, so one peer can be served far more than the budget
+    /// over time.
+    #[tokio::test]
+    async fn a_reading_peer_gets_more_than_the_budget_over_time() {
+        use crate::net::filter_serve::{FilterQueues, MIN_FILTER_REPLY_BUDGET};
+        let (pm, _dir) = mk_pm();
+        let chain = mine_big(&pm, 200, 1);
+        let queues = FilterQueues::with_limits(1, MIN_FILTER_REPLY_BUDGET);
+        let (tx, mut rx) = mpsc::channel::<NetworkMessage>(256);
+        let sender = crate::net::send_queue::PeerSender::from(tx);
+        let job = crate::net::filter_serve::FilterJob {
+            request: crate::net::filter_serve::FilterRequest {
+                kind: crate::net::filter_serve::FilterRequestKind::CFilters,
+                filter_type: 0,
+                start_height: 1,
+                stop_height: 200,
+                stop_hash: chain[199],
+            },
+            index: Arc::new(SizedFilters(25_000)),
+            ticket: crate::net::filter_serve::Ticket {
+                in_flight: InFlight::adopt(None),
+                hold: crate::net::filter_serve::ReadHold::adopt(None),
+            },
+        };
+        let queue = sender.queue().clone();
+        queues
+            .push(1, job, &pm.chain_state, || Some(sender))
+            .unwrap();
+        // 200 filters of 25 KB: 5 MB, over three times the budget.
+        let mut got = 0;
+        while got < 200 {
+            let msg = reply(&mut rx).await;
+            assert!(queues.budget_in_use() <= queues.budget_total());
+            queue.sent(queued_size(&msg));
+            got += 1;
+        }
+        until("the budget is given back", || queues.budget_in_use() == 0).await;
+    }
+
+    /// The measurements behind `FILTER_REPLY_BUDGET` and
+    /// `MAX_CONCURRENT_READS` (#1454), on a regtest chain of 1000 blocks
+    /// whose filters are `FILTER_BYTES` each, about a recent mainnet
+    /// block's. Prints a table; asserts nothing. Run with
+    /// `cargo test -p node --features block-filter-index --release --
+    /// --ignored --nocapture measure_filter_serving`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a measurement, not a test"]
+    async fn measure_filter_serving() {
+        use crate::net::filter_serve::{FILTER_REPLY_BUDGET, FilterQueues, FilterRequestKind};
+        const FILTER_BYTES: usize = 25_000;
+        const HEIGHTS: usize = 1000;
+        let (pm, _dir) = mk_pm();
+        let chain = mine_big(&pm, HEIGHTS, 1);
+        let index: Arc<dyn FilterIndex> = Arc::new(SizedFilters(FILTER_BYTES));
+        let stop_hash = chain[HEIGHTS - 1];
+        let job = move |kind| crate::net::filter_serve::FilterJob {
+            request: crate::net::filter_serve::FilterRequest {
+                kind,
+                filter_type: 0,
+                start_height: 1,
+                stop_height: HEIGHTS as u32,
+                stop_hash,
+            },
+            index: Arc::clone(&index),
+            ticket: crate::net::filter_serve::Ticket {
+                in_flight: InFlight::adopt(None),
+                hold: crate::net::filter_serve::ReadHold::adopt(None),
+            },
+        };
+        fn rss() -> usize {
+            std::fs::read_to_string("/proc/self/statm")
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
+                .map_or(0, |pages| pages * 4096)
+        }
+        let mb = |b: usize| b as f64 / 1e6;
+
+        println!("stalled peers, each one maximal getcfilters ({HEIGHTS} x {FILTER_BYTES} B):");
+        println!("  peers  budget       queued MB  budget held MB  RSS growth MB");
+        for peers in [50usize, 125, 200] {
+            for (label, budget) in [("none", usize::MAX), ("32 MiB", FILTER_REPLY_BUDGET)] {
+                let queues = FilterQueues::with_limits(4, budget);
+                let before = rss();
+                let mut held = Vec::new();
+                for id in 0..peers as PeerId {
+                    let (tx, rx) = mpsc::channel::<NetworkMessage>(256);
+                    let sender = crate::net::send_queue::PeerSender::from(tx);
+                    held.push((rx, sender.queue().clone()));
+                    queues
+                        .push(
+                            id,
+                            job(FilterRequestKind::CFilters),
+                            &pm.chain_state,
+                            || Some(sender),
+                        )
+                        .unwrap();
+                }
+                // Until nothing more is queued.
+                let mut last = 0;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let now: usize = held.iter().map(|(_, q)| q.queued_bytes()).sum();
+                    if now == last {
+                        break;
+                    }
+                    last = now;
+                }
+                println!(
+                    "  {peers:>5}  {label:<11}  {:>9.1}  {:>14.1}  {:>13.1}",
+                    mb(last),
+                    mb(queues.budget_in_use()),
+                    mb(rss().saturating_sub(before)),
+                );
+                for id in 0..peers as PeerId {
+                    queues.forget(id);
+                }
+                drop(held);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+
+        println!("light client getcfheaders ({HEIGHTS} heights) behind reading heavy peers:");
+        println!("  reads  heavy  light p50 ms  light p90 ms  heavy filters/s");
+        for reads in [1usize, 2, 4, 8] {
+            for heavy in [8usize, 32] {
+                let queues = Arc::new(FilterQueues::with_limits(reads, FILTER_REPLY_BUDGET));
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut tasks = Vec::new();
+                for id in 0..heavy as PeerId {
+                    let (tx, mut rx) = mpsc::channel::<NetworkMessage>(256);
+                    let sender = crate::net::send_queue::PeerSender::from(tx);
+                    let queue = sender.queue().clone();
+                    let (queues, stop, served) =
+                        (Arc::clone(&queues), Arc::clone(&stop), Arc::clone(&served));
+                    let chain_state = Arc::clone(&pm.chain_state);
+                    let make = job.clone();
+                    tasks.push(tokio::spawn(async move {
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            let s = sender.clone();
+                            queues
+                                .push(id, make(FilterRequestKind::CFilters), &chain_state, || {
+                                    Some(s)
+                                })
+                                .unwrap();
+                            for _ in 0..HEIGHTS {
+                                let Some(msg) = rx.recv().await else { return };
+                                queue.sent(queued_size(&msg));
+                                served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let start_served = served.load(std::sync::atomic::Ordering::Relaxed);
+                let started = std::time::Instant::now();
+                let mut lat = Vec::new();
+                let light: PeerId = 10_000;
+                for _ in 0..20 {
+                    let (tx, mut rx) = mpsc::channel::<NetworkMessage>(256);
+                    let sender = crate::net::send_queue::PeerSender::from(tx);
+                    let asked = std::time::Instant::now();
+                    queues
+                        .push(
+                            light,
+                            job(FilterRequestKind::CFHeaders),
+                            &pm.chain_state,
+                            || Some(sender),
+                        )
+                        .unwrap();
+                    let _ = rx.recv().await;
+                    lat.push(asked.elapsed());
+                    queues.forget(light);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let rate = (served.load(std::sync::atomic::Ordering::Relaxed) - start_served)
+                    as f64
+                    / started.elapsed().as_secs_f64();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                for id in 0..heavy as PeerId {
+                    queues.forget(id);
+                }
+                for t in tasks {
+                    t.abort();
+                }
+                lat.sort();
+                println!(
+                    "  {reads:>5}  {heavy:>5}  {:>12.1}  {:>12.1}  {:>15.0}",
+                    lat[lat.len() / 2].as_secs_f64() * 1e3,
+                    lat[lat.len() * 9 / 10].as_secs_f64() * 1e3,
+                    rate,
+                );
+            }
+        }
+    }
+
     /// Core disconnects (`fDisconnect`, no misbehaviour) a request satd cannot
     /// answer as asked: a filter type it does not serve, a stop hash it does
     /// not know or would not serve, a start above the stop, or a range over
@@ -1038,15 +1406,47 @@ mod bip157 {
         assert!(!connected(&pm, 2), "1001 filters disconnect");
     }
 
+    /// Filters on the active chain are `[1]` with header `[1; 32]`; one block
+    /// off it, `stale`, has filter `[2]` and header `[2; 32]` under its hash.
+    struct StaleFilters {
+        stale: bitcoin::BlockHash,
+    }
+
+    impl FilterIndex for StaleFilters {
+        fn filter_at(&self, _: u8, _: u32) -> Result<Vec<u8>, IndexError> {
+            Ok(vec![1])
+        }
+        fn header_at(&self, _: u8, _: u32) -> Result<[u8; 32], IndexError> {
+            Ok([1; 32])
+        }
+        fn headers_range(&self, _: u8, _: u32, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn checkpoints_to(&self, _: u8, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn stale_filter(
+            &self,
+            _: u8,
+            hash: &[u8; 32],
+        ) -> Result<Option<node_filter_index::FilterAndHeader>, IndexError> {
+            Ok((*hash == self.stale.to_byte_array()).then(|| (vec![2], [2; 32])))
+        }
+        fn is_complete(&self) -> bool {
+            true
+        }
+    }
+
     /// A stop hash off the active chain: Core serves one it would relay (a
     /// block it validated, no more than a month older than the best header,
-    /// `BlockRequestAllowed`) and disconnects for anything else. satd keeps
-    /// filters for the active chain only, so it cannot serve the first kind;
-    /// it ignores the request and keeps the peer. A header it has not
-    /// validated is the second kind.
-    #[test]
-    fn an_off_chain_stop_hash() {
-        let (pm, _dir) = serving_pm();
+    /// `BlockRequestAllowed`) and disconnects for anything else. The stop
+    /// block's ancestors on the active chain are read by height, the rest
+    /// from the rows a reorg kept under their hashes (Core's `LookupRange`).
+    /// A header it has not validated is the second kind.
+    #[tokio::test]
+    async fn an_off_chain_stop_hash() {
+        // The index is set once the stale block is known.
+        let (pm, _dir) = mk_pm();
         let chain = mine_big(&pm, 3, 10);
         // A heavier branch from height 2, built on a second node and handed
         // over, so the block at height 3 is connected and then reorged out:
@@ -1072,13 +1472,34 @@ mod bip157 {
         let stale = pm.chain_state.get_block_index(&chain[2]).unwrap();
         assert_eq!(stale.status, crate::storage::blockindex::BlockStatus::Valid);
 
+        pm.set_filter_index(Arc::new(StaleFilters { stale: chain[2] }), true);
         let mut rx = add_peer(&pm, 1, addr(1), 8);
         deliver(&pm, 1, cfheaders(1, chain[2]));
         assert!(
             connected(&pm, 1),
             "a recent, validated stale block is not grounds to disconnect"
         );
-        assert!(rx.try_recv().is_err(), "but satd has no filter for it");
+        let hash = |f: &[u8]| bitcoin::hashes::sha256d::Hash::hash(f).to_byte_array();
+        match reply(&mut rx).await {
+            NetworkMessage::CFHeaders(h) => {
+                assert_eq!(h.stop_hash, chain[2]);
+                assert_eq!(h.previous_filter_header.to_byte_array(), [1; 32]);
+                let got: Vec<[u8; 32]> =
+                    h.filter_hashes.iter().map(|f| f.to_byte_array()).collect();
+                assert_eq!(got, vec![hash(&[1]), hash(&[1]), hash(&[2])]);
+            }
+            other => panic!("expected cfheaders, got {other:?}"),
+        }
+        deliver(&pm, 1, cfilters(2, chain[2]));
+        for (want_hash, want_filter) in [(chain[1], vec![1u8]), (chain[2], vec![2])] {
+            match reply(&mut rx).await {
+                NetworkMessage::CFilter(f) => {
+                    assert_eq!((f.block_hash, f.filter), (want_hash, want_filter));
+                }
+                other => panic!("expected cfilter, got {other:?}"),
+            }
+        }
+        assert!(connected(&pm, 1));
 
         // A header with no block behind it.
         let tip = pm.chain_state.tip_hash();

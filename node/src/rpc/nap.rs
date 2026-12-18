@@ -47,7 +47,9 @@ pub fn aggregator_enabled(
 
 /// `listnapaggregate`: the attestations that count at the tip the set was
 /// last judged at, one per `(outpoint, key)`, ordered by outpoint and key,
-/// with the collection's statistics.
+/// with the collection's statistics. `source` is the address of the peer
+/// each was first collected from, or `local` for one taken from this node's
+/// own publisher.
 pub fn list_aggregate(p: &crate::nap::pull::Puller, chain: &ChainState) -> Value {
     let unit = default_unit();
     let collector = p.collector();
@@ -349,13 +351,22 @@ pub fn create(
 /// `submitnapattestation "message" "signature"`. The signature may be a
 /// signed BIP 322 PSBT of the message, which is finalized, or the signed
 /// `to_sign` transaction in hex.
+///
+/// On a node that also aggregates, `aggregator` (whose collector was given
+/// this publisher's store) takes the stored attestation before the answer,
+/// so the node's own aggregate shows it without waiting for a tip.
 pub fn submit(
     nap: &Publisher,
+    aggregator: Option<&crate::nap::pull::Puller>,
     chain: &ChainState,
     message: &str,
     signature: &str,
 ) -> Result<Value, ErrorObjectOwned> {
     let (published, replaced) = nap.submit(chain, message, signature).map_err(error)?;
+    if let Some(p) = aggregator {
+        let att = &published.attestation;
+        p.collector().sync_own_key(chain, att.outpoint(), att.key());
+    }
     let mut out = describe(&published);
     out["replaced"] = json!(replaced.map(|id| id.to_string()));
     Ok(out)
@@ -366,10 +377,21 @@ pub fn list(nap: &Publisher, chain: &ChainState) -> Value {
     Value::Array(nap.list(chain).iter().map(describe).collect())
 }
 
-/// `removenapattestation "outpoint" "key"`.
-pub fn remove(nap: &Publisher, outpoint: &str, key: &str) -> Result<Value, ErrorObjectOwned> {
+/// `removenapattestation "outpoint" "key"`. On a node that also aggregates,
+/// `aggregator` drops what it took from the store for the pair, as
+/// [`submit`] has it take it.
+pub fn remove(
+    nap: &Publisher,
+    aggregator: Option<&crate::nap::pull::Puller>,
+    chain: &ChainState,
+    outpoint: &str,
+    key: &str,
+) -> Result<Value, ErrorObjectOwned> {
     let outpoint = parse_outpoint(outpoint)?;
     let att = nap.remove(outpoint, key).map_err(error)?;
+    if let Some(p) = aggregator {
+        p.collector().sync_own_key(chain, outpoint, key);
+    }
     Ok(json!({ "id": att.id().to_string() }))
 }
 

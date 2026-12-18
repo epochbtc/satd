@@ -136,6 +136,12 @@ impl BackfillRunner {
             )));
         }
 
+        // The cursor, persisted Running or Paused, already holds this run's
+        // prune lock; refuse a run whose blocks went before it did (#1432).
+        self.chain
+            .check_backfill_not_pruned(crate::chain::state::PRUNE_LOCK_SP)
+            .map_err(BackfillError::Chain)?;
+
         let snapshot = self.acquire_snapshot()?;
         let cur = self.handle.cursor();
         // Anchor the ETA's rate meter here — the moment this process

@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "conformance-harness"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "base64 0.22.1",
  "bitcoin",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "consensus"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "bitcoin",
  "bitcoinkernel",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "electrum-proto"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "esplora-handlers"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "axum 0.8.9",
  "axum-test",
@@ -1657,6 +1657,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "hex",
+ "http-body-util",
  "hyper",
  "node",
  "node-index",
@@ -3101,7 +3102,7 @@ dependencies = [
 
 [[package]]
 name = "node"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3137,7 +3138,6 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rocksdb",
- "rustc-hash",
  "ruzstd",
  "satd-auth",
  "satd-policy",
@@ -3146,6 +3146,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3",
+ "socket2 0.6.3",
  "stratum-core",
  "tempfile",
  "thiserror 2.0.18",
@@ -3162,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "node-filter-index"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "bitcoin",
  "serde",
@@ -3171,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "node-index"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "bitcoin",
  "parking_lot",
@@ -3182,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "node-sp-index"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "bitcoin",
  "hex",
@@ -4621,7 +4622,7 @@ dependencies = [
 
 [[package]]
 name = "sat-cli"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "base64 0.22.1",
  "bitcoin",
@@ -4641,7 +4642,7 @@ dependencies = [
 
 [[package]]
 name = "sat-tui"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "base64 0.22.1",
  "bitcoin",
@@ -4658,7 +4659,7 @@ dependencies = [
 
 [[package]]
 name = "satd"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
@@ -4693,6 +4694,7 @@ dependencies = [
  "sd-notify",
  "serde",
  "serde_json",
+ "socket2 0.6.3",
  "stratum-core",
  "subtle",
  "tempfile",
@@ -4711,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "satd-alert"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "hex",
  "hmac",
@@ -4727,7 +4729,7 @@ dependencies = [
 
 [[package]]
 name = "satd-auth"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "base64 0.22.1",
  "dashmap",
@@ -4744,7 +4746,7 @@ dependencies = [
 
 [[package]]
 name = "satd-events"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -4775,14 +4777,19 @@ dependencies = [
 
 [[package]]
 name = "satd-events-client"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "bitcoin",
+ "bytes",
+ "http-body",
+ "http-body-util",
+ "hyper-util",
  "prost",
  "satd-events-proto",
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+ "tokio-socks",
  "tokio-stream",
  "tonic",
  "tracing",
@@ -4792,7 +4799,7 @@ dependencies = [
 
 [[package]]
 name = "satd-events-proto"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
@@ -4802,7 +4809,7 @@ dependencies = [
 
 [[package]]
 name = "satd-mcp"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "bitcoin",
  "bytes",
@@ -4829,7 +4836,7 @@ dependencies = [
 
 [[package]]
 name = "satd-policy"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "bitcoin",
  "proptest",
@@ -4838,7 +4845,7 @@ dependencies = [
 
 [[package]]
 name = "satd-psbt"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "base64 0.22.1",
  "bitcoin",
@@ -5034,9 +5041,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5612,7 +5619,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tls-config"
-version = "0.8.0-pre"
+version = "0.8.2-pre"
 dependencies = [
  "rcgen",
  "reqwest",

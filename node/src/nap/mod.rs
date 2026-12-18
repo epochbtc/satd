@@ -192,6 +192,8 @@ impl Attestation {
 #[cfg(test)]
 mod aggregate_tests;
 #[cfg(test)]
+mod own_store_tests;
+#[cfg(test)]
 pub(crate) mod p2p_tests;
 #[cfg(test)]
 mod publisher_tests;

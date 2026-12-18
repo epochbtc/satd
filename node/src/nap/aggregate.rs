@@ -19,7 +19,9 @@
 //! [`Aggregate::on_tip`] judges every attestation at a new tip, with the
 //! signature results already known, and drops those that can no longer
 //! count: a spent coin, a stale anchor, or a chain-state failure whose
-//! anchor is too deep for a reorg to undo. Nothing else is ever dropped.
+//! anchor is too deep for a reorg to undo. Nothing else is ever dropped,
+//! except what came from the node's own publisher ([`OWN_SOURCE`]) and is
+//! no longer in its store ([`Aggregate::drop_from_source`]).
 //!
 //! The file:
 //!
@@ -68,6 +70,10 @@ const HEADER_LEN: usize = 12;
 const CHECKSUM_LEN: usize = 32;
 /// The longest source name stored.
 const MAX_SOURCE_LEN: usize = 256;
+/// The source of an attestation taken from the store of this node's own
+/// publisher, on a node that both publishes and aggregates. A peer's source
+/// is its address, which is never this.
+pub const OWN_SOURCE: &str = "local";
 
 type Key = (OutPoint, String);
 type Status = Result<Amount, Rejection>;
@@ -78,7 +84,7 @@ pub struct Held {
     pub attestation: Attestation,
     /// What its verified signature leaves for the chain to judge.
     pub locks: Timelocks,
-    /// The peer it was first collected from.
+    /// The peer it was first collected from, or [`OWN_SOURCE`].
     pub source: String,
     /// Its validity at the tip it was last judged at, with the coin's value
     /// when valid.
@@ -402,6 +408,46 @@ impl Aggregate {
             dropped += st.remove_where(&key, |i, _| drops.get(i).copied().unwrap_or(false));
         }
         dropped
+    }
+
+    /// Drop every attestation first collected from `source` whose
+    /// `(outpoint, key)` is `only`, or with no `only` every one whose pair
+    /// `keep` does not hold, whether judged yet or still waiting for the
+    /// chain. An attestation for the same pair that another source served
+    /// first stays. Returns how many were dropped.
+    pub fn drop_from_source(
+        &self,
+        source: &str,
+        only: Option<&(OutPoint, String)>,
+        keep: impl Fn(&(OutPoint, String)) -> bool,
+    ) -> usize {
+        let gone = |key: &Key| match only {
+            Some(k) => k == key,
+            None => !keep(key),
+        };
+        let mut st = self.state.lock();
+        let keys: Vec<Key> = match only {
+            Some(k) => vec![k.clone()],
+            None => st
+                .entries
+                .iter()
+                .filter(|(k, gens)| gens.iter().any(|h| h.source == source) && gone(k))
+                .map(|(k, _)| k.clone())
+                .collect(),
+        };
+        let mut dropped = 0;
+        for key in keys {
+            dropped += st.remove_where(&key, |_, h| h.source == source);
+        }
+        let before = st.pending.len();
+        st.pending
+            .retain(|(a, s)| s != source || !gone(&(a.outpoint(), a.key().to_owned())));
+        let waiting = before - st.pending.len();
+        if waiting > 0 {
+            st.dirty = true;
+            st.changes += 1;
+        }
+        dropped + waiting
     }
 
     /// For each `(outpoint, key)`, the attestation that counts at the tip

@@ -144,7 +144,10 @@ pub fn get_network_info(
 
     let connections = peer_manager.connection_count();
     let connections_in = peer_manager.inbound_count();
-    let connections_out = peer_manager.outbound_count();
+    // Core counts every outbound node, a private broadcast connection's
+    // included (`GetNodeCount`).
+    let connections_out =
+        peer_manager.outbound_count() + peer_manager.private_broadcast_peer_count();
     let randomize = peer_manager.proxy_randomize();
     let clearnet_proxy = peer_manager.proxy_addr().unwrap_or_default();
     let onion_proxy = peer_manager.onion_proxy_addr().unwrap_or_default();

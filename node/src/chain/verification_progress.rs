@@ -186,6 +186,18 @@ mod tests {
         assert!(guess_verification_progress(data, tip, 201, 1_700_000_000) < 1.0);
     }
 
+    /// A recent block two headers behind is placed two ten-minute spacings
+    /// before now: 1200 seconds of regtest's 0.001 tx/s rate still to come.
+    #[test]
+    fn a_recent_block_is_placed_one_spacing_per_header_behind() {
+        let data = chain_tx_data(Chain::Regtest, false);
+        let tip = at(200, 1_700_000_000, 201);
+        assert_eq!(
+            guess_verification_progress(data, tip, 202, 1_700_000_000),
+            201.0 / (201.0 + 1200.0 * 0.001)
+        );
+    }
+
     /// Every network's data, pinned to Bitcoin Core v32.1
     /// (`src/kernel/chainparams.cpp` at tag `v32.1`, each `chainTxData`).
     #[test]

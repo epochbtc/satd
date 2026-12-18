@@ -65,6 +65,10 @@ mod electrum_protocol;
 // `maxfeerate` and `maxburnamount`.
 #[path = "e2e/broadcast_caps.rs"]
 mod broadcast_caps;
+// `-privatebroadcast`: every local submission path through a fake Tor to a
+// second node, retries, abort, restart, packages and the start refusals.
+#[path = "e2e/private_broadcast.rs"]
+mod private_broadcast;
 
 use common::{
     DeterministicWallet, TestNode, build_signed_p2wpkh_spend_from_block1_coinbase, e2e_test_timeout,
@@ -1199,10 +1203,11 @@ fn test_e2e_esplora_tx_family_suite() {
         "reconstructed merkle root must equal block's merkleroot"
     );
 
-    // Unknown txid on any tx-family endpoint → 404.
+    // Unknown txid: status is unconfirmed (as other Esplora servers answer
+    // it), every other tx-family endpoint is 404.
     let bogus = "0000000000000000000000000000000000000000000000000000000000000001";
     let r = esplora.get(&format!("/tx/{}/status", bogus));
-    assert_eq!(r.status(), 404, "unknown txid status should 404");
+    assert_eq!(r.status(), 200, "unknown txid status is unconfirmed");
     let r = esplora.get(&format!("/tx/{}/hex", bogus));
     assert_eq!(r.status(), 404, "unknown txid hex should 404");
 

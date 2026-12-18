@@ -665,6 +665,11 @@ there is no dead-letter queue),
 `_queue_depth`, and `_last_success_age_seconds`, all labelled `hook="<id>"`.
 Nothing is exported when no hook is configured.
 
+With an `-authfile`, `/metrics` also counts each bearer token's requests and
+throttles by surface (`satd_token_requests_total`,
+`satd_token_throttled_total`); see
+[Usage counters](authentication.md#usage-counters).
+
 ### Writing a receiver
 
 A receiver is an HTTP endpoint that verifies the signature and acts. What it

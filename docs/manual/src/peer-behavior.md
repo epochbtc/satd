@@ -194,8 +194,9 @@ a restart. `getconfig` reports it as `p2p.peer_flag_policy`.
 
 ## Network survey
 
-**Off by default.** With `-peersurvey=1` the node surveys the network: which
-implementations are reachable, and how many of each. It samples, from the
+**Off by default**, unless `-altslots` is above 0 (see
+[below](#where-trials-come-from)). With `-peersurvey=1` the node surveys the
+network: which implementations are reachable, and how many of each. It samples, from the
 node's own address book; the [network crawl](crawl.md) (`-crawl`) counts,
 and supersedes the survey while it is on.
 
@@ -211,7 +212,8 @@ and supersedes the survey while it is on.
 
 ### What a survey connection does
 
-Every `-peersurveyinterval` seconds (60 by default), if no survey connection
+Every `-peersurveyinterval` seconds (60 by default, 120 when `-altslots`
+turned the survey on), if no survey connection
 is open, the node draws an address uniformly from its whole address book,
 new and tried entries alike, and opens a survey connection to it. Nothing
 about the address weighs the draw. It passes over what an automatic dial
@@ -524,9 +526,10 @@ fills an alt-slot, whatever the rule.
 
 Ordinary dials leave the alt-slots empty. Each reconnect pass (every 10
 seconds) may dial one **trial**: an address whose survey record matches a
-rule with a slot left (with `-peersurvey`; without it, the results of
-earlier trials, kept in memory), or else an address-book entry, drawn as
-any automatic dial is, whose recorded services can meet such a rule. Once
+rule with a slot left (with `-peersurvey=0`, the results of earlier trials,
+kept in memory) or, with `-crawl`, whose last crawl session does, or else
+an address-book entry, drawn as any automatic dial is, whose recorded
+services can meet such a rule. Once
 the trial's handshake has settled (at most about 15 seconds), it takes the
 slot under the first rule it matches, with one `net` log line naming the
 rule; otherwise it is disconnected (`alt-slot-no-match`), its address is
@@ -534,11 +537,55 @@ passed over by trials for 24 hours, and the next trial waits 30 seconds, as
 it does when no candidate is found. One trial at a time. Every alt-slot dial obeys the same
 network-group rule as every other outbound.
 
+#### Where trials come from
+
+`-altslots` above 0 turns the [network survey](#network-survey) on, unless
+`-peersurvey` is set either way, at a feeler's pace: one survey connection
+every 120 seconds unless `-peersurveyinterval` says otherwise. The survey
+is what finds matching peers beyond the node's own connections; without it
+the trials only learn from themselves. `-peersurvey=0` keeps it off, and
+`getconfig`'s `peer_survey.implied_by_altslots` says when the alt-slots
+turned it on. With `-altslots=0` the survey stays off by default. The survey
+is restart-only, so raising `-altslots` from 0 on a reload reports
+`peersurvey` as needing a restart.
+
+With [`-crawl`](crawl.md) on, which supersedes the survey, the trials also
+draw on the crawl's book: every address the crawl reached within
+`-crawlreachablefor` (by default `-crawlliveness`, 2 hours) whose last session matches a rule, in the same
+order (verified before unverified, contradicted never under the default
+trust). When the survey's store and the crawl both know an address, the
+newer word decides. The crawl never writes to the address book, so these
+addresses need not be in it; a trial to one that fails passes it over for
+24 hours, as any failed trial does.
+
 A slot still empty after `-altfillwait` seconds (600) gets an ordinary
 **fallback** peer, so the node keeps all its outbounds even when no
 matching peer is reachable. Trials go on; when one matches, it takes the
 slot and the fallback is disconnected (`alt-slot-fallback-replaced`). A
 fallback that turns out to match takes the slot itself.
+
+#### One family per slot
+
+Under a `family:non-core` rule with no other term (the default rule, with
+or without a cap), trials go first to families none of that rule's slots
+holds: with a btcd peer in one slot, a known bcoin or Floresta candidate is
+tried before another btcd one, whatever their trust. A second slot of one
+family is filled only when no candidate of another family is known. A peer
+already in a slot is never dropped for it. Other rules fill by trust alone.
+
+#### Rotation (`-altrotate`)
+
+`-altrotate=<hours>` (default 0: never) bounds how long one matched peer
+holds a slot. Once a peer has held its slot that long (counted from when it
+matched; a restart starts the count again), and
+every slot is matched, the next trial looks for a replacement as for an
+empty slot, the leaving peer's family and rule counted as free. The trial
+is connected while the old peer still holds the slot; only if it matches
+does it take the slot, and the old peer is then disconnected
+(`alt-slot-rotated`), so the slot is never empty for the rotation. A trial
+that does not match goes as any trial does; with no other candidate the
+peer keeps its slot, and the next look waits the trial interval. One
+rotation at a time, the longest-held peer first.
 
 ### The full-relay outbound count
 
@@ -562,7 +609,7 @@ is a startup error.
 
 ### Reload
 
-All six options reload on SIGHUP. A value past its limits refuses the
+All seven options (with `-altrotate`) reload on SIGHUP. A value past its limits refuses the
 whole reload, with the running values kept. Raising `-altslots` fills the
 new slots from the next pass; when every full-relay slot is taken, a match
 pushes the count one over and the usual surplus rule then drops an ordinary

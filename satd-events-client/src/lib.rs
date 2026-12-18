@@ -105,6 +105,13 @@
 //! refuses every endpoint in a build without `tls`. The raw wire types are
 //! re-exported under [`proto`] for low-level use.
 //!
+//! ## Tor and other SOCKS5 proxies (default-on `socks` feature)
+//!
+//! [`socks5_proxy`](StreamClientBuilder::socks5_proxy) opens every connection
+//! through a SOCKS5 proxy that resolves the host name itself, such as Tor's
+//! SOCKS port (`127.0.0.1:9050`), which reaches a node behind an onion
+//! service.
+//!
 //! ## Stability & versioning
 //!
 //! The crate version is the satd version it shipped with, and follows
@@ -140,6 +147,8 @@ mod event;
 mod prefix;
 mod resilience;
 mod resilient_watch;
+#[cfg(feature = "socks")]
+mod socks;
 
 pub use client::{
     AutoClose, Categories, EventStream, MAX_SP_LABELS_PER_TARGET, MAX_SP_TARGETS_PER_CONNECTION,

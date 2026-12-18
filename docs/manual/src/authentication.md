@@ -123,6 +123,7 @@ read-only nor a submit-only token holds.
 | Test net | `test:net` | `addconnection`, which opens an outbound connection of a chosen type (regtest only). **Not** implied by `rpc:write`: it dials an address the caller chooses and picks the connection's type, which decides whether that peer is asked for transactions and whether it takes part in address relay — reshaping the peer set, not writing to the node. Also `sendmsgtopeer`, which writes arbitrary bytes onto a peer connection, and `addpeeraddress`, which writes an address of the caller's choosing into the address book the node dials from. Grant it deliberately. |
 | Crawl check | `crawl:check` | `checkcrawlnode` alone: a live dial of one address under the crawl's rules, and the crawl's record and node ID of the address only when it is the stated requester's own. The node cannot verify the requester, so a holder can learn any clearnet address's node ID: grant it only to a site gateway's server-side token (never a browser or a third party), treat it like the crawl's export key, and have the gateway take the visitor's address from its own socket or a trusted proxy's header. Implied by `rpc:write`; `rpc:read` does not reach it. See [Network Crawl](crawl.md#checkcrawlnode). |
 | Crawl export | `crawl:export` | `dumpcrawlsnapshot` in its keyed form alone: the crawl's reachable set with each clearnet node as an ID under the export key. `raw=true`, which lists addresses, still needs `rpc:write`, and is refused with -32004. For a site's gateway that publishes the crawl hourly: the token can hold nothing else, so it cannot stop the node, change its peers or read the crawl's book. The first keyed export creates the key file at the path `-crawlexportkeyfile` names. Each export builds the whole reachable set under the crawl book's lock, so give the token a `rate_limit` (`"1/s"` is far above an hourly gateway's need). Implied by `rpc:write`; `rpc:read` does not reach it. See [Network Crawl](crawl.md#dumpcrawlsnapshot-raw). |
+| NAP submit | `nap:submit` | `submitnapattestation` alone: hand the node one signed NAP attestation, which it verifies before it stores and relays it. For a site's gateway that submits its visitors' attestations: the token can hold nothing else (or `rpc:read` as well), so it cannot remove an attestation, export or replay a snapshot, or stop the node; those still need `rpc:write`. Every valid submission is stored and served to peers, up to `-napmaxattestations`, so give the token a `rate_limit`. Implied by `rpc:write`; `rpc:read` does not reach it. See [Node Attestation (NAP)](nap.md#access). |
 
 The operator and loopback-trust principals hold all capabilities.
 
@@ -207,6 +208,12 @@ The server computes `SHA-256(token)`, looks the digest up in the loaded
 table with a constant-time guard, then checks expiry. A blank token can
 never authenticate.
 
+`sat-cli` presents a token with `-rpcbearerfile=<file>` or the
+`SATD_RPCBEARER` environment variable, and reaches an endpoint with a path,
+such as a gateway's, with `-rpcurl=<url>`; see [`sat-cli` against an
+endpoint URL or with a bearer
+token](configuration.md#sat-cli-against-an-endpoint-url-or-with-a-bearer-token).
+
 ## Quotas & rate limits
 
 - **Rate limit.** A per-token token bucket (`"<n>/s"`, burst equal to the
@@ -228,6 +235,33 @@ never authenticate.
   subscription.
 
 Operator and loopback principals are unlimited.
+
+### Usage counters
+
+The [metrics endpoint](observability.md#prometheus-metrics-endpoint) counts
+each token's requests, so you can see what a token uses before you set or
+tighten its `rate_limit`:
+
+```text
+satd_token_requests_total{token="site",surface="esplora"} 18233
+satd_token_throttled_total{token="site",surface="esplora"} 41
+```
+
+- `token` is the token's `id` from the authfile, never its secret.
+- `surface` is where the requests arrived: `rpc` (JSON-RPC over HTTP or
+  WebSocket), `esplora`, `mcp`, `grpc` (events gRPC) or `ws`
+  (`streamws`).
+- `satd_token_requests_total` counts every request charged to the
+  token's rate budget, throttled ones included, so a JSON-RPC batch adds
+  one per call. A token without a `rate_limit` is counted too.
+- `satd_token_throttled_total` counts the ones shed for being over budget.
+
+A row appears with a token's first request on a surface. The counters run
+for the life of the process: a token removed by a reload keeps its row
+until the node restarts. The operator and loopback principals are not
+counted, and nothing is exported without an `-authfile`. The MCP
+`get_metrics_snapshot` tool leaves these families out, since they name the
+authfile's tokens.
 
 ## Per-surface enablement
 

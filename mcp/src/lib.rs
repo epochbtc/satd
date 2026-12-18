@@ -494,15 +494,15 @@ impl SatdMcpServer {
     #[tool(
         description = "Mine blocks to an address (regtest only). Returns array of new block hashes."
     )]
-    fn generate_blocks(&self, Parameters(p): Parameters<GenerateBlocksParams>) -> String {
-        tools::mining::generate_blocks(&self.ctx, p.count, &p.address)
+    async fn generate_blocks(&self, Parameters(p): Parameters<GenerateBlocksParams>) -> String {
+        tools::mining::generate_blocks(&self.ctx, p.count, &p.address).await
     }
 
     #[tool(
         description = "Get a block template for mining. Returns template with transactions, previous block hash, target, and coinbase details."
     )]
-    fn get_block_template(&self) -> String {
-        tools::mining::get_block_template(&self.ctx)
+    async fn get_block_template(&self) -> String {
+        tools::mining::get_block_template(&self.ctx).await
     }
 
     // === UTXO ===
@@ -811,7 +811,9 @@ fn mcp_evaluate(headers: &hyper::HeaderMap, store: &satd_auth::TokenStore) -> Mc
     };
     let mut scratch = String::new();
     let principal = match satd_auth::Credential::from_authorization(hdr, &mut scratch) {
-        Some(satd_auth::Credential::Bearer { token }) => store.resolve(token, mcp_now_unix()),
+        Some(satd_auth::Credential::Bearer { token }) => store
+            .resolve(token, mcp_now_unix())
+            .map(|p| p.on_surface(satd_auth::Surface::Mcp)),
         _ => None,
     };
     let Some((principal, profile)) =

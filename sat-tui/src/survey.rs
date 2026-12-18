@@ -22,10 +22,13 @@
 //! matched; the user agent names the family), the claimed part drawn
 //! apart. The node also counts fake records (a user agent naming a family
 //! on a session no release of it produces) and closed-early ones (the peer
-//! closed before its handshake settled); neither is in any bar. A node from
-//! before those counts reports no `closed_early`, and counted its claimed
-//! records inside `families.unknown`: for it the unknown bar is that count
-//! less the claimed ones, and the fake and closed-early lines are not drawn.
+//! closed before its handshake settled); neither is in any family's bar,
+//! but both are in the record count, so each gets a row of its own after
+//! the family bars where there are any. A node from before those counts
+//! reports no `closed_early`, and counted its claimed records inside
+//! `families.unknown`: for it the unknown bar is that count less the
+//! claimed ones, and the fake and closed-early lines and rows are not
+//! drawn.
 //!
 //! Family names come from the node, which is not trusted to keep them
 //! printable: each goes through [`printable`] before it is drawn.

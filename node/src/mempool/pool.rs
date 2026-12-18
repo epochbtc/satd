@@ -1,6 +1,5 @@
 use bitcoin::{Block, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -8,7 +7,7 @@ use tokio::sync::broadcast;
 use crate::chain::state::ChainState;
 use crate::mempool::clusters;
 use crate::mempool::events::{EvictReason, MempoolEvent, QuarantineEvent};
-use crate::mempool::policy::{self, MAX_STANDARD_TX_WEIGHT};
+use crate::mempool::policy::{self, MAX_STANDARD_TX_WEIGHT, MIN_STANDARD_TX_NONWITNESS_SIZE};
 use crate::mempool::policy_engine::{self, PolicyCtx};
 use crate::mempool::truc::{self, TrucView};
 use crate::validation::script::ScriptVerifier;
@@ -180,6 +179,13 @@ pub enum MempoolError {
     /// lift it.
     #[error("txn-size-64")]
     Bip54Size64,
+    /// Fewer than [`MIN_STANDARD_TX_NONWITNESS_SIZE`] bytes without the
+    /// witness: Core's `tx-size-small` (`TX_NOT_STANDARD`), which keeps a
+    /// transaction from passing for an inner node of a block's merkle tree
+    /// (CVE-2017-12842). Core checks it in `PreChecks` outside
+    /// `require_standard`, so `-acceptnonstdtxn` does not lift it.
+    #[error("tx-size-small")]
+    TxSizeSmall,
     /// BIP 54: more than 2,500 potentially executed legacy sigops over the
     /// inputs. Core #35793's `CheckTxInputs` reason; consensus, as
     /// [`Self::Bip54Size64`]. Other chains count the same limit as policy
@@ -267,6 +273,17 @@ pub enum MempoolError {
     /// the reason (`validation.cpp`, `ReplacementChecks`).
     #[error("{0} (including sibling eviction)")]
     SiblingEviction(Box<MempoolError>),
+    /// Not a verdict about the transaction: `-privatebroadcast` is on and no
+    /// private network is reachable, so the submission is refused rather
+    /// than announced in the clear. Core's `sendrawtransaction` text, with
+    /// `RPC_MISC_ERROR`.
+    #[error("{}", crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE)]
+    PrivateBroadcastUnreachable,
+    /// Not a verdict about the transaction: the private broadcast queue
+    /// holds its cap. Core v32.1's `PRIVATE_BROADCAST_FULL`, with
+    /// `RPC_LIMIT_EXCEEDED`.
+    #[error("Private broadcast queue is full")]
+    PrivateBroadcastFull,
 }
 
 impl MempoolError {
@@ -300,6 +317,7 @@ impl MempoolError {
             // Core funnels through `MEMPOOL_REJECTED` -> `-26`.
             Self::BadAmounts
             | Self::Bip54Size64
+            | Self::TxSizeSmall
             | Self::Bip54LegacySigops
             | Self::Script(..)
             | Self::PolicyScript(..)
@@ -330,6 +348,8 @@ impl MempoolError {
             | Self::ReplacementDisallowed
             | Self::TooLongMempoolChain => -26,
             Self::SiblingEviction(inner) => inner.rpc_code(),
+            Self::PrivateBroadcastUnreachable => -1,
+            Self::PrivateBroadcastFull => -37,
         }
     }
 
@@ -363,6 +383,7 @@ impl MempoolError {
             }
             MempoolError::BadAmounts => "bad-txns-in-belowout".to_string(),
             MempoolError::Bip54Size64 => "txn-size-64".to_string(),
+            MempoolError::TxSizeSmall => "tx-size-small".to_string(),
             MempoolError::Bip54LegacySigops => "bad-txns-legacy-sigops".to_string(),
             MempoolError::PrematureCoinbaseSpend => {
                 "bad-txns-premature-spend-of-coinbase".to_string()
@@ -397,6 +418,10 @@ impl MempoolError {
             MempoolError::Quarantined(rule) => {
                 format!("txn-policy-quarantined: held by policy rule '{rule}'")
             }
+            MempoolError::PrivateBroadcastUnreachable => {
+                crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE.to_string()
+            }
+            MempoolError::PrivateBroadcastFull => "Private broadcast queue is full".to_string(),
         }
     }
 
@@ -735,6 +760,7 @@ struct StdEnter {
     fee_rate: u64,
     time: u64,
     raw_tx: Option<Arc<Transaction>>,
+    prev_amounts: Option<Arc<[u64]>>,
 }
 
 /// Load metadata for the currently-installed ruleset — the source of
@@ -931,13 +957,20 @@ struct SummaryRollup {
     ancestorfees: i64,
 }
 
+/// A map keyed by peer-chosen hashes (txids, wtxids, outpoints), hashed
+/// with SipHash under keys drawn at random for this process: Core's
+/// `SaltedTxidHasher` and `SaltedOutpointHasher`. A double-SHA256 is
+/// uniform only for whoever did not choose it; an unkeyed hasher (the
+/// `FxHash` this replaced) lets a sender grind txids or outpoints that
+/// collide in its buckets and turn each lookup into a walk (#1434).
+type SaltedMap<K, V> = HashMap<K, V>;
+
 struct MempoolInner {
-    // Keyed by already-uniform double-SHA256 hashes (Txid / OutPoint), so these
-    // use a fast hasher (`FxHashMap`) rather than the default SipHash: hashing a
-    // hash again for DoS resistance buys nothing here and showed up as a real
-    // cost in mempool graph traversals. See `get_descendants` / `collect_children`.
+    // Keyed by txids, wtxids and outpoints, which whoever builds the
+    // transaction chooses and can grind, so every map here is a
+    // [`SaltedMap`]: Core's `SaltedTxidHasher` / `SaltedOutpointHasher`.
     entries: EntryMap,
-    spends: FxHashMap<OutPoint, Txid>,
+    spends: SaltedMap<OutPoint, Txid>,
     /// Fee deltas from `prioritisetransaction` for txs not yet in the mempool.
     /// Core stores priority deltas regardless of whether the tx is resident;
     /// when the tx is later accepted the delta applies. Entries are moved into
@@ -972,7 +1005,7 @@ struct MempoolInner {
     /// txids not (yet) in the pool, matching Bitcoin Core's `mapDeltas`.
     /// When a tx enters the pool any pre-existing delta here is applied to its
     /// `MempoolEntry::fee_delta`; the entry remains so subsequent calls stack.
-    fee_deltas: FxHashMap<Txid, i64>,
+    fee_deltas: SaltedMap<Txid, i64>,
     /// Core's `m_sequence_number`: starts at 1 and goes up by one for every
     /// transaction added or removed, for any reason. `getrawmempool` reports
     /// it so a client can line a snapshot up with a notification stream.
@@ -1049,8 +1082,8 @@ impl RollingMinFee {
 /// a wtxid and the two maps are always the same size.
 #[derive(Default)]
 struct EntryMap {
-    by_txid: FxHashMap<Txid, MempoolEntry>,
-    by_wtxid: FxHashMap<Wtxid, Txid>,
+    by_txid: SaltedMap<Txid, MempoolEntry>,
+    by_wtxid: SaltedMap<Wtxid, Txid>,
     /// No entry's `time` is below this. Insertion lowers it, an in-place edit
     /// resets it to 0 (the edit may have moved a `time`), and only the expiry
     /// pass raises it, to the exact minimum it has just seen. It lets that
@@ -1154,7 +1187,7 @@ impl EntryMap {
 }
 
 impl std::ops::Deref for EntryMap {
-    type Target = FxHashMap<Txid, MempoolEntry>;
+    type Target = SaltedMap<Txid, MempoolEntry>;
 
     fn deref(&self) -> &Self::Target {
         &self.by_txid
@@ -1917,11 +1950,11 @@ impl Mempool {
         Self {
             inner: RwLock::new(MempoolInner {
                 entries: EntryMap::default(),
-                spends: FxHashMap::default(),
+                spends: SaltedMap::default(),
                 total_bytes: 0,
                 quarantine_bytes: 0,
                 unbroadcast: HashMap::new(),
-                fee_deltas: FxHashMap::default(),
+                fee_deltas: SaltedMap::default(),
                 sequence: 1,
                 rolling: Mutex::new(RollingMinFee::default()),
             }),
@@ -2744,7 +2777,7 @@ impl Mempool {
     /// sweep (impossible without a cycle) is appended so nothing is dropped.
     /// Used by [`Self::reapply_policy`] so a parent's recomputed scope is visible
     /// when its child is re-evaluated (§7 infectious propagation).
-    fn topological_order(entries: &FxHashMap<Txid, MempoolEntry>) -> Vec<Txid> {
+    fn topological_order(entries: &SaltedMap<Txid, MempoolEntry>) -> Vec<Txid> {
         // Direct in-mempool parents (deduped) and the reverse child edges.
         let mut parents: HashMap<Txid, HashSet<Txid>> = HashMap::with_capacity(entries.len());
         let mut children: HashMap<Txid, Vec<Txid>> = HashMap::new();
@@ -2845,6 +2878,10 @@ impl Mempool {
                 .map(|(t, _)| *t)
                 .collect();
             let order = Self::topological_order(&inner.entries);
+            // The spent output values of each tx held before the reload, in
+            // input order: an `Enter` for one it promotes carries them, as
+            // admission's does, for the address index.
+            let mut held_amounts: HashMap<Txid, Arc<[u64]>> = HashMap::new();
 
             for txid in order {
                 let (tx, fee, fee_rate, weight, source, old_scope) = match inner.entries.get(&txid)
@@ -2900,6 +2937,12 @@ impl Mempool {
                          it should be reaped by mempool maintenance)"
                     );
                     continue;
+                }
+                if !prior_visible.contains(&txid) {
+                    held_amounts.insert(
+                        txid,
+                        prev_outputs.iter().map(|o| o.value.to_sat()).collect(),
+                    );
                 }
 
                 // Own scope from the verdict.
@@ -3047,6 +3090,7 @@ impl Mempool {
                         fee_rate: e.fee_rate,
                         time: e.time,
                         raw_tx: self.raw_tx_for_event(&e.tx),
+                        prev_amounts: held_amounts.remove(txid),
                     });
                 }
             }
@@ -3123,6 +3167,7 @@ impl Mempool {
                 time: e.time,
                 mempool_sequence: seq,
                 raw_tx: e.raw_tx,
+                prev_amounts: e.prev_amounts,
             });
             seq += 1;
         }
@@ -3156,14 +3201,24 @@ impl Mempool {
     /// standardness path (an `allow` rule may forgive these) and the eager path
     /// share one definition and can never drift. Consensus rules are **not** here
     /// — those are never exemptable (§6.2 floor).
-    /// BIP 54's 64-byte rule where the chain enforces it (testnet5, regtest
-    /// under `-test=bip54`): a transaction no block may hold is refused, as
-    /// Core #35793's `PreChecks` does on every chain. Elsewhere unchanged.
-    fn check_bip54_size(tx: &Transaction, chain: crate::chain::Chain) -> Result<(), MempoolError> {
+    /// The witness-stripped size floor, in Core's `PreChecks` order (#35793):
+    /// exactly 64 bytes is BIP 54's consensus `txn-size-64` where the chain
+    /// enforces it (testnet5, regtest under `-test=bip54`); anything under
+    /// [`MIN_STANDARD_TX_NONWITNESS_SIZE`] is otherwise `tx-size-small` on
+    /// every chain. Neither is lifted by `-acceptnonstdtxn` or forgiven by
+    /// an `allow` rule.
+    fn check_nonwitness_size(
+        tx: &Transaction,
+        chain: crate::chain::Chain,
+    ) -> Result<(), MempoolError> {
+        let stripped = tx.base_size();
         if crate::validation::pow::enforces_bip54(chain)
-            && tx.base_size() == crate::chain::connect::BIP54_INVALID_TX_NONWITNESS_SIZE
+            && stripped == crate::chain::connect::BIP54_INVALID_TX_NONWITNESS_SIZE
         {
             return Err(MempoolError::Bip54Size64);
+        }
+        if stripped < MIN_STANDARD_TX_NONWITNESS_SIZE {
+            return Err(MempoolError::TxSizeSmall);
         }
         Ok(())
     }
@@ -3220,6 +3275,31 @@ impl Mempool {
             return Err(MempoolError::TooManySigops(cost));
         }
         Ok(())
+    }
+
+    /// Core's `CheckFinalTxAtTip`: `IsFinalTx(tx, tip_height + 1, tip MTP)`.
+    /// Final iff the locktime is zero, the locktime is *strictly* below the
+    /// cutoff — the next block's height for height locktimes, the tip's MTP
+    /// for time locktimes (BIP 113 semantics, which the policy layer applies
+    /// unconditionally as Core does) — or every input's sequence is
+    /// SEQUENCE_FINAL.
+    fn is_final_at_next_block(tx: &Transaction, chain_state: &ChainState) -> bool {
+        let next_height = chain_state.tip_height() + 1;
+        let locktime = tx.lock_time.to_consensus_u32();
+        if locktime == 0
+            || tx
+                .input
+                .iter()
+                .all(|i| i.sequence == bitcoin::Sequence::MAX)
+        {
+            return true;
+        }
+        let cutoff = if locktime < 500_000_000 {
+            next_height
+        } else {
+            chain_state.get_median_time_past(next_height)
+        };
+        locktime < cutoff
     }
 
     fn check_standardness(
@@ -3322,7 +3402,7 @@ impl Mempool {
     /// Run `f` over every entry, under one read lock and without copying
     /// any: for callers that need a handful of entries, or something derived
     /// from all of them. `f` must not call back into the mempool.
-    pub fn with_entries<R>(&self, f: impl FnOnce(&FxHashMap<Txid, MempoolEntry>) -> R) -> R {
+    pub fn with_entries<R>(&self, f: impl FnOnce(&SaltedMap<Txid, MempoolEntry>) -> R) -> R {
         f(&self.inner.read().entries)
     }
 
@@ -3330,7 +3410,7 @@ impl Mempool {
     /// pool, for a caller that would rather skip the work than stall.
     pub fn try_with_entries<R>(
         &self,
-        f: impl FnOnce(&FxHashMap<Txid, MempoolEntry>) -> R,
+        f: impl FnOnce(&SaltedMap<Txid, MempoolEntry>) -> R,
     ) -> Option<R> {
         self.inner.try_read().map(|inner| f(&inner.entries))
     }
@@ -3539,41 +3619,14 @@ impl Mempool {
 
         // Must not be coinbase
         if tx.is_coinbase() {
-            return Err(MempoolError::Validation(
-                "coinbase not accepted in mempool".to_string(),
-            ));
-        }
-
-        // Absolute finality with next-block semantics (#588; Core:
-        // `CheckFinalTxAtTip` → `IsFinalTx(tx, tip_height + 1, tip MTP)`).
-        // A transaction the next block cannot legally include would flow
-        // straight into `getblocktemplate` and mine an invalid block.
-        // Final iff the locktime is zero, the locktime is *strictly* below
-        // the cutoff — the next block's height for height locktimes, the
-        // tip's MTP for time locktimes (BIP 113 semantics, which the
-        // policy layer applies unconditionally as Core does) — or every
-        // input's sequence is SEQUENCE_FINAL.
-        let next_height = chain_state.tip_height() + 1;
-        let locktime = tx.lock_time.to_consensus_u32();
-        if locktime > 0
-            && !tx
-                .input
-                .iter()
-                .all(|i| i.sequence == bitcoin::Sequence::MAX)
-        {
-            let cutoff = if locktime < 500_000_000 {
-                next_height
-            } else {
-                chain_state.get_median_time_past(next_height)
-            };
-            if locktime >= cutoff {
-                return Err(MempoolError::NonFinal);
-            }
+            // Core's `PreChecks`: `coinbase`, `TX_CONSENSUS`.
+            return Err(MempoolError::Validation("coinbase".to_string()));
         }
 
         // BIP 68 gate for the per-input checks during resolution below.
         // The version comparison is unsigned, as in Core's
         // `static_cast<uint32_t>(tx.nVersion) >= 2`.
+        let next_height = chain_state.tip_height() + 1;
         let bip68_enforced = (tx.version.0 as u32) >= 2;
         let tip_mtp = chain_state.get_median_time_past(next_height);
 
@@ -3605,7 +3658,17 @@ impl Mempool {
             }
         }
         // After `IsStandardTx`, as Core's `PreChecks`; never forgiven.
-        Self::check_bip54_size(&tx, chain_state.chain)?;
+        Self::check_nonwitness_size(&tx, chain_state.chain)?;
+
+        // Absolute finality with next-block semantics (#588; Core:
+        // `CheckFinalTxAtTip` → `IsFinalTx(tx, tip_height + 1, tip MTP)`),
+        // after standardness as in Core's `PreChecks`, so a transaction that
+        // is both non-standard and non-final reports the standardness reason.
+        // A transaction the next block cannot legally include would flow
+        // straight into `getblocktemplate` and mine an invalid block.
+        if !Self::is_final_at_next_block(&tx, chain_state) {
+            return Err(MempoolError::NonFinal);
+        }
 
         let tx_size = bitcoin::consensus::serialize(&tx).len();
 
@@ -4186,6 +4249,11 @@ impl Mempool {
         } else {
             self.raw_tx_for_event(&tx)
         };
+        // The spent output values for the `Enter`, which the address index
+        // takes them from (#1459); `prev_amounts` above keeps them on the
+        // entry only under `streamprevoutmeta`.
+        let enter_amounts: Option<Arc<[u64]>> = (!scope.is_quarantined())
+            .then(|| prev_outputs.iter().map(|o| o.value.to_sat()).collect());
         // The number this insert takes (`account_insert` below). A
         // transaction a reorg returns takes 0, as with Core's
         // `bypass_limits`: it was in a block, so a peer may fetch it before
@@ -4287,6 +4355,7 @@ impl Mempool {
                 time: now,
                 mempool_sequence,
                 raw_tx,
+                prev_amounts: enter_amounts,
             };
             if hold {
                 pkg.held.push(enter);
@@ -6916,10 +6985,9 @@ impl Mempool {
         crate::validation::tx::check_transaction(tx)
             .map_err(|e| MempoolError::Validation(e.to_string()))?;
 
+        // Core's `PreChecks`: `coinbase`, `TX_CONSENSUS`.
         if tx.is_coinbase() {
-            return Err(MempoolError::Validation(
-                "coinbase not accepted".to_string(),
-            ));
+            return Err(MempoolError::Validation("coinbase".to_string()));
         }
 
         // `tx-size` is part of `check_standardness` on admission, so
@@ -6932,29 +7000,31 @@ impl Mempool {
             }
             deferred_nonstd = Some(e);
         }
-        Self::check_bip54_size(tx, chain_state.chain)?;
+        // Admission runs `check_standardness` before the size floor, as
+        // Core's `PreChecks` runs `IsStandardTx` before it: a transaction
+        // that fails both reports the standardness reason here too.
+        if let Err(e) = Self::check_nonwitness_size(tx, chain_state.chain) {
+            if !cfg.accept_non_std_txn && !has_allow {
+                Self::check_standardness(tx, &cfg, weight)?;
+            }
+            return Err(e);
+        }
 
         // Standardness checks (dust, etc.) are deferred until after the fee
         // rate check so that a 0-fee tx is rejected as "min relay fee not met"
         // rather than "dust" (Core parity).
 
         // Absolute finality check (Core parity: locktime against next block).
+        // Core's `PreChecks` runs `IsStandardTx` before `CheckFinalTxAtTip`,
+        // as admission does: a non-final transaction that is also
+        // non-standard reports the standardness reason. (A final one keeps
+        // the deferred standardness check below.)
         let next_height = chain_state.tip_height() + 1;
-        let locktime = tx.lock_time.to_consensus_u32();
-        if locktime > 0
-            && !tx
-                .input
-                .iter()
-                .all(|i| i.sequence == bitcoin::Sequence::MAX)
-        {
-            let cutoff = if locktime < 500_000_000 {
-                next_height
-            } else {
-                chain_state.get_median_time_past(next_height)
-            };
-            if locktime >= cutoff {
-                return Err(MempoolError::NonFinal);
+        if !Self::is_final_at_next_block(tx, chain_state) {
+            if !cfg.accept_non_std_txn && !has_allow {
+                Self::check_standardness(tx, &cfg, weight)?;
             }
+            return Err(MempoolError::NonFinal);
         }
 
         let bip68_enforced = (tx.version.0 as u32) >= 2;
@@ -8730,6 +8800,9 @@ impl Mempool {
         // The mempool sequence number each admitted ephemeral parent took,
         // for its `Enter`, which waits for the child that sweeps its dust.
         let mut parent_sequence: HashMap<Txid, u64> = HashMap::new();
+        // The spent output values each admitted dust parent's held `Enter`
+        // carried, for the `Enter` announced in its place.
+        let mut parent_amounts: HashMap<Txid, Arc<[u64]>> = HashMap::new();
         // The quarantine-channel events of the dust parents, sent for those
         // still in once the package is settled.
         let mut dust_quarantine: HashMap<Txid, Vec<QuarantineEvent>> = HashMap::new();
@@ -8854,15 +8927,20 @@ impl Mempool {
                     // An acting parent's `Enter` waits for its child. A held
                     // one has none: it is off the standard stream, and only
                     // its quarantine-channel event goes out, once settled.
-                    let seq = admit.held.iter().find_map(|e| match e {
+                    let held = admit.held.iter().find_map(|e| match e {
                         MempoolEvent::Enter {
-                            mempool_sequence, ..
-                        } => Some(*mempool_sequence),
+                            mempool_sequence,
+                            prev_amounts,
+                            ..
+                        } => Some((*mempool_sequence, prev_amounts.clone())),
                         _ => None,
                     });
                     dust_quarantine.insert(parent_txid, std::mem::take(&mut admit.held_quarantine));
-                    if let Some(seq) = seq {
+                    if let Some((seq, amounts)) = held {
                         parent_sequence.insert(parent_txid, seq);
+                        if let Some(amounts) = amounts {
+                            parent_amounts.insert(parent_txid, amounts);
+                        }
                     }
                     accepted_txids.insert(parent_txid);
                     let inner = self.inner.read();
@@ -8965,7 +9043,9 @@ impl Mempool {
             swept.sort_unstable();
             let mut lead: Vec<MempoolEvent> = swept
                 .iter()
-                .filter_map(|(seq, parent)| self.dust_parent_enter(parent, *seq))
+                .filter_map(|(seq, parent)| {
+                    self.dust_parent_enter(parent, *seq, parent_amounts.get(parent).cloned())
+                })
                 .collect();
             // The held events of the below-floor parents it pays for, all in
             // the order the parents went in.
@@ -9105,7 +9185,8 @@ impl Mempool {
             let Some(&mempool_sequence) = parent_sequence.get(parent_txid) else {
                 continue;
             };
-            if let Some(event) = self.dust_parent_enter(parent_txid, mempool_sequence) {
+            let amounts = parent_amounts.get(parent_txid).cloned();
+            if let Some(event) = self.dust_parent_enter(parent_txid, mempool_sequence, amounts) {
                 self.emit(event);
             }
         }
@@ -9323,8 +9404,14 @@ impl Mempool {
     }
 
     /// The `Enter` of an ephemeral dust parent, whose admission held it back,
-    /// with the sequence number its insert took. `None` if it is no longer in the pool.
-    fn dust_parent_enter(&self, txid: &Txid, mempool_sequence: u64) -> Option<MempoolEvent> {
+    /// with the sequence number its insert took and the spent output values
+    /// its held `Enter` carried. `None` if it is no longer in the pool.
+    fn dust_parent_enter(
+        &self,
+        txid: &Txid,
+        mempool_sequence: u64,
+        prev_amounts: Option<Arc<[u64]>>,
+    ) -> Option<MempoolEvent> {
         let entry = self.get(txid)?;
         Some(MempoolEvent::Enter {
             txid: *txid,
@@ -9334,6 +9421,7 @@ impl Mempool {
             time: entry.time,
             mempool_sequence,
             raw_tx: self.raw_tx_for_event(&entry.tx),
+            prev_amounts,
         })
     }
 
@@ -9423,7 +9511,7 @@ impl Mempool {
             })
             .collect();
         let mut unbroadcast: HashMap<Txid, HashSet<std::net::IpAddr>> = HashMap::new();
-        let mut entries: FxHashMap<Txid, MempoolEntry> = FxHashMap::default();
+        let mut entries: SaltedMap<Txid, MempoolEntry> = SaltedMap::default();
         for (txid, entry, record) in evicted {
             if let Some(record) = record {
                 unbroadcast.insert(txid, record);
@@ -10156,6 +10244,17 @@ impl Mempool {
             .sigop_cost = sigop_cost;
     }
 
+    /// Test-only: set the scripthashes an entry's inputs spend, which
+    /// admission records and `insert_entry_for_test` leaves empty.
+    pub(crate) fn set_prev_scripthashes_for_test(&self, txid: &Txid, prevs: Vec<Scripthash>) {
+        let mut inner = self.inner.write();
+        inner
+            .entries
+            .get_mut(txid)
+            .expect("entry")
+            .prev_scripthashes = prevs;
+    }
+
     /// Test-only: insert a fully-formed entry for `tx` with the given fee,
     /// weight and quarantine `scope`, bypassing admission. Template tests
     /// use this to stage shapes admission would refuse (#588) or fee-rate
@@ -10310,6 +10409,10 @@ mod sigops_tests;
 #[cfg(test)]
 #[path = "pool_bip54_tests.rs"]
 mod bip54_tests;
+
+#[cfg(test)]
+#[path = "pool_tx_size_small_tests.rs"]
+mod tx_size_small_tests;
 
 #[cfg(test)]
 #[path = "pool_policy_tests.rs"]
@@ -15794,6 +15897,43 @@ mod tests {
     }
 
     #[test]
+    fn a_nonstandard_nonfinal_tx_reports_standardness_first() {
+        // Core's `PreChecks` runs `IsStandardTx` before `CheckFinalTxAtTip`:
+        // a transaction that is both non-standard (version 4) and non-final
+        // is refused for its version, on admission and on test-accept alike.
+        let op = outpoint(0xE4);
+        let (cs, mp, dir) = make_funded_env(&[(op, coin(50_000))]);
+        let tx = spend_with(op, 40_000, 0x24, 4, 0, 1);
+        let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
+        assert_eq!(tested.reject_reason(), "version", "{tested:?}");
+        let r = mp
+            .accept_transaction(tx, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .unwrap_err();
+        assert_eq!(r.reject_reason(), "version", "{r:?}");
+        // Standard but non-final is still `non-final` on both paths.
+        let tx = spend_with(op, 40_000, 0x24, 2, 0, 1);
+        let tested = mp.test_accept(&tx, &cs, &NoopVerifier).unwrap_err();
+        assert!(matches!(tested, MempoolError::NonFinal), "{tested:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loose_coinbase_is_refused_with_cores_reason() {
+        // Core's `PreChecks`: `coinbase` (TX_CONSENSUS), on both paths.
+        let (cs, mp, dir) = make_funded_env(&[]);
+        let mut cb = spend(OutPoint::null(), 40_000, 0x25);
+        cb.input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x51]);
+        assert!(cb.is_coinbase());
+        let tested = mp.test_accept(&cb, &cs, &NoopVerifier).unwrap_err();
+        assert_eq!(tested.reject_reason(), "coinbase", "{tested:?}");
+        let r = mp
+            .accept_transaction(cb, &cs, &NoopVerifier, TxSource::Rpc, false)
+            .unwrap_err();
+        assert_eq!(r.reject_reason(), "coinbase", "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_final_sequence_makes_any_locktime_final() {
         // Same unsatisfied locktime, but SEQUENCE_FINAL on every input
         // disables locktime entirely (Core's IsFinalTx escape hatch).
@@ -17970,6 +18110,38 @@ mod tests {
         assert!(
             MEMPOOL_VSIZE_BUCKETS.last().unwrap().1.is_none(),
             "the last bucket must be open-ended"
+        );
+    }
+
+    /// Every map keyed by a peer-chosen hash is keyed per instance, as Core
+    /// salts its txid and outpoint hashers: two mempools (two processes, as
+    /// far as an attacker is concerned) bucket the same key differently, so
+    /// a set of colliding txids ground against one does not collide in
+    /// another. An unkeyed hasher gives both the same value (#1434).
+    #[test]
+    fn mempool_maps_hash_peer_chosen_keys_under_a_random_key() {
+        use bitcoin::hashes::Hash as _;
+        use std::hash::BuildHasher as _;
+        let txid = Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::hash(b"ground"));
+        let wtxid = Wtxid::from_raw_hash(txid.to_raw_hash());
+        let outpoint = OutPoint { txid, vout: 7 };
+        let (a, b) = (Mempool::new(1_000_000, 0), Mempool::new(1_000_000, 0));
+        let (a, b) = (a.inner.read(), b.inner.read());
+        assert_ne!(
+            a.spends.hasher().hash_one(outpoint),
+            b.spends.hasher().hash_one(outpoint)
+        );
+        assert_ne!(
+            a.entries.by_txid.hasher().hash_one(txid),
+            b.entries.by_txid.hasher().hash_one(txid)
+        );
+        assert_ne!(
+            a.entries.by_wtxid.hasher().hash_one(wtxid),
+            b.entries.by_wtxid.hasher().hash_one(wtxid)
+        );
+        assert_ne!(
+            a.fee_deltas.hasher().hash_one(txid),
+            b.fee_deltas.hasher().hash_one(txid)
         );
     }
 }

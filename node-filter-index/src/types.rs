@@ -47,3 +47,17 @@ pub struct FilterHeaderRow {
     pub key: FilterKey,
     pub header: [u8; 32],
 }
+
+/// A disconnected block's filter and filter header, kept under its hash
+/// (Core's `CopyHeightIndexToHashIndex`). See
+/// [`crate::keys::HASH_KEY_TAG`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterHashRow {
+    pub filter_type: u8,
+    pub block_hash: [u8; 32],
+    pub filter: Vec<u8>,
+    pub header: [u8; 32],
+}
+
+/// A block's filter blob and its filter header, as read together.
+pub type FilterAndHeader = (Vec<u8>, [u8; 32]);

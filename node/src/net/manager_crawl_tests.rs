@@ -976,6 +976,61 @@ async fn a_full_netgroup_does_not_hold_up_the_rest_of_clearnet() {
     sessions.abort_all();
 }
 
+/// A discovery backlog far longer than the tick looks at, due since long
+/// before the reached addresses' liveness checks, does not starve the
+/// rechecks: with both waiting, the rechecks take their half of the
+/// sessions and of the rate.
+/// Perturbation: one list for both classes (the old `next_due_per_network`)
+/// and every session goes to the backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rechecks_keep_their_share_behind_a_discovery_backlog() {
+    let (pm, _dir, _shutdown) = mk_pm_live(None);
+    let run = enable(
+        &pm,
+        CrawlConfig {
+            limits: Limits::new(4, 1, 4),
+            ..config()
+        },
+    );
+    let now = crate::time::now_secs();
+    let hour = 60 * 60;
+    // Silent peers, each in a network group of its own, so no session
+    // ends before the counts are read. More of the backlog than the tick's
+    // list of 4 * 4 + 16.
+    for a in 10..50 {
+        let (addr, _) = scripted(&loopback(a, 0), silent()).await;
+        assert!(run.book.lock().seed(addr, 0, now - 5 * 24 * hour));
+    }
+    let mut reached = Vec::new();
+    for a in 200..206 {
+        reached.push(scripted(&loopback(a, 0), silent()).await.0);
+    }
+    for addr in &reached {
+        let mut book = run.book.lock();
+        assert!(book.seed(addr.clone(), 0, now - 3 * hour));
+        let ok = SessionResult {
+            v1: Attempt::Ok,
+            ..Default::default()
+        };
+        assert!(book.record_result(addr, None, SessionKind::Discovery, ok, now - 3 * hour));
+    }
+    assert!(
+        run.book
+            .lock()
+            .next_due(now, 4 * 4 + 16)
+            .iter()
+            .all(|(a, _)| !reached.contains(a)),
+        "fixture: the backlog fills a shared list"
+    );
+    let mut sessions = tokio::task::JoinSet::new();
+    pm.crawl_tick(&mut sessions);
+    let sched = run.scheduler.lock();
+    assert_eq!(sched.open(), (4, 0));
+    assert_eq!(sched.rechecks_open(), (2, 0), "the rechecks' half");
+    drop(sched);
+    sessions.abort_all();
+}
+
 /// One session per target: a second tick while the first session is open
 /// dials nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1289,6 +1344,10 @@ fn getcrawlinfo_reports_the_limits_in_force() {
         (256.into(), 3.into(), 100.into())
     );
     assert_eq!(l["liveness"], crate::net::crawlbook::DEFAULT_LIVENESS_SECS);
+    assert_eq!(
+        l["reachable_for"],
+        crate::net::crawlbook::DEFAULT_LIVENESS_SECS
+    );
     assert_eq!(
         l["networks"],
         serde_json::json!(["ipv4"]),
@@ -2670,15 +2729,17 @@ async fn a_crawl_proxy_failure_is_never_held_against_the_target() {
     assert_eq!(*proxy.asked.lock(), vec![target.to_string()]);
 }
 
-/// A refusal the proxy reports for the target (SOCKS5 reply 0x05, and
-/// 0x01, general failure) is the target's: recorded as a failed dial,
-/// backed off, and not counted against the proxy. A reply the proxy gives
-/// for itself (0x08, address type not supported) is the proxy's.
+/// A refusal the proxy reports for the target (SOCKS5 reply 0x05; 0x01,
+/// general failure; 0x08, address type not supported, which a proxy gives
+/// for a port-0 target while it serves every other) is the target's:
+/// recorded as a failed dial, backed off, and not counted against the
+/// proxy. A reply the proxy gives for itself (0x07, CONNECT not supported)
+/// is the proxy's.
 /// Perturbation: treat every SOCKS reply as the proxy's and the refusal
-/// is not recorded.
+/// is not recorded; treat 0x08 as the proxy's and that target stays due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_socks_refusal_is_the_targets_failed_dial() {
-    for code in [0x05u8, 0x01] {
+    for code in [0x05u8, 0x01, 0x08] {
         let (pm, _dir) = mk_pm_with(None);
         let proxy = test_proxy(ProxyMode::Refuse(code)).await;
         let run = enable(&pm, with_crawl_proxy(proxy.addr));
@@ -2700,7 +2761,7 @@ async fn a_socks_refusal_is_the_targets_failed_dial() {
         );
     }
     let (pm, _dir) = mk_pm_with(None);
-    let proxy = test_proxy(ProxyMode::Refuse(0x08)).await;
+    let proxy = test_proxy(ProxyMode::Refuse(0x07)).await;
     let run = enable(&pm, with_crawl_proxy(proxy.addr));
     let target = PeerAddr::Socket("127.0.0.9:8333".parse().unwrap());
     crawl_once(&pm, &target).await;
@@ -3940,4 +4001,365 @@ fn a_fingerprint_sends_the_user_agent_its_capture_reports() {
     let v = pm.build_version_message(to, ConnType::Crawl);
     assert_eq!(v.user_agent, pm.session_run().unwrap().user_agent);
     assert!(v.user_agent.contains("census"), "{}", v.user_agent);
+}
+
+// ---- Census passes (D27) ----
+
+/// The first upkeep starts pass 1 over the book. Once every address in it
+/// is settled (two reached, one down and so in back-off), the next upkeep
+/// keeps its census as `getcrawlinfo`'s `census.last`, the nodes reached in
+/// the pass with its start, end and duration and none of the book-wide
+/// counts, and starts pass 2, where the down address is settled from the
+/// start. With the crawl off both are null.
+/// Perturbation: drop the census in `crawl_pass_upkeep` and `last` stays
+/// null.
+#[test]
+fn a_completed_pass_is_getcrawlinfos_census() {
+    let (off, _d) = mk_pm_with(None);
+    let census = &off.get_crawl_info()["census"];
+    assert!(
+        census["last"].is_null() && census["current"].is_null(),
+        "{census}"
+    );
+
+    let (pm, _dir) = mk_pm_with(None);
+    let run = enable(&pm, config());
+    let now = crate::time::now_secs();
+    let peers = [
+        PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333))),
+        PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 2], 8333))),
+        PeerAddr::Socket(SocketAddr::from(([198, 51, 100, 7], 8333))),
+    ];
+    for peer in &peers {
+        assert!(run.book.lock().seed(peer.clone(), 0, now), "{peer}");
+    }
+    // The book started empty: let the first pass start now.
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    let info = pm.get_crawl_info();
+    assert!(info["census"]["last"].is_null(), "{info}");
+    assert_eq!(
+        info["census"]["current"],
+        serde_json::json!({ "pass": 1, "started": now, "addresses": 3, "settled": 0 })
+    );
+
+    for (i, peer) in peers.iter().enumerate() {
+        let token = run.book.lock().mark_dialling(peer, now).unwrap();
+        let result = SessionResult {
+            v2: Attempt::Failed,
+            v1: if i < 2 { Attempt::Ok } else { Attempt::Failed },
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(peer, Some(token), SessionKind::Discovery, result, now);
+    }
+    pm.crawl_pass_upkeep(run, now + 5);
+    let info = pm.get_crawl_info();
+    assert_eq!(
+        info["census"]["current"]["pass"], 1,
+        "not before the minute's check"
+    );
+
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 5);
+    let info = pm.get_crawl_info();
+    let last = &info["census"]["last"];
+    assert_eq!(last["pass"], 1, "{info}");
+    assert_eq!(last["started"], now);
+    assert_eq!(last["finished"], now + 5);
+    assert_eq!(last["duration"], 5);
+    assert_eq!(last["addresses"], 3);
+    assert_eq!(last["reachable"]["total"], 2, "{last}");
+    assert_eq!(last["reachable"]["ipv4"], 2);
+    assert!(
+        last.get("book").is_none() && last.get("retries").is_none(),
+        "{last}"
+    );
+    assert!(last["countries"].is_null(), "no country file");
+    assert_eq!(
+        info["census"]["current"],
+        serde_json::json!({ "pass": 2, "started": now + 5, "addresses": 3, "settled": 1 }),
+        "the down address is in back-off"
+    );
+}
+
+/// A crawl that starts with an empty book waits one liveness window before
+/// its first pass, which would otherwise be a census of the seeds alone; a
+/// crawl whose book is read from `crawlbook.dat` starts its first pass at
+/// once.
+/// Perturbation: start the first pass at once whatever the book and the
+/// empty book's pass starts at `now`.
+#[test]
+fn the_first_pass_waits_a_liveness_window_over_an_empty_book() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join(crate::net::crawlbook::CRAWL_FILE);
+    let (pm, _d) = mk_pm_with(None);
+    let run = enable(
+        &pm,
+        CrawlConfig {
+            path: Some(path.clone()),
+            ..config()
+        },
+    );
+    assert!(!run.book_loaded);
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    assert!(run.book.lock().seed(a, 0, now));
+    pm.crawl_pass_upkeep(run, now);
+    assert_eq!(run.book.lock().pass(), None, "not yet");
+    let window = run.config.liveness_secs;
+    pm.crawl_pass_upkeep(run, now + window - 1);
+    assert_eq!(run.book.lock().pass(), None, "still not");
+    pm.crawl_pass_upkeep(run, now + window);
+    assert_eq!(run.book.lock().pass().map(|p| p.total), Some(1));
+
+    pm.dump_crawl();
+    let (pm2, _d2) = mk_pm_with(None);
+    let run2 = enable(
+        &pm2,
+        CrawlConfig {
+            path: Some(path),
+            ..config()
+        },
+    );
+    assert!(run2.book_loaded);
+    pm2.crawl_pass_upkeep(run2, now);
+    assert_eq!(
+        run2.book.lock().pass().map(|p| (p.id, p.total)),
+        Some((1, 1)),
+        "a book read from disk starts its first pass at once"
+    );
+}
+
+/// Before a census `dumpcrawlsnapshot` gives the live reachable set
+/// (`satd.source` `live`); once pass 1 completes it gives pass 1's nodes
+/// (`census`, with the pass and its times, timestamped at its end), and
+/// keeps giving them while pass 2 reaches them again. The census file is
+/// written once, with those nodes, and the hourly files are untouched.
+/// Perturbation: export the live set and the down address's absence or
+/// the new address's presence shows.
+#[test]
+fn the_export_and_the_census_file_are_the_last_census() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    let b = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 2], 8333)));
+    let late = PeerAddr::Socket(SocketAddr::from(([198, 51, 100, 9], 8333)));
+    let reach = |peer: &PeerAddr, at: u64| {
+        let token = run.book.lock().mark_dialling(peer, at).unwrap();
+        let ok = SessionResult {
+            v2: Attempt::Failed,
+            v1: Attempt::Ok,
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(peer, Some(token), SessionKind::Liveness, ok, at);
+    };
+    for peer in [&a, &b] {
+        assert!(run.book.lock().seed(peer.clone(), 0, now));
+    }
+    // The book started empty: let the first pass start now.
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    reach(&a, now);
+    let live = pm.dump_crawl_snapshot(true).unwrap();
+    assert_eq!(live["satd"]["source"], "live", "{live}");
+    assert!(live["satd"]["census"].is_null());
+    assert_eq!(live["total_nodes"], 1);
+    assert!(!pm.crawl_census_file_tick(now), "no census yet");
+
+    reach(&b, now + 1);
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 10);
+    let snap = pm.dump_crawl_snapshot(true).unwrap();
+    assert_eq!(snap["satd"]["source"], "census", "{snap}");
+    assert_eq!(
+        snap["satd"]["census"],
+        serde_json::json!({ "pass": 1, "started": now, "finished": now + 10, "addresses": 2 })
+    );
+    assert_eq!(snap["timestamp"], now + 10);
+    assert_eq!(snap["total_nodes"], 2);
+
+    // Pass 2: `late` is reached, `a` again; the export is still pass 1's.
+    assert!(run.book.lock().seed(late.clone(), 0, now + 11));
+    reach(&late, now + 12);
+    reach(&a, now + 12);
+    let snap = pm.dump_crawl_snapshot(true).unwrap();
+    assert_eq!(snap["total_nodes"], 2, "{snap}");
+    assert!(snap["nodes"].get(a.to_string()).is_some());
+    assert!(snap["nodes"].get(b.to_string()).is_some());
+    assert!(snap["nodes"].get(late.to_string()).is_none());
+    let keyed = pm.dump_crawl_snapshot(false).unwrap();
+    assert_eq!(keyed["satd"]["source"], "census");
+    assert_eq!(keyed["total_nodes"], 2);
+
+    assert!(pm.crawl_census_file_tick(now + 20));
+    assert!(!pm.crawl_census_file_tick(now + 30), "written once");
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    assert_eq!(crawlsnapshot::list_census(&snaps).unwrap(), vec![now + 10]);
+    assert!(
+        crawlsnapshot::list_snapshots(&snaps).unwrap().is_empty(),
+        "no hourly file"
+    );
+    let gz = std::fs::read(snaps.join(crawlsnapshot::census_file_name(now + 10))).unwrap();
+    let lines = String::from_utf8(crawlsnapshot::gunzip(&gz).unwrap()).unwrap();
+    assert_eq!(lines.lines().count(), 2, "{lines}");
+    assert!(lines.contains(&b.to_string()) && !lines.contains(&late.to_string()));
+}
+
+/// The last census written survives a restart (D29): a second manager
+/// over the same files holds it as `census.last` and exports it before
+/// its own first pass completes, numbers its first pass after it, and
+/// keeps none older than `CENSUS_KEEP_SECS` or whose file is gone.
+/// Perturbation: drop the restore at crawl start and `census.last` is
+/// null after the restart; drop `number_passes_after` and the first pass
+/// after the restart is pass 1 again.
+#[test]
+fn the_last_census_survives_a_restart() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    let b = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 2], 8333)));
+    let reach = |run: &crawl_conn::CrawlRun, peer: &PeerAddr, at: u64| {
+        let token = run.book.lock().mark_dialling(peer, at).unwrap();
+        let ok = SessionResult {
+            v2: Attempt::Failed,
+            v1: Attempt::Ok,
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(peer, Some(token), SessionKind::Liveness, ok, at);
+    };
+    for peer in [&a, &b] {
+        assert!(run.book.lock().seed(peer.clone(), 0, now));
+    }
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    reach(run, &a, now);
+    reach(run, &b, now + 1);
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 10);
+    assert!(pm.crawl_census_file_tick(now + 20));
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    assert!(snaps.join(crawlsnapshot::CENSUS_LAST_FILE).is_file());
+
+    // The restart: a new manager over the same files, its book read back
+    // with both nodes in it.
+    let restarted = || {
+        let (pm2, dir2) = mk_pm_with(None);
+        let run2 = enable(&pm2, with_files(dir.path()));
+        for peer in [&a, &b] {
+            assert!(run2.book.lock().seed(peer.clone(), 0, now));
+            reach(run2, peer, now + 1);
+        }
+        (pm2, dir2)
+    };
+    let (pm2, _dir2) = restarted();
+    assert!(pm2.get_crawl_info()["census"]["last"].is_null());
+    assert!(pm2.crawl_restore_census(now + 30));
+    let info = pm2.get_crawl_info();
+    let last = &info["census"]["last"];
+    assert_eq!(last["pass"], 1, "{info}");
+    assert_eq!(last["started"], now);
+    assert_eq!(last["finished"], now + 10);
+    assert_eq!(last["addresses"], 2);
+    assert_eq!(last["reachable"]["total"], 2, "{info}");
+    let snap = pm2.dump_crawl_snapshot(true).unwrap();
+    assert_eq!(snap["satd"]["source"], "census", "{snap}");
+    assert_eq!(snap["total_nodes"], 2);
+    assert!(!pm2.crawl_restore_census(now + 31), "kept once");
+    // Its first pass follows the census kept.
+    let run2 = pm2.crawl.get().unwrap();
+    *run2.first_pass_at.lock() = Some(now + 40);
+    pm2.crawl_pass_upkeep(run2, now + 40);
+    assert_eq!(pm2.get_crawl_info()["census"]["current"]["pass"], 2);
+
+    // Too old to keep.
+    let (pm3, _dir3) = restarted();
+    assert!(!pm3.crawl_restore_census(now + 10 + crawlsnapshot::CENSUS_KEEP_SECS + 1));
+    assert!(pm3.get_crawl_info()["census"]["last"].is_null());
+    // Its file pruned: nothing kept.
+    std::fs::remove_file(snaps.join(crawlsnapshot::census_file_name(now + 10))).unwrap();
+    let (pm4, _dir4) = restarted();
+    assert!(!pm4.crawl_restore_census(now + 30));
+}
+
+/// Two passes that complete before a file check both get their census
+/// files, oldest first, one per check.
+/// Perturbation: write only the current census and pass 1's file is
+/// never written.
+#[test]
+fn every_completed_pass_gets_its_census_file() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    assert!(run.book.lock().seed(a.clone(), 0, now));
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    for at in [now + 10, now + 20] {
+        let token = run.book.lock().mark_dialling(&a, at).unwrap();
+        let ok = SessionResult {
+            v2: Attempt::Failed,
+            v1: Attempt::Ok,
+            observation: None,
+        };
+        run.book
+            .lock()
+            .record_result(&a, Some(token), SessionKind::Liveness, ok, at);
+        *run.pass_checked.lock() = None;
+        pm.crawl_pass_upkeep(run, at);
+    }
+    assert_eq!(pm.get_crawl_info()["census"]["last"]["pass"], 2);
+    assert!(pm.crawl_census_file_tick(now + 30));
+    assert!(pm.crawl_census_file_tick(now + 31));
+    assert!(!pm.crawl_census_file_tick(now + 32), "both written");
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    assert_eq!(
+        crawlsnapshot::list_census(&snaps).unwrap(),
+        vec![now + 10, now + 20]
+    );
+}
+
+/// A census file that cannot be written is tried again only after
+/// `SNAPSHOT_RETRY_SECS`, as an hourly file is: a failing disk is not
+/// walked and warned about every minute.
+/// Perturbation: drop the back-off and the write at +60 s succeeds.
+#[test]
+fn a_failed_census_file_waits_before_its_retry() {
+    use crate::net::crawlsnapshot;
+    let (pm, dir) = mk_pm_with(None);
+    let run = enable(&pm, with_files(dir.path()));
+    let now = crate::time::now_secs();
+    let a = PeerAddr::Socket(SocketAddr::from(([192, 0, 2, 1], 8333)));
+    assert!(run.book.lock().seed(a.clone(), 0, now));
+    *run.first_pass_at.lock() = Some(now);
+    pm.crawl_pass_upkeep(run, now);
+    let token = run.book.lock().mark_dialling(&a, now).unwrap();
+    let ok = SessionResult {
+        v2: Attempt::Failed,
+        v1: Attempt::Ok,
+        observation: None,
+    };
+    run.book
+        .lock()
+        .record_result(&a, Some(token), SessionKind::Liveness, ok, now);
+    *run.pass_checked.lock() = None;
+    pm.crawl_pass_upkeep(run, now + 1);
+    // A file where the directory should be: the write fails.
+    let snaps = dir.path().join(crawlsnapshot::SNAPSHOT_DIR);
+    std::fs::write(&snaps, b"").unwrap();
+    assert!(!pm.crawl_census_file_tick(now + 2));
+    std::fs::remove_file(&snaps).unwrap();
+    assert!(!pm.crawl_census_file_tick(now + 62), "not before the retry");
+    assert!(pm.crawl_census_file_tick(now + 2 + crawlsnapshot::SNAPSHOT_RETRY_SECS));
+    assert_eq!(crawlsnapshot::list_census(&snaps).unwrap(), vec![now + 1]);
 }

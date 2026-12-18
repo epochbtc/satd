@@ -314,9 +314,12 @@ pub fn consume_marker(net_datadir: &Path) -> Option<CleanShutdownRecord> {
     };
 
     // Best-effort unlink. We proceed with whatever we read even if unlink
-    // fails — worst case we'll re-read the same contents next run.
-    if let Err(e) = fs::remove_file(&path) {
-        tracing::warn!(?path, error = %e, "Could not unlink clean-shutdown marker");
+    // fails — worst case we'll re-read the same contents next run. The
+    // directory is synced so the unlink survives a power loss: a marker
+    // that came back would vouch for a shutdown this run never made.
+    match fs::remove_file(&path) {
+        Ok(()) => crate::durable::sync_parent_dir(&path),
+        Err(e) => tracing::warn!(?path, error = %e, "Could not unlink clean-shutdown marker"),
     }
 
     match parse_record(&contents) {
@@ -333,7 +336,8 @@ pub fn consume_marker(net_datadir: &Path) -> Option<CleanShutdownRecord> {
 
 /// Called at the end of graceful shutdown, *after* `flush_coin_cache` +
 /// `flush_durable` have succeeded within the configured timeout. Writes a
-/// small JSON record atomically (write-tmp + rename).
+/// small JSON record atomically and durably
+/// ([`crate::durable::write_atomic`]).
 pub fn write_marker(net_datadir: &Path, tip_hash: &str, tip_height: u32) -> io::Result<()> {
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -345,13 +349,7 @@ pub fn write_marker(net_datadir: &Path, tip_hash: &str, tip_height: u32) -> io::
     );
     let final_path = marker_path(net_datadir);
     let tmp_path = final_path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, &final_path)?;
-    Ok(())
+    crate::durable::write_atomic(&final_path, &tmp_path, body.as_bytes())
 }
 
 fn parse_record(s: &str) -> Result<CleanShutdownRecord, String> {

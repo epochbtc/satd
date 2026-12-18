@@ -565,19 +565,13 @@ impl HurdleHistory {
         }
     }
 
-    /// Write the file through a temporary file, an fsync and a rename.
+    /// Write the file through [`crate::durable::write_atomic`].
     pub fn save(&self, path: &Path, network_magic: [u8; 4]) -> std::io::Result<()> {
-        use std::io::Write as _;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("dat.new");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&self.serialize(network_magic))?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)
+        crate::durable::write_atomic(path, &tmp, &self.serialize(network_magic))
     }
 }
 

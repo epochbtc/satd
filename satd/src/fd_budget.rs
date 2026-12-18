@@ -20,6 +20,7 @@
 //!          + 8                                  -addnode peers (MAX_ADDNODE_CONNECTIONS)
 //!          + max(1, bind + whitebind)           P2P listeners
 //!          + 1 with -listenonion                Tor control (the onion listener is a bind)
+//!          + 64 with -privatebroadcast           private broadcast connections
 //!          + 2 with -nap                        attestation pulls
 //!          + 1 with -peersurvey                 the survey connection (not
 //!                                               with -crawl, which supersedes it)
@@ -32,7 +33,7 @@
 //!                       (esploramaxconns + esplorasseconns if 0)
 //!          + Electrum:  listeners + electrummaxconns
 //!          + Stratum:   listeners + stratummaxconns
-//!          + events gRPC: 1 + eventsgrpcmaxconns
+//!          + events gRPC: listeners + eventsgrpcmaxconns
 //!          + streamws:  1 + streamwsmaxsockets (streamwsmaxconns if 0)
 //!          + MCP HTTP:  1 + 128
 //!          + metrics:   1 + 64, and 1 + 64 for its TLS listener
@@ -311,6 +312,14 @@ pub fn needs(config: &Config) -> Vec<(&'static str, Need)> {
     if config.listenonion {
         items.push(("tor control", fixed(1)));
     }
+    // Core: `MAX_PRIVATE_BROADCAST_CONNECTIONS` with `-privatebroadcast`,
+    // outside `-maxconnections`.
+    if config.privatebroadcast {
+        items.push((
+            "private broadcast",
+            fixed(node::net::private_broadcast::MAX_CONNECTIONS as u64),
+        ));
+    }
     if config.nap {
         items.push((
             "nap pulls",
@@ -397,7 +406,12 @@ pub fn needs(config: &Config) -> Vec<(&'static str, Need)> {
         ));
     }
     if config.events_grpc_bind.is_some() {
-        items.push(("events grpc listener", fixed(1)));
+        // The main listener and the `--events-grpc-local-bind` ones; the
+        // connection cap is shared across them all.
+        items.push((
+            "events grpc listener",
+            fixed(1 + config.events_grpc_local_binds.len() as u64),
+        ));
         items.push((
             "events grpc",
             cap_need(

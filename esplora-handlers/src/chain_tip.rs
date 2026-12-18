@@ -633,7 +633,7 @@ mod tests {
         let resp = router
             .clone()
             .oneshot(
-                Request::get(format!("/tx/{missing}/status"))
+                Request::get(format!("/tx/{missing}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -644,6 +644,47 @@ mod tests {
             header(&resp, &CHAIN_TIP_HEADER),
             Some(tip.to_string().as_str())
         );
+
+        // An unknown txid's status is unconfirmed, as other Esplora servers
+        // answer it; as of a block it is unknown.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/tx/{missing}/status"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&resp, &CHAIN_TIP_HEADER),
+            Some(tip.to_string().as_str())
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], br#"{"confirmed":false}"#);
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/tx/{missing}/status?asof={tip}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        for route in ["hex", "raw", "outspends", "merkle-proof"] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/tx/{missing}/{route}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route}");
+        }
 
         for path in ["/mempool", "/fee-estimates"] {
             let resp = router

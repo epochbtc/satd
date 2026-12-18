@@ -820,11 +820,11 @@ pub fn transaction_get(
                 confirmations: pin.height.saturating_sub(c.height).saturating_add(1),
             });
             if location.is_none() && !pin.mempool {
-                return Err(JsonRpcError::bad_request(format!("tx not found: {txid}")));
+                return Err(JsonRpcError::tx_not_found());
             }
             (stored, location)
         } else {
-            return Err(JsonRpcError::bad_request(format!("tx not found: {txid}")));
+            return Err(JsonRpcError::tx_not_found());
         };
 
     if verbose {
@@ -1115,6 +1115,14 @@ pub fn transaction_broadcast_package(
         JsonRpcError::invalid_params("first arg must be an array of tx hex strings")
     })?;
     let verbose = arr.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // `-privatebroadcast`: single transactions go out privately; a package
+    // is refused rather than announced to every peer.
+    if state.tx_broadcaster.private_broadcast() {
+        return Err(JsonRpcError::bad_request(
+            node::rpc::server::PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST,
+        ));
+    }
 
     let max_pkg = state.config.max_broadcast_package_txs;
     if txs_array.len() > max_pkg {

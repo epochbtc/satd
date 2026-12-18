@@ -224,8 +224,14 @@ pub enum WarningSeverity {
 /// 4-tier fee summary derived from estimatefees (mempool.space convention).
 #[derive(Debug, Clone, Default)]
 pub struct FeeSummary {
-    /// sat/vB for the 1-block target.
+    /// sat/vB for the 1-block target (the default: the next block
+    /// template's 75% point).
     pub high: Option<f64>,
+    /// sat/vB for the 1-block target under `conservative`: the next block
+    /// template's median, or the recent-blocks estimate when that is
+    /// higher; close to mempool.space's "high priority". `None` when the
+    /// node gave none.
+    pub high_median: Option<f64>,
     /// sat/vB for the 3-block target.
     pub medium: Option<f64>,
     /// sat/vB for the 6-block target.
@@ -234,6 +240,19 @@ pub struct FeeSummary {
     pub none: Option<f64>,
     pub confidence: Option<String>,
     pub mode: Option<String>,
+}
+
+impl FeeSummary {
+    /// The High tier as text: `5.0 / 6.0` (default / median) when the
+    /// node gave the median, the default alone otherwise, `-` with neither.
+    pub fn high_text(&self) -> String {
+        match (self.high, self.high_median) {
+            (Some(h), Some(m)) => format!("{h:.1} / {m:.1}"),
+            (Some(h), None) => format!("{h:.1}"),
+            (None, Some(m)) => format!("- / {m:.1}"),
+            (None, None) => "-".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -538,7 +557,7 @@ impl ServerStatus {
         Self {
             addressindex: parse_addressindex(v.get("addressindex")),
             esplora: parse_listener_view(v.get("esplora")),
-            electrum: parse_listener_view(v.get("electrum")),
+            electrum: electrum_view(v),
             electrum_tls: parse_listener_view(v.get("electrum_tls")),
         }
     }
@@ -557,6 +576,28 @@ fn parse_addressindex(v: Option<&serde_json::Value>) -> ListenerView<AddressInde
             ListenerView::Bound(AddressIndexStatus { enabled, complete })
         }
         _ => ListenerView::Unknown,
+    }
+}
+
+/// The plain Electrum listener, or, when only PROXY listeners serve
+/// Electrum (`-electrumproxybind` without `-electrumbind`), the first of
+/// those marked `(proxy)`, so a serving Electrum never shows as off.
+fn electrum_view(v: &serde_json::Value) -> ListenerView<ListenerStatus> {
+    let plain = parse_listener_view(v.get("electrum"));
+    if !matches!(plain, ListenerView::NotBound) {
+        return plain;
+    }
+    let first_proxy = v
+        .get("electrum_proxy")
+        .and_then(|p| p.get("binds"))
+        .and_then(|b| b.as_array())
+        .and_then(|b| b.first())
+        .and_then(|b| b.as_str());
+    match first_proxy {
+        Some(bind) => ListenerView::Bound(ListenerStatus {
+            bind: format!("{bind} (proxy)"),
+        }),
+        None => plain,
     }
 }
 
@@ -1297,8 +1338,11 @@ impl AppState {
         let (low, _) = tier("6");
         let none = v.get("economy_feerate").and_then(parse_rate);
 
+        let high_median = v.get(crate::rpc::HIGH_MEDIAN_KEY).and_then(parse_rate);
+
         self.fees = FeeSummary {
             high,
+            high_median,
             medium,
             low,
             none,
@@ -2291,6 +2335,27 @@ mod tests {
         assert_eq!(st.fees.confidence.as_deref(), Some("high"));
         assert_eq!(st.fees.mode.as_deref(), Some("blend"));
         assert!(st.loaded.fee_estimates);
+    }
+
+    #[test]
+    fn update_fee_estimates_reads_the_median_beside_the_default() {
+        let mut v = json!({
+            "targets": { "1": {"feerate": 0.00005016, "confidence": "high"} },
+            "economy_feerate": 0.0000012,
+            "mode": "blend",
+        });
+        v[crate::rpc::HIGH_MEDIAN_KEY] = json!(0.00006);
+        let mut st = AppState::new();
+        st.update_fee_estimates(&v);
+        assert_eq!(st.fees.high.map(|r| (r * 100.0).round()), Some(502.0));
+        assert_eq!(st.fees.high_median, Some(6.0));
+        assert_eq!(st.fees.high_text(), "5.0 / 6.0");
+        // Without it, the default alone.
+        let mut st = AppState::new();
+        st.update_fee_estimates(&json!({"targets": {"1": {"feerate": 0.00005}}}));
+        assert_eq!(st.fees.high_median, None);
+        assert_eq!(st.fees.high_text(), "5.0");
+        assert_eq!(FeeSummary::default().high_text(), "-");
     }
 
     #[test]
@@ -3535,6 +3600,25 @@ mod tests {
         assert!(matches!(s.electrum_tls, ListenerView::NotBound));
         let ai = unwrap_bound(&s.addressindex);
         assert!(!ai.enabled);
+    }
+
+    #[test]
+    fn server_status_proxy_only_electrum_is_bound() {
+        let v = json!({
+            "esplora": { "bind": "127.0.0.1:3000" },
+            "electrum": null,
+            "electrum_proxy": { "binds": ["127.0.0.1:50010", "127.0.0.1:50011"] },
+            "electrum_tls": null,
+        });
+        let s = ServerStatus::from_json(&v);
+        assert_eq!(unwrap_bound(&s.electrum).bind, "127.0.0.1:50010 (proxy)");
+        // A plain listener still wins.
+        let v = json!({
+            "electrum": { "bind": "127.0.0.1:50001" },
+            "electrum_proxy": { "binds": ["127.0.0.1:50010"] },
+        });
+        let s = ServerStatus::from_json(&v);
+        assert_eq!(unwrap_bound(&s.electrum).bind, "127.0.0.1:50001");
     }
 
     #[test]
