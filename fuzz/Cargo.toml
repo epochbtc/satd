@@ -97,6 +97,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "proxy_header"
+path = "fuzz_targets/proxy_header.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 # Keep line tables for readable artifact backtraces.
 debug = 1

@@ -408,3 +408,21 @@ fn taproot_spends_carry_no_annex_and_small_tapscript_items() {
     assert!(spend(&[&[0u8; 81], &script, &[0xc2u8; 33]]));
     assert!(!spend(&[&[0u8; 1], &script, &[]]), "an empty control block");
 }
+
+/// Core's `CheckMinimalPush`: a lone 0x81 byte must be `OP_1NEGATE`, and a
+/// push of 76 to 255 bytes must use `OP_PUSHDATA1`.
+#[test]
+fn minimal_push_rules_for_0x81_and_pushdata1() {
+    assert!(!is_minimal_push(0x01, &[0x81]), "0x81 is OP_1NEGATE");
+    assert!(is_minimal_push(0x01, &[0x82]), "0x82 has no small opcode");
+    assert!(is_minimal_push(0x4c, &[7u8; 100]));
+    assert!(
+        !is_minimal_push(0x4d, &[7u8; 100]),
+        "OP_PUSHDATA2 for 100 bytes"
+    );
+    assert!(is_minimal_push(75, &[7u8; 75]));
+    assert!(
+        !is_minimal_push(0x4c, &[7u8; 75]),
+        "75 bytes fit a direct push"
+    );
+}

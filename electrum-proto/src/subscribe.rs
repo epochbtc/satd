@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use node::chain::events::ChainEvent;
+use node::client_limits::{KeyedCount, KeyedSlot};
 use node_index::{AddressIndex, Scripthash, StatusUpdate};
 
 use crate::dispatch::Notification;
@@ -71,6 +72,13 @@ pub struct Subscriptions {
     tweaks_task: Option<JoinHandle<()>>,
     notify_tx: mpsc::Sender<String>,
     max_per_conn: usize,
+    /// `-electrummaxsubsperclient`: the count shared by every connection
+    /// of this client key, and the key. `None` when off or the client is
+    /// local.
+    client_budget: Option<(Arc<KeyedCount>, std::net::IpAddr)>,
+    /// One slot of `client_budget` per scripthash subscribed here, given
+    /// back when the subscription is removed or the connection ends.
+    client_slots: HashMap<Scripthash, KeyedSlot>,
 }
 
 impl Subscriptions {
@@ -81,7 +89,20 @@ impl Subscriptions {
             tweaks_task: None,
             notify_tx,
             max_per_conn,
+            client_budget: None,
+            client_slots: HashMap::new(),
         }
+    }
+
+    /// Hold this connection's scripthash subscriptions, together with every
+    /// other connection's from `key`, to `budget` (`-electrummaxsubsperclient`).
+    pub fn with_client_budget(
+        mut self,
+        budget: Option<Arc<KeyedCount>>,
+        key: std::net::IpAddr,
+    ) -> Self {
+        self.client_budget = budget.map(|b| (b, key));
+        self
     }
 
     /// Number of active scripthash subscriptions on this connection.
@@ -164,6 +185,16 @@ impl Subscriptions {
             return Err(JsonRpcError::subscription_cap(self.max_per_conn));
         }
 
+        // A scripthash whose forwarder ended still holds its client slot.
+        let slot = match &self.client_budget {
+            Some((budget, key)) if !self.client_slots.contains_key(&sh) => Some(
+                budget
+                    .try_take(*key)
+                    .ok_or_else(|| JsonRpcError::client_subscription_cap(budget.max()))?,
+            ),
+            _ => None,
+        };
+
         // Acquire a receiver from the global registry. May fail with
         // `CapReached` (server-wide cap), which we surface to the
         // client.
@@ -176,6 +207,9 @@ impl Subscriptions {
             forward_scripthash(sh, receiver, tx).await;
         });
         self.scripthash_tasks.insert(sh, handle);
+        if let Some(slot) = slot {
+            self.client_slots.insert(sh, slot);
+        }
         Ok(())
     }
 
@@ -184,6 +218,7 @@ impl Subscriptions {
     /// the Electrum spec actually says always-true; the caller maps
     /// however it wants).
     pub fn remove_scripthash(&mut self, sh: &Scripthash) -> bool {
+        self.client_slots.remove(sh);
         if let Some(handle) = self.scripthash_tasks.remove(sh) {
             handle.abort();
             true
@@ -558,6 +593,38 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_str(&got).unwrap();
         assert!(v["params"][1].is_null());
+    }
+
+    /// `-electrummaxsubsperclient`: one client key's connections share one
+    /// count. A re-subscribe takes nothing, an unsubscribe or a closed
+    /// connection gives back, and another key has its own count.
+    #[tokio::test]
+    async fn a_client_budget_is_shared_by_its_connections() {
+        let idx = ProgrammableIndex::new();
+        let budget = KeyedCount::new(3).unwrap();
+        let key: std::net::IpAddr = "fc00:dead:beef:4dad::1".parse().unwrap();
+        let other: std::net::IpAddr = "fc00:dead:beef:4dad::2".parse().unwrap();
+        let conn = |k| {
+            let (tx, _rx) = mpsc::channel(8);
+            Subscriptions::new(tx, 10).with_client_budget(Some(budget.clone()), k)
+        };
+        let mut a = conn(key);
+        let mut b = conn(key);
+        a.add_scripthash([1; 32], &idx).unwrap();
+        a.add_scripthash([2; 32], &idx).unwrap();
+        a.add_scripthash([2; 32], &idx).unwrap();
+        b.add_scripthash([3; 32], &idx).unwrap();
+        let err = b.add_scripthash([4; 32], &idx).unwrap_err();
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("for this client"), "{}", err.message);
+        assert_eq!(b.scripthash_count(), 1, "the refused one is not held");
+        let mut c = conn(other);
+        c.add_scripthash([4; 32], &idx).unwrap();
+        assert!(a.remove_scripthash(&[1; 32]));
+        b.add_scripthash([4; 32], &idx).unwrap();
+        assert_eq!(budget.held_by(key), 3);
+        drop(a);
+        assert_eq!(budget.held_by(key), 2, "a closed connection gives back");
     }
 
     #[tokio::test]

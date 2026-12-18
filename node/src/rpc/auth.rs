@@ -288,7 +288,9 @@ impl BearerSession {
     /// The token's principal as the store has it now, or `None` once the
     /// token is removed or expired.
     pub fn current(&self) -> Option<satd_auth::Principal> {
-        self.store.resolve_digest(&self.digest, now_unix())
+        self.store
+            .resolve_digest(&self.digest, now_unix())
+            .map(|p| p.on_surface(satd_auth::Surface::Rpc))
     }
 }
 
@@ -425,7 +427,9 @@ where
                     let mut scratch = String::new();
                     match satd_auth::Credential::from_authorization(h, &mut scratch) {
                         Some(satd_auth::Credential::Bearer { token }) => {
-                            let p = store.resolve(token, now_unix())?;
+                            let p = store
+                                .resolve(token, now_unix())?
+                                .on_surface(satd_auth::Surface::Rpc);
                             session = Some(BearerSession::new(
                                 store.clone(),
                                 satd_auth::token_digest(token),

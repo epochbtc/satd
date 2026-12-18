@@ -187,6 +187,28 @@ impl JsonRpcError {
         Self::new(3, format!("subscription cap reached ({limit})"))
     }
 
+    /// The client's key holds `-electrummaxsubsperclient` subscriptions
+    /// across its connections. Same code as [`Self::subscription_cap`]. Not
+    /// logged per refusal: a client drives it.
+    pub fn client_subscription_cap(limit: usize) -> Self {
+        Self::new(
+            3,
+            format!("subscription cap reached ({limit} for this client)"),
+        )
+    }
+
+    /// A per-client limit refused the request (`-electrumratelimit`, the
+    /// broadcast limit, `-electrummaxconnsperip` behind a PROXY listener).
+    /// Code `1` with the words ElectrumX uses for the same refusal
+    /// ("excessive resource usage"), and when to retry. Not logged per
+    /// refusal: a client drives it.
+    pub fn rate_limited(what: &str, retry_after_secs: u64) -> Self {
+        Self::new(
+            1,
+            format!("excessive resource usage: {what}; retry in {retry_after_secs}s"),
+        )
+    }
+
     /// Convert a `node_index::IndexError` into the appropriate wire
     /// error. `Disabled` → `unavailable_index` (matches electrs);
     /// `Incomplete` / `Storage` → internal.

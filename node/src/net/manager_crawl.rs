@@ -93,8 +93,8 @@
 //! ([`CrawlBook::release`]), the address stays due, proxied dials pause
 //! for [`PROXY_PAUSE`], and `getcrawlinfo` counts the failure; the log
 //! says once when the proxy fails and once when it answers again. A
-//! failure the proxy reports for the target (a SOCKS5 reply 0x01 to 0x06,
-//! or no reply in time) is the target's, as a failed direct dial is, with
+//! failure the proxy reports for the target (a SOCKS5 reply 0x01 to 0x06
+//! or 0x08, or no reply in time) is the target's, as a failed direct dial is, with
 //! one backstop: [`PROXY_SILENT_STREAK`] dials in a row with no answer from
 //! any target (no success, no refusal) put the proxy down too, and while
 //! it is down such a dial is the proxy's. A success or a refusal (0x05)
@@ -159,12 +159,14 @@ pub(super) struct CrawlRun {
     /// The aggregate the metrics and the status page read, and when it was
     /// taken: they are polled often, and a walk of a full book is not free.
     pub(super) aggregate: parking_lot::Mutex<Option<(Instant, crawlreport::Aggregate)>>,
-    /// The last completed census pass (D27), `None` until the first in
-    /// this process completes.
+    /// The last completed census pass (D27): the first in this process,
+    /// or until it completes the last one written before a restart, if it
+    /// completed within a day (D29); `None` otherwise.
     pub(super) census: parking_lot::Mutex<Option<crawlreport::Census>>,
     /// Completed census passes whose files are not written yet, oldest
-    /// first: `(pass, finished, members)`, at most [`CENSUS_FILES_QUEUED`].
-    census_files: parking_lot::Mutex<std::collections::VecDeque<(u32, u64, Vec<PeerAddr>)>>,
+    /// first, with their members, at most [`CENSUS_FILES_QUEUED`].
+    census_files:
+        parking_lot::Mutex<std::collections::VecDeque<(crawlsnapshot::CensusMeta, Vec<PeerAddr>)>>,
     /// When a census file last failed to be written: the next try waits
     /// [`crawlsnapshot::SNAPSHOT_RETRY_SECS`], as the hourly files' does.
     census_failed: parking_lot::Mutex<Option<u64>>,
@@ -530,6 +532,7 @@ impl PeerManager {
         let now = crate::time::now_secs();
         let params = BookParams {
             liveness_secs: config.liveness_secs,
+            reachable_for_secs: config.reachable_for_secs,
             max_age_secs: config.max_age_secs,
             ..BookParams::for_network(self.chain_state.chain)
         };
@@ -578,6 +581,7 @@ impl PeerManager {
         config.snapshot_dir = None;
         let params = BookParams {
             liveness_secs: config.liveness_secs,
+            reachable_for_secs: config.reachable_for_secs,
             max_age_secs: config.max_age_secs,
             ..BookParams::for_network(self.chain_state.chain)
         };
@@ -822,7 +826,7 @@ impl PeerManager {
             out["stopped_by"] = serde_json::Value::Null;
             out["started"] = serde_json::json!(false);
             out["limits"] = serde_json::json!({
-                "concurrency": 0, "tor_concurrency": 0, "rate": 0, "liveness": 0, "max_age": 0,
+                "concurrency": 0, "tor_concurrency": 0, "rate": 0, "liveness": 0, "reachable_for": 0, "max_age": 0,
                 "probes": false, "networks": [], "bind": false,
             });
             out["proxy"] = serde_json::json!({ "set": false, "failures": 0 });
@@ -857,6 +861,7 @@ impl PeerManager {
                 "tor_concurrency": limits.tor,
                 "rate": limits.rate,
                 "liveness": run.config.liveness_secs,
+                "reachable_for": run.config.reachable_for_secs.unwrap_or(run.config.liveness_secs),
                 "max_age": run.config.max_age_secs,
                 "probes": run.config.probes,
                 "networks": self.crawl_networks().iter().map(|n| n.name()).collect::<Vec<_>>(),
@@ -986,9 +991,10 @@ impl PeerManager {
             return false;
         }
         // Oldest first; it leaves the queue only once written.
-        let Some((pass, finished, members)) = run.census_files.lock().front().cloned() else {
+        let Some((meta, members)) = run.census_files.lock().front().cloned() else {
             return false;
         };
+        let finished = meta.finished;
         let ctx = self.crawl_export_context(run, finished);
         let lines = {
             let book = run.book.lock();
@@ -998,8 +1004,13 @@ impl PeerManager {
         match store.write_census(finished, now, &lines) {
             Ok(w) => {
                 *run.census_failed.lock() = None;
+                // The census file is written; a meta file that is not only
+                // means a restart does not keep it (D29).
+                if let Err(e) = store.write_census_meta(&meta) {
+                    tracing::warn!("Could not record the newest crawl census file: {e}");
+                }
                 let mut queue = run.census_files.lock();
-                if queue.front().is_some_and(|(p, _, _)| *p == pass) {
+                if queue.front().is_some_and(|(m, _)| m.pass == meta.pass) {
                     queue.pop_front();
                 }
                 tracing::debug!(file = %w.path.display(), bytes = w.bytes, pruned = w.pruned, "Wrote a crawl census file");
@@ -1018,7 +1029,8 @@ impl PeerManager {
     }
 
     /// `dumpcrawlsnapshot`: the last completed census (D27), or before one
-    /// completes in this run the reachable set now, shaped as a Bitnodes
+    /// completes in this run, and with none kept from before a restart
+    /// (D29), the reachable set now, shaped as a Bitnodes
     /// snapshot; `satd.source` says which (`census` or `live`) and
     /// `satd.census` gives the census's pass and times. Keyed unless `raw`;
     /// the first keyed export creates the default key file. An error with
@@ -1294,7 +1306,7 @@ impl PeerManager {
         let Some(e) = book.get(&CrawlAddr::Peer(target.clone())) else {
             return serde_json::Value::Null;
         };
-        let since = now.saturating_sub(book.params().liveness_secs);
+        let since = now.saturating_sub(book.params().reachable_window());
         let id = match (target, key) {
             (PeerAddr::Socket(sa), Some(key)) => Some(crawlsnapshot::node_id(key, sa)),
             _ => None,
@@ -1336,6 +1348,15 @@ impl PeerManager {
     async fn crawl_loop(self: Arc<Self>) {
         let Some(run) = self.crawl.get() else { return };
         let mut shutdown = self.shutdown.clone();
+        // The census kept from before a restart (D29) shows from the start,
+        // through the IBD hold too.
+        {
+            let pm = Arc::clone(&self);
+            let _ = tokio::task::spawn_blocking(move || {
+                pm.crawl_restore_census(crate::time::now_secs())
+            })
+            .await;
+        }
         // The IBD hold.
         let mut waited = false;
         loop {
@@ -1496,7 +1517,15 @@ impl PeerManager {
                         if queue.len() == CENSUS_FILES_QUEUED {
                             queue.pop_front();
                         }
-                        queue.push_back((census.pass, census.finished, census.members.clone()));
+                        queue.push_back((
+                            crawlsnapshot::CensusMeta {
+                                pass: census.pass,
+                                started: census.started,
+                                finished: census.finished,
+                                addresses: census.addresses,
+                            },
+                            census.members.clone(),
+                        ));
                     }
                     *run.census.lock() = Some(census);
                 }
@@ -1546,25 +1575,89 @@ impl PeerManager {
         p: crate::net::crawlbook::Pass,
         now: u64,
     ) -> crawlreport::Census {
-        let mut aggregate = crawlreport::aggregate_of(book, book.reached_in_pass(p.id));
+        let members = book
+            .reached_in_pass(p.id)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        self.census_over(
+            run,
+            book,
+            crawlsnapshot::CensusMeta {
+                pass: p.id,
+                started: p.started,
+                finished: now,
+                addresses: p.total,
+            },
+            members,
+        )
+    }
+
+    /// The census `meta` describes, over `members` as the book has them
+    /// now: the aggregate and, with `-countryfile`, the per-country totals.
+    /// Members no longer in the book are left out.
+    fn census_over(
+        &self,
+        run: &CrawlRun,
+        book: &CrawlBook,
+        meta: crawlsnapshot::CensusMeta,
+        members: Vec<PeerAddr>,
+    ) -> crawlreport::Census {
+        let mut aggregate = crawlreport::aggregate_of(book, book.entries_of(&members));
         aggregate.countries = self.country_map.get().map(|map| {
             crate::net::country::totals(
-                book.reached_in_pass(p.id).map(|(peer, _)| peer),
+                book.entries_of(&members).map(|(peer, _)| peer),
                 map,
                 run.config.export_min_k,
             )
         });
         crawlreport::Census {
-            pass: p.id,
-            started: p.started,
-            finished: now,
-            addresses: p.total,
+            pass: meta.pass,
+            started: meta.started,
+            finished: meta.finished,
+            addresses: meta.addresses,
             aggregate,
-            members: book
-                .reached_in_pass(p.id)
-                .map(|(peer, _)| peer.clone())
-                .collect(),
+            members,
         }
+    }
+
+    /// Keep the last census written before a restart (D29), if it
+    /// completed within [`crawlsnapshot::CENSUS_KEEP_SECS`] of `now`, as
+    /// the last census until this process completes one, and number the
+    /// passes after it. Whether one was kept. Nothing without a data
+    /// directory, or once a census is held.
+    pub(super) fn crawl_restore_census(&self, now: u64) -> bool {
+        let Some(run) = self.crawl.get() else {
+            return false;
+        };
+        let Some(store) = &run.snapshots else {
+            return false;
+        };
+        if run.census.lock().is_some() {
+            return false;
+        }
+        let default_port = crate::net::peer::default_p2p_port(self.chain_state.chain);
+        let read = store.lock().read_last_census(now, default_port);
+        let (meta, members) = match read {
+            Ok(Some(c)) => c,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::warn!("Could not read the last crawl census: {e}");
+                return false;
+            }
+        };
+        let census = {
+            let mut book = run.book.lock();
+            book.number_passes_after(meta.pass);
+            self.census_over(run, &book, meta, members)
+        };
+        tracing::info!(
+            pass = census.pass,
+            finished = census.finished,
+            reached = census.aggregate.reachable_total(),
+            "Kept the last crawl census from before the restart"
+        );
+        *run.census.lock() = Some(census);
+        true
     }
 
     /// One turn of the scheduler: start the sessions the limits allow now,
@@ -1594,17 +1687,53 @@ impl PeerManager {
             0 => 0,
             _ => budget * 4 + 16,
         };
-        let candidates =
+        // Rechecks and discoveries are listed apart, each as long as the
+        // one list was, so a backlog of never-reached addresses cannot fill
+        // the list ahead of the rechecks; then the starts alternate between
+        // them, and each holds its share of each kind of network's sessions
+        // while the other has some waiting (`crawl::SessionClass`).
+        let (rechecks, discoveries) =
             run.book
                 .lock()
-                .next_due_per_network(now, share(clear_room), share(tor_room), |a| {
+                .next_due_by_class(now, share(clear_room), share(tor_room), |a| {
                     self.crawl_may_dial(a)
                 });
+        // Whether each class has sessions waiting: [clearnet, tor].
+        let waiting = |list: &[(PeerAddr, SessionKind)]| {
+            [
+                list.iter().any(|(a, _)| !a.is_onion()),
+                list.iter().any(|(a, _)| a.is_onion()),
+            ]
+        };
+        let recheck_waiting = waiting(&rechecks);
+        let discovery_waiting = waiting(&discoveries);
+        let mut queues = [rechecks.into_iter(), discoveries.into_iter()];
         let rate = u64::from(sched.limits().rate.max(1));
         let mut started = 0u64;
-        for (addr, kind) in candidates {
+        loop {
+            let turn = sched.turn();
+            let first = usize::from(turn == crawl::SessionClass::Discovery);
+            let (class, (addr, kind)) = match queues[first].next() {
+                Some(next) => (turn, next),
+                None => match queues[1 - first].next() {
+                    Some(next) => (
+                        if first == 0 {
+                            crawl::SessionClass::Discovery
+                        } else {
+                            crawl::SessionClass::Recheck
+                        },
+                        next,
+                    ),
+                    None => break,
+                },
+            };
+            let net = usize::from(addr.is_onion());
+            let other_waiting = match class {
+                crawl::SessionClass::Recheck => discovery_waiting[net],
+                crawl::SessionClass::Discovery => recheck_waiting[net],
+            };
             // The scheduler alone holds every limit, the rate included.
-            match sched.try_start(&addr, now_ms) {
+            match sched.try_start_as(&addr, now_ms, class, other_waiting) {
                 Ok(()) => {}
                 Err(crate::net::crawl::Refusal::Rate) => break,
                 Err(_) => continue,

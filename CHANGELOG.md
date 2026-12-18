@@ -11,13 +11,16 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
-- NAP: a node with both `-nap=1` and `-napaggregator=1` counts its own publisher's attestations in its aggregate (`source` `local`), so `listnapaggregate` and `getnapreport` show a submission without a second node.
-- New bearer-token capability `nap:submit`: `submitnapattestation` alone, implied by `rpc:write`, never by `rpc:read`, so a site's gateway can submit attestations without node control.
+- Fee estimation: after a system clock step back with no transaction waiting, new mempool arrivals are no longer discounted, and a warmed-up arrival signal no longer reads cold, until the clock catches up.
+- Crawl: rechecks of reached addresses keep half of the crawl's sessions and rate while new addresses wait, so a discovery backlog can no longer age reached nodes out of the reachable set; new `-crawlreachablefor` sets how long a node counts as reachable after its last handshake (default `-crawlliveness`).
+- Crawl: the last completed census survives a restart: `getcrawlinfo`'s `census.last` and `dumpcrawlsnapshot` keep it, if it completed within 24 hours, until the first pass of the new run completes.
+- Crawl: a `-crawlproxy` SOCKS5 reply 0x08 (address type not supported) now counts against that one target, not the proxy, and the crawl book refuses port 0 for IP and onion addresses (dropping any it loads). One such address could stall every clearnet crawl dial for hours.
 
 ## Releases
 
 | Version | Date | Notes |
 |---|---|---|
+| [0.8.1](docs/release-notes/0.8.1.md) | 2026-12-15 | Follow-up to 0.8.0 for running a node behind a gateway or onion service. **PROXY protocol and per-client limits on Electrum and Esplora**, a `nap:submit` token capability, `sat-cli -rpcurl`/`-rpcbearerfile`, per-token usage counters in `/metrics`, and a local events gRPC listener. **Electrum and Esplora broadcasts from non-loopback clients are now rate limited.** Mempool refuses `tx-size-small` as Core does; `loadtxoutset` refuses a base off the best header chain. |
 | [0.8.0](docs/release-notes/0.8.0.md) | 2026-12-10 | Script verification through `libbitcoinkernel`, about 27x faster on many-input blocks, and **the Rust engine decides by default** (`-consensus=cpp-shadow`, Core's interpreter checking behind it). **A new default fee estimate** from the next two blocks' mempool and the chain's fee history. Opt-in network crawl (`-crawl`, `getcrawlinfo`, `dumpcrawlsnapshot`), testnet5 (BIP 95) with BIP 54 enforced, `-privatebroadcast` as Core v32.1's, and a wide Core-parity pass over P2P, RPC, the mempool and `bitcoin.conf`. Client budgets on Esplora, Electrum and BIP 157 (`-electrumidletimeout`, `-electrummaxconnsperip`), and a bounded per-block Electrum status recompute. Includes every fix in 0.7.1 to 0.7.3. No reindex. `bitcoin.conf` now refuses a line without `=` and a value that does not parse; read the upgrade notes. |
 | [0.7.3](docs/release-notes/0.7.3.md) | 2026-12-09 | Bug fixes for 0.7.2. **`serde_json` 1.0.157** (RUSTSEC-2026-0650). Electrum work bounds per batch and per block; Electrum/Esplora broadcasts apply `sendrawtransaction`'s limits; a reorg's spends never read as unspent; `bitcoin.conf` booleans read as Core's; misbehaving peers discouraged, not banned. No reindex. |
 | [0.7.2](docs/release-notes/0.7.2.md) | 2026-11-19 | Bug fixes for 0.7.1. **Initial sync is about ten times faster early on**: blocks and headers no longer wait for the P2P loop's tick, and header sync no longer downloads the header chain many times over. **A fresh testnet4 sync gets past block 51,540.** Esplora no longer copies the whole mempool per request; an empty `getblocktxn` disconnects the peer; a block is announced only after its BIP 34 height and finality are checked; Tor `ADD_ONION` replies and the saved key are validated; the Electrum server skips notifications; `addnode` refuses an empty node. `-dbcache=auto` respects the memory cgroup limit, and `invalidateblock`, `reconsiderblock` and `preciousblock` end on the best valid chain. No reindex. |
@@ -38,4 +41,4 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 | [0.2.0](docs/release-notes/0.2.0.md) | 2026-05-27 | BIP 324 v2 transport, native TLS, client-side PSBT signing, Core CLI/config-compat gap closed, AssumeUTXO fast-start. **Breaking storage cleanup** — see notes. |
 | [0.1.0](docs/release-notes/0.1.0.md) | 2026-05-08 | First public release: mainnet-validated node, native Esplora/Electrum/cfilters, Core-compatible RPC/CLI, signed reproducible builds. |
 
-[Unreleased]: https://github.com/epochbtc/satd/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/epochbtc/satd/compare/v0.8.1...HEAD

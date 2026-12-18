@@ -76,7 +76,9 @@ from block 1, with Core #35793's rules and reject reasons:
 
 The mempool refuses what such a block could not hold: a 64-byte transaction
 (`txn-size-64`) and one over the signature-operation limit
-(`bad-txns-legacy-sigops`). `getdeploymentinfo` lists the deployment as
+(`bad-txns-legacy-sigops`). On every network, as in Core, the mempool also
+refuses any transaction under 65 bytes without its witness as non-standard
+(`tx-size-small`); on testnet5 the 64-byte case reports `txn-size-64`. `getdeploymentinfo` lists the deployment as
 `consensuscleanup`, an always-active BIP 9 deployment (`height` 0), as Core
 #35793 reports it; on networks without BIP 54 it is absent, as in Core.
 

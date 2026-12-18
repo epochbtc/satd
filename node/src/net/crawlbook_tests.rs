@@ -317,6 +317,41 @@ fn cores_bad_ports_are_skipped() {
     );
 }
 
+/// Port 0 is refused as a bad port is: no node listens there, and a SOCKS
+/// proxy may refuse the dial outright. An answer, a seed and an onion are
+/// all refused, and a book file written before the rule loads without one.
+/// Perturbation: let `dialable_port` take 0 and the admit, the seed and
+/// the load each keep it.
+#[test]
+fn port_zero_is_never_admitted_and_an_old_book_drops_it() {
+    let mut book = CrawlBook::default();
+    let r = book.admit(
+        &source(1),
+        &[ip_entry("1.2.3.4", 0), ip_entry("1.2.3.6", 8333)],
+        NOW,
+    );
+    assert_eq!((r.admitted, r.bad_port), (1, 1));
+    assert!(!book.seed(PeerAddr::Socket("1.2.3.7:0".parse().unwrap()), 0, NOW));
+    assert!(!book.seed(
+        PeerAddr::Onion {
+            host: format!("{}.onion", "a".repeat(56)),
+            port: 0,
+        },
+        0,
+        NOW
+    ));
+
+    // An old book: the kept entry under its own address and under port 0.
+    let kept = CrawlAddr::Peer(PeerAddr::Socket("1.2.3.6:8333".parse().unwrap()));
+    let zero = CrawlAddr::Peer(PeerAddr::Socket("1.2.3.6:0".parse().unwrap()));
+    let entry = book.get(&kept).cloned().unwrap();
+    assert!(book.insert(zero.clone(), entry, NOW));
+    assert!(book.get(&zero).is_some());
+    let back = CrawlBook::decode(&book.encode(MAGIC), MAGIC, NOW, BookParams::default()).unwrap();
+    assert!(back.get(&zero).is_none(), "port 0 is dropped on load");
+    assert!(back.get(&kept).is_some());
+}
+
 #[test]
 fn torv2_and_unknown_networks_are_refused() {
     let mut book = CrawlBook::default();
@@ -2211,4 +2246,91 @@ fn a_pass_is_not_written() {
     assert_eq!(back.pass(), None);
     assert!(reached_set(&back, 1).is_empty());
     assert_eq!(back.len(), 1);
+}
+
+// ---- Rechecks apart from discoveries ----
+
+/// A backlog of never-reached addresses, due since they were learned, fills
+/// the one list ahead of every recheck; listed by class, the rechecks are
+/// there, in order, each list within its limits.
+/// Perturbation: one count for both classes in `next_due_by_class` and the
+/// rechecks are left out behind the backlog.
+#[test]
+fn next_due_by_class_lists_rechecks_apart_from_a_discovery_backlog() {
+    let mut book = CrawlBook::default();
+    for i in 0..200 {
+        assert!(book.seed(v4(i), 0, NOW - 5 * DAY));
+    }
+    let reached: Vec<PeerAddr> = (1000..1005).map(v4).collect();
+    for a in &reached {
+        assert!(book.seed(a.clone(), 0, NOW));
+        book.record_result(a, None, SessionKind::Discovery, v2_ok(NOW), NOW);
+    }
+    let now = NOW + 3 * HOUR;
+    assert!(
+        book.next_due(now, 50)
+            .iter()
+            .all(|(a, _)| !reached.contains(a)),
+        "fixture: the backlog fills the one list"
+    );
+    let (rechecks, discoveries) = book.next_due_by_class(now, 50, 50, |_| true);
+    let mut listed: Vec<PeerAddr> = rechecks.iter().map(|(a, _)| a.clone()).collect();
+    listed.sort();
+    assert_eq!(listed, reached);
+    assert!(
+        rechecks.iter().all(|(_, k)| *k != SessionKind::Discovery),
+        "due their rechecks"
+    );
+    assert_eq!(discoveries.len(), 50);
+    assert!(
+        discoveries
+            .iter()
+            .all(|(a, k)| *k == SessionKind::Discovery && !reached.contains(a))
+    );
+    assert_eq!(
+        discoveries[..],
+        book.next_due(now, 50)[..],
+        "discoveries in the one list's order"
+    );
+    let (rechecks, discoveries) = book.next_due_by_class(now, 2, 0, |_| true);
+    assert_eq!((rechecks.len(), discoveries.len()), (2, 2));
+}
+
+/// `-crawlreachablefor`: an address stays in the reachable set until its
+/// window ends, past the liveness interval, and leaves after; its recheck
+/// still falls due at the liveness interval.
+#[test]
+fn the_reachable_set_keeps_an_address_for_the_reachable_window() {
+    let mut book = CrawlBook::new(BookParams {
+        liveness_secs: 2 * HOUR,
+        reachable_for_secs: Some(8 * HOUR),
+        ..BookParams::default()
+    });
+    let a = v4(1);
+    assert!(book.seed(a.clone(), 0, NOW));
+    book.record_result(
+        &a,
+        None,
+        SessionKind::Discovery,
+        SessionResult {
+            v1: Attempt::Ok,
+            ..Default::default()
+        },
+        NOW,
+    );
+    assert_eq!(book.params().reachable_window(), 8 * HOUR);
+    let in_set = |now| book.snapshot(now).any(|(p, _)| *p == a);
+    assert_eq!(
+        due_kind(&book, &a, NOW + 2 * HOUR),
+        Some(SessionKind::Liveness)
+    );
+    assert!(in_set(NOW + 3 * HOUR), "past the liveness interval");
+    assert!(in_set(NOW + 8 * HOUR), "the window's edge is in");
+    assert!(!in_set(NOW + 8 * HOUR + 1));
+    let row = |now| crate::net::crawlreport::nodes_json(&book, now, false)[0]["reachable"].clone();
+    assert_eq!(row(NOW + 8 * HOUR), serde_json::json!(true));
+    assert_eq!(row(NOW + 8 * HOUR + 1), serde_json::json!(false));
+    // Unset, the window is the liveness interval.
+    let default = BookParams::default();
+    assert_eq!(default.reachable_window(), default.liveness_secs);
 }

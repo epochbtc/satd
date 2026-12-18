@@ -107,9 +107,10 @@ impl AuthExpectation {
                     None
                 }
             }
-            Some(Credential::Bearer { token }) => {
-                bearer.as_ref().and_then(|s| s.resolve(token, now_unix()))
-            }
+            Some(Credential::Bearer { token }) => bearer.as_ref().and_then(|s| {
+                s.resolve(token, now_unix())
+                    .map(|p| p.on_surface(satd_auth::Surface::Esplora))
+            }),
             _ => None,
         }
     }

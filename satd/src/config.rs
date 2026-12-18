@@ -802,6 +802,10 @@ pub struct Config {
     /// `-crawlliveness`: seconds between liveness checks of a reachable
     /// address.
     pub crawlliveness: u64,
+    /// `-crawlreachablefor`: seconds after its last completed handshake an
+    /// address still counts as reachable; at least `crawlliveness`, which
+    /// is the default.
+    pub crawlreachablefor: u64,
     /// `-crawlmaxage`: seconds past which an answer's entry is ignored.
     pub crawlmaxage: u64,
     /// `-crawlnet`: the networks the crawl may dial, in canonical names;
@@ -924,6 +928,42 @@ pub struct Config {
     /// requests in flight and never sees a socket that sends nothing;
     /// this one does. `0` disables the cap.
     pub esplora_max_sockets: usize,
+    /// `-esploraproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Esplora connection and key the per-client limits on it.
+    pub esplora_proxy_protocol: bool,
+    /// `-esploraratelimit`: requests a second per client key (`0` off;
+    /// default 50 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_rate_limit: u32,
+    /// `-esploramaxinflightperclient`: requests in flight per client key
+    /// (`0` off; default 16 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient`: SSE streams per client key (`0` off;
+    /// default 8 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_sse_per_client: usize,
+    /// `-esploraproxybind` (repeatable): extra Esplora listeners that
+    /// require a PROXY protocol header, on loopback addresses only. The
+    /// other listeners are unchanged by them.
+    pub esplora_proxy_binds: Vec<String>,
+    /// `-esploraproxyauth`: `inherit` (the default, the server's auth) or
+    /// `none`, for the `-esploraproxybind` listeners.
+    pub esplora_proxy_auth: esplora_handlers::ProxyBindAuth,
+    /// `-esploraratelimit` on the `-esploraproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (50).
+    pub esplora_proxy_bind_rate_limit: u32,
+    /// `-esploramaxinflightperclient` on the `-esploraproxybind` listeners:
+    /// the explicit value, else the PROXY-on default (16).
+    pub esplora_proxy_bind_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient` on the `-esploraproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (8).
+    pub esplora_proxy_bind_max_sse_per_client: usize,
+    /// `-broadcastratelimit`: transactions a minute one client key may
+    /// broadcast through Electrum and Esplora together. Local clients
+    /// (loopback, not through a PROXY listener) are exempt. `0` disables.
+    pub broadcast_rate_limit: u32,
+    /// `-broadcastratelimittotal`: transactions a minute all non-local
+    /// clients together may broadcast through Electrum and Esplora. `0`
+    /// disables.
+    pub broadcast_rate_limit_total: u32,
     /// Hard cap on simultaneously-open SSE streams. Separate from
     /// `esplora_max_conns` because the request concurrency layer
     /// does not bound long-lived streaming bodies (review M2). `0`
@@ -953,7 +993,9 @@ pub struct Config {
     /// loopback on port 50001 (Electrum's standard plain-TCP port);
     /// expose via Tor / .onion rather than directly on the LAN per
     /// the operator advice in `docs/manual/src/configuration.md`.
-    pub electrum_bind: String,
+    /// `None` when `-electrumproxybind` is given without `-electrumbind`:
+    /// then no plain listener opens.
+    pub electrum_bind: Option<String>,
     /// Optional TLS bind. When set, `electrum_tls_cert` and
     /// `electrum_tls_key` MUST also be set. Standard Electrum TLS
     /// port is 50002.
@@ -983,6 +1025,25 @@ pub struct Config {
     /// `-electrummaxconnsperip`: connections one IPv4 address or IPv6 /64
     /// may hold at once (loopback exempt). `0` disables.
     pub electrum_max_conns_per_ip: usize,
+    /// `-electrumproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Electrum connection and key the per-client limits on it.
+    pub electrum_proxy_protocol: bool,
+    /// `-electrumratelimit`: requests a second per client key (`0` off;
+    /// default 100 with `-electrumproxyprotocol=1`, else 0).
+    pub electrum_rate_limit: u32,
+    /// `-electrummaxsubsperclient`: scripthash subscriptions per client key
+    /// across its connections (`0` off; default 10000 with
+    /// `-electrumproxyprotocol=1`, else 0).
+    pub electrum_max_subs_per_client: usize,
+    /// `-electrumproxybind` (repeatable): extra Electrum listeners that
+    /// require a PROXY protocol header, on loopback addresses only.
+    pub electrum_proxy_binds: Vec<String>,
+    /// `-electrumratelimit` on the `-electrumproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (100).
+    pub electrum_proxy_bind_rate_limit: u32,
+    /// `-electrummaxsubsperclient` on the `-electrumproxybind` listeners:
+    /// the explicit value, else the PROXY-on default (10000).
+    pub electrum_proxy_bind_max_subs_per_client: usize,
     /// Per-connection scripthash subscription cap.
     pub electrum_max_subs_per_conn: usize,
     /// Per-request timeout (seconds). Wraps the dispatch path
@@ -1504,6 +1565,13 @@ pub struct Config {
     /// **unauthenticated and unencrypted**; non-loopback bindings are
     /// rejected unless `events_grpc_allow_remote` is also set.
     pub events_grpc_bind: Option<String>,
+    /// `--events-grpc-local-bind` (repeatable): extra events gRPC listeners
+    /// beside `events_grpc_bind`, serving the same service with the same
+    /// auth and the same server-wide caps, but always plain h2c (never TLS,
+    /// even when `events_grpc_tls_cert` is set) and on loopback addresses
+    /// only. For a gateway or reverse proxy on the same host. Requires
+    /// `events_grpc_bind`.
+    pub events_grpc_local_binds: Vec<String>,
     /// Permit `events_grpc_bind` to point at a non-loopback address.
     /// Default `false`. Operators must enable this explicitly *and*
     /// place the server behind a firewall, mTLS terminator, or auth
@@ -3665,6 +3733,87 @@ impl Config {
             .esplorasseconns
             .or(file_value("esplorasseconns", &file_get)?)
             .unwrap_or(esplora_max_conns);
+        // The per-client limits default on behind a PROXY listener, where
+        // every client arrives from the proxy, and off otherwise, so a
+        // listener without one serves as before.
+        let esplora_proxy_protocol = cli
+            .esploraproxyprotocol
+            .or_else(|| file_get("esploraproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        // A `-esploraproxybind` listener is always a PROXY listener, so
+        // its limits take the PROXY-on defaults whatever
+        // `-esploraproxyprotocol` says; the other listeners keep theirs.
+        let esplora_rate_limit_set = cli
+            .esploraratelimit
+            .or(file_value("esploraratelimit", &file_get)?);
+        let esplora_rate_limit = esplora_rate_limit_set.unwrap_or(if esplora_proxy_protocol {
+            esplora_handlers::config::DEFAULT_PROXY_RATE_LIMIT
+        } else {
+            0
+        });
+        let esplora_proxy_bind_rate_limit =
+            esplora_rate_limit_set.unwrap_or(esplora_handlers::config::DEFAULT_PROXY_RATE_LIMIT);
+        let esplora_max_inflight_per_client_set = cli
+            .esploramaxinflightperclient
+            .or(file_value("esploramaxinflightperclient", &file_get)?);
+        let esplora_max_inflight_per_client =
+            esplora_max_inflight_per_client_set.unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT
+            } else {
+                0
+            });
+        let esplora_proxy_bind_max_inflight_per_client = esplora_max_inflight_per_client_set
+            .unwrap_or(esplora_handlers::config::DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT);
+        let esplora_max_sse_per_client_set = cli
+            .esploramaxsseperclient
+            .or(file_value("esploramaxsseperclient", &file_get)?);
+        let esplora_max_sse_per_client =
+            esplora_max_sse_per_client_set.unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT
+            } else {
+                0
+            });
+        let esplora_proxy_bind_max_sse_per_client = esplora_max_sse_per_client_set
+            .unwrap_or(esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT);
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let esplora_proxy_binds = merge_list(
+            cli.esploraproxybind.clone(),
+            file_get_all("esploraproxybind"),
+            None,
+        );
+        validate_proxy_binds(
+            "esploraproxybind",
+            &esplora_proxy_binds,
+            &[("esplorabind", Some(&esplora_bind))],
+        )?;
+        let esplora_proxy_auth = cli
+            .esploraproxyauth
+            .clone()
+            .or_else(|| file_get("esploraproxyauth"))
+            .map(|s| {
+                s.parse::<esplora_handlers::ProxyBindAuth>()
+                    .map_err(|e| format!("--esploraproxyauth: {e}"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if esplora_proxy_auth == esplora_handlers::ProxyBindAuth::None
+            && esplora_proxy_binds.is_empty()
+        {
+            return Err(
+                "--esploraproxyauth=none requires --esploraproxybind (it sets the auth of \
+                 those listeners only)"
+                    .to_string(),
+            );
+        }
+        let broadcast_rate_limit = cli
+            .broadcastratelimit
+            .or(file_value("broadcastratelimit", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_PER_CLIENT_PER_MIN);
+        let broadcast_rate_limit_total = cli
+            .broadcastratelimittotal
+            .or(file_value("broadcastratelimittotal", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_TOTAL_PER_MIN);
         let esplora_auth = cli
             .esploraauth
             .or_else(|| file_get("esploraauth"))
@@ -3809,6 +3958,18 @@ impl Config {
                     .to_string(),
             );
         }
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind`; an address
+        // given twice is refused below.
+        let events_grpc_local_binds = merge_list(
+            cli.events_grpc_local_bind.clone(),
+            file_get_all("eventsgrpclocalbind"),
+            None,
+        );
+        let events_grpc_bind = cli
+            .events_grpc_bind
+            .clone()
+            .or_else(|| file_get("eventsgrpcbind"));
+        validate_events_grpc_local_binds(&events_grpc_local_binds, events_grpc_bind.as_ref())?;
         let streamws_auth = cli
             .streamws_auth
             .or_else(|| file_get("streamwsauth").map(|v| conf_bool(&v)))
@@ -3995,6 +4156,11 @@ impl Config {
                 "--esploratlsbind requires --esploratlscert AND --esploratlskey".to_string(),
             );
         }
+        validate_proxy_binds(
+            "esploraproxybind",
+            &esplora_proxy_binds,
+            &[("esploratlsbind", esplora_tls_bind.as_ref())],
+        )?;
 
         // ── Metrics TLS ──────────────────────────────────────────
         // Same shape and the same partial-config refusals as the Esplora
@@ -4061,10 +4227,25 @@ impl Config {
             .electrum
             .or_else(|| file_get("electrum").map(|v| conf_bool(&v)))
             .unwrap_or(false);
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let electrum_proxy_binds = merge_list(
+            cli.electrumproxybind.clone(),
+            file_get_all("electrumproxybind"),
+            None,
+        );
+        // With `-electrumproxybind` and no `-electrumbind`, no plain
+        // listener opens: an Electrum server reachable only through its
+        // PROXY listeners (and a TLS one, if set). Otherwise the plain
+        // listener is as before, on its default address unless set.
         let electrum_bind = cli
             .electrumbind
             .or_else(|| file_get("electrumbind"))
-            .unwrap_or_else(|| "127.0.0.1:50001".to_string());
+            .or_else(|| {
+                electrum_proxy_binds
+                    .is_empty()
+                    .then(|| "127.0.0.1:50001".to_string())
+            });
         let electrum_tls_bind = cli.electrumtlsbind.or_else(|| file_get("electrumtlsbind"));
         let electrum_tls_cert = cli
             .electrumtlscert
@@ -4114,6 +4295,41 @@ impl Config {
             .electrummaxsubsperconn
             .or(file_value("electrummaxsubsperconn", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_SUBS_PER_CONN);
+        let electrum_proxy_protocol = cli
+            .electrumproxyprotocol
+            .or_else(|| file_get("electrumproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        // As for Esplora: a `-electrumproxybind` listener's limits take
+        // their PROXY-on defaults; the other listeners keep theirs.
+        let electrum_rate_limit_set = cli
+            .electrumratelimit
+            .or(file_value("electrumratelimit", &file_get)?);
+        let electrum_rate_limit = electrum_rate_limit_set.unwrap_or(if electrum_proxy_protocol {
+            electrum_proto::config::DEFAULT_PROXY_RATE_LIMIT
+        } else {
+            0
+        });
+        let electrum_proxy_bind_rate_limit =
+            electrum_rate_limit_set.unwrap_or(electrum_proto::config::DEFAULT_PROXY_RATE_LIMIT);
+        let electrum_max_subs_per_client_set = cli
+            .electrummaxsubsperclient
+            .or(file_value("electrummaxsubsperclient", &file_get)?);
+        let electrum_max_subs_per_client =
+            electrum_max_subs_per_client_set.unwrap_or(if electrum_proxy_protocol {
+                electrum_proto::config::DEFAULT_PROXY_MAX_SUBS_PER_CLIENT
+            } else {
+                0
+            });
+        let electrum_proxy_bind_max_subs_per_client = electrum_max_subs_per_client_set
+            .unwrap_or(electrum_proto::config::DEFAULT_PROXY_MAX_SUBS_PER_CLIENT);
+        validate_proxy_binds(
+            "electrumproxybind",
+            &electrum_proxy_binds,
+            &[
+                ("electrumbind", electrum_bind.as_ref()),
+                ("electrumtlsbind", electrum_tls_bind.as_ref()),
+            ],
+        )?;
         let electrum_request_timeout = cli
             .electrumrequesttimeout
             .or(file_value("electrumrequesttimeout", &file_get)?)
@@ -4773,6 +4989,7 @@ impl Config {
             crawltorconcurrency: crawl.tor_concurrency,
             crawlrate: crawl.rate,
             crawlliveness: crawl.liveness,
+            crawlreachablefor: crawl.reachable_for,
             crawlmaxage: crawl.max_age,
             crawlnet: crawl.nets,
             crawlbind: crawl.binds,
@@ -4810,6 +5027,17 @@ impl Config {
             esplora_request_timeout,
             esplora_max_conns,
             esplora_max_sockets,
+            esplora_proxy_protocol,
+            esplora_rate_limit,
+            esplora_max_inflight_per_client,
+            esplora_max_sse_per_client,
+            esplora_proxy_binds,
+            esplora_proxy_auth,
+            esplora_proxy_bind_rate_limit,
+            esplora_proxy_bind_max_inflight_per_client,
+            esplora_proxy_bind_max_sse_per_client,
+            broadcast_rate_limit,
+            broadcast_rate_limit_total,
             esplora_sse_max_conns,
             esplora_auth,
             esplora_cookie_file,
@@ -4825,6 +5053,12 @@ impl Config {
             electrum_mtls_client_allow,
             electrum_max_conns,
             electrum_max_conns_per_ip,
+            electrum_proxy_protocol,
+            electrum_rate_limit,
+            electrum_max_subs_per_client,
+            electrum_proxy_binds,
+            electrum_proxy_bind_rate_limit,
+            electrum_proxy_bind_max_subs_per_client,
             electrum_max_subs_per_conn,
             electrum_request_timeout,
             electrum_idle_timeout,
@@ -5197,7 +5431,8 @@ impl Config {
             fast_start_sha256,
             events_node_id: cli.events_node_id.or_else(|| file_get("eventsnodeid")),
             events_region: cli.events_region.or_else(|| file_get("eventsregion")),
-            events_grpc_bind: cli.events_grpc_bind.or_else(|| file_get("eventsgrpcbind")),
+            events_grpc_bind,
+            events_grpc_local_binds,
             events_grpc_allow_remote,
             events_grpc_max_conns: cli
                 .events_grpc_max_conns
@@ -5493,7 +5728,7 @@ impl Config {
             },
             "electrum": {
                 "enabled": self.electrum,
-                "bind": if self.electrum { Some(self.electrum_bind.clone()) } else { None },
+                "bind": if self.electrum { self.electrum_bind.clone() } else { None },
                 "tls_bind": if self.electrum { self.electrum_tls_bind.clone() } else { None },
                 "mtls": if self.electrum { Some(self.electrum_mtls) } else { None },
                 "mtls_client_allow_count": if self.electrum {
@@ -5510,12 +5745,19 @@ impl Config {
         });
         // Set apart: more keys inside the macro above pass its recursion
         // limit.
+        if self.esplora {
+            out["esplora"]["proxy_binds"] = serde_json::json!(self.esplora_proxy_binds);
+        }
+        if self.electrum {
+            out["electrum"]["proxy_binds"] = serde_json::json!(self.electrum_proxy_binds);
+        }
         out["crawl"] = serde_json::json!({
             "enabled": self.crawl,
             "concurrency": self.crawlconcurrency,
             "tor_concurrency": self.crawltorconcurrency,
             "rate": self.crawlrate,
             "liveness_secs": self.crawlliveness,
+            "reachable_for_secs": self.crawlreachablefor,
             "max_age_secs": self.crawlmaxage,
             "networks": self.crawlnet,
             "bind": self.crawlbind.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
@@ -6465,6 +6707,65 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Esplora connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Esplora."
+    )]
+    pub esploraproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests a second per client, with 20 seconds' worth at once; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 50 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploraratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests in flight per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 16 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxinflightperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora SSE streams per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 8 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxsseperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "ADDR:PORT",
+        help = "Open an extra Esplora listener that requires a PROXY protocol (v1/v2) header on every connection, on a loopback address only, with the per-client limits at their PROXY-on defaults; the other listeners are unchanged (repeat for several)"
+    )]
+    pub esploraproxybind: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "MODE",
+        help = "Auth on the --esploraproxybind listeners: inherit (the server's --esploraauth / --esploraauthbearer) or none (default: inherit)"
+    )]
+    pub esploraproxyauth: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute one client may broadcast through Electrum and Esplora together (a package counts each); loopback exempt without PROXY protocol; 0 disables (default: 30)"
+    )]
+    pub broadcastratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute all non-loopback clients together may broadcast through Electrum and Esplora; 0 disables (default: 300)"
+    )]
+    pub broadcastratelimittotal: Option<u32>,
+
+    #[arg(
+        long,
         value_name = "MODE",
         help = "Esplora authentication: none|cookie|userpass (default: none)"
     )]
@@ -6508,7 +6809,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "ADDR:PORT",
-        help = "Bind the Electrum plain-TCP listener (default: 127.0.0.1:50001)"
+        help = "Bind the Electrum plain-TCP listener (default: 127.0.0.1:50001, or none when --electrumproxybind is given)"
     )]
     pub electrumbind: Option<String>,
 
@@ -6570,6 +6871,37 @@ pub struct CliArgs {
         help = "Most Electrum connections per IPv4 address or IPv6 /64, loopback exempt; 0 disables (default: 12)"
     )]
     pub electrummaxconnsperip: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Electrum connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Electrum."
+    )]
+    pub electrumproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Electrum requests a second per client, each request in a batch counted, with 20 seconds' worth at once; loopback exempt without PROXY protocol; 0 disables (default: 100 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrumratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Scripthash subscriptions per client across its Electrum connections; loopback exempt without PROXY protocol; 0 disables (default: 10000 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrummaxsubsperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "ADDR:PORT",
+        help = "Open an extra Electrum listener that requires a PROXY protocol (v1/v2) header on every connection, on a loopback address only, with the per-client limits at their PROXY-on defaults (repeat for several). Without --electrumbind no plain listener opens."
+    )]
+    pub electrumproxybind: Vec<String>,
 
     #[arg(
         long,
@@ -7657,6 +7989,13 @@ pub struct CliArgs {
         help = "host:port to bind the events gRPC streaming server. Loopback bind is unauthenticated by default; a remote bind requires --events-grpc-allow-remote AND either --events-grpc-mtls, or --events-grpc-auth together with --events-grpc-tls-cert/--events-grpc-tls-key. Default: disabled"
     )]
     pub events_grpc_bind: Option<String>,
+
+    #[arg(
+        long = "events-grpc-local-bind",
+        value_name = "ADDR",
+        help = "Open an extra events gRPC listener beside --events-grpc-bind, on a loopback address only, always plain h2c (never TLS), with the same auth and server-wide caps; for a gateway or reverse proxy on the same host. Requires --events-grpc-bind (repeat for several)"
+    )]
+    pub events_grpc_local_bind: Vec<String>,
 
     #[arg(
         long = "events-grpc-allow-remote",
@@ -8956,6 +9295,7 @@ pub struct CrawlArgs {
     pub crawltorconcurrency: Option<usize>,
     pub crawlrate: Option<u64>,
     pub crawlliveness: Option<u64>,
+    pub crawlreachablefor: Option<u64>,
     pub crawlmaxage: Option<u64>,
     pub crawlnet: Vec<String>,
     pub crawlbind: Vec<String>,
@@ -8997,6 +9337,12 @@ const CRAWL_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         "SECS",
         StratumArgKind::U64,
         "With -crawl, seconds between handshake-only checks of a reachable address, at least 7200 (default: 7200)",
+    ),
+    (
+        "crawlreachablefor",
+        "SECS",
+        StratumArgKind::U64,
+        "With -crawl, seconds after its last completed handshake an address still counts as reachable, at least -crawlliveness (default: -crawlliveness)",
     ),
     (
         "crawlmaxage",
@@ -9084,6 +9430,7 @@ impl clap::FromArgMatches for CrawlArgs {
             crawltorconcurrency: m.remove_one("crawltorconcurrency"),
             crawlrate: m.remove_one("crawlrate"),
             crawlliveness: m.remove_one("crawlliveness"),
+            crawlreachablefor: m.remove_one("crawlreachablefor"),
             crawlmaxage: m.remove_one("crawlmaxage"),
             crawlnet: list(m, "crawlnet"),
             crawlbind: list(m, "crawlbind"),
@@ -9113,6 +9460,7 @@ struct CrawlSettings {
     tor_concurrency: usize,
     rate: u32,
     liveness: u64,
+    reachable_for: u64,
     max_age: u64,
     nets: Vec<String>,
     binds: Vec<std::net::IpAddr>,
@@ -9127,7 +9475,8 @@ struct CrawlSettings {
 /// `-crawl` and its options. Each limit is refused past its ceiling
 /// (concurrency 256, rate 100 a second), which no option lifts; the
 /// liveness interval below two hours (more than 14 sessions a target a
-/// day), a `-crawlnet` that names a network the crawl never dials, two
+/// day), a reachable window shorter than the liveness interval (a node
+/// would leave the reachable set before its recheck is due), a `-crawlnet` that names a network the crawl never dials, two
 /// `-crawlbind` addresses of one family, a `-crawlproxy` that is not an IP
 /// address and port, a `-crawlseed` that is not an IP address or onion, and
 /// a `-crawluacomment` that cannot go in a user agent are refused too. Command-line lists replace the config file's.
@@ -9183,6 +9532,19 @@ fn resolve_crawl(
         crawl::MIN_LIVENESS_SECS,
         u64::from(u32::MAX),
     )?;
+    let reachable_for = number(
+        cli.crawlreachablefor,
+        "crawlreachablefor",
+        liveness,
+        0,
+        u64::from(u32::MAX),
+    )?;
+    if reachable_for < liveness {
+        return Err(format!(
+            "-crawlreachablefor={reachable_for} is shorter than -crawlliveness={liveness}: \
+             a reachable node would leave the reachable set before its recheck is due"
+        ));
+    }
     let max_age = number(
         cli.crawlmaxage,
         "crawlmaxage",
@@ -9293,6 +9655,7 @@ fn resolve_crawl(
         tor_concurrency,
         rate,
         liveness,
+        reachable_for,
         max_age,
         nets,
         binds,
@@ -9404,6 +9767,7 @@ impl Config {
                 self.crawlrate,
             ),
             liveness_secs: self.crawlliveness,
+            reachable_for_secs: Some(self.crawlreachablefor),
             max_age_secs: self.crawlmaxage,
             networks,
             bind_v4: self.crawlbind.iter().find_map(|ip| match ip {
@@ -10463,9 +10827,11 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "networkactive",
     "esplora",
     "esploramtls",
+    "esploraproxyprotocol",
     "esploraauthbearer",
     "electrum",
     "electrummtls",
+    "electrumproxyprotocol",
     "rpcmtls",
     "rpcdisableauth",
     "rpcauthbearer",
@@ -10660,6 +11026,108 @@ fn resolve_reachable(
     Ok(nets)
 }
 
+/// Check `--events-grpc-local-bind` values: each an `addr:port` on a
+/// loopback address, none repeated, none the same as `--events-grpc-bind`
+/// (`main`), and only with `main` set. A local listener is plain h2c, so one
+/// off loopback would expose an unencrypted stream (and any bearer token
+/// sent on it) to the network; that is refused, not warned about.
+fn validate_events_grpc_local_binds(binds: &[String], main: Option<&String>) -> Result<(), String> {
+    if binds.is_empty() {
+        return Ok(());
+    }
+    if main.is_none() {
+        return Err(
+            "--events-grpc-local-bind requires --events-grpc-bind (it adds a listener beside \
+             that one). For a loopback-only events gRPC server, set --events-grpc-bind to a \
+             loopback address instead."
+                .to_string(),
+        );
+    }
+    let main_addr = main.and_then(|m| m.parse::<SocketAddr>().ok());
+    let mut seen: Vec<SocketAddr> = Vec::with_capacity(binds.len());
+    for raw in binds {
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            format!(
+                "invalid --events-grpc-local-bind {raw:?}: {e}. Use [host]:port notation for IPv6."
+            )
+        })?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} is not a loopback address. A local listener is \
+                 plain h2c with no TLS; bind it to 127.0.0.1 or [::1], and use \
+                 --events-grpc-bind with TLS for remote clients."
+            ));
+        }
+        // Port 0 asks the OS for a free port, so it never clashes.
+        if addr.port() == 0 {
+            continue;
+        }
+        let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if seen.contains(&canonical) {
+            return Err(format!("--events-grpc-local-bind={raw} is given twice"));
+        }
+        // The same address, or the same port under a wildcard main bind
+        // (0.0.0.0 or [::], which also takes loopback), would fail later at
+        // bind time with a vaguer error.
+        let overlaps_main = main_addr.is_some_and(|m| {
+            let (mi, ai) = (m.ip().to_canonical(), addr.ip().to_canonical());
+            m.port() == addr.port() && (mi == ai || mi.is_unspecified())
+        });
+        if overlaps_main {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} overlaps --events-grpc-bind (same address, or \
+                 the same port under a wildcard bind); a local listener needs a port of its own"
+            ));
+        }
+        seen.push(canonical);
+    }
+    Ok(())
+}
+
+/// Check `-esploraproxybind` / `-electrumproxybind` values (`flag`): each
+/// an `addr:port` on a loopback address, none repeated, none the same as
+/// one of the server's other listeners (`others`, by flag name). A PROXY
+/// listener admits only loopback peers (the local proxy or Tor daemon), so
+/// one bound to any other address would refuse every connection while
+/// looking open; that is refused here rather than warned about.
+fn validate_proxy_binds(
+    flag: &str,
+    binds: &[String],
+    others: &[(&str, Option<&String>)],
+) -> Result<(), String> {
+    let mut seen: Vec<SocketAddr> = Vec::with_capacity(binds.len());
+    for raw in binds {
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            format!("invalid --{flag} {raw:?}: {e}. Use [host]:port notation for IPv6.")
+        })?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "--{flag}={raw} is not a loopback address. A PROXY listener admits only \
+                 loopback peers (the local proxy or Tor daemon); bind it to 127.0.0.1 or [::1]."
+            ));
+        }
+        // Port 0 asks the OS for a free port, so it never clashes.
+        if addr.port() == 0 {
+            continue;
+        }
+        if seen.contains(&addr) {
+            return Err(format!("--{flag}={raw} is given twice"));
+        }
+        for (other_flag, other) in others {
+            if let Some(other) = other
+                && other.parse::<SocketAddr>().ok() == Some(addr)
+            {
+                return Err(format!(
+                    "--{flag}={raw} is the same address as --{other_flag}; a PROXY listener \
+                     needs an address of its own"
+                ));
+            }
+        }
+        seen.push(addr);
+    }
+    Ok(())
+}
+
 pub fn normalize_args(args: Vec<String>) -> Vec<String> {
     // Translate index-control aliases first so the rest of the
     // pipeline sees the canonical `--addressindex` form.
@@ -10739,6 +11207,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "crawltorconcurrency",
         "crawlrate",
         "crawlliveness",
+        "crawlreachablefor",
         "crawlmaxage",
         "crawlnet",
         "crawlbind",
@@ -10794,6 +11263,14 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "esploramaxconns",
         "esplorasseconns",
         "esploramaxsockets",
+        "esploraproxyprotocol",
+        "esploraratelimit",
+        "esploramaxinflightperclient",
+        "esploramaxsseperclient",
+        "esploraproxybind",
+        "esploraproxyauth",
+        "broadcastratelimit",
+        "broadcastratelimittotal",
         "esploraauth",
         "esploraauthbearer",
         "esploracookiefile",
@@ -10808,6 +11285,10 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummtlsclientallow",
         "electrummaxconns",
         "electrummaxconnsperip",
+        "electrumproxyprotocol",
+        "electrumratelimit",
+        "electrummaxsubsperclient",
+        "electrumproxybind",
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
         "electrumidletimeout",
@@ -11669,6 +12150,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "crawltorconcurrency",
     "crawlrate",
     "crawlliveness",
+    "crawlreachablefor",
     "crawlmaxage",
     "crawlnet",
     "crawlbind",
@@ -11701,6 +12183,14 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "esploramaxconns",
     "esplorasseconns",
     "esploramaxsockets",
+    "esploraproxyprotocol",
+    "esploraratelimit",
+    "esploramaxinflightperclient",
+    "esploramaxsseperclient",
+    "esploraproxybind",
+    "esploraproxyauth",
+    "broadcastratelimit",
+    "broadcastratelimittotal",
     "esploraauth",
     "esploraauthbearer",
     "esploracookiefile",
@@ -11716,6 +12206,10 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummtlsclientallow",
     "electrummaxconns",
     "electrummaxconnsperip",
+    "electrumproxyprotocol",
+    "electrumratelimit",
+    "electrummaxsubsperclient",
+    "electrumproxybind",
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
     "electrumidletimeout",
@@ -11780,6 +12274,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "eventsnodeid",
     "eventsregion",
     "eventsgrpcbind",
+    "eventsgrpclocalbind",
     "eventsgrpcallowremote",
     "eventsgrpcauth",
     "eventsgrpcmaxconns",
@@ -13928,6 +14423,10 @@ blockmintxfee=0.00001
             (32, 8, 10)
         );
         assert_eq!((c.crawlliveness, c.crawlmaxage), (7200, 432000));
+        assert_eq!(
+            c.crawlreachablefor, 7200,
+            "the liveness interval by default"
+        );
         assert!(
             c.crawlprobes
                 && c.crawlnet.is_empty()
@@ -13998,6 +14497,24 @@ blockmintxfee=0.00001
         assert_eq!(cc.ua_comment.as_deref(), Some("census"));
         assert!(!cc.probes);
         assert_eq!(cc.liveness_secs, 10800);
+        assert_eq!(cc.reachable_for_secs, Some(10800), "follows -crawlliveness");
+
+        // -crawlreachablefor: at least the liveness interval.
+        let c = load(&["-crawlreachablefor=28800"]).unwrap();
+        assert_eq!((c.crawlliveness, c.crawlreachablefor), (7200, 28800));
+        assert_eq!(c.crawl_config(None).reachable_for_secs, Some(28800));
+        assert_eq!(
+            load(&["-crawlliveness=10800", "-crawlreachablefor=10800"])
+                .unwrap()
+                .crawlreachablefor,
+            10800
+        );
+        let refused = load(&["-crawlliveness=10800", "-crawlreachablefor=7200"]).unwrap_err();
+        assert!(
+            refused.contains("-crawlreachablefor=7200 is shorter than -crawlliveness=10800"),
+            "{refused}"
+        );
+        assert!(load(&["-crawlreachablefor=3600"]).is_err());
 
         std::fs::write(
             dir.path().join("bitcoin.conf"),
@@ -16036,6 +16553,14 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            esploraproxybind: vec![],
+            esploraproxyauth: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -16050,6 +16575,10 @@ testactivationheight=bip34@2
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
             electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
+            electrumproxybind: vec![],
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrumidletimeout: None,
@@ -16177,6 +16706,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -16369,6 +16899,14 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            esploraproxybind: vec![],
+            esploraproxyauth: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -16383,6 +16921,10 @@ testactivationheight=bip34@2
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
             electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
+            electrumproxybind: vec![],
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
             electrumidletimeout: None,
@@ -16510,6 +17052,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -16650,6 +17193,343 @@ testactivationheight=bip34@2
             config.fast_start_sha256.as_deref(),
             Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
         );
+    }
+
+    /// Load a config from `extra` flags and, when given, a `bitcoin.conf`.
+    fn proxy_bind_config(extra: &[&str], conf: Option<&str>) -> Result<Config, String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        if let Some(body) = conf {
+            std::fs::write(dir.path().join("bitcoin.conf"), body).unwrap();
+        }
+        let mut args = vec![
+            "satd".to_string(),
+            "--regtest".to_string(),
+            format!("--datadir={}", dir.path().display()),
+        ];
+        args.extend(extra.iter().map(|a| a.to_string()));
+        Config::from_cli(parse_cli(normalize_args(args)).unwrap())
+    }
+
+    /// With no new flag nothing changes: no PROXY listeners, Electrum's
+    /// plain listener on its default, the per-client limits off on the
+    /// ordinary listeners, and the PROXY-on defaults kept for PROXY binds.
+    #[test]
+    fn proxy_binds_default_to_none() {
+        let c = proxy_bind_config(&[], None).unwrap();
+        assert!(c.esplora_proxy_binds.is_empty() && c.electrum_proxy_binds.is_empty());
+        assert_eq!(
+            c.esplora_proxy_auth,
+            esplora_handlers::ProxyBindAuth::Inherit
+        );
+        assert_eq!(c.electrum_bind.as_deref(), Some("127.0.0.1:50001"));
+        assert_eq!(c.esplora_bind, "127.0.0.1:3000");
+        assert_eq!(
+            (
+                c.esplora_rate_limit,
+                c.esplora_max_inflight_per_client,
+                c.esplora_max_sse_per_client
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (c.electrum_rate_limit, c.electrum_max_subs_per_client),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                c.esplora_proxy_bind_rate_limit,
+                c.esplora_proxy_bind_max_inflight_per_client,
+                c.esplora_proxy_bind_max_sse_per_client
+            ),
+            (50, 16, 8)
+        );
+        assert_eq!(
+            (
+                c.electrum_proxy_bind_rate_limit,
+                c.electrum_proxy_bind_max_subs_per_client
+            ),
+            (100, 10_000)
+        );
+    }
+
+    /// PROXY binds, repeatable from the command line or the file; their
+    /// limits take the PROXY-on defaults while the ordinary listeners' stay
+    /// off, and an explicit value applies to both.
+    #[test]
+    fn proxy_binds_are_read_with_their_own_limit_defaults() {
+        let c = proxy_bind_config(
+            &[
+                "-esploraproxybind=127.0.0.1:3010",
+                "-esploraproxybind=[::1]:3011",
+                "-esploraproxyauth=none",
+                "-electrumproxybind=127.0.0.1:50010",
+                "-electrumratelimit=7",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "[::1]:3011"]);
+        assert_eq!(c.esplora_proxy_auth, esplora_handlers::ProxyBindAuth::None);
+        assert_eq!(c.esplora_rate_limit, 0, "the ordinary listeners unchanged");
+        assert_eq!(c.esplora_proxy_bind_rate_limit, 50);
+        assert_eq!(c.electrum_proxy_binds, ["127.0.0.1:50010"]);
+        assert_eq!(
+            (c.electrum_rate_limit, c.electrum_proxy_bind_rate_limit),
+            (7, 7)
+        );
+        assert_eq!(c.electrum_proxy_bind_max_subs_per_client, 10_000);
+
+        let c = proxy_bind_config(
+            &[],
+            Some("esploraproxybind=127.0.0.1:3010\nesploraproxybind=127.0.0.1:3012\nelectrumproxybind=127.0.0.1:50010\n"),
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "127.0.0.1:3012"]);
+        assert_eq!(c.electrum_proxy_binds, ["127.0.0.1:50010"]);
+    }
+
+    /// `-electrumproxybind` without `-electrumbind` opens no plain Electrum
+    /// listener; with it, both. Esplora's plain listener is never dropped.
+    #[test]
+    fn an_electrum_proxy_bind_alone_opens_no_plain_listener() {
+        let c = proxy_bind_config(&["-electrum=1", "-electrumproxybind=127.0.0.1:50010"], None)
+            .unwrap();
+        assert_eq!(c.electrum_bind, None);
+        let c = proxy_bind_config(
+            &[
+                "-electrum=1",
+                "-electrumproxybind=127.0.0.1:50010",
+                "-electrumbind=127.0.0.1:50001",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.electrum_bind.as_deref(), Some("127.0.0.1:50001"));
+        let c = proxy_bind_config(&["-esploraproxybind=127.0.0.1:3010"], None).unwrap();
+        assert_eq!(c.esplora_bind, "127.0.0.1:3000");
+    }
+
+    /// Refused: a PROXY bind off loopback, one that does not parse, one
+    /// given twice or equal to another listener of the server, an unknown
+    /// `-esploraproxyauth`, and `-esploraproxyauth=none` with no PROXY bind.
+    /// Binds from `bitcoin.conf` and the command line add up, as for
+    /// `-rpcbind`; an address in both is refused as given twice.
+    #[test]
+    fn proxy_binds_merge_the_conf_file_and_the_command_line() {
+        let c = proxy_bind_config(
+            &[
+                "-electrum=1",
+                "-esploraproxybind=127.0.0.1:3010",
+                "-electrumproxybind=127.0.0.1:50010",
+            ],
+            Some("esploraproxybind=127.0.0.1:3011\nelectrumproxybind=127.0.0.1:50011\n"),
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "127.0.0.1:3011"]);
+        assert_eq!(
+            c.electrum_proxy_binds,
+            ["127.0.0.1:50010", "127.0.0.1:50011"]
+        );
+        let err = proxy_bind_config(
+            &["-esploraproxybind=127.0.0.1:3010"],
+            Some("esploraproxybind=127.0.0.1:3010\n"),
+        )
+        .expect_err("the same bind in the file and on the command line");
+        assert!(err.contains("given twice"), "{err}");
+    }
+
+    #[test]
+    fn proxy_bind_misconfigurations_are_refused() {
+        for (args, needle) in [
+            (
+                vec!["-esploraproxybind=0.0.0.0:3010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-esploraproxybind=192.0.2.1:3010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-electrumproxybind=[::]:50010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-electrumproxybind=localhost:50010"],
+                "invalid --electrumproxybind",
+            ),
+            (
+                vec![
+                    "-esploraproxybind=127.0.0.1:3010",
+                    "-esploraproxybind=127.0.0.1:3010",
+                ],
+                "given twice",
+            ),
+            (
+                vec!["-esploraproxybind=127.0.0.1:3000"],
+                "same address as --esplorabind",
+            ),
+            (
+                vec![
+                    "-electrumproxybind=127.0.0.1:50001",
+                    "-electrumbind=127.0.0.1:50001",
+                ],
+                "same address as --electrumbind",
+            ),
+            (vec!["-esploraproxyauth=open"], "--esploraproxyauth"),
+            (
+                vec!["-esploraproxyauth=none"],
+                "requires --esploraproxybind",
+            ),
+        ] {
+            let err = proxy_bind_config(&args, None).expect_err(&format!("{args:?} refused"));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+        // `inherit` (the default) is accepted without a bind.
+        assert!(proxy_bind_config(&["-esploraproxyauth=inherit"], None).is_ok());
+    }
+
+    /// Without `--events-grpc-local-bind` nothing changes: no local
+    /// listeners, the main bind as given.
+    #[test]
+    fn events_grpc_local_binds_default_to_none() {
+        let c = proxy_bind_config(&[], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind, None);
+        let c = proxy_bind_config(&["--events-grpc-bind=127.0.0.1:50051"], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind.as_deref(), Some("127.0.0.1:50051"));
+    }
+
+    /// Local binds beside a main bind, repeatable, from the command line
+    /// (both spellings) and `bitcoin.conf`, which add up.
+    #[test]
+    fn events_grpc_local_binds_are_read_and_merged() {
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=0.0.0.0:50051",
+                "--events-grpc-local-bind=127.0.0.1:50052",
+                "-events-grpc-local-bind=[::1]:50053",
+                "--events-grpc-allow-remote=1",
+                "--events-grpc-mtls=1",
+                "--events-grpc-tls-cert=/nonexistent/cert.pem",
+                "--events-grpc-tls-key=/nonexistent/key.pem",
+                "--events-grpc-mtls-client-ca=/nonexistent/ca.pem",
+            ],
+            Some("eventsgrpclocalbind=127.0.0.1:50054\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.events_grpc_local_binds,
+            ["127.0.0.1:50052", "[::1]:50053", "127.0.0.1:50054"]
+        );
+        // From the file alone, with the main bind there too.
+        let c = proxy_bind_config(
+            &[],
+            Some("eventsgrpcbind=127.0.0.1:50051\neventsgrpclocalbind=127.0.0.1:50052\n"),
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds, ["127.0.0.1:50052"]);
+        // Port 0 may repeat: the OS picks a free port for each.
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds.len(), 2);
+    }
+
+    /// Refused: a local bind off loopback, one that does not parse, one
+    /// given twice (also across the file and the command line), one on the
+    /// main bind's address, and a local bind with no main bind.
+    #[test]
+    fn events_grpc_local_bind_misconfigurations_are_refused() {
+        let main = "--events-grpc-bind=127.0.0.1:50051";
+        for (args, conf, needle) in [
+            (
+                vec![main, "--events-grpc-local-bind=0.0.0.0:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=192.0.2.7:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=[::]:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=localhost:50052"],
+                None,
+                "invalid --events-grpc-local-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                ],
+                None,
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50052"],
+                Some("eventsgrpclocalbind=127.0.0.1:50052\n"),
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50051"],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=0.0.0.0:50051",
+                    "--events-grpc-local-bind=127.0.0.1:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=[::]:50051",
+                    "--events-grpc-local-bind=[::1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=127.0.0.1:50051",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50052",
+                ],
+                None,
+                "given twice",
+            ),
+            (
+                vec!["--events-grpc-local-bind=127.0.0.1:50052"],
+                None,
+                "requires --events-grpc-bind",
+            ),
+        ] {
+            let err = proxy_bind_config(&args, conf).expect_err(&format!("{args:?} refused"));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
     }
 
     #[test]
@@ -20575,6 +21455,8 @@ notarealkey=1
             "assumevalidage",
             "bantime",
             "broadcastconfirmpeers",
+            "broadcastratelimit",
+            "broadcastratelimittotal",
             "compactiondiagintervalsecs",
             "compactionintervalsecs",
             "compactionl0at",
@@ -20586,10 +21468,15 @@ notarealkey=1
             "electrummaxconns",
             "electrummaxconnsperip",
             "electrummaxreplybytes",
+            "electrummaxsubsperclient",
             "electrummaxsubsperconn",
+            "electrumratelimit",
             "electrumrequesttimeout",
             "esploramaxconns",
+            "esploramaxinflightperclient",
             "esploramaxsockets",
+            "esploramaxsseperclient",
+            "esploraratelimit",
             "esplorarequesttimeout",
             "esplorasseconns",
             "eventsgrpcmaxconns",

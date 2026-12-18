@@ -426,3 +426,86 @@ fn room_is_counted_per_kind() {
     s.finish(&onion(1));
     assert_eq!(s.room(), (2, 1));
 }
+
+// ---- Rechecks and discoveries share the sessions ----
+
+/// While the other class has sessions waiting, each class holds at most its
+/// share of a kind of network's sessions: rechecks half rounded up,
+/// discovery the rest. A class with nothing waiting lends its share.
+/// Perturbation: drop the share check in `try_start_as` and the third
+/// discovery starts.
+#[test]
+fn each_class_holds_its_share_while_the_other_waits() {
+    let mut s = Scheduler::new(Limits::new(4, 4, MAX_RATE), 0);
+    let (r, d) = (SessionClass::Recheck, SessionClass::Discovery);
+    assert_eq!(s.try_start_as(&spread(0), 0, d, true), Ok(()));
+    assert_eq!(s.try_start_as(&spread(1), 0, d, true), Ok(()));
+    assert_eq!(
+        s.try_start_as(&spread(2), 0, d, true),
+        Err(Refusal::Share),
+        "the rest is the rechecks' while they wait"
+    );
+    assert_eq!(
+        s.try_start_as(&spread(2), 0, d, false),
+        Ok(()),
+        "lent while no recheck waits"
+    );
+    assert_eq!(s.try_start_as(&spread(3), 0, r, true), Ok(()));
+    assert_eq!(s.open(), (4, 0));
+    assert_eq!(s.rechecks_open(), (1, 0));
+    assert_eq!(
+        s.try_start_as(&spread(4), 0, r, true),
+        Err(Refusal::Concurrency)
+    );
+    // A discovery ends: with rechecks waiting, the slot is theirs.
+    s.finish(&spread(0));
+    assert_eq!(s.try_start_as(&spread(0), 0, d, true), Err(Refusal::Share));
+    assert_eq!(s.try_start_as(&spread(4), 0, r, true), Ok(()));
+    assert_eq!(s.rechecks_open(), (2, 0));
+    // Two of four: the rechecks have their share, the rest is discovery's.
+    s.finish(&spread(1));
+    assert_eq!(s.try_start_as(&spread(5), 0, r, true), Err(Refusal::Share));
+    assert_eq!(s.try_start_as(&spread(1), 0, d, true), Ok(()));
+    // Tor's sessions are shared apart.
+    assert_eq!(s.try_start_as(&onion(1), 0, r, true), Ok(()));
+    assert_eq!(s.try_start_as(&onion(2), 0, r, true), Ok(()));
+    assert_eq!(s.try_start_as(&onion(3), 0, r, true), Err(Refusal::Share));
+    assert_eq!(s.rechecks_open(), (2, 2));
+    s.finish(&onion(1));
+    s.finish(&spread(3));
+    assert_eq!(s.rechecks_open(), (1, 1), "finish counts each class down");
+}
+
+/// With one session a kind, either class may take it: discovery's share is
+/// never zero.
+#[test]
+fn a_single_session_is_either_classs() {
+    let mut s = Scheduler::new(Limits::new(1, 1, MAX_RATE), 0);
+    assert_eq!(
+        s.try_start_as(&spread(0), 0, SessionClass::Discovery, true),
+        Ok(())
+    );
+    s.finish(&spread(0));
+    assert_eq!(
+        s.try_start_as(&spread(0), 0, SessionClass::Recheck, true),
+        Ok(())
+    );
+}
+
+/// The rate's starts alternate between the classes, rechecks first.
+#[test]
+fn the_turn_alternates_rechecks_first() {
+    let mut s = Scheduler::new(wide(), 0);
+    assert_eq!(s.turn(), SessionClass::Recheck);
+    s.try_start_as(&spread(0), 0, SessionClass::Recheck, true)
+        .unwrap();
+    assert_eq!(s.turn(), SessionClass::Discovery);
+    s.try_start_as(&spread(1), 0, SessionClass::Discovery, true)
+        .unwrap();
+    assert_eq!(s.turn(), SessionClass::Recheck);
+    assert_eq!(
+        s.try_start_as(&spread(2), 0, SessionClass::Discovery, true),
+        Ok(())
+    );
+    assert_eq!(s.turn(), SessionClass::Recheck, "the last start decides");
+}

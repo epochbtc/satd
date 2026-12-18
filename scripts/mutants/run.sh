@@ -164,6 +164,10 @@ merge() {
 mode="${1:-}"
 file_args=()
 for g in "${NIGHTLY_GLOBS[@]}"; do file_args+=(--file "$g"); done
+# Test modules kept in their own files (`#[path = "..._tests.rs"]`) match the
+# globs, and cargo-mutants mutates their helper functions: a missed mutant
+# there says nothing about the code under test.
+file_args+=(--exclude '**/*_tests.rs')
 scope_args=()
 note=""
 cd "$REPO_ROOT"

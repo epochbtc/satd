@@ -125,6 +125,10 @@ the background. satd's implementation is shipped and Bitcoin Core-compatible.
 
 At load, satd verifies the snapshot file against a hardcoded anchor hash. A
 tampered or wrong-height snapshot is rejected no matter where it came from.
+As in Core, the snapshot's base block must also be on the best header chain:
+a base header that is part of an invalid chain, or one a competing header
+chain with more work has outrun, is refused before any coin is read. In the
+second case, sync without AssumeUTXO.
 satd hosts no snapshots and does no P2P snapshot fetch; the operator names a
 trusted `https://` source or a local file. The historical chain is still fully
 validated in the background. AssumeUTXO shortens the time to a usable node; it

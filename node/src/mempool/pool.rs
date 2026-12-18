@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 use crate::chain::state::ChainState;
 use crate::mempool::clusters;
 use crate::mempool::events::{EvictReason, MempoolEvent, QuarantineEvent};
-use crate::mempool::policy::{self, MAX_STANDARD_TX_WEIGHT};
+use crate::mempool::policy::{self, MAX_STANDARD_TX_WEIGHT, MIN_STANDARD_TX_NONWITNESS_SIZE};
 use crate::mempool::policy_engine::{self, PolicyCtx};
 use crate::mempool::truc::{self, TrucView};
 use crate::validation::script::ScriptVerifier;
@@ -179,6 +179,13 @@ pub enum MempoolError {
     /// lift it.
     #[error("txn-size-64")]
     Bip54Size64,
+    /// Fewer than [`MIN_STANDARD_TX_NONWITNESS_SIZE`] bytes without the
+    /// witness: Core's `tx-size-small` (`TX_NOT_STANDARD`), which keeps a
+    /// transaction from passing for an inner node of a block's merkle tree
+    /// (CVE-2017-12842). Core checks it in `PreChecks` outside
+    /// `require_standard`, so `-acceptnonstdtxn` does not lift it.
+    #[error("tx-size-small")]
+    TxSizeSmall,
     /// BIP 54: more than 2,500 potentially executed legacy sigops over the
     /// inputs. Core #35793's `CheckTxInputs` reason; consensus, as
     /// [`Self::Bip54Size64`]. Other chains count the same limit as policy
@@ -310,6 +317,7 @@ impl MempoolError {
             // Core funnels through `MEMPOOL_REJECTED` -> `-26`.
             Self::BadAmounts
             | Self::Bip54Size64
+            | Self::TxSizeSmall
             | Self::Bip54LegacySigops
             | Self::Script(..)
             | Self::PolicyScript(..)
@@ -375,6 +383,7 @@ impl MempoolError {
             }
             MempoolError::BadAmounts => "bad-txns-in-belowout".to_string(),
             MempoolError::Bip54Size64 => "txn-size-64".to_string(),
+            MempoolError::TxSizeSmall => "tx-size-small".to_string(),
             MempoolError::Bip54LegacySigops => "bad-txns-legacy-sigops".to_string(),
             MempoolError::PrematureCoinbaseSpend => {
                 "bad-txns-premature-spend-of-coinbase".to_string()
@@ -3192,14 +3201,24 @@ impl Mempool {
     /// standardness path (an `allow` rule may forgive these) and the eager path
     /// share one definition and can never drift. Consensus rules are **not** here
     /// — those are never exemptable (§6.2 floor).
-    /// BIP 54's 64-byte rule where the chain enforces it (testnet5, regtest
-    /// under `-test=bip54`): a transaction no block may hold is refused, as
-    /// Core #35793's `PreChecks` does on every chain. Elsewhere unchanged.
-    fn check_bip54_size(tx: &Transaction, chain: crate::chain::Chain) -> Result<(), MempoolError> {
+    /// The witness-stripped size floor, in Core's `PreChecks` order (#35793):
+    /// exactly 64 bytes is BIP 54's consensus `txn-size-64` where the chain
+    /// enforces it (testnet5, regtest under `-test=bip54`); anything under
+    /// [`MIN_STANDARD_TX_NONWITNESS_SIZE`] is otherwise `tx-size-small` on
+    /// every chain. Neither is lifted by `-acceptnonstdtxn` or forgiven by
+    /// an `allow` rule.
+    fn check_nonwitness_size(
+        tx: &Transaction,
+        chain: crate::chain::Chain,
+    ) -> Result<(), MempoolError> {
+        let stripped = tx.base_size();
         if crate::validation::pow::enforces_bip54(chain)
-            && tx.base_size() == crate::chain::connect::BIP54_INVALID_TX_NONWITNESS_SIZE
+            && stripped == crate::chain::connect::BIP54_INVALID_TX_NONWITNESS_SIZE
         {
             return Err(MempoolError::Bip54Size64);
+        }
+        if stripped < MIN_STANDARD_TX_NONWITNESS_SIZE {
+            return Err(MempoolError::TxSizeSmall);
         }
         Ok(())
     }
@@ -3639,7 +3658,7 @@ impl Mempool {
             }
         }
         // After `IsStandardTx`, as Core's `PreChecks`; never forgiven.
-        Self::check_bip54_size(&tx, chain_state.chain)?;
+        Self::check_nonwitness_size(&tx, chain_state.chain)?;
 
         // Absolute finality with next-block semantics (#588; Core:
         // `CheckFinalTxAtTip` → `IsFinalTx(tx, tip_height + 1, tip MTP)`),
@@ -6981,7 +7000,15 @@ impl Mempool {
             }
             deferred_nonstd = Some(e);
         }
-        Self::check_bip54_size(tx, chain_state.chain)?;
+        // Admission runs `check_standardness` before the size floor, as
+        // Core's `PreChecks` runs `IsStandardTx` before it: a transaction
+        // that fails both reports the standardness reason here too.
+        if let Err(e) = Self::check_nonwitness_size(tx, chain_state.chain) {
+            if !cfg.accept_non_std_txn && !has_allow {
+                Self::check_standardness(tx, &cfg, weight)?;
+            }
+            return Err(e);
+        }
 
         // Standardness checks (dust, etc.) are deferred until after the fee
         // rate check so that a 0-fee tx is rejected as "min relay fee not met"
@@ -10382,6 +10409,10 @@ mod sigops_tests;
 #[cfg(test)]
 #[path = "pool_bip54_tests.rs"]
 mod bip54_tests;
+
+#[cfg(test)]
+#[path = "pool_tx_size_small_tests.rs"]
+mod tx_size_small_tests;
 
 #[cfg(test)]
 #[path = "pool_policy_tests.rs"]

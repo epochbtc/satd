@@ -127,6 +127,46 @@ sat-cli -datadir=/path/to/datadir getblockcount
 - **`-generate`** is refused: it mines to a wallet address in `bitcoin-cli`,
   and satd has no wallet. Use `generatetoaddress` or `generatetodescriptor`.
 
+### `sat-cli` against an endpoint URL or with a bearer token
+
+Two options, off by default, let `sat-cli` reach a JSON-RPC endpoint that
+is not a node's own listener, such as a gateway's `POST /rpc` behind HTTPS
+that takes a bearer token. Unused, they change nothing.
+
+```sh
+sat-cli -rpcurl=https://node.example/rpc -rpcbearerfile=$HOME/.satd-token getblockcount
+```
+
+- **`-rpcurl=<url>`** is the whole endpoint: `http://` or `https://`, the
+  host, an optional port (default 80 or 443) and the path the request is
+  posted to. It replaces `-rpcconnect`, `-rpcport` and `-rpctls`, so giving
+  any of them with it is an error; `rpcconnect` and `rpcport` in the config
+  file are ignored. An `https://` URL takes `-rpccacert` and
+  `-rpcclientcert` / `-rpcclientkey` as `-rpctls` does; with an `http://`
+  URL they are refused. A URL with a user name or password in it, or a
+  `#fragment`, is refused. `-rpcurl` is read from the command line only.
+- **`-rpcbearerfile=<file>`** sends `Authorization: Bearer <token>`, for a
+  node with `-rpcauthbearer` (see [Authentication &
+  Authorization](authentication.md)) or a gateway that speaks it, instead
+  of the cookie or user/password; no cookie or password is needed. The file
+  holds the token alone, and a trailing line ending is ignored; an empty
+  file, or one with spaces or more than one line, is refused. Giving
+  `-rpcuser`, `-rpcpassword`, `-rpccookiefile` or `-stdinrpcpass` with it is
+  an error. Keep the file readable by its owner only (`chmod 600`).
+- **`SATD_RPCBEARER`.** Without `-rpcbearerfile`, a non-empty
+  `SATD_RPCBEARER` environment variable is used as the token, unless the
+  command line names `-rpcuser`, `-rpcpassword`, `-rpccookiefile` or
+  `-stdinrpcpass`, which win over the variable. There is no option that
+  takes the token itself: a command line is visible to every user through
+  `ps`, a process's environment only to its owner. `sat-cli` does not pass
+  the variable on to an external signer (`signpsbtwithsigner`).
+
+The bearer token is sent wherever the request goes, the plain `http://`
+included, so use `https://` for anything that is not on the same machine. A
+refused token is reported as `Authorization failed (bearer token refused)`,
+and an HTTP error whose body is not JSON-RPC (a wrong path, a rate limit) as
+`server returned HTTP error <code>`.
+
 ### How `sat-cli` reads RPC arguments
 
 A raw call (`sat-cli <method> [args...]`) converts its arguments the way

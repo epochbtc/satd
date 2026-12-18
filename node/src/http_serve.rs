@@ -159,6 +159,51 @@ pub async fn serve_http_listener<S, B>(
     transport: Transport,
     service: S,
     limits: ListenerLimits,
+    shutdown: watch::Receiver<bool>,
+) where
+    S: tower::Service<hyper::Request<hyper::body::Incoming>, Response = hyper::Response<B>>
+        + Clone
+        + Send
+        + 'static,
+    S::Error: Into<tower::BoxError>,
+    S::Future: Send + 'static,
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Send + 'static,
+    B::Error: Into<tower::BoxError>,
+{
+    serve_http_listener_with(
+        surface,
+        listener,
+        transport,
+        service,
+        limits,
+        ConnOptions::default(),
+        shutdown,
+    )
+    .await
+}
+
+/// Per-connection options for [`serve_http_listener_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnOptions {
+    /// Read a PROXY protocol header (v1 or v2) at the start of every
+    /// connection, before TLS, and take the client's address from it (see
+    /// [`crate::proxy_protocol`]). A connection from a peer that is not
+    /// loopback is closed at accept, and one that sends no valid header
+    /// within [`crate::proxy_protocol::HEADER_TIMEOUT`] is closed.
+    pub proxy_protocol: bool,
+}
+
+/// [`serve_http_listener`] with per-connection options. Every request served
+/// carries a [`crate::proxy_protocol::ClientAddr`] extension naming its
+/// client: the PROXY header's source when `conn.proxy_protocol` is on, the
+/// TCP peer otherwise.
+pub async fn serve_http_listener_with<S, B>(
+    surface: &'static str,
+    listener: TcpListener,
+    transport: Transport,
+    service: S,
+    limits: ListenerLimits,
+    conn: ConnOptions,
     mut shutdown: watch::Receiver<bool>,
 ) where
     S: tower::Service<hyper::Request<hyper::body::Incoming>, Response = hyper::Response<B>>
@@ -181,6 +226,7 @@ pub async fn serve_http_listener<S, B>(
     let at_capacity = WarnBudget::new(5, Duration::from_secs(60));
     let accept_errors = WarnBudget::new(5, Duration::from_secs(60));
     let handshake_timeouts = Arc::new(WarnBudget::new(5, Duration::from_secs(60)));
+    let proxy_refusals = Arc::new(WarnBudget::new(5, Duration::from_secs(60)));
     loop {
         let (stream, peer) = tokio::select! {
             res = listener.accept() => match res {
@@ -197,6 +243,20 @@ pub async fn serve_http_listener<S, B>(
             },
             _ = shutdown.changed() => break,
         };
+        // Behind a PROXY listener only the proxy may connect: a header from
+        // anyone else could name any client it liked.
+        if conn.proxy_protocol && !crate::proxy_protocol::trusted_peer(peer.ip()) {
+            if let Some(suppressed) = proxy_refusals.tick() {
+                tracing::warn!(
+                    surface,
+                    peer = %peer,
+                    suppressed,
+                    "PROXY protocol listener refused a connection that is not from loopback",
+                );
+            }
+            drop(stream);
+            continue;
+        }
         // The permit is taken before the handshake and before any HTTP is
         // parsed. At capacity the socket is closed (the client sees EOF, or
         // a reset if it had already sent data) rather than queued: queuing
@@ -227,11 +287,36 @@ pub async fn serve_http_listener<S, B>(
         // sees the bytes the kernel will not take.
         // A client must also keep reading at `MIN_DRAIN_RATE`: one that
         // takes a byte at a time never stalls a write for long.
-        let stream = Permitted::new(
+        let mut stream = Permitted::new(
             WriteDeadline::with_min_rate(stream, limits.write_timeout, MIN_DRAIN_RATE),
             permit,
         );
+        let proxy_refusals = proxy_refusals.clone();
         tokio::spawn(async move {
+            // The header comes before anything else, TLS included.
+            let client = if conn.proxy_protocol {
+                match crate::proxy_protocol::read_header(&mut stream).await {
+                    Ok(header) => crate::proxy_protocol::ClientAddr::proxied(&header, peer.ip()),
+                    Err(e) => {
+                        if let Some(suppressed) = proxy_refusals.tick() {
+                            tracing::warn!(
+                                surface,
+                                peer = %peer,
+                                error = %e,
+                                suppressed,
+                                "PROXY protocol header missing or invalid — closing connection",
+                            );
+                        }
+                        return;
+                    }
+                }
+            } else {
+                crate::proxy_protocol::ClientAddr::direct(peer.ip())
+            };
+            let service = WithClient {
+                inner: service,
+                client,
+            };
             let stopped = async move {
                 let _ = conn_shutdown.changed().await;
             };
@@ -260,6 +345,34 @@ pub async fn serve_http_listener<S, B>(
                 }
             }
         });
+    }
+}
+
+/// A service that tags every request with the connection's client.
+#[derive(Clone)]
+struct WithClient<S> {
+    inner: S,
+    client: crate::proxy_protocol::ClientAddr,
+}
+
+impl<S, B> tower::Service<hyper::Request<B>> for WithClient<S>
+where
+    S: tower::Service<hyper::Request<B>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: hyper::Request<B>) -> Self::Future {
+        req.extensions_mut().insert(self.client);
+        self.inner.call(req)
     }
 }
 

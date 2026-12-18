@@ -421,6 +421,19 @@ mod tests {
     use super::*;
     use bitcoin::Network;
 
+    /// An odd layer duplicates its last hash, as Core's `ComputeMerkleRoot`
+    /// does: the root agrees with rust-bitcoin's for odd and even counts.
+    #[test]
+    fn merkle_root_duplicates_the_last_hash_of_an_odd_layer() {
+        for n in [1u8, 2, 3, 5, 6] {
+            let leaves: Vec<[u8; 32]> = (1..=n).map(|i| [i; 32]).collect();
+            let txids = leaves.iter().map(|l| bitcoin::Txid::from_byte_array(*l));
+            let want = bitcoin::merkle_tree::calculate_root(txids).expect("non-empty");
+            assert_eq!(merkle_root(leaves), want.to_byte_array(), "{n} leaves");
+        }
+        assert_eq!(merkle_root(Vec::new()), [0u8; 32]);
+    }
+
     #[test]
     fn default_signet_magic_matches_bitcoin_crate() {
         // Self-check on the magic derivation: SHA256(default challenge)[..4]

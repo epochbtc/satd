@@ -610,9 +610,9 @@ Network crawl:
   pass over the whole book; the bars below and the Crawl detail panel
   count the same nodes. Before a pass completes it reads
   `21,000 reachable`, the addresses with a completed handshake inside the
-  liveness window (`-crawlliveness`), and the counts are of those.
+  reachable window (`-crawlreachablefor`), and the counts are of those.
 - With a census, one line: the pass the counts are of and how long it
-  took, the live count (reachable in the liveness window), and how far
+  took, the live count (reachable within `-crawlreachablefor`), and how far
   the pass under way is, as `pass 3, 4.4 h; live 7,241; pass 4 25 %`.
 - One bar per family, the 8 largest, then "other", each with its count
   after the name and its share of the reachable addresses, and the **non-Core** share, counted as in

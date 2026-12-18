@@ -21,7 +21,7 @@
 //! [`BookParams::max_age_secs`] or more than [`MAX_FUTURE_SECS`] ahead, when
 //! its address is not public unicast (private, reserved, multicast and the
 //! other ranges [`is_public_unicast`] refuses), when its port is one Core's
-//! `IsBadPort` avoids, or when its network is one the book does not know
+//! `IsBadPort` avoids (or 0, for an address the crawl dials), or when its network is one the book does not know
 //! (TORv2, unknown BIP 155 ids). A new IPv6 address is admitted only while
 //! the book holds fewer than [`IPV6_PER_64`] in its `/64`, a new IPv4 one
 //! while it holds fewer than [`BookParams::ipv4_per_24`] in its `/24`. Onion,
@@ -565,6 +565,9 @@ impl CrawlEntry {
     }
 }
 
+/// Addresses due a session, in the order to dial them, each with its kind.
+pub type DueList = Vec<(PeerAddr, SessionKind)>;
+
 /// The book's tunable bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BookParams {
@@ -574,9 +577,12 @@ pub struct BookParams {
     pub max_age_secs: u64,
     /// New IPv4 addresses admitted per `/24`.
     pub ipv4_per_24: u32,
-    /// How often a reachable address is checked again, and how far back
-    /// the snapshot looks (`-crawlliveness`).
+    /// How often a reachable address is checked again (`-crawlliveness`).
     pub liveness_secs: u64,
+    /// How long after its last completed handshake an address still counts
+    /// as reachable (`-crawlreachablefor`); `None` is
+    /// [`Self::liveness_secs`]. See [`Self::reachable_window`].
+    pub reachable_for_secs: Option<u64>,
     /// Admit loopback and private addresses too, so a regtest crawl can
     /// walk nodes on one host. Only [`Self::for_network`] on regtest sets
     /// it; no option does.
@@ -593,6 +599,13 @@ impl BookParams {
         }
     }
 
+    /// How far back the reachable set looks: an address whose last
+    /// completed handshake is within this many seconds is reachable
+    /// (`-crawlreachablefor`, by default `-crawlliveness`).
+    pub fn reachable_window(&self) -> u64 {
+        self.reachable_for_secs.unwrap_or(self.liveness_secs)
+    }
+
     /// Whether an IP address may enter the book: public unicast, or under
     /// [`Self::allow_local`] any address that names a host.
     pub fn admits_ip(&self, ip: IpAddr) -> bool {
@@ -607,6 +620,7 @@ impl Default for BookParams {
             max_age_secs: DEFAULT_MAX_AGE_SECS,
             ipv4_per_24: DEFAULT_IPV4_PER_24,
             liveness_secs: DEFAULT_LIVENESS_SECS,
+            reachable_for_secs: None,
             allow_local: false,
         }
     }
@@ -627,6 +641,7 @@ pub struct AdmitReport {
     pub in_future: usize,
     /// Not public unicast.
     pub not_public: usize,
+    /// One Core's `IsBadPort` avoids, or 0 for an IP or onion address.
     pub bad_port: usize,
     /// TORv2 or an unknown network id.
     pub unsupported: usize,
@@ -669,6 +684,13 @@ fn prefix(ip: IpAddr) -> Prefix {
         }
         IpAddr::V6(v6) => Prefix::V6(v6.octets()[..8].try_into().expect("8 bytes")),
     }
+}
+
+/// Whether the crawl dials an IP or onion address's `port`: not 0, where
+/// no node listens and which a SOCKS proxy may refuse outright, and not
+/// one Core's `IsBadPort` avoids ([`crate::net::is_bad_port`]).
+pub fn dialable_port(port: u16) -> bool {
+    port != 0 && !crate::net::is_bad_port(port)
 }
 
 /// Whether a crawl may admit `ip`: routable as Core judges it
@@ -755,6 +777,9 @@ pub struct CrawlBook {
     dropped_old_observations: usize,
     /// The census pass under way, if one was started. Never written.
     pass: Option<Pass>,
+    /// The pass the first one started in this process follows: 0, or the
+    /// pass of the census a restart kept (D29). Never written.
+    passes_after: u32,
 }
 
 /// A census pass (D27): it starts with the book as it stands and completes
@@ -796,6 +821,16 @@ impl CrawlBook {
             params,
             dropped_old_observations: 0,
             pass: None,
+            passes_after: 0,
+        }
+    }
+
+    /// Number the passes after `id`: the first started from now is
+    /// `id + 1`, so a census a restart kept (D29) is not numbered again.
+    /// No effect once a pass has started.
+    pub fn number_passes_after(&mut self, id: u32) {
+        if self.pass.is_none() {
+            self.passes_after = id;
         }
     }
 
@@ -810,7 +845,11 @@ impl CrawlBook {
     /// (its result lands in this pass), is settled from the start; the rest
     /// are pending until a session to it starts or it leaves the book.
     pub fn start_pass(&mut self, now: u64, member: impl Fn(&PeerAddr) -> bool) -> Pass {
-        let id = self.pass.map_or(1, |p| p.id.wrapping_add(1).max(1));
+        let id = self
+            .pass
+            .map_or(self.passes_after, |p| p.id)
+            .wrapping_add(1)
+            .max(1);
         let (mut total, mut pending) = (0, 0);
         for (addr, e) in self.entries.iter_mut() {
             e.pass_pending = 0;
@@ -958,7 +997,12 @@ impl CrawlBook {
                     continue;
                 }
             };
-            if crate::net::is_bad_port(m.port) {
+            let bad_port = match &addr {
+                CrawlAddr::Peer(_) => !dialable_port(m.port),
+                // I2P has no ports (Core gossips 0), and neither is dialled.
+                CrawlAddr::I2p { .. } | CrawlAddr::Cjdns { .. } => crate::net::is_bad_port(m.port),
+            };
+            if bad_port {
                 report.bad_port += 1;
                 continue;
             }
@@ -1017,7 +1061,7 @@ impl CrawlBook {
             PeerAddr::Socket(sa) => self.params.admits_ip(sa.ip()),
             PeerAddr::Onion { .. } => true,
         };
-        if !usable || crate::net::is_bad_port(addr.port()) {
+        if !usable || !dialable_port(addr.port()) {
             return false;
         }
         let addr = CrawlAddr::Peer(addr);
@@ -1060,7 +1104,7 @@ impl CrawlBook {
         self.due_in_order(now, dialable)
             .into_iter()
             .take(limit)
-            .map(|(_, _, kind, peer)| (peer.clone(), kind))
+            .map(|(_, _, kind, peer, _)| (peer.clone(), kind))
             .collect()
     }
 
@@ -1078,7 +1122,7 @@ impl CrawlBook {
     ) -> Vec<(PeerAddr, SessionKind)> {
         let (mut clear_taken, mut tor_taken) = (0usize, 0usize);
         let mut out = Vec::new();
-        for (_, _, kind, peer) in self.due_in_order(now, dialable) {
+        for (_, _, kind, peer, _) in self.due_in_order(now, dialable) {
             let (taken, limit) = if peer.is_onion() {
                 (&mut tor_taken, tor)
             } else {
@@ -1095,15 +1139,52 @@ impl CrawlBook {
         out
     }
 
+    /// [`Self::next_due_per_network`] for each [`SessionClass`](crate::net::crawl::SessionClass) apart:
+    /// rechecks (addresses that have completed a handshake), then
+    /// discoveries (addresses never reached), each with at most `clearnet`
+    /// clearnet addresses and `tor` onions, in the order of
+    /// [`Self::next_due`]. A backlog of never-reached addresses, due since
+    /// they were learned, cannot fill the list ahead of the rechecks.
+    pub fn next_due_by_class(
+        &self,
+        now: u64,
+        clearnet: usize,
+        tor: usize,
+        dialable: impl Fn(&PeerAddr) -> bool,
+    ) -> (DueList, DueList) {
+        // Taken so far: [recheck, discovery] x [clearnet, tor].
+        let mut taken = [[0usize; 2]; 2];
+        let (mut rechecks, mut discoveries) = (Vec::new(), Vec::new());
+        for (_, _, kind, peer, reached) in self.due_in_order(now, dialable) {
+            let net = usize::from(peer.is_onion());
+            let limit = if peer.is_onion() { tor } else { clearnet };
+            let n = &mut taken[usize::from(!reached)][net];
+            if *n < limit {
+                *n += 1;
+                let out = if reached {
+                    &mut rechecks
+                } else {
+                    &mut discoveries
+                };
+                out.push((peer.clone(), kind));
+            }
+            if taken.iter().all(|c| c[0] >= clearnet && c[1] >= tor) {
+                break;
+            }
+        }
+        (rechecks, discoveries)
+    }
+
     /// Every address due at `now` that `dialable` accepts, in the order to
-    /// dial them (see [`Self::next_due`]).
+    /// dial them (see [`Self::next_due`]), each with whether it has
+    /// completed a handshake.
     fn due_in_order(
         &self,
         now: u64,
         dialable: impl Fn(&PeerAddr) -> bool,
-    ) -> Vec<(bool, u64, SessionKind, &PeerAddr)> {
+    ) -> Vec<(bool, u64, SessionKind, &PeerAddr, bool)> {
         let liveness = self.params.liveness_secs;
-        let mut due: Vec<(bool, u64, SessionKind, &PeerAddr)> = self
+        let mut due: Vec<(bool, u64, SessionKind, &PeerAddr, bool)> = self
             .entries
             .iter()
             .filter_map(|(addr, e)| {
@@ -1114,7 +1195,13 @@ impl CrawlBook {
                 if !dialable(peer) {
                     return None;
                 }
-                Some((e.sources.len() < 2, at, kind, peer))
+                Some((
+                    e.sources.len() < 2,
+                    at,
+                    kind,
+                    peer,
+                    e.last_success.is_some(),
+                ))
             })
             .collect();
         due.sort_unstable();
@@ -1280,9 +1367,10 @@ impl CrawlBook {
     }
 
     /// The reachable set: addresses whose last completed handshake is
-    /// within the liveness window before `now`.
+    /// within the reachable window ([`BookParams::reachable_window`]) before
+    /// `now`.
     pub fn snapshot(&self, now: u64) -> impl Iterator<Item = (&PeerAddr, &CrawlEntry)> {
-        let since = now.saturating_sub(self.params.liveness_secs);
+        let since = now.saturating_sub(self.params.reachable_window());
         self.entries.iter().filter_map(move |(addr, e)| match addr {
             CrawlAddr::Peer(peer) if e.last_success.is_some_and(|s| s >= since) => Some((peer, e)),
             _ => None,
@@ -1465,6 +1553,9 @@ impl CrawlBook {
                 return Err("duplicate address".to_string());
             }
         }
+        // A book written before port 0 was refused can hold one, which
+        // would never be dialled: it is not kept.
+        entries.retain(|addr, _| !matches!(addr, CrawlAddr::Peer(p) if p.port() == 0));
         if !r.0.is_empty() {
             return Err("trailing bytes".to_string());
         }

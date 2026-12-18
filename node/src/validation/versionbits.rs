@@ -934,6 +934,39 @@ mod tests {
         testdummy_deployment(Chain::Regtest)
     }
 
+    /// Median-time-past is the median of the block and its ten ancestors,
+    /// or of all of them nearer genesis (times are `1000 + height`).
+    #[test]
+    fn median_time_past_is_the_median_of_eleven_ancestors() {
+        let chain = FakeChain::new(30, 0, |_| false);
+        assert_eq!(median_time_past(&chain, &hash_at(20)), Some(1_015));
+        assert_eq!(median_time_past(&chain, &hash_at(2)), Some(1_001));
+        assert_eq!(median_time_past(&chain, &hash_at(0)), Some(1_000));
+        assert_eq!(median_time_past(&chain, &hash_at(99)), None);
+    }
+
+    /// The known deployment's bit is excused per window of its own period.
+    /// Regtest's testdummy (period 144) is started through 2159, locked in
+    /// for 2160..=2303 and active from 2304, so in the 2016-block period
+    /// 2016..=4031, where every block sets bit 28, only the 1728 blocks from
+    /// 2304 count as signalling an unknown bit.
+    #[test]
+    fn the_known_bit_is_excused_window_by_window() {
+        let chain = FakeChain::new(4100, 28, |h| h >= 2016);
+        let td = regtest_testdummy();
+        assert_eq!(
+            state_for(&chain, Some(chain.by_height[2303]), &td),
+            ThresholdState::Active,
+            "premise: active from 2304"
+        );
+        let at = |threshold| {
+            let params = UnknownBitsParams { threshold, ..P };
+            UnknownBitsMonitor::default().check(&chain, &chain.by_height[4031], params, &td)
+        };
+        assert_eq!(at(1_728), vec![(28, false)]);
+        assert_eq!(at(1_729), vec![]);
+    }
+
     /// A deployment nobody signals for stays `started` forever once the
     /// window opens, and never reports a `height`.
     #[test]

@@ -21,7 +21,7 @@ const SLOW: Duration = Duration::from_millis(1_500);
 /// `slow` sleeps the thread for [`SLOW`], then answers; every other method
 /// answers at once.
 fn slow_factory() -> ConnectionFactory {
-    Arc::new(|_max_subs: usize| {
+    Arc::new(|_ctx: ConnContext| {
         let (_tx, rx) = mpsc::channel(1);
         let dispatch: BoxedDispatch = Box::new(|req: Request| {
             if req.method == "slow" {
@@ -35,7 +35,7 @@ fn slow_factory() -> ConnectionFactory {
 
 fn config(request_timeout: Duration, max_conns: usize) -> ElectrumConfig {
     ElectrumConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
+        bind: Some("127.0.0.1:0".parse().unwrap()),
         max_conns,
         request_timeout,
         ..Default::default()
@@ -353,7 +353,7 @@ async fn silent_and_trickling_connections_are_closed_and_free_their_slot() {
 /// that keeps sending requests stays open past it.
 #[tokio::test]
 async fn notifications_do_not_keep_a_connection_open() {
-    let notifying: ConnectionFactory = Arc::new(|_max_subs: usize| {
+    let notifying: ConnectionFactory = Arc::new(|_ctx: ConnContext| {
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             let notif = serde_json::to_string(&Notification::new(
@@ -522,23 +522,42 @@ fn mapped_addresses_share_a_count_and_guards_give_back() {
     let conns = Arc::new(PerIpConns::new(1));
     let v4: std::net::IpAddr = "192.0.2.7".parse().unwrap();
     let mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
-    let guard = conns.try_take(v4).expect("the first");
-    assert!(conns.try_take(mapped).is_none(), "the same address");
-    assert!(conns.try_take("192.0.2.8".parse().unwrap()).is_some());
+    let guard = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(v4))
+        .expect("the first");
+    assert!(
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(mapped))
+            .is_none(),
+        "the same address"
+    );
+    assert!(
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(
+                "192.0.2.8".parse().unwrap()
+            ))
+            .is_some()
+    );
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _held = guard;
         panic!("the connection's task panics");
     }));
     assert!(caught.is_err());
     assert_eq!(conns.held_by(v4), 0, "given back by the panic's unwind");
-    assert!(conns.try_take(mapped).is_some());
     assert!(
-        Arc::new(PerIpConns::new(0)).try_take(v4).is_some(),
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(mapped))
+            .is_some()
+    );
+    assert!(
+        Arc::new(PerIpConns::new(0))
+            .try_take(&node::proxy_protocol::ClientAddr::direct(v4))
+            .is_some(),
         "0 disables"
     );
     let loopback: std::net::IpAddr = "127.0.0.9".parse().unwrap();
-    let first = conns.try_take(loopback);
-    let second = conns.try_take(loopback);
+    let first = conns.try_take(&node::proxy_protocol::ClientAddr::direct(loopback));
+    let second = conns.try_take(&node::proxy_protocol::ClientAddr::direct(loopback));
     assert!(first.is_some() && second.is_some(), "loopback is exempt");
 }
 
@@ -605,17 +624,182 @@ fn ipv6_is_counted_per_64() {
     let a: std::net::IpAddr = "2001:db8:1:2::a".parse().unwrap();
     let same_64: std::net::IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
     let other_64: std::net::IpAddr = "2001:db8:1:3::a".parse().unwrap();
-    let _held = conns.try_take(a).expect("the first in its /64");
+    let _held = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(a))
+        .expect("the first in its /64");
     assert!(
-        conns.try_take(same_64).is_none(),
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(same_64))
+            .is_none(),
         "another address in the same /64 shares the count"
     );
     assert_eq!(conns.held_by(same_64), 1);
-    let _other = conns.try_take(other_64).expect("another /64");
+    let _other = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(other_64))
+        .expect("another /64");
     let lo: std::net::IpAddr = "::1".parse().unwrap();
-    let (x, y) = (conns.try_take(lo), conns.try_take(lo));
+    let (x, y) = (
+        conns.try_take(&node::proxy_protocol::ClientAddr::direct(lo)),
+        conns.try_take(&node::proxy_protocol::ClientAddr::direct(lo)),
+    );
     assert!(x.is_some() && y.is_some(), "::1 is exempt");
     // IPv4 stays per address.
-    let _v4 = conns.try_take("192.0.2.1".parse().unwrap()).unwrap();
-    assert!(conns.try_take("192.0.2.2".parse().unwrap()).is_some());
+    let _v4 = conns
+        .try_take(&node::proxy_protocol::ClientAddr::direct(
+            "192.0.2.1".parse().unwrap(),
+        ))
+        .unwrap();
+    assert!(
+        conns
+            .try_take(&node::proxy_protocol::ClientAddr::direct(
+                "192.0.2.2".parse().unwrap()
+            ))
+            .is_some()
+    );
+}
+
+/// `slow` as [`slow_factory`]; `boom` panics in its handler.
+fn slow_or_panicking_factory() -> ConnectionFactory {
+    Arc::new(|_ctx: ConnContext| {
+        let (_tx, rx) = mpsc::channel(1);
+        let dispatch: BoxedDispatch = Box::new(|req: Request| {
+            match req.method.as_str() {
+                "slow" => std::thread::sleep(SLOW),
+                "boom" => panic!("a handler panicked"),
+                _ => {}
+            }
+            Response::success(req.id.clone().unwrap_or(Value::Null), json!(req.method))
+        });
+        (dispatch, rx)
+    })
+}
+
+/// A server with a plain listener and a PROXY listener, both timing out at
+/// `request_timeout`: its plain address, its PROXY address, and the
+/// shutdown sender.
+async fn start_both(request_timeout: Duration) -> (SocketAddr, SocketAddr, watch::Sender<bool>) {
+    let server = ElectrumServer::bind_with_factory(
+        ElectrumConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            proxy_binds: vec!["127.0.0.1:0".parse().unwrap()],
+            max_conns: 8,
+            request_timeout,
+            ..Default::default()
+        },
+        slow_or_panicking_factory(),
+    )
+    .await
+    .unwrap();
+    let plain = server.local_addr().unwrap();
+    let [proxy] = server.local_proxy_addrs().unwrap()[..] else {
+        panic!("one PROXY listener")
+    };
+    let (sd_tx, sd_rx) = watch::channel(false);
+    tokio::spawn(server.serve(sd_rx));
+    (plain, proxy, sd_tx)
+}
+
+/// A connection to the plain listener, or through a loopback proxy (a PROXY
+/// v1 header naming a remote client first) to the PROXY listener.
+async fn connect_via(addr: SocketAddr, proxied: bool) -> BufReader<TcpStream> {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    if proxied {
+        s.write_all(b"PROXY TCP4 192.0.2.7 127.0.0.1 40000 50001\r\n")
+            .await
+            .unwrap();
+    }
+    BufReader::new(s)
+}
+
+async fn send_line(stream: &mut BufReader<TcpStream>, line: &Value) {
+    let w = stream.get_mut();
+    w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+}
+
+fn timed_out(answer: &Value) -> bool {
+    answer["error"]["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("timed out"))
+}
+
+/// A request past the timeout is answered under its own id before the close,
+/// on the plain listener and behind a PROXY-protocol proxy alike. An error
+/// with a null id matches no request: a client (electrum-client, for one)
+/// drops it as an unsolicited line and sees only the close, which is how a
+/// `get_balance` over a large history looked like a dropped connection.
+///
+/// Perturbation: answer the timeout with `Value::Null` as the id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_request_is_answered_under_its_own_id() {
+    let (plain, proxy, sd) = start_both(Duration::from_millis(300)).await;
+    for (addr, proxied) in [(plain, false), (proxy, true)] {
+        let mut conn = connect_via(addr, proxied).await;
+        send_line(
+            &mut conn,
+            &json!({"jsonrpc": "2.0", "id": 42, "method": "slow", "params": []}),
+        )
+        .await;
+        let answer = recv(&mut conn).await.expect("an answer before the close");
+        assert!(timed_out(&answer), "proxied={proxied}: {answer}");
+        assert_eq!(answer["id"], 42, "proxied={proxied}: {answer}");
+        assert_eq!(recv(&mut conn).await, None, "proxied={proxied}");
+    }
+    sd.send(true).unwrap();
+}
+
+/// A batch past the timeout gets one error per request in it, each under
+/// that request's id, in a batch array as its answer would have been;
+/// requests without an id get none.
+///
+/// Perturbation: answer the batch with one null-id error object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_batch_is_answered_per_request() {
+    let (plain, proxy, sd) = start_both(Duration::from_millis(300)).await;
+    for (addr, proxied) in [(plain, false), (proxy, true)] {
+        let mut conn = connect_via(addr, proxied).await;
+        send_line(
+            &mut conn,
+            &json!([
+                {"jsonrpc": "2.0", "id": 0, "method": "server.ping", "params": []},
+                {"jsonrpc": "2.0", "method": "server.ping", "params": []},
+                {"jsonrpc": "2.0", "id": "b", "method": "slow", "params": []},
+            ]),
+        )
+        .await;
+        let answer = recv(&mut conn).await.expect("an answer before the close");
+        let items = answer.as_array().unwrap_or_else(|| {
+            panic!("proxied={proxied}: a batch answer, got {answer}");
+        });
+        let ids: Vec<&Value> = items.iter().map(|a| &a["id"]).collect();
+        assert_eq!(ids, [&json!(0), &json!("b")], "proxied={proxied}: {answer}");
+        assert!(items.iter().all(timed_out), "proxied={proxied}: {answer}");
+        assert_eq!(recv(&mut conn).await, None, "proxied={proxied}");
+    }
+    sd.send(true).unwrap();
+}
+
+/// A handler that panics takes the connection with it, but the client is
+/// told first, under its request's id, instead of seeing a bare close.
+///
+/// Perturbation: return without writing on a failed job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_request_is_answered_before_the_close() {
+    let (plain, proxy, sd) = start_both(Duration::from_secs(10)).await;
+    for (addr, proxied) in [(plain, false), (proxy, true)] {
+        let mut conn = connect_via(addr, proxied).await;
+        send_line(
+            &mut conn,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "boom", "params": []}),
+        )
+        .await;
+        let answer = recv(&mut conn).await.expect("an answer before the close");
+        assert_eq!(answer["id"], 7, "proxied={proxied}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], -32603,
+            "proxied={proxied}: {answer}"
+        );
+        assert_eq!(recv(&mut conn).await, None, "proxied={proxied}");
+    }
+    sd.send(true).unwrap();
 }

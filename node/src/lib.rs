@@ -5,6 +5,7 @@
 pub mod adaptive_cache;
 pub mod bip322;
 pub mod chain;
+pub mod client_limits;
 pub mod diskspace;
 pub mod durable;
 pub mod events;
@@ -19,6 +20,7 @@ pub mod mining;
 pub mod nap;
 pub mod net;
 pub mod perf;
+pub mod proxy_protocol;
 pub mod rebuild_marker;
 pub mod rpc;
 pub mod shutdown;
