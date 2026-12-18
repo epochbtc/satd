@@ -339,6 +339,11 @@ fn the_export_is_bitnodes_shaped() {
             out["satd"]["liveness"],
             crate::net::crawlbook::DEFAULT_LIVENESS_SECS
         );
+        assert_eq!(
+            out["satd"]["reachable_for"],
+            crate::net::crawlbook::DEFAULT_LIVENESS_SECS,
+            "the liveness interval unless -crawlreachablefor is set"
+        );
     }
 }
 

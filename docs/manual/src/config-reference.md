@@ -238,6 +238,7 @@ startup error.
 | `crawltorconcurrency` | 8 | restart | satd | With `crawl`, onion sessions open at once, 1 to 256; lowered as `crawlconcurrency` is. |
 | `crawlrate` | 10 | restart | satd | With `crawl`, new sessions a second, all networks, 1 to 100. At most one session per address and two per IPv4 `/16` or IPv6 `/32` at a time. |
 | `crawlliveness` | 7200 | restart | satd | With `crawl`, seconds between handshake-only checks of a reachable address; at least 7200. |
+| `crawlreachablefor` | `crawlliveness` | restart | satd | With `crawl`, seconds after its last completed handshake an address still counts as reachable; at least `crawlliveness`. |
 | `crawlmaxage` | 432000 | restart | satd | With `crawl`, seconds past which an address in a `getaddr` answer is ignored; at least 3600. |
 | `crawlnet` | every network the node reaches | restart | satd | With `crawl`, the networks to dial (`ipv4`, `ipv6`, `onion`; repeatable or comma-separated). Only narrows: clearnet is never crawled through the proxy, so a Tor-only node crawls onions only. I2P and CJDNS are refused: they are recorded, never dialled. |
 | `crawlbind` | none | restart | satd | With `crawl`, the source address of direct crawl dials: at most one IPv4 and one IPv6 (repeatable). Not applied to dials through `crawlproxy`. |

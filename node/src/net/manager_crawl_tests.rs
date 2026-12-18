@@ -976,6 +976,61 @@ async fn a_full_netgroup_does_not_hold_up_the_rest_of_clearnet() {
     sessions.abort_all();
 }
 
+/// A discovery backlog far longer than the tick looks at, due since long
+/// before the reached addresses' liveness checks, does not starve the
+/// rechecks: with both waiting, the rechecks take their half of the
+/// sessions and of the rate.
+/// Perturbation: one list for both classes (the old `next_due_per_network`)
+/// and every session goes to the backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rechecks_keep_their_share_behind_a_discovery_backlog() {
+    let (pm, _dir, _shutdown) = mk_pm_live(None);
+    let run = enable(
+        &pm,
+        CrawlConfig {
+            limits: Limits::new(4, 1, 4),
+            ..config()
+        },
+    );
+    let now = crate::time::now_secs();
+    let hour = 60 * 60;
+    // Silent peers, each in a network group of its own, so no session
+    // ends before the counts are read. More of the backlog than the tick's
+    // list of 4 * 4 + 16.
+    for a in 10..50 {
+        let (addr, _) = scripted(&loopback(a, 0), silent()).await;
+        assert!(run.book.lock().seed(addr, 0, now - 5 * 24 * hour));
+    }
+    let mut reached = Vec::new();
+    for a in 200..206 {
+        reached.push(scripted(&loopback(a, 0), silent()).await.0);
+    }
+    for addr in &reached {
+        let mut book = run.book.lock();
+        assert!(book.seed(addr.clone(), 0, now - 3 * hour));
+        let ok = SessionResult {
+            v1: Attempt::Ok,
+            ..Default::default()
+        };
+        assert!(book.record_result(addr, None, SessionKind::Discovery, ok, now - 3 * hour));
+    }
+    assert!(
+        run.book
+            .lock()
+            .next_due(now, 4 * 4 + 16)
+            .iter()
+            .all(|(a, _)| !reached.contains(a)),
+        "fixture: the backlog fills a shared list"
+    );
+    let mut sessions = tokio::task::JoinSet::new();
+    pm.crawl_tick(&mut sessions);
+    let sched = run.scheduler.lock();
+    assert_eq!(sched.open(), (4, 0));
+    assert_eq!(sched.rechecks_open(), (2, 0), "the rechecks' half");
+    drop(sched);
+    sessions.abort_all();
+}
+
 /// One session per target: a second tick while the first session is open
 /// dials nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1289,6 +1344,10 @@ fn getcrawlinfo_reports_the_limits_in_force() {
         (256.into(), 3.into(), 100.into())
     );
     assert_eq!(l["liveness"], crate::net::crawlbook::DEFAULT_LIVENESS_SECS);
+    assert_eq!(
+        l["reachable_for"],
+        crate::net::crawlbook::DEFAULT_LIVENESS_SECS
+    );
     assert_eq!(
         l["networks"],
         serde_json::json!(["ipv4"]),

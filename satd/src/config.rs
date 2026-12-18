@@ -802,6 +802,10 @@ pub struct Config {
     /// `-crawlliveness`: seconds between liveness checks of a reachable
     /// address.
     pub crawlliveness: u64,
+    /// `-crawlreachablefor`: seconds after its last completed handshake an
+    /// address still counts as reachable; at least `crawlliveness`, which
+    /// is the default.
+    pub crawlreachablefor: u64,
     /// `-crawlmaxage`: seconds past which an answer's entry is ignored.
     pub crawlmaxage: u64,
     /// `-crawlnet`: the networks the crawl may dial, in canonical names;
@@ -4985,6 +4989,7 @@ impl Config {
             crawltorconcurrency: crawl.tor_concurrency,
             crawlrate: crawl.rate,
             crawlliveness: crawl.liveness,
+            crawlreachablefor: crawl.reachable_for,
             crawlmaxage: crawl.max_age,
             crawlnet: crawl.nets,
             crawlbind: crawl.binds,
@@ -5752,6 +5757,7 @@ impl Config {
             "tor_concurrency": self.crawltorconcurrency,
             "rate": self.crawlrate,
             "liveness_secs": self.crawlliveness,
+            "reachable_for_secs": self.crawlreachablefor,
             "max_age_secs": self.crawlmaxage,
             "networks": self.crawlnet,
             "bind": self.crawlbind.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
@@ -9289,6 +9295,7 @@ pub struct CrawlArgs {
     pub crawltorconcurrency: Option<usize>,
     pub crawlrate: Option<u64>,
     pub crawlliveness: Option<u64>,
+    pub crawlreachablefor: Option<u64>,
     pub crawlmaxage: Option<u64>,
     pub crawlnet: Vec<String>,
     pub crawlbind: Vec<String>,
@@ -9330,6 +9337,12 @@ const CRAWL_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         "SECS",
         StratumArgKind::U64,
         "With -crawl, seconds between handshake-only checks of a reachable address, at least 7200 (default: 7200)",
+    ),
+    (
+        "crawlreachablefor",
+        "SECS",
+        StratumArgKind::U64,
+        "With -crawl, seconds after its last completed handshake an address still counts as reachable, at least -crawlliveness (default: -crawlliveness)",
     ),
     (
         "crawlmaxage",
@@ -9417,6 +9430,7 @@ impl clap::FromArgMatches for CrawlArgs {
             crawltorconcurrency: m.remove_one("crawltorconcurrency"),
             crawlrate: m.remove_one("crawlrate"),
             crawlliveness: m.remove_one("crawlliveness"),
+            crawlreachablefor: m.remove_one("crawlreachablefor"),
             crawlmaxage: m.remove_one("crawlmaxage"),
             crawlnet: list(m, "crawlnet"),
             crawlbind: list(m, "crawlbind"),
@@ -9446,6 +9460,7 @@ struct CrawlSettings {
     tor_concurrency: usize,
     rate: u32,
     liveness: u64,
+    reachable_for: u64,
     max_age: u64,
     nets: Vec<String>,
     binds: Vec<std::net::IpAddr>,
@@ -9460,7 +9475,8 @@ struct CrawlSettings {
 /// `-crawl` and its options. Each limit is refused past its ceiling
 /// (concurrency 256, rate 100 a second), which no option lifts; the
 /// liveness interval below two hours (more than 14 sessions a target a
-/// day), a `-crawlnet` that names a network the crawl never dials, two
+/// day), a reachable window shorter than the liveness interval (a node
+/// would leave the reachable set before its recheck is due), a `-crawlnet` that names a network the crawl never dials, two
 /// `-crawlbind` addresses of one family, a `-crawlproxy` that is not an IP
 /// address and port, a `-crawlseed` that is not an IP address or onion, and
 /// a `-crawluacomment` that cannot go in a user agent are refused too. Command-line lists replace the config file's.
@@ -9516,6 +9532,19 @@ fn resolve_crawl(
         crawl::MIN_LIVENESS_SECS,
         u64::from(u32::MAX),
     )?;
+    let reachable_for = number(
+        cli.crawlreachablefor,
+        "crawlreachablefor",
+        liveness,
+        0,
+        u64::from(u32::MAX),
+    )?;
+    if reachable_for < liveness {
+        return Err(format!(
+            "-crawlreachablefor={reachable_for} is shorter than -crawlliveness={liveness}: \
+             a reachable node would leave the reachable set before its recheck is due"
+        ));
+    }
     let max_age = number(
         cli.crawlmaxage,
         "crawlmaxage",
@@ -9626,6 +9655,7 @@ fn resolve_crawl(
         tor_concurrency,
         rate,
         liveness,
+        reachable_for,
         max_age,
         nets,
         binds,
@@ -9737,6 +9767,7 @@ impl Config {
                 self.crawlrate,
             ),
             liveness_secs: self.crawlliveness,
+            reachable_for_secs: Some(self.crawlreachablefor),
             max_age_secs: self.crawlmaxage,
             networks,
             bind_v4: self.crawlbind.iter().find_map(|ip| match ip {
@@ -11176,6 +11207,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "crawltorconcurrency",
         "crawlrate",
         "crawlliveness",
+        "crawlreachablefor",
         "crawlmaxage",
         "crawlnet",
         "crawlbind",
@@ -12118,6 +12150,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "crawltorconcurrency",
     "crawlrate",
     "crawlliveness",
+    "crawlreachablefor",
     "crawlmaxage",
     "crawlnet",
     "crawlbind",
@@ -14390,6 +14423,10 @@ blockmintxfee=0.00001
             (32, 8, 10)
         );
         assert_eq!((c.crawlliveness, c.crawlmaxage), (7200, 432000));
+        assert_eq!(
+            c.crawlreachablefor, 7200,
+            "the liveness interval by default"
+        );
         assert!(
             c.crawlprobes
                 && c.crawlnet.is_empty()
@@ -14460,6 +14497,24 @@ blockmintxfee=0.00001
         assert_eq!(cc.ua_comment.as_deref(), Some("census"));
         assert!(!cc.probes);
         assert_eq!(cc.liveness_secs, 10800);
+        assert_eq!(cc.reachable_for_secs, Some(10800), "follows -crawlliveness");
+
+        // -crawlreachablefor: at least the liveness interval.
+        let c = load(&["-crawlreachablefor=28800"]).unwrap();
+        assert_eq!((c.crawlliveness, c.crawlreachablefor), (7200, 28800));
+        assert_eq!(c.crawl_config(None).reachable_for_secs, Some(28800));
+        assert_eq!(
+            load(&["-crawlliveness=10800", "-crawlreachablefor=10800"])
+                .unwrap()
+                .crawlreachablefor,
+            10800
+        );
+        let refused = load(&["-crawlliveness=10800", "-crawlreachablefor=7200"]).unwrap_err();
+        assert!(
+            refused.contains("-crawlreachablefor=7200 is shorter than -crawlliveness=10800"),
+            "{refused}"
+        );
+        assert!(load(&["-crawlreachablefor=3600"]).is_err());
 
         std::fs::write(
             dir.path().join("bitcoin.conf"),

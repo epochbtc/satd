@@ -105,14 +105,15 @@ pub struct Crawl {
     pub peersurvey_superseded: bool,
     /// The nodes the counts below are of: the last completed census's
     /// (every node reached during one pass over the whole book) where the
-    /// node reports one, else those with a handshake inside the liveness
-    /// window.
+    /// node reports one, else those with a handshake inside the reachable
+    /// window (`-crawlreachablefor`).
     pub reachable: u64,
     /// The last completed census pass, whose counts the panel shows;
     /// `None` before one completes (or from a node without passes), and
     /// the counts are the live ones.
     pub census: Option<CensusPass>,
-    /// Addresses with a handshake inside the liveness window (two hours):
+    /// Addresses with a handshake inside the reachable window (by default
+    /// two hours):
     /// the live count, whichever the counts are of.
     pub live_reachable: u64,
     /// The pass under way: `(pass, settled, addresses)`.
@@ -511,7 +512,7 @@ pub(crate) mod tests {
             "started": true,
             "peersurvey_superseded": true,
             "limits": {"concurrency": 32, "tor_concurrency": 8, "rate": 10,
-                       "liveness": 7200, "max_age": 432000, "probes": true,
+                       "liveness": 7200, "reachable_for": 7200, "max_age": 432000, "probes": true,
                        "networks": ["ipv4", "ipv6", "onion"], "bind": false},
             "book": {"entries": 61234, "max_entries": 250000,
                      "learned": {"ipv4": 41000, "ipv6": 9000, "onion": 11000, "i2p": 200, "cjdns": 34},

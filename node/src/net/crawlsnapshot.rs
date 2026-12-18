@@ -2,7 +2,7 @@
 //! the export `dumpcrawlsnapshot` returns.
 //!
 //! A snapshot is the reachable set: every address whose last completed
-//! handshake is within the liveness window ([`CrawlBook::snapshot`]).
+//! handshake is within the reachable window ([`CrawlBook::snapshot`]).
 //!
 //! # Hourly files
 //!
@@ -382,6 +382,7 @@ pub fn export_json_of(
         "export": match mode { Mode::Keyed { .. } => "keyed", Mode::Raw => "raw" },
         "chain": ctx.chain,
         "liveness": book.params().liveness_secs,
+        "reachable_for": book.params().reachable_window(),
         "learned_not_dialled": { "i2p": learned(Network::I2p), "cjdns": learned(Network::Cjdns) },
     });
     if let Mode::Keyed { min_k, .. } = mode {

@@ -4,7 +4,7 @@
 //!
 //! The aggregate is counts only: no address, no user agent, nothing a
 //! peer chose. It is taken over the reachable set, the addresses whose last
-//! completed handshake is within the liveness window
+//! completed handshake is within the reachable window
 //! ([`CrawlBook::snapshot`]), and over the whole book for the learned
 //! counts. I2P and CJDNS addresses are counted as learned and never as
 //! reachable: the crawl never dials them.
@@ -95,7 +95,7 @@ pub struct Aggregate {
     pub learned: [usize; Network::ALL.len()],
     /// Entries that ever completed a handshake, per network.
     pub ever_reached: [usize; Network::ALL.len()],
-    /// Reachable addresses (a handshake within the liveness window), per
+    /// Reachable addresses (a handshake within the reachable window), per
     /// network, [`DIALLED`]'s order.
     pub reachable: [usize; DIALLED.len()],
     /// Reachable addresses per [`Transport`] class, [`Transport::ALL`]'s
@@ -481,12 +481,12 @@ pub fn row_json(
     addr: &CrawlAddr,
     e: &CrawlEntry,
     now: u64,
-    liveness_secs: u64,
+    reachable_for_secs: u64,
     verbose: bool,
 ) -> serde_json::Value {
     let reachable = addr.dialable()
         && e.last_success
-            .is_some_and(|s| s >= now.saturating_sub(liveness_secs));
+            .is_some_and(|s| s >= now.saturating_sub(reachable_for_secs));
     let transport = e.last_success.map(|_| Transport::of(e).name());
     let o = e.observation.as_ref();
     let mut row = serde_json::json!({
@@ -537,11 +537,11 @@ pub fn row_json(
 /// `getcrawlnodes`: a row per address in the book, the most recently
 /// reached first, then by address.
 pub fn nodes_json(book: &CrawlBook, now: u64, verbose: bool) -> serde_json::Value {
-    let liveness = book.params().liveness_secs;
+    let window = book.params().reachable_window();
     let mut rows: Vec<(&CrawlAddr, &CrawlEntry)> = book.rows().collect();
     rows.sort_unstable_by(|a, b| b.1.last_success.cmp(&a.1.last_success).then(a.0.cmp(b.0)));
     rows.into_iter()
-        .map(|(addr, e)| row_json(addr, e, now, liveness, verbose))
+        .map(|(addr, e)| row_json(addr, e, now, window, verbose))
         .collect()
 }
 

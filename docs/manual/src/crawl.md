@@ -52,6 +52,15 @@ that completes no handshake is retried after 1 hour, 4 hours, 24 hours, then
 daily, and is dropped after 30 days of failures in which no node named it
 again.
 
+Sessions to addresses that have completed a handshake (liveness checks, v1
+rechecks, closed-early retries and their daily discoveries) and first
+contacts to addresses never reached share the crawl's capacity: while both
+are waiting, each gets half of each network's sessions
+(`-crawlconcurrency`, `-crawltorconcurrency`) and of `-crawlrate`, and
+either lends its half to the other when it has nothing waiting. A large
+backlog of new addresses cannot hold back the rechecks that keep reached
+nodes in the reachable set.
+
 Every session declares itself as a crawler. Its `version` carries protocol
 70016, services 0, `relay` off, the node's real tip height, a fresh random
 nonce (never the node's own), a dummy `addr_from`, and the user agent
@@ -210,7 +219,8 @@ restart-only).
 | `-crawlconcurrency` | 32 | Clearnet sessions open at once, 1 to 256. |
 | `-crawltorconcurrency` | 8 | Onion sessions open at once, 1 to 256. |
 | `-crawlrate` | 10 | New sessions a second, all networks, 1 to 100. |
-| `-crawlliveness` | 7200 | Seconds between liveness checks of a reachable address; at least 7200. Also the window an address counts as reachable in. |
+| `-crawlliveness` | 7200 | Seconds between liveness checks of a reachable address; at least 7200. |
+| `-crawlreachablefor` | `-crawlliveness` | Seconds after its last completed handshake an address still counts as reachable (`reachable`, snapshots, exports, `getcrawlnodes`). At least `-crawlliveness`, or the node refuses to start. A longer window (14400 or 28800) keeps a node counted when its recheck runs late. |
 | `-crawlmaxage` | 432000 | Seconds past which an entry of a `getaddr` answer is ignored; at least 3600. |
 | `-crawlnet` | every network the node reaches | `ipv4`, `ipv6`, `onion` (repeatable or comma-separated). Narrows only. `i2p` and `cjdns` are refused. |
 | `-crawlbind` | none | The source address of direct crawl dials: at most one IPv4 and one IPv6 (repeatable). Not applied to dials through `-crawlproxy`. |
@@ -521,7 +531,7 @@ than a country is read at all.
   "started": true,
   "peersurvey_superseded": false,
   "limits": {"concurrency": 32, "tor_concurrency": 8, "rate": 10,
-             "liveness": 7200, "max_age": 432000, "probes": true,
+             "liveness": 7200, "reachable_for": 7200, "max_age": 432000, "probes": true,
              "networks": ["ipv4", "ipv6", "onion"], "bind": false},
   "proxy": {"set": false, "failures": 0},
   "book": {"entries": 61234, "max_entries": 250000,
@@ -814,7 +824,8 @@ read-only listener, and a bearer token needs `rpc:write` for it.
 ## Snapshots and export
 
 A **snapshot** is the crawl's reachable set: every address with a completed
-handshake within the liveness window (`-crawlliveness`, 2 hours). It is the
+handshake within the reachable window (`-crawlreachablefor`, by default
+`-crawlliveness`, 2 hours). It is the
 same set `getcrawlinfo` counts under `reachable`. A **census** is the set of
 a completed [census pass](#census-passes): every node reached during one
 pass over the whole book, the set `getcrawlinfo` counts under
@@ -885,7 +896,7 @@ book holds it now (its `last_seen` may be later than the census):
   "satd": {"source": "census",
            "census": {"pass": 3, "started": 1790000000, "finished": 1790006400,
                       "addresses": 58000},
-           "export": "keyed", "chain": "main", "liveness": 7200,
+           "export": "keyed", "chain": "main", "liveness": 7200, "reachable_for": 7200,
            "learned_not_dialled": {"i2p": 200, "cjdns": 34},
            "node_id": "hmac-sha256-128", "asn_min_count": 10,
            "countries": {"DE": 4100, "US": 3900, "...": "...", "other": 310,

@@ -530,6 +530,7 @@ impl PeerManager {
         let now = crate::time::now_secs();
         let params = BookParams {
             liveness_secs: config.liveness_secs,
+            reachable_for_secs: config.reachable_for_secs,
             max_age_secs: config.max_age_secs,
             ..BookParams::for_network(self.chain_state.chain)
         };
@@ -578,6 +579,7 @@ impl PeerManager {
         config.snapshot_dir = None;
         let params = BookParams {
             liveness_secs: config.liveness_secs,
+            reachable_for_secs: config.reachable_for_secs,
             max_age_secs: config.max_age_secs,
             ..BookParams::for_network(self.chain_state.chain)
         };
@@ -822,7 +824,7 @@ impl PeerManager {
             out["stopped_by"] = serde_json::Value::Null;
             out["started"] = serde_json::json!(false);
             out["limits"] = serde_json::json!({
-                "concurrency": 0, "tor_concurrency": 0, "rate": 0, "liveness": 0, "max_age": 0,
+                "concurrency": 0, "tor_concurrency": 0, "rate": 0, "liveness": 0, "reachable_for": 0, "max_age": 0,
                 "probes": false, "networks": [], "bind": false,
             });
             out["proxy"] = serde_json::json!({ "set": false, "failures": 0 });
@@ -857,6 +859,7 @@ impl PeerManager {
                 "tor_concurrency": limits.tor,
                 "rate": limits.rate,
                 "liveness": run.config.liveness_secs,
+                "reachable_for": run.config.reachable_for_secs.unwrap_or(run.config.liveness_secs),
                 "max_age": run.config.max_age_secs,
                 "probes": run.config.probes,
                 "networks": self.crawl_networks().iter().map(|n| n.name()).collect::<Vec<_>>(),
@@ -1294,7 +1297,7 @@ impl PeerManager {
         let Some(e) = book.get(&CrawlAddr::Peer(target.clone())) else {
             return serde_json::Value::Null;
         };
-        let since = now.saturating_sub(book.params().liveness_secs);
+        let since = now.saturating_sub(book.params().reachable_window());
         let id = match (target, key) {
             (PeerAddr::Socket(sa), Some(key)) => Some(crawlsnapshot::node_id(key, sa)),
             _ => None,
@@ -1594,17 +1597,53 @@ impl PeerManager {
             0 => 0,
             _ => budget * 4 + 16,
         };
-        let candidates =
+        // Rechecks and discoveries are listed apart, each as long as the
+        // one list was, so a backlog of never-reached addresses cannot fill
+        // the list ahead of the rechecks; then the starts alternate between
+        // them, and each holds its share of each kind of network's sessions
+        // while the other has some waiting (`crawl::SessionClass`).
+        let (rechecks, discoveries) =
             run.book
                 .lock()
-                .next_due_per_network(now, share(clear_room), share(tor_room), |a| {
+                .next_due_by_class(now, share(clear_room), share(tor_room), |a| {
                     self.crawl_may_dial(a)
                 });
+        // Whether each class has sessions waiting: [clearnet, tor].
+        let waiting = |list: &[(PeerAddr, SessionKind)]| {
+            [
+                list.iter().any(|(a, _)| !a.is_onion()),
+                list.iter().any(|(a, _)| a.is_onion()),
+            ]
+        };
+        let recheck_waiting = waiting(&rechecks);
+        let discovery_waiting = waiting(&discoveries);
+        let mut queues = [rechecks.into_iter(), discoveries.into_iter()];
         let rate = u64::from(sched.limits().rate.max(1));
         let mut started = 0u64;
-        for (addr, kind) in candidates {
+        loop {
+            let turn = sched.turn();
+            let first = usize::from(turn == crawl::SessionClass::Discovery);
+            let (class, (addr, kind)) = match queues[first].next() {
+                Some(next) => (turn, next),
+                None => match queues[1 - first].next() {
+                    Some(next) => (
+                        if first == 0 {
+                            crawl::SessionClass::Discovery
+                        } else {
+                            crawl::SessionClass::Recheck
+                        },
+                        next,
+                    ),
+                    None => break,
+                },
+            };
+            let net = usize::from(addr.is_onion());
+            let other_waiting = match class {
+                crawl::SessionClass::Recheck => discovery_waiting[net],
+                crawl::SessionClass::Discovery => recheck_waiting[net],
+            };
             // The scheduler alone holds every limit, the rate included.
-            match sched.try_start(&addr, now_ms) {
+            match sched.try_start_as(&addr, now_ms, class, other_waiting) {
                 Ok(()) => {}
                 Err(crate::net::crawl::Refusal::Rate) => break,
                 Err(_) => continue,
