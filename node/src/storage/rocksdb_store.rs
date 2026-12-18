@@ -2325,10 +2325,20 @@ impl RocksDbStore {
             if !batch.filter_puts.is_empty()
                 || !batch.filter_header_puts.is_empty()
                 || !batch.filter_removes.is_empty()
+                || !batch.filter_hash_puts.is_empty()
             {
-                use node_filter_index::encode_filter_key;
+                use node_filter_index::{encode_filter_hash_key, encode_filter_key};
                 let cf_f = self.cf(CF_FILTER);
                 let cf_fh = self.cf(CF_FILTER_HEADER);
+                // A disconnected block's rows under its hash, in the same
+                // families as the height rows (`HASH_KEY_TAG` keeps the key
+                // shapes apart), so a datadir that holds them opens on any
+                // release.
+                for row in &batch.filter_hash_puts {
+                    let key = encode_filter_hash_key(row.filter_type, &row.block_hash);
+                    wb.put_cf(&cf_f, key, &row.filter);
+                    wb.put_cf(&cf_fh, key, row.header);
+                }
                 let mut max_height: Option<u32> = None;
                 for row in &batch.filter_puts {
                     let key = encode_filter_key(&row.key);
@@ -2984,18 +2994,43 @@ impl Store for RocksDbStore {
         // txid. Callers that also want the position in the block should
         // use `get_tx_seq` + `block_of_seq` and index `txdata` directly
         // rather than reading the block and scanning it.
-        let seq = self.get_tx_seq(txid)?;
-        let (_first, height) = self.block_of_seq(seq)?;
-        self.get_block_hash_by_height(height)
+        self.try_get_tx_location(txid).ok().flatten()
+    }
+
+    fn try_get_tx_location(&self, txid: &Txid) -> Result<Option<BlockHash>, StoreError> {
+        if !self.txindex_enabled {
+            return Ok(None);
+        }
+        let Some(seq) = self.try_get_tx_seq(txid)? else {
+            return Ok(None);
+        };
+        // An ordinal with no block is one a reorg is freeing under this read:
+        // not in the index, as the infallible lookup has always answered.
+        let Some((_first, height)) = self.block_of_seq(seq) else {
+            return Ok(None);
+        };
+        Ok(self.get_block_hash_by_height(height))
     }
 
     fn get_tx_seq(&self, txid: &Txid) -> Option<u64> {
+        self.try_get_tx_seq(txid).ok().flatten()
+    }
+
+    fn try_get_tx_seq(&self, txid: &Txid) -> Result<Option<u64>, StoreError> {
         // Deliberately not gated on `txindex_enabled`: the address index
         // writes this family too and needs it regardless of what
         // `-txindex` says. `has_txindex()` remains the `-txindex` flag.
         let cf = self.cf(CF_TX_LOC);
-        let value = self.db.get_cf(&cf, txid_bytes(txid)).ok()??;
-        node_index::decode_txseq(&value).map(|s| s.0)
+        let Some(value) = self
+            .db
+            .get_cf(&cf, txid_bytes(txid))
+            .map_err(|e| StoreError::Database(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        node_index::decode_txseq(&value)
+            .map(|s| Some(s.0))
+            .ok_or_else(|| StoreError::Serialization(format!("tx_loc row for {txid}")))
     }
 
     fn txids_of_seqs(&self, seqs: &[u64]) -> Vec<Option<Txid>> {
@@ -3516,6 +3551,23 @@ impl Store for RocksDbStore {
         let mut out = [0u8; 32];
         out.copy_from_slice(&v);
         Some(out)
+    }
+
+    #[cfg(feature = "block-filter-index")]
+    fn get_filter_by_hash(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Option<(Vec<u8>, [u8; 32])> {
+        let key = node_filter_index::encode_filter_hash_key(filter_type, block_hash);
+        let filter = self.db.get_cf(&self.cf(CF_FILTER), key).ok().flatten()?;
+        let header = self
+            .db
+            .get_cf(&self.cf(CF_FILTER_HEADER), key)
+            .ok()
+            .flatten()?;
+        let header: [u8; 32] = header.as_slice().try_into().ok()?;
+        Some((filter, header))
     }
 
     #[cfg(feature = "block-filter-index")]

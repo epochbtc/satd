@@ -9,8 +9,8 @@
 //! `<dir>/<height>-<hash>.hex`, the consensus serialization as one line of hex,
 //! which is exactly what `submitblock` takes.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use bitcoin::Block;
@@ -28,22 +28,9 @@ pub fn save_found_block(dir: &Path, height: u32, block: &Block) -> io::Result<Pa
     fs::create_dir_all(dir)?;
     let path = found_block_path(dir, height, block);
     let tmp = path.with_extension("hex.tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(hex::encode(bitcoin::consensus::serialize(block)).as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, &path)?;
-    // The rename is durable only once the directory entry is. Only Unix can
-    // open a directory as a `File` to sync it; elsewhere the rename is left to
-    // the filesystem, as Bitcoin Core's `DirectoryCommit` does.
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
+    let mut body = hex::encode(bitcoin::consensus::serialize(block));
+    body.push('\n');
+    crate::durable::write_atomic(&path, &tmp, body.as_bytes())?;
     Ok(path)
 }
 

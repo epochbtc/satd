@@ -20,7 +20,8 @@ pub mod types;
 pub use config::FilterIndexConfig;
 pub use cursor::{BackfillCursor, BackfillState};
 pub use keys::{
-    FILTER_KEY_LEN, FILTER_TYPE_BASIC, FilterKey, decode_filter_key, encode_filter_key,
+    FILTER_HASH_KEY_LEN, FILTER_KEY_LEN, FILTER_TYPE_BASIC, FilterKey, HASH_KEY_TAG,
+    decode_filter_key, encode_filter_hash_key, encode_filter_key,
 };
 pub use trait_def::FilterIndex;
-pub use types::{FilterHeaderRow, FilterRow, IndexError};
+pub use types::{FilterAndHeader, FilterHashRow, FilterHeaderRow, FilterRow, IndexError};

@@ -224,7 +224,10 @@ to your own node. Not all of it:
   relay-scope verdict is refused at submission with the rule named, rather than
   held silently. You never have an invisible transaction of your own. To
   override and hold it anyway, pass `allowquarantined=true` on the submit call;
-  `getquarantineentry` is then authoritative for it.
+  `getquarantineentry` is then authoritative for it. Under `privatebroadcast`
+  nothing is pooled, so there is nothing to hold: the override does not apply,
+  and a relay-quarantined transaction (fresh, or one already in the pool) is
+  refused with the rule named and never broadcast.
 
 ## Network-scale effects
 

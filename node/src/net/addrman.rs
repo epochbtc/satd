@@ -64,7 +64,7 @@
 //! own bucket formulas; those slots are not where anything is stored.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -243,6 +243,29 @@ pub struct AddrEntry {
     source_group: Vec<u8>,
 }
 
+/// Core's `time_penalty` for a gossiped address (`ProcessAddrs` adds with
+/// two hours): an address heard of from someone else is dated that much
+/// older than announced.
+pub const GOSSIP_TIME_PENALTY_SECS: u64 = 2 * 60 * 60;
+/// An address announced as seen within this long is online (Core's
+/// `currently_online` in `AddrManImpl::AddSingle`)...
+const ADDR_ONLINE_SECS: u64 = 24 * 60 * 60;
+/// ...and a known entry's time is moved forward only when the announced
+/// time is this much newer: an hour for an online address...
+const ADDR_UPDATE_ONLINE_SECS: u64 = 60 * 60;
+/// ...and a day otherwise.
+const ADDR_UPDATE_OFFLINE_SECS: u64 = 24 * 60 * 60;
+
+/// Whether two addresses name the same host, an IPv4-mapped IPv6 address
+/// the same as its IPv4 form (Core compares `CNetAddr`s, which hold a
+/// mapped address as IPv4).
+fn same_host(a: &NetAddr, b: &NetAddr) -> bool {
+    match (a, b) {
+        (NetAddr::Ip(x), NetAddr::Ip(y)) => x.to_canonical() == y.to_canonical(),
+        _ => a == b,
+    }
+}
+
 /// Core's `ADDRMAN_HORIZON`: an address not seen for this long is terrible.
 const ADDRMAN_HORIZON_SECS: u64 = 30 * 24 * 60 * 60;
 /// Core's `ADDRMAN_RETRIES`: failed attempts, with no success ever, that
@@ -338,7 +361,15 @@ pub struct AddrMan {
     /// Whether the book takes addresses that are valid but not publicly
     /// routable: private ranges, loopback, link-local. See the module docs.
     admit_private: bool,
+    /// Core's `-test=addrman` (`AddrManImpl` built `deterministic`): the
+    /// book's randomness, seeded, in place of the thread RNG; the pools it
+    /// draws from are taken in address order. `None` for a normal book.
+    det_rng: Option<parking_lot::Mutex<rand::rngs::StdRng>>,
 }
+
+/// The slot key of a deterministic book ([`AddrMan::set_deterministic`]),
+/// as Core's is `uint256{1}`.
+const DETERMINISTIC_SLOT_KEY: (u64, u64) = (1, 0);
 
 /// Where [`AddrMan::positions`] places an entry: its table and its derived
 /// `bucket/position` slot.
@@ -419,6 +450,48 @@ impl AddrMan {
             group_fn: Box::new(default_group),
             slot_key: (rand::random(), rand::random()),
             admit_private: true,
+            det_rng: None,
+        }
+    }
+
+    /// Core's `-test=addrman`: make the book deterministic, as Core builds
+    /// `AddrManImpl` with `deterministic` set. The slot key is fixed
+    /// (Core's `nKey` is `uint256{1}`) and every random choice the book
+    /// makes comes from a seeded generator (Core's `insecure_rand`), over
+    /// its entries in address order. Call on an empty book, before
+    /// [`load`](Self::load): a key read from `peers.dat` still replaces the
+    /// fixed one, as Core's `Unserialize` replaces `nKey`.
+    pub fn set_deterministic(&mut self) {
+        use rand::SeedableRng as _;
+        debug_assert!(
+            self.entries.is_empty(),
+            "set_deterministic on a filled book"
+        );
+        self.slot_key = DETERMINISTIC_SLOT_KEY;
+        self.det_rng = Some(parking_lot::Mutex::new(rand::rngs::StdRng::seed_from_u64(
+            0,
+        )));
+    }
+
+    /// Run `f` with the book's random source: the seeded one of a
+    /// deterministic book, the thread RNG otherwise.
+    /// The entry to evict among those `pred` accepts. Normally the first
+    /// one met; under `-test=addrman` the lowest address, so the choice
+    /// does not follow the map's per-process iteration order.
+    fn pick_victim(&self, pred: impl Fn(&AddrEntry) -> bool) -> Option<PeerAddr> {
+        let mut matching = self.entries.values().filter(|e| pred(e));
+        let victim = if self.det_rng.is_some() {
+            matching.min_by(|a, b| a.addr.cmp(&b.addr))
+        } else {
+            matching.next()
+        };
+        victim.map(|e| e.addr.clone())
+    }
+
+    fn with_rng<T>(&self, f: impl FnOnce(&mut dyn rand::RngCore) -> T) -> T {
+        match &self.det_rng {
+            Some(rng) => f(&mut *rng.lock()),
+            None => f(&mut rand::thread_rng()),
         }
     }
 
@@ -531,15 +604,21 @@ impl AddrMan {
     /// days back. Whether an entry is terrible, and so replaceable, is still
     /// judged at `now`: judged at `seen`, every entry seen since would read
     /// as seen in the future, and terrible.
+    ///
+    /// `penalty` is Core's `time_penalty` (`AddrManImpl::AddSingle`): the
+    /// time is taken back by it unless the address is its own source, a
+    /// peer's self-announcement. Gossip takes two hours
+    /// ([`GOSSIP_TIME_PENALTY_SECS`]); a seed's answer none.
     pub fn add_seen_replacing(
         &mut self,
         addr: impl Into<PeerAddr>,
         seen: u64,
+        penalty: u64,
         now: u64,
         services: u64,
         source: impl Into<NetAddr>,
     ) -> (bool, Option<PeerAddr>) {
-        self.add_dated(addr.into(), seen, now, services, source.into())
+        self.add_dated(addr.into(), seen, penalty, now, services, source.into())
     }
 
     /// [`add_from`](Self::add_from), and when the book or the address's
@@ -574,13 +653,14 @@ impl AddrMan {
         services: u64,
         source: impl Into<NetAddr>,
     ) -> (bool, Option<PeerAddr>) {
-        self.add_dated(addr.into(), now, now, services, source.into())
+        self.add_dated(addr.into(), now, 0, now, services, source.into())
     }
 
     fn add_dated(
         &mut self,
         addr: PeerAddr,
         seen: u64,
+        penalty: u64,
         now: u64,
         services: u64,
         source: NetAddr,
@@ -589,9 +669,27 @@ impl AddrMan {
         if !self.admits(&addr) {
             return (false, None);
         }
+        // Core's `AddSingle`: no penalty for a source's self-announcement.
+        let penalty = if NetAddr::of(&addr).is_some_and(|a| same_host(&a, &source)) {
+            0
+        } else {
+            penalty
+        };
         if let Some(e) = self.entries.get_mut(&addr) {
-            // Never back in time: a seed's answer is dated days ago.
-            e.last_seen = e.last_seen.max(seen);
+            // Core's `AddSingle` "periodically update nTime": the time moves
+            // forward, never back, and only once the announced time is past
+            // the update interval: an hour for an address seen in the last
+            // day, a day otherwise. A peer gossiping an address over and
+            // over does not keep it fresh.
+            let online = now.saturating_sub(seen) < ADDR_ONLINE_SECS;
+            let interval = if online {
+                ADDR_UPDATE_ONLINE_SECS
+            } else {
+                ADDR_UPDATE_OFFLINE_SECS
+            };
+            if e.last_seen < seen.saturating_sub(interval + penalty) {
+                e.last_seen = seen.saturating_sub(penalty);
+            }
             // Core's `AddSingle`: gossiped services are only ever added, never
             // replace what is known. Without it an address first heard of
             // without a service never gained it.
@@ -617,19 +715,13 @@ impl AddrMan {
             // A share or the group is full: make room in it, or refuse. The
             // entry dropped must be in every one that is full, or one of
             // them would pass its cap.
-            let Some(victim) = self
-                .entries
-                .values()
-                .find(|e| {
-                    !e.tried
-                        && (!onion_share_full || e.addr.is_onion())
-                        && (!(onion_share_full || source_share_full)
-                            || e.source_group == source_group)
-                        && (!group_full || e.group == group)
-                        && e.is_terrible(now)
-                })
-                .map(|e| e.addr.clone())
-            else {
+            let Some(victim) = self.pick_victim(|e| {
+                !e.tried
+                    && (!onion_share_full || e.addr.is_onion())
+                    && (!(onion_share_full || source_share_full) || e.source_group == source_group)
+                    && (!group_full || e.group == group)
+                    && e.is_terrible(now)
+            }) else {
                 return (false, None);
             };
             self.remove_entry(&victim);
@@ -638,12 +730,8 @@ impl AddrMan {
             // A terrible new entry first, then a terrible tried one: Core
             // keeps the two tables apart, so a full tried table never shuts
             // new addresses out there; one shared cap must not either.
-            let terrible = |tried: bool| {
-                self.entries
-                    .values()
-                    .find(|e| e.tried == tried && e.is_terrible(now))
-                    .map(|e| e.addr.clone())
-            };
+            let terrible =
+                |tried: bool| self.pick_victim(|e| e.tried == tried && e.is_terrible(now));
             let Some(victim) = terrible(false).or_else(|| terrible(true)) else {
                 return (false, None);
             };
@@ -658,7 +746,7 @@ impl AddrMan {
                 last_success: 0,
                 attempts: 0,
                 last_try: 0,
-                last_seen: seen,
+                last_seen: seen.saturating_sub(penalty),
                 services,
                 source,
                 group,
@@ -778,16 +866,14 @@ impl AddrMan {
                 self.new_count_from_source_group(&source_group) > MAX_NEW_PER_SOURCE_GROUP;
             if group_over || source_over {
                 let victim = self
-                    .entries
-                    .values()
-                    .find(|e| {
+                    .pick_victim(|e| {
                         !e.tried
                             && (!group_over || e.group == group)
                             && (!source_over || e.source_group == source_group)
                             && e.addr != old
                             && e.is_terrible(now)
                     })
-                    .map_or(old, |e| e.addr.clone());
+                    .unwrap_or(old);
                 self.remove_entry(&victim);
                 dropped = Some(victim);
             }
@@ -861,10 +947,8 @@ impl AddrMan {
     /// promotion, for the node to test by connecting to it.
     pub fn select_tried_collision(&self) -> Option<PeerAddr> {
         use rand::seq::IteratorRandom as _;
-        let new = self
-            .tried_collisions
-            .iter()
-            .choose(&mut rand::thread_rng())?;
+        // A `BTreeSet`, so already in address order.
+        let new = self.with_rng(|rng| self.tried_collisions.iter().choose(rng))?;
         self.tried_slots.get(&self.tried_slot(new)).cloned()
     }
 
@@ -942,6 +1026,9 @@ impl AddrMan {
     pub fn get_addr(&self, max_addresses: usize, max_pct: usize, now: u64) -> Vec<AddrEntry> {
         use rand::seq::SliceRandom as _;
         let mut all: Vec<&AddrEntry> = self.iter().collect();
+        if self.det_rng.is_some() {
+            all.sort_by(|a, b| a.addr.cmp(&b.addr));
+        }
         let mut wanted = all.len();
         if max_pct != 0 {
             wanted = max_pct * wanted / 100;
@@ -949,7 +1036,7 @@ impl AddrMan {
         if max_addresses != 0 {
             wanted = wanted.min(max_addresses);
         }
-        all.shuffle(&mut rand::thread_rng());
+        self.with_rng(|rng| all.shuffle(rng));
         all.into_iter()
             .filter(|e| !e.is_terrible(now))
             .take(wanted)
@@ -958,14 +1045,20 @@ impl AddrMan {
     }
 
     pub fn select(&self) -> Option<PeerAddr> {
-        let (tried, new): (Vec<&AddrEntry>, Vec<&AddrEntry>) =
+        use rand::Rng as _;
+        let (mut tried, mut new): (Vec<&AddrEntry>, Vec<&AddrEntry>) =
             self.entries.values().partition(|e| e.tried);
-        let prefer_tried = !tried.is_empty() && (new.is_empty() || rand::random::<bool>());
+        if self.det_rng.is_some() {
+            tried.sort_by(|a, b| a.addr.cmp(&b.addr));
+            new.sort_by(|a, b| a.addr.cmp(&b.addr));
+        }
+        let prefer_tried =
+            !tried.is_empty() && (new.is_empty() || self.with_rng(|rng| rng.r#gen::<bool>()));
         let pool = if prefer_tried { &tried } else { &new };
         if pool.is_empty() {
             return None;
         }
-        let idx = (rand::random::<u64>() as usize) % pool.len();
+        let idx = (self.with_rng(|rng| rng.next_u64()) as usize) % pool.len();
         Some(pool[idx].addr.clone())
     }
 
@@ -1206,8 +1299,8 @@ impl AddrMan {
         Ok(())
     }
 
-    /// Atomically write the address book to `path` (temp file + fsync +
-    /// rename), mirroring the mempool.dat durability path.
+    /// Atomically and durably write the address book to `path`
+    /// ([`crate::durable::write_atomic`]).
     pub fn dump(&self, path: &Path) -> Result<(), String> {
         let tmp = path.with_extension("dat.tmp");
         let mut buf: Vec<u8> = Vec::new();
@@ -1223,17 +1316,8 @@ impl AddrMan {
         buf.extend_from_slice(KEY_TRAILER);
         buf.extend_from_slice(&self.slot_key.0.to_le_bytes());
         buf.extend_from_slice(&self.slot_key.1.to_le_bytes());
-        {
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| format!("creating {}: {e}", tmp.display()))?;
-            f.write_all(&buf)
-                .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-            f.sync_all()
-                .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, path)
-            .map_err(|e| format!("renaming {} -> {}: {e}", tmp.display(), path.display()))?;
-        Ok(())
+        crate::durable::write_atomic(path, &tmp, &buf)
+            .map_err(|e| format!("writing {}: {e}", path.display()))
     }
 }
 
@@ -1401,6 +1485,80 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// `-test=addrman`: two deterministic books given the same addresses
+    /// place them in the same slots and make the same random choices, in
+    /// whatever order the addresses arrived. Two normal books do not share
+    /// a slot key.
+    /// Under `-test=addrman` the terrible entry evicted for room is the
+    /// same in every run, whatever order the book was filled in.
+    #[test]
+    fn a_deterministic_book_evicts_the_same_entry_every_time() {
+        let then = 1_000;
+        let now = then + 40 * 24 * 60 * 60;
+        let evict = |rev: bool| {
+            let mut a = AddrMan::new();
+            a.set_deterministic();
+            let mut ids: Vec<usize> = (0..MAX_NEW_PER_GROUP).collect();
+            if rev {
+                ids.reverse();
+            }
+            for i in ids {
+                assert!(a.add(sa(&format!("44.1.{}.{}:8333", i / 250, i % 250 + 1)), then));
+            }
+            let fresh = sa("44.1.9.9:8333");
+            let (added, evicted) =
+                a.add_seen_replacing(fresh, now, 0, now, DEFAULT_SERVICES, fresh.ip());
+            assert!(added);
+            evicted.expect("a terrible entry makes room")
+        };
+        let lowest: PeerAddr = sa("44.1.0.1:8333").into();
+        assert_eq!(evict(false), lowest);
+        assert_eq!(evict(true), lowest);
+    }
+
+    #[test]
+    fn a_deterministic_book_places_and_chooses_alike_every_time() {
+        let fill = |rev: bool| {
+            let mut a = AddrMan::new();
+            a.set_deterministic();
+            let mut ids: Vec<u8> = (1..=40).collect();
+            if rev {
+                ids.reverse();
+            }
+            for i in ids {
+                let addr = sa(&format!("{i}.{i}.0.1:8333"));
+                assert!(a.add(addr, 1_000));
+                // The same third of the addresses tried in both books.
+                if i % 3 == 0 {
+                    a.mark_good(addr, 1_000);
+                }
+            }
+            a
+        };
+        let (a, b) = (fill(false), fill(true));
+        assert_eq!(a.slot_key, DETERMINISTIC_SLOT_KEY);
+        let slots = |m: &AddrMan| {
+            let mut v: Vec<(AddrSlot, PeerAddr)> = m
+                .positions()
+                .into_iter()
+                .map(|(s, e)| (s, e.addr.clone()))
+                .collect();
+            v.sort_by(|x, y| x.1.cmp(&y.1));
+            v
+        };
+        assert_eq!(slots(&a), slots(&b));
+        let picks = |m: &AddrMan| (0..20).map(|_| m.select().unwrap()).collect::<Vec<_>>();
+        assert_eq!(picks(&a), picks(&b));
+        let sample = |m: &AddrMan| {
+            m.get_addr(10, 0, 1_000)
+                .into_iter()
+                .map(|e| e.addr)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sample(&a), sample(&b));
+        assert_ne!(AddrMan::new().slot_key, AddrMan::new().slot_key);
+    }
+
     #[test]
     fn add_dedups_and_marks_good_promotes() {
         let mut a = AddrMan::new();
@@ -1439,7 +1597,7 @@ mod tests {
         let seed = sa("44.1.9.9:8333");
         let five_days = 5 * 24 * 60 * 60;
         assert_eq!(
-            a.add_seen_replacing(seed, now - five_days, now, DEFAULT_SERVICES, seed.ip()),
+            a.add_seen_replacing(seed, now - five_days, 0, now, DEFAULT_SERVICES, seed.ip()),
             (false, None)
         );
         assert_eq!(a.len(), MAX_NEW_PER_GROUP);
@@ -1449,12 +1607,12 @@ mod tests {
         // a known address never moves its date back.
         let other = sa("45.1.1.1:8333");
         assert!(
-            a.add_seen_replacing(other, now - five_days, now, DEFAULT_SERVICES, other.ip())
+            a.add_seen_replacing(other, now - five_days, 0, now, DEFAULT_SERVICES, other.ip())
                 .0
         );
         assert_eq!(a.entries[&other.into()].last_seen, now - five_days);
         let known = sa("44.1.0.1:8333");
-        a.add_seen_replacing(known, now - five_days, now, DEFAULT_SERVICES, known.ip());
+        a.add_seen_replacing(known, now - five_days, 0, now, DEFAULT_SERVICES, known.ip());
         assert_eq!(a.entries[&known.into()].last_seen, now);
     }
 

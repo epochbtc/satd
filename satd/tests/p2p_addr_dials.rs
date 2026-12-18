@@ -629,3 +629,52 @@ fn a_seednode_name_under_a_proxy_and_connect_is_reported_unused() {
         "nothing is fetched through the proxy under -connect"
     );
 }
+
+/// `addnode <addr> onetry false` through a proxy, as Core's
+/// `p2p_private_broadcast_retry_v1.py` opens it, for an IP address and for
+/// an onion: the IP address goes to the proxy as text (a SOCKS5
+/// domain-name CONNECT, as Core's `Socks5` sends every target), and either
+/// dial speaks v1 from its first byte, `-v2transport=1` notwithstanding.
+/// Perturbations: hand `tokio_socks` the `SocketAddr` in `connect_socks5`
+/// and the address type is 1; drop `use_v2` on the onion branch of
+/// `connect_peer_addr_onetry` and the onion dial opens with a v2 key.
+#[test]
+fn an_addnode_onetry_through_a_proxy_sends_text_and_keeps_its_transport() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap().to_string();
+    let node = TestNode::start(&["--v2transport=1", &format!("--proxy={proxy_addr}")]);
+    let onion = "testonlyad777777777777777777777777777777777777777775b6qd.onion";
+    for (target, want_host, want_port) in [
+        ("20.0.0.1:8333", "20.0.0.1", 8333),
+        (&format!("{onion}:1234")[..], onion, 1234),
+    ] {
+        std::thread::scope(|s| {
+            let dial = s.spawn(|| {
+                node.rpc_ok(
+                    "addnode",
+                    vec![json!(target), json!("onetry"), json!(false)],
+                )
+            });
+            let (stream, atyp, host, port) = socks5_accept(&proxy, test_timeout(60));
+            assert_eq!(atyp, 3, "{target}: a domain-name CONNECT");
+            assert_eq!((host.as_str(), port), (want_host, want_port), "{target}");
+            let mut first = [0u8; 4];
+            stream.set_read_timeout(Some(test_timeout(30))).unwrap();
+            loop {
+                let got = stream.peek(&mut first).expect("the node speaks first");
+                assert!(got > 0, "{target}: the node closed before speaking");
+                if got == 4 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                first,
+                Magic::REGTEST.to_bytes(),
+                "{target}: v1 from the first byte, as v2transport=false asks"
+            );
+            let _peer = Peer::handshake(stream).expect("v1 handshake through the proxy");
+            dial.join().unwrap();
+        });
+    }
+}

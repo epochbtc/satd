@@ -292,6 +292,16 @@ impl std::fmt::Display for ScriptError {
 mod tests {
     use super::ScriptError;
 
+    /// `Display` writes Core's `ScriptErrorString`.
+    #[test]
+    fn display_is_cores_error_string() {
+        assert_eq!(
+            ScriptError::EvalFalse.to_string(),
+            ScriptError::EvalFalse.as_str()
+        );
+        assert_eq!(ScriptError::UnknownError.to_string(), "unknown error");
+    }
+
     /// `test_name` is the inverse of `from_test_name` on canonical names: the
     /// names of Core's `script_errors[]` table, plus the enumerator names for
     /// the errors the table lacks. `test_name`'s match is exhaustive, so

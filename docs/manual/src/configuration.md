@@ -106,8 +106,10 @@ sat-cli -datadir=/path/to/datadir getblockcount
   `[regtest]`), then
   the top level of the file; the first value in a scope wins. A top-level
   `rpcport` applies on every chain, as it does for satd itself. The file is
-  read with satd's rules: `#` starts a comment anywhere on a line, and an
-  `rpcpassword` line holding a `#` is an error.
+  read with satd's rules: `#` starts a comment anywhere on a line, an
+  `rpcpassword` line holding a `#` is an error, a line without `=` is an
+  error, and `regtest.rpcport=` at the top level counts as `rpcport=` under
+  `[regtest]`.
 - **Which credentials.** A non-empty `rpcpassword` from either source means
   user/password authentication, with `rpcuser` looked up the same way;
   otherwise the cookie file, whose relative path is under the chain's data
@@ -115,11 +117,55 @@ sat-cli -datadir=/path/to/datadir getblockcount
   `sat-cli` takes `-signetchallenge` (command line, else the `[signet]`
   section or the top level of the file) to find it, as `bitcoin-cli` does. satd writes no cookie when `rpcuser` and `rpcpassword` are both
   set, so this is how `sat-cli` reaches such a node. With `-rpcwait`, a
-  cookie that does not exist yet is read again until the node writes it.
+  cookie that does not exist yet is read again until the node writes it, and
+  a node that cannot be reached or is still warming up (error -28) is retried
+  every second, as `bitcoin-cli` does; `-rpcwaittimeout=<n>` gives up after
+  n seconds (default 0, never). `-rpcclienttimeout=<n>` bounds each request
+  (default 900 seconds, 0 for none).
   `-stdinrpcpass` reads the password from the first line of standard input
   instead, ahead of any `-stdin` arguments, and overrides `rpcpassword`.
 - **`-generate`** is refused: it mines to a wallet address in `bitcoin-cli`,
   and satd has no wallet. Use `generatetoaddress` or `generatetodescriptor`.
+
+### `sat-cli` against an endpoint URL or with a bearer token
+
+Two options, off by default, let `sat-cli` reach a JSON-RPC endpoint that
+is not a node's own listener, such as a gateway's `POST /rpc` behind HTTPS
+that takes a bearer token. Unused, they change nothing.
+
+```sh
+sat-cli -rpcurl=https://node.example/rpc -rpcbearerfile=$HOME/.satd-token getblockcount
+```
+
+- **`-rpcurl=<url>`** is the whole endpoint: `http://` or `https://`, the
+  host, an optional port (default 80 or 443) and the path the request is
+  posted to. It replaces `-rpcconnect`, `-rpcport` and `-rpctls`, so giving
+  any of them with it is an error; `rpcconnect` and `rpcport` in the config
+  file are ignored. An `https://` URL takes `-rpccacert` and
+  `-rpcclientcert` / `-rpcclientkey` as `-rpctls` does; with an `http://`
+  URL they are refused. A URL with a user name or password in it, or a
+  `#fragment`, is refused. `-rpcurl` is read from the command line only.
+- **`-rpcbearerfile=<file>`** sends `Authorization: Bearer <token>`, for a
+  node with `-rpcauthbearer` (see [Authentication &
+  Authorization](authentication.md)) or a gateway that speaks it, instead
+  of the cookie or user/password; no cookie or password is needed. The file
+  holds the token alone, and a trailing line ending is ignored; an empty
+  file, or one with spaces or more than one line, is refused. Giving
+  `-rpcuser`, `-rpcpassword`, `-rpccookiefile` or `-stdinrpcpass` with it is
+  an error. Keep the file readable by its owner only (`chmod 600`).
+- **`SATD_RPCBEARER`.** Without `-rpcbearerfile`, a non-empty
+  `SATD_RPCBEARER` environment variable is used as the token, unless the
+  command line names `-rpcuser`, `-rpcpassword`, `-rpccookiefile` or
+  `-stdinrpcpass`, which win over the variable. There is no option that
+  takes the token itself: a command line is visible to every user through
+  `ps`, a process's environment only to its owner. `sat-cli` does not pass
+  the variable on to an external signer (`signpsbtwithsigner`).
+
+The bearer token is sent wherever the request goes, the plain `http://`
+included, so use `https://` for anything that is not on the same machine. A
+refused token is reported as `Authorization failed (bearer token refused)`,
+and an HTTP error whose body is not JSON-RPC (a wrong path, a rate limit) as
+`server returned HTTP error <code>`.
 
 ### How `sat-cli` reads RPC arguments
 
@@ -187,12 +233,13 @@ changed. Their values are redacted in the log, never printed.
 | `discover` | Turns announcing the peer-reported address on or off for new outbound connections. |
 | `rpcextendederrors`, `rpcdefaultunits` | Switches the RPC error-payload shape and the default amount unit. |
 | `maxconnections`, `maxinboundperip`, `inboundrelaypercent` | New limits govern subsequent connections. Existing peers above a lowered cap are not dropped; a lowered `inboundrelaypercent` evicts one transaction-relaying inbound peer each time a new one connects past it. |
-| `maxoutboundfullrelay`, `enable-dangerously-large-outbound-peer-limit`, `altslots`, `altprefer`, `altuatrust`, `altfillwait` | The full-relay outbound count and the alt-slots. A value past its limits refuses the whole reload. Lowering either disconnects nobody at once: surplus full-relay peers go one at a time, and peers past a lowered `altslots` become ordinary outbounds. See [Alt-slots](peer-behavior.md#reload). |
+| `maxoutboundfullrelay`, `enable-dangerously-large-outbound-peer-limit`, `altslots`, `altprefer`, `altuatrust`, `altfillwait`, `altrotate` | The full-relay outbound count and the alt-slots. A value past its limits refuses the whole reload. Lowering either disconnects nobody at once: surplus full-relay peers go one at a time, and peers past a lowered `altslots` become ordinary outbounds. See [Alt-slots](peer-behavior.md#reload). |
 | `bantime` | New ban duration applies to bans created after the change. |
 | `minrelaytxfee`, `maxmempool`, `dustrelayfee`, `datacarrier`, `datacarriersize`, `mempoolfullrbf`, `limitclustercount`, `limitclustersize`, `limitancestorcount`, `limitdescendantcount`, `mempoolexpiry`, `permitbaremultisig` | Mempool and relay policy is swapped atomically and governs subsequent transaction admissions. Already-admitted entries are not re-evaluated, except that a lower `maxmempool` evicts the lowest-ranked entries (by descendant score, as Core) at once, down to the new size. |
 | `connect`, `addnode`, `seednode` | Newly added peers are registered as at startup and dialed immediately; existing connections are untouched. A new `addnode` entry is an added node, listed by `getaddednodeinfo` and removable with `addnode remove`, and a new `addnode` or `connect` host name that does not resolve yet is kept and looked up again on every reconnect tick. Removing an entry does not disconnect that peer (use `disconnectnode`) or remove the added node (use `addnode remove`), matching Core's `-addnode`. The exclusivity of `-connect` (connect only to these peers, with automatic outbound and DNS seeding suppressed) is a startup-time decision and is not re-evaluated on reload. Adding `-connect` live dials the new peer but does not put a running node into connect-only mode; restart for that. |
 | `peerblockfilters` | Turns `NODE_COMPACT_FILTERS` advertisement on or off for new handshakes, still gated on a complete `blockfilterindex`. |
 | `addrindexsubscriptions` | New address-index subscription cap, applied to subsequent subscriptions. Lowering it does not evict existing subscribers. |
+| `addrindexmaxfullrecompute`, `addrindexfullrecomputebudget` | New full-recompute limit and time budget, used from the next connected block. No subscription is affected. A value that is no whole number, an empty one included, refuses the whole reload (and refuses to start). |
 | `reorgwebhook`, `reorgwebhooksecret` | Adds, changes, or removes the reorg webhook URL and signing secret. The next reorg uses the new target. |
 | `persistmempool`, `maxshutdownsecs` | No restart needed. The value is read from the reloaded config at shutdown time and governs the next shutdown, not an in-flight one. |
 | `rpcuser`, `rpcpassword`, `rpcauth` | RPC credentials rotate live on every listener surface; subsequent requests are checked against the new set. The auto-generated cookie is preserved. Values are redacted in the reload log. |

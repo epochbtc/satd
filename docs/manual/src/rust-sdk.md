@@ -25,7 +25,8 @@ The wire types are generated once in `satd-events-proto`, a thin tonic/prost
 crate shared by the node's server and this client. The SDK therefore pulls in
 no server glue: no `node` crate, no RocksDB. On top of the proto crate,
 `satd-events-client` depends on `tonic`, `prost`, `tokio`, `tokio-stream`,
-`thiserror`, `tracing`, and an optional `bitcoin`.
+`thiserror`, `tracing`, an optional `bitcoin`, and (for the `socks` feature)
+`tokio-socks` and `hyper-util`.
 
 ```toml
 [dependencies]
@@ -136,6 +137,31 @@ In a build without the `tls` feature, no endpoint is encrypted — including an
 without it an `https://` URI opens a plain TCP connection and speaks cleartext
 h2c rather than failing. `bearer_token()` therefore refuses *every* endpoint in
 such a build; if you need a token, keep the `tls` feature.
+
+## Through a SOCKS5 proxy (Tor)
+
+`socks5_proxy(addr)` opens every connection the client makes, reconnects
+included, through a SOCKS5 proxy at `host:port` (also accepted as
+`socks5h://host:port`). The endpoint's host name goes to the proxy
+unresolved, so the proxy does the lookup: that is what reaches a node behind
+an onion service through Tor's SOCKS port, and no DNS query for the node
+leaves the machine.
+
+```rust
+let client = StreamClient::builder("http://<56 characters>.onion")
+    .socks5_proxy("127.0.0.1:9050") // Tor; Tor Browser listens on 9150
+    .insecure_bearer_token(token)
+    .connect()
+    .await?;
+```
+
+Tor encrypts the circuit to an onion service, but the SDK does not know
+that: an `http://` onion endpoint with a token still needs
+`insecure_bearer_token`. An `https://` endpoint with TLS works through the
+proxy too, with TLS end to end inside the proxied connection. No proxy
+authentication is sent. `connect_timeout` bounds the connect to the proxy and
+its handshake as well. The method comes with the `socks` feature, on by
+default; `default-features = false` drops it.
 
 ## Firehose: `subscribe`
 

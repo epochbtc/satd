@@ -2621,6 +2621,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // constructed later, for the RPC server). Capturing the post-bind
     // address means an OS-assigned `:0` port surfaces concretely.
     let mut events_grpc_bound: Option<String> = None;
+    let mut events_grpc_local_bound: Vec<String> = Vec::new();
     let mut streamws_bound: Option<String> = None;
     if let Some(bind) = config.events_grpc_bind.as_deref() {
         match satd_events::GrpcEventSink::bind(
@@ -2681,11 +2682,26 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         )
         .await
         {
-            Ok(sink) => {
+            Ok(mut sink) => {
                 events_grpc_bound = sink.local_addr().ok().map(|a| a.to_string());
+                // `--events-grpc-local-bind`: plain loopback listeners beside
+                // the main one, same service, auth and caps. `Config::load`
+                // already refused a non-loopback, repeated or colliding bind;
+                // `bind_local` refuses off-loopback again on its own.
+                for local in &config.events_grpc_local_binds {
+                    match sink.bind_local(local).await {
+                        Ok(addr) => events_grpc_local_bound.push(addr.to_string()),
+                        Err(e) => {
+                            tracing::error!("events gRPC local listener: {e}");
+                            auth.cleanup();
+                            node::shutdown::exit_now(1);
+                        }
+                    }
+                }
                 tracing::info!(
                     target: "events",
                     bind,
+                    local_binds = ?events_grpc_local_bound,
                     allow_remote = config.events_grpc_allow_remote,
                     tls = config.events_grpc_tls_cert.is_some(),
                     mtls = config.events_grpc_mtls,
@@ -2885,6 +2901,8 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             node::index::address::AddressIndexConfig {
                 enabled: config.addressindex,
                 max_subscriptions: config.addrindexsubscriptions,
+                max_full_recompute: config.addrindexmaxfullrecompute,
+                full_recompute_budget_ms: config.addrindexfullrecomputebudget,
                 max_history_entries: config.address_history_cap(),
                 ..Default::default()
             },
@@ -3006,6 +3024,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     peer_manager.set_prune_manual(config.prune_manual);
     // Per-connection SOCKS credential randomization (Tor stream isolation).
     peer_manager.set_proxy_randomize(config.proxyrandomize);
+    // -privatebroadcast: set before any submission surface starts, so no
+    // local transaction is ever announced in the clear.
+    if config.privatebroadcast {
+        peer_manager.enable_private_broadcast();
+    }
     peer_manager.set_dns_enabled(config.dns);
     // -inboundrelaypercent: the share of inbound slots tx-relaying peers hold.
     peer_manager.set_inbound_relay_percent(config.inboundrelaypercent);
@@ -3079,7 +3102,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     // Load the persistent address book (peers.dat), which the automatic
     // dials draw from, so we don't have to re-bootstrap from DNS seeds on
-    // every restart.
+    // every restart. `-test=addrman` makes the book deterministic first, as
+    // Core builds its addrman deterministic before reading the file.
+    if config.test_addrman {
+        peer_manager.set_addrman_deterministic();
+    }
     peer_manager.load_addrman(&net_datadir.join("peers.dat"));
 
     // `-connect` (any form) means: dial these and nothing else. Recorded on
@@ -3173,8 +3200,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         tracing::warn!("fingerprintnode is off: {e}");
     }
 
-    // The network survey (#1353), off unless asked for: its store, then its
-    // loop, whose first connection waits one interval.
+    // The network survey (#1353), off unless asked for or turned on by
+    // `-altslots` (D26), whose trials draw on it: its store, then its loop,
+    // whose first connection waits one interval.
     if config.peersurvey {
         peer_manager.enable_survey(node::net::manager::SurveyConfig {
             interval: std::time::Duration::from_secs(config.peersurveyinterval),
@@ -3186,7 +3214,12 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         tracing::info!(
             interval_secs = config.peersurveyinterval,
             probes = config.peersurveyprobes,
-            "Network survey enabled"
+            "Network survey enabled{}",
+            if config.peersurvey_implied {
+                " for the alt-slots (-peersurvey=0 turns it off)"
+            } else {
+                ""
+            }
         );
     }
 
@@ -3400,12 +3433,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         None => None,
     };
 
-    // Stop the startup RPC server and start the real one on the same port
-    startup_handle.stop().expect("Failed to stop startup RPC");
-    // Give the port a moment to be released
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    let bind_addrs: Vec<SocketAddr> = rpc_binds.clone();
+    // Stop the startup RPC server and hand its listening sockets, still
+    // bound, to the full one (#1503): a connection made in between waits in
+    // the listen queue for the full server rather than being reset or
+    // refused.
+    let rpc_handed_over = startup_handle.hand_off().await;
 
     let effective_config_view = config.effective_view();
 
@@ -3739,6 +3771,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     if let Some(addr) = events_grpc_bound {
         listener_status.set_events_grpc(addr);
     }
+    if !events_grpc_local_bound.is_empty() {
+        listener_status.set_events_grpc_local(events_grpc_local_bound);
+    }
     if let Some(addr) = streamws_bound {
         listener_status.set_streamws(addr);
     }
@@ -3937,8 +3972,21 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 }
             }
         };
-        let collector = Arc::new(node::nap::collect::Collector::new(aggregate));
-        tracing::info!(target: "nap", held = collector.aggregate().len(), "NAP aggregator enabled");
+        // A node that also publishes counts what its own store holds, from
+        // before RPC serves: no pull brings a node its own attestations.
+        let mut collector = node::nap::collect::Collector::new(aggregate);
+        if let Some(publisher) = &nap {
+            collector = collector.with_own_store(publisher.clone());
+        }
+        let collector = Arc::new(collector);
+        let own = collector.sync_own(&*chain_state);
+        tracing::info!(
+            target: "nap",
+            held = collector.aggregate().len(),
+            own_added = own.added,
+            own_removed = own.removed,
+            "NAP aggregator enabled"
+        );
         let puller = Arc::new(node::nap::pull::Puller::new(collector.clone()));
         tokio::spawn(node::nap::chain::follow_tip_aggregate(
             collector,
@@ -3961,7 +4009,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     // load cannot starve. A scalable read-only RPC listener on the API
     // runtime is a planned follow-up.
     let server_handle = match node::rpc::server::start(
-        bind_addrs.clone(),
+        rpc_handed_over,
         allowip,
         rpc_tls,
         auth.clone(),
@@ -4043,7 +4091,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
     };
 
     tracing::info!(
-        binds = ?bind_addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        binds = ?rpc_binds.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
         "RPC server listening"
     );
     // Core's end-of-init line, which tooling waits for.
@@ -4386,6 +4434,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 ))
             }),
             listeners: Some(listener_status.clone()),
+            tokens: token_store.clone(),
         };
         // The TLS listener is set up before the plain one is spawned, and
         // every failure in it is fatal: an operator who asked for a
@@ -4439,6 +4488,13 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             });
         }
     }
+
+    // One broadcast limit shared by Electrum and Esplora, so a client
+    // cannot double its budget by using both.
+    let broadcast_limiter = node::client_limits::BroadcastLimiter::new(
+        config.broadcast_rate_limit,
+        config.broadcast_rate_limit_total,
+    );
 
     // Start the Esplora REST server if enabled. Refuses to bind when
     // `--addressindex=0` so operators don't end up with an HTTP
@@ -4555,6 +4611,16 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     None
                 },
                 max_history_entries: config.address_history_cap(),
+                proxy_protocol: config.esplora_proxy_protocol,
+                rate_limit: config.esplora_rate_limit,
+                max_inflight_per_client: config.esplora_max_inflight_per_client,
+                max_sse_per_client: config.esplora_max_sse_per_client,
+                proxy_bind_auth: config.esplora_proxy_auth,
+                proxy_bind_rate_limit: config.esplora_proxy_bind_rate_limit,
+                proxy_bind_max_inflight_per_client: config
+                    .esplora_proxy_bind_max_inflight_per_client,
+                proxy_bind_max_sse_per_client: config.esplora_proxy_bind_max_sse_per_client,
+                broadcast_limiter: broadcast_limiter.clone(),
             };
             // Semaphore sized for SSE only — distinct from the request
             // concurrency layer which doesn't bound long-lived streams
@@ -4585,7 +4651,7 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // Auth/CORS/prefix validation surfaces here. A misconfigured
             // auth scheme is a user-visible exit, not a silent fall-back
             // to no-auth (review H1, L2).
-            let router = match esplora_handlers::build_router(state) {
+            let routers = match esplora_handlers::build_routers(state) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: esplora startup failed: {e}");
@@ -4604,6 +4670,27 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     node::shutdown::exit_now(1);
                 }
             };
+            // `-esploraproxybind` listeners, validated as loopback
+            // `addr:port` values at config load.
+            let mut proxy_listeners = Vec::with_capacity(config.esplora_proxy_binds.len());
+            for raw in &config.esplora_proxy_binds {
+                let addr: SocketAddr = match raw.parse() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("Error: invalid -esploraproxybind {raw:?}: {e}");
+                        auth.cleanup();
+                        node::shutdown::exit_now(1);
+                    }
+                };
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => proxy_listeners.push(l),
+                    Err(e) => {
+                        eprintln!("Error: esplora PROXY listener could not bind to {addr}: {e}");
+                        auth.cleanup();
+                        node::shutdown::exit_now(1);
+                    }
+                }
+            }
             // TLS listener (optional). Same pattern as Electrum:
             // load the cert/key + bind the TLS port synchronously so
             // a misconfigured TLS surface is a startup-fatal error
@@ -4680,12 +4767,21 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| bind.to_string());
+            let reported_proxy_binds: Vec<String> = proxy_listeners
+                .iter()
+                .filter_map(|l| l.local_addr().ok().map(|a| a.to_string()))
+                .collect();
             tracing::info!(
                 bind = %reported_bind,
                 tls_bind = ?tls_setup.as_ref().map(|(a, _, _)| *a),
+                proxy_binds = ?reported_proxy_binds,
+                proxy_auth = ?config.esplora_proxy_auth,
                 "Esplora REST listening"
             );
             listener_status.set_esplora(reported_bind);
+            if !reported_proxy_binds.is_empty() {
+                listener_status.set_esplora_proxy(reported_proxy_binds);
+            }
             // One `--esploramaxsockets` cap shared by both listeners: the
             // limits are cloned into each, and a clone draws on the same
             // pool. Both close a keep-alive connection that idles for longer
@@ -4700,12 +4796,25 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             // The plain and TLS arms share the same `router` (axum's
             // Router is Clone-cheap). They observe the same shutdown
             // watch, so SIGTERM stops both surfaces.
+            let esplora_conn = node::http_serve::ConnOptions {
+                proxy_protocol: config.esplora_proxy_protocol,
+            };
             api_handle.spawn(esplora_handlers::serve_plain(
                 listener,
-                router.clone(),
+                routers.main.clone(),
                 esplora_limits.clone(),
+                esplora_conn,
                 shutdown_rx.clone(),
             ));
+            // The PROXY listeners draw on the same socket cap.
+            for proxy_listener in proxy_listeners {
+                api_handle.spawn(esplora_handlers::serve_proxy(
+                    proxy_listener,
+                    routers.proxy.clone(),
+                    esplora_limits.clone(),
+                    shutdown_rx.clone(),
+                ));
+            }
             if let Some((_tls_bind, tls_listener, acceptor)) = tls_setup {
                 let allow = esplora_handlers::ClientAllowList::new(
                     config.esplora_mtls_client_allow.iter().cloned(),
@@ -4716,8 +4825,9 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
                     tls_handshake_timeout,
                     config.esplora_mtls,
                     allow,
-                    router.clone(),
+                    routers.main.clone(),
                     esplora_limits,
+                    esplora_conn,
                     shutdown_rx.clone(),
                 ));
             }
@@ -4767,17 +4877,29 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // than panicking (review H3). The plain-bind value comes from
         // an unvalidated CLI/config string — `.expect()` would surface
         // an operator typo as a SIGABRT instead of a friendly message.
-        let electrum_bind: SocketAddr = match config.electrum_bind.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!(
-                    "Error: invalid --electrumbind {:?}: {e}",
-                    config.electrum_bind
-                );
-                auth.cleanup();
-                node::shutdown::exit_now(1);
-            }
+        let electrum_bind: Option<SocketAddr> = match config.electrum_bind.as_deref() {
+            None => None,
+            Some(raw) => match raw.parse() {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    eprintln!("Error: invalid --electrumbind {raw:?}: {e}");
+                    auth.cleanup();
+                    node::shutdown::exit_now(1);
+                }
+            },
         };
+        // Validated as loopback `addr:port` values at config load.
+        let mut electrum_proxy_binds = Vec::with_capacity(config.electrum_proxy_binds.len());
+        for raw in &config.electrum_proxy_binds {
+            match raw.parse::<SocketAddr>() {
+                Ok(a) => electrum_proxy_binds.push(a),
+                Err(e) => {
+                    eprintln!("Error: invalid --electrumproxybind {raw:?}: {e}");
+                    auth.cleanup();
+                    node::shutdown::exit_now(1);
+                }
+            }
+        }
         let electrum_tls_bind = match config
             .electrum_tls_bind
             .as_ref()
@@ -4805,12 +4927,22 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
             max_history_entries: config.address_history_cap(),
             max_headers_per_request: electrum_proto::config::MAX_HEADERS_PER_REQUEST,
             max_conns: config.electrum_max_conns,
+            max_conns_per_ip: config.electrum_max_conns_per_ip,
             max_subs_per_conn: config.electrum_max_subs_per_conn,
             request_timeout: std::time::Duration::from_secs(config.electrum_request_timeout),
+            idle_timeout: (config.electrum_idle_timeout > 0)
+                .then(|| std::time::Duration::from_secs(config.electrum_idle_timeout)),
             max_batch_requests: config.electrum_max_batch_requests,
             max_reply_bytes: config.electrum_max_reply_bytes,
             max_broadcast_package_txs: config.electrum_max_broadcast_package_txs,
             fee_histogram_ttl: std::time::Duration::from_secs(config.electrum_fee_histogram_ttl),
+            proxy_protocol: config.electrum_proxy_protocol,
+            rate_limit: config.electrum_rate_limit,
+            max_subs_per_client: config.electrum_max_subs_per_client,
+            proxy_binds: electrum_proxy_binds,
+            proxy_bind_rate_limit: config.electrum_proxy_bind_rate_limit,
+            proxy_bind_max_subs_per_client: config.electrum_proxy_bind_max_subs_per_client,
+            broadcast_limiter: broadcast_limiter.clone(),
         };
         // The registry of subscribed scripthashes is server-wide and shared
         // with Esplora's SSE streams. Say so when fewer connections than
@@ -4884,21 +5016,38 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
         // the configured value if `local_addr()` errors (rare; mostly
         // for parity with the old behaviour if the listener somehow
         // doesn't know its own address).
-        let reported_electrum_bind = server
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| electrum_bind.to_string());
+        let reported_electrum_bind = electrum_bind.map(|cfg| {
+            server
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| cfg.to_string())
+        });
+        let reported_electrum_proxy_binds: Vec<String> = server
+            .local_proxy_addrs()
+            .map(|addrs| addrs.iter().map(ToString::to_string).collect())
+            .unwrap_or_default();
         let reported_electrum_tls_bind = match (server.local_tls_addr(), electrum_tls_bind) {
             (Some(Ok(a)), _) => Some(a.to_string()),
             (Some(Err(_)), Some(cfg)) => Some(cfg.to_string()),
             (None, _) | (Some(Err(_)), None) => None,
         };
         tracing::info!(
-            bind = %reported_electrum_bind,
+            bind = ?reported_electrum_bind,
             tls_bind = ?reported_electrum_tls_bind,
+            proxy_binds = ?reported_electrum_proxy_binds,
             "Electrum server listening"
         );
-        listener_status.set_electrum(reported_electrum_bind);
+        if reported_electrum_bind.is_none() {
+            tracing::info!(
+                "Electrum: no plain listener (-electrumproxybind given without -electrumbind)"
+            );
+        }
+        if let Some(bind) = reported_electrum_bind {
+            listener_status.set_electrum(bind);
+        }
+        if !reported_electrum_proxy_binds.is_empty() {
+            listener_status.set_electrum_proxy(reported_electrum_proxy_binds);
+        }
         if let Some(tls_bind) = reported_electrum_tls_bind {
             listener_status.set_electrum_tls(tls_bind);
         }
@@ -5123,6 +5272,15 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     peer_manager.set_reachable(config.reachable);
     peer_manager.set_onion_disabled(config.noonion);
+    // -privatebroadcast (enabled at construction, above): the connection
+    // loop and the retry timer start here. `Config::load` has refused the
+    // option where onion is unreachable or with -connect.
+    if config.privatebroadcast {
+        peer_manager.spawn_private_broadcast();
+        tracing::info!(
+            "Private broadcast of locally submitted transactions is on (-privatebroadcast)"
+        );
+    }
 
     // Connect to configured peers (and register for auto-reconnect).
     //
@@ -5825,8 +5983,11 @@ async fn run() -> Option<std::sync::Weak<node::storage::coin_cache::CoinCache>> 
 
     // The block-relay-only peers held now, for the next start to dial first
     // (#1150). Core writes them with the address book, in `StopNodes`, and
-    // only there: a node that crashes, or is killed, leaves no anchors.
-    peer_manager.dump_anchors(&net_datadir.join(node::net::anchors::ANCHORS_FILE));
+    // only there: a node that crashes, or is killed, leaves no anchors. Nor
+    // does one whose flush failed, as with the mempool dump above.
+    if flushed_ok {
+        peer_manager.dump_anchors(&net_datadir.join(node::net::anchors::ANCHORS_FILE));
+    }
 
     // The network survey's records (#1353), when it ran.
     peer_manager.dump_survey();
@@ -6050,27 +6211,21 @@ async fn start_metrics_startup(
     })
 }
 
-/// Composite handle returned by `start_startup_rpc` — one handle per
-/// `--rpcbind` value. `.stop()` fires every handle (ignoring already-
-/// stopped errors so a half-stopped state never propagates).
+/// Composite handle returned by `start_startup_rpc` — one listener per
+/// `--rpcbind` value, each handed to the full server when the node is up.
 pub struct StartupRpcHandle {
-    handles: Vec<jsonrpsee::server::ServerHandle>,
+    surfaces: Vec<node::rpc::server::PlainSurface>,
 }
 
 impl StartupRpcHandle {
-    pub fn stop(&self) -> Result<(), jsonrpsee::server::AlreadyStoppedError> {
-        let mut first_err = None;
-        for h in &self.handles {
-            if let Err(e) = h.stop()
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
+    /// Stop every startup listener and return its bind with the socket still
+    /// bound, for the full server to accept on.
+    pub async fn hand_off(self) -> Vec<node::rpc::server::RpcBind> {
+        let mut binds = Vec::with_capacity(self.surfaces.len());
+        for surface in self.surfaces {
+            binds.push(surface.hand_off().await);
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        binds
     }
 }
 
@@ -6125,10 +6280,10 @@ async fn start_startup_rpc(
     // The startup RPC honors the same admission budget as the full server,
     // so an operator's `-rpcthreads` / `-rpcworkqueue` applies during IBD too.
     let admission = node::rpc::admission::AdmissionState::new(rpc_threads, rpc_workqueue);
-    let mut handles = Vec::with_capacity(bind_addrs.len());
+    let mut surfaces = Vec::with_capacity(bind_addrs.len());
     for bind_addr in &bind_addrs {
-        let handle = node::rpc::server::spawn_plain_surface(
-            *bind_addr,
+        let surface = node::rpc::server::spawn_plain_surface(
+            node::rpc::server::RpcBind::from(*bind_addr),
             server_cfg.clone(),
             auth.clone(),
             allowip.clone(),
@@ -6154,9 +6309,9 @@ async fn start_startup_rpc(
             eprintln!("Failed to start startup RPC server on {bind_addr}: {e}");
             node::shutdown::exit_now(1);
         });
-        handles.push(handle);
+        surfaces.push(surface);
     }
-    StartupRpcHandle { handles }
+    StartupRpcHandle { surfaces }
 }
 
 /// Reload all TLS surfaces' leaf certificates from their configured paths, in

@@ -48,12 +48,26 @@ pub fn sign_transaction(
 /// which submits to the mempool *and* announces to peers — the same path
 /// the JSON-RPC `sendrawtransaction` method uses, so a local-origin tx
 /// reliably reaches the wire.
+///
+/// Before that, `sendrawtransaction`'s checks with its default arguments,
+/// which the tool has no way to pass: `maxburnamount` 0 and `maxfeerate`
+/// 0.10 BTC/kvB, refused with the same codes and messages
+/// ([`rawtx::broadcast_default_checks`], as Electrum and Esplora broadcasts
+/// apply them).
 pub fn send_transaction(ctx: &McpContext, hex_tx: &str, allow_quarantined: bool) -> String {
-    match ctx.peer_manager.broadcast_transaction(
-        hex_tx,
-        node::mempool::pool::TxSource::Mcp,
-        allow_quarantined,
-    ) {
+    let checked = hex::decode(hex_tx)
+        .ok()
+        .and_then(|bytes| rawtx::decode_hex_tx(&bytes))
+        .ok_or_else(|| (-22, rawtx::send_decode_failed()))
+        .and_then(|tx| rawtx::broadcast_default_checks(&ctx.chain_state, &ctx.mempool, &tx));
+    let result = checked.and_then(|()| {
+        ctx.peer_manager.broadcast_transaction(
+            hex_tx,
+            node::mempool::pool::TxSource::Mcp,
+            allow_quarantined,
+        )
+    });
+    match result {
         Ok(result) => serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string()),
         Err((code, msg)) => json!({"error": msg, "code": code}).to_string(),
     }

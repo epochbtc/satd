@@ -28,6 +28,18 @@ track Bitcoin Core v30.
   trimmed of spaces, tabs and line endings. An `rpcpassword` line that
   contains a `#` is refused at load (`using # in rpcpassword can be ambiguous
   and should be avoided`), as Core refuses it.
+- **Lines.** Every line is `key=value`. A line without `=` is refused at load
+  (`parse error on line N: listen`), as Core refuses it; write `listen=1`, or
+  `listen=0` to turn it off.
+- **Network-qualified keys.** As in Core, `regtest.rpcport=18443` at the top
+  of the file means `rpcport=18443` under `[regtest]`: it applies on that
+  network only, and the key checks below apply to `rpcport`. The prefix must
+  be a network's section name; inside a section, or with any other prefix
+  (`regetst.rpcport`), the key is unknown and refused, where Core would only
+  warn that the section is not recognized.
+- **Typed values.** A value that does not parse as its option's type refuses
+  startup with an error naming the key and the value (`maxmempool=300MB`).
+  Core reads the leading integer instead.
 - **Booleans.** A boolean key in the file reads as Core's `InterpretBool`
   does: an empty value is true (`regtest=` selects regtest, `txindex=` turns
   the index on), and otherwise the leading integer decides (`listen=2` is on,
@@ -56,7 +68,7 @@ track Bitcoin Core v30.
 > **Note.** Compatibility is pinned to Bitcoin Core v30, a frozen and
 > verifiable surface. Keys Core adds in v31 or later are not recognized,
 > and are rejected as typos, unless satd implements them (`limitclustercount`,
-> `limitclustersize` and `txospenderindex` are; `privatebroadcast` is not). Keys Core removed at or before v30 (for example `upnp`,
+> `limitclustersize`, `txospenderindex` and `privatebroadcast` are). Keys Core removed at or before v30 (for example `upnp`,
 > `maxorphantx`) are likewise not honored. A `bitcoin.conf` migrated from a
 > newer Core that contains a v31+ key stops satd at startup with an "unknown
 > key" error. This is intentional.
@@ -129,7 +141,7 @@ startup error.
 | `logtimestamps` | on | restart | core | Prepend a timestamp to each log line. Disable (`-nologtimestamps`) when journald / the container runtime already stamps lines. |
 | `logthreadnames` | off | restart | core | Prepend the originating thread name to each log line. |
 | `logsourcelocations` | off | restart | core | Prepend source `file:line` to each log line. |
-| `debug` | none | hot | core | Enable debug logging for a category (repeatable; bare/`all`/`1` = everything). satd adds `stratum`, the Stratum server's per-miner lines (see [Verifying a miner](stratum.md#verifying-a-miner)). |
+| `debug` | none | hot | core | Enable debug logging for a category (repeatable; bare/`all`/`1` = everything). `privatebroadcast` covers `-privatebroadcast`'s connections and queue. satd adds `stratum`, the Stratum server's per-miner lines (see [Verifying a miner](stratum.md#verifying-a-miner)). |
 | `debugexclude` | none | hot | core | Disable debug logging for a category `debug` would otherwise enable. |
 | `loglevel` | info | hot | core | Global verbosity (`trace`/`debug`/`info`/`warn`/`error`) or a per-category override (`net:debug`). Maps onto satd's `tracing` filter: a bare level sets the default for targets without an override, and does not lower a more specific `-debug`/`RUST_LOG` directive (`-debug=net -loglevel=error` still logs `net` at debug). A `category:level` pair overrides that subsystem. The JSON-RPC and WebSocket libraries' TRACE output (`jsonrpsee*`, `tungstenite*` targets), which prints request headers and call parameters, is never logged, whatever the level; their DEBUG output is. |
 | `allowignoredconf` | off | restart | core | Suppress startup warnings about `includeconf` files satd had to ignore. |
@@ -213,18 +225,20 @@ startup error.
 | `inboundrelaypercent` | 50 | hot | core | Percent of the inbound slots (`maxconnections` minus 11) that peers relaying transactions may hold, 0 to 100; values outside are clamped. Past it, a new transaction-relaying inbound peer evicts one of the others by Core's inbound eviction rules (`noban` peers and peers with the best ping, recent transactions or blocks, network diversity or uptime are protected), or is dropped before its `verack` if all of them are protected. Inbound peers that turned transaction relay off (block-relay-only, `-blocksonly`) are not counted. `maxconnections=125` with `inboundrelaypercent=100` restores the limits before 0.8.0. |
 | `maxoutboundfullrelay` | 8 | hot | satd | Full-relay outbound peers kept once synced (Core's fixed 8). Above 8 a warning; above 16 an error unless `enable-dangerously-large-outbound-peer-limit` is set; above 64 always an error. Also sizes the automatic outbound slots, so the inbound slots are `maxconnections` less it plus 3. During IBD the target stays 64. See [Alt-slots](peer-behavior.md#the-full-relay-outbound-count). |
 | `enable-dangerously-large-outbound-peer-limit` | off | hot | satd | Allow `maxoutboundfullrelay` above 16, up to 64. **Each outbound connection takes an inbound slot on another node.** |
-| `altslots` | 0 | hot | satd | Fill this many full-relay outbound slots with peers matching `altprefer` instead of plain address-book selection; at most `maxoutboundfullrelay` and `maxconnections`. **The matching peers are a far smaller pool, which eases an eclipse attack on transaction and address relay**; a warning above 4. See [Alt-slots](peer-behavior.md#alt-slots). |
+| `altslots` | 0 | hot | satd | Fill this many full-relay outbound slots with peers matching `altprefer` instead of plain address-book selection; at most `maxoutboundfullrelay` and `maxconnections`. **The matching peers are a far smaller pool, which eases an eclipse attack on transaction and address relay**; a warning above 4. Above 0 it turns `peersurvey` on unless that is set. See [Alt-slots](peer-behavior.md#alt-slots). |
 | `altprefer` | `family:non-core` | hot | satd | An alt-slot rule (**repeatable**, earlier first): `family:<name>`, `ua:<glob>`, `svc:<service>` joined by `+`, with an optional `@k` cap. An unknown term, family or service is an error. |
 | `altuatrust` | `consistent` | hot | satd | How far a `ua:` term trusts the user agent: `strict` (the handshake confirms it), `consistent` (confirmed or unknown), `any` (the agent alone; flagged peers admitted too). |
 | `altfillwait` | 600 | hot | satd | Seconds an alt-slot waits for a match before an ordinary fallback peer takes it, until a match turns up. |
-| `peersurvey` | off | restart | satd | Survey the network: every `peersurveyinterval` seconds, one short outbound connection, outside every connection budget, to an address drawn uniformly from the address book, recording which implementation it runs. **`peersurvey.dat` holds peer addresses** and is written with the data directory's permissions. See [Network survey](peer-behavior.md#network-survey). |
-| `peersurveyinterval` | 60 | restart | satd | With `peersurvey`, seconds between survey connections; at least 1. |
+| `altrotate` | 0 | hot | satd | Hours a matched alt-slot peer keeps its slot before another matching peer replaces it, connected first; with no other match the peer keeps it. 0 never rotates; at most 87600. See [Rotation](peer-behavior.md#rotation--altrotate). |
+| `peersurvey` | off (on with `altslots` above 0) | restart | satd | Survey the network: every `peersurveyinterval` seconds, one short outbound connection, outside every connection budget, to an address drawn uniformly from the address book, recording which implementation it runs. **`peersurvey.dat` holds peer addresses** and is written with the data directory's permissions. See [Network survey](peer-behavior.md#network-survey). |
+| `peersurveyinterval` | 60 (120 when `altslots` turned the survey on) | restart | satd | With `peersurvey`, seconds between survey connections; at least 1. |
 | `peersurveyprobes` | on | restart | satd | With `peersurvey`, send a random subset of four probes (`ping`, `getheaders`, `getdata` for an unknown transaction, an unknown message type) on each survey connection before it closes. **They make survey connections recognisable.** Never sent to the node's own peers. |
 | `crawl` | off | restart | satd | Crawl the reachable network as a declared crawler (`/satd:<version>(crawler)/`, services 0, relay off): short sessions, BIP 324 first and v1 after, to every address nodes name, outside every connection budget and never written to the address book. Not under `connect`, nor in initial block download. Supersedes `peersurvey`. **It dials tens of thousands of addresses from this host's IP**, which other operators' monitors record as a crawler; **`crawlbook.dat` holds peer addresses**. See [Network Crawl](crawl.md). |
 | `crawlconcurrency` | 32 | restart | satd | With `crawl`, clearnet sessions open at once, 1 to 256. Lowered at startup, with a log line, when the file-descriptor limit cannot fit it after `maxconnections`. |
 | `crawltorconcurrency` | 8 | restart | satd | With `crawl`, onion sessions open at once, 1 to 256; lowered as `crawlconcurrency` is. |
 | `crawlrate` | 10 | restart | satd | With `crawl`, new sessions a second, all networks, 1 to 100. At most one session per address and two per IPv4 `/16` or IPv6 `/32` at a time. |
 | `crawlliveness` | 7200 | restart | satd | With `crawl`, seconds between handshake-only checks of a reachable address; at least 7200. |
+| `crawlreachablefor` | `crawlliveness` | restart | satd | With `crawl`, seconds after its last completed handshake an address still counts as reachable; at least `crawlliveness`. |
 | `crawlmaxage` | 432000 | restart | satd | With `crawl`, seconds past which an address in a `getaddr` answer is ignored; at least 3600. |
 | `crawlnet` | every network the node reaches | restart | satd | With `crawl`, the networks to dial (`ipv4`, `ipv6`, `onion`; repeatable or comma-separated). Only narrows: clearnet is never crawled through the proxy, so a Tor-only node crawls onions only. I2P and CJDNS are refused: they are recorded, never dialled. |
 | `crawlbind` | none | restart | satd | With `crawl`, the source address of direct crawl dials: at most one IPv4 and one IPv6 (repeatable). Not applied to dials through `crawlproxy`. |
@@ -268,6 +282,7 @@ startup error.
 |---|---|---|---|---|
 | `proxy` | none | restart | core | SOCKS5 proxy for all outbound connections; `proxy=0` is none. Lowers `listen` by default (see `listen`). Nothing is looked up on the local resolver while this is set: that lookup would leak the peer names the proxy is there to hide. The DNS seeds, and a **hostname** in `-seednode`, are handed to the proxy by name instead, as short-lived `addr-fetch` connections that ask for addresses and close, as Core does. A hostname in `-addnode`/`-connect` is refused; use a literal IP or a `.onion` address. |
 | `proxyrandomize` | on | restart | core | Use fresh random SOCKS5 credentials per connection so Tor isolates each peer on its own circuit (`IsolateSOCKSAuth`). Relies on Tor's default SocksPort isolation; a no-op on a non-Tor SOCKS proxy (or one with `IsolateSOCKSAuth` disabled), where credentials are not negotiated. Set `=0` to opt out. |
+| `privatebroadcast` | off | restart | core | Broadcast locally submitted transactions privately, as Core's `-privatebroadcast`: `sendrawtransaction`, Esplora `POST /tx`, Electrum `blockchain.transaction.broadcast` and MCP `send_transaction` check the transaction as `testmempoolaccept` would, keep it out of the mempool and send it only over short-lived connections through Tor, three per transaction, each to one random peer (an onion; or, once an onion handshake has shown the proxy is Tor, an IPv4/IPv6 address reached through a Tor exit). Each connection sends a blank `version`, the transaction and a `ping`, and closes on the `pong`; up to 64 are open at once, outside `maxconnections`. Every connection gets SOCKS credentials of its own whatever `proxyrandomize` says. The transaction enters the mempool, and is relayed as usual, when a peer sends it back; its three initial connections still complete. One not seen again gets another connection, while it stays valid, once five minutes have passed since it was added (with no confirmation) or a minute since its last confirmation, checked every 2 to 3 minutes, up to 1,000 connections in all; submitting it again after that starts it over. The queue holds at most 10,000 transactions (more are refused with `-37`) and is memory only. `getprivatebroadcastinfo` lists it and `abortprivatebroadcast` stops it. Packages (`submitpackage`, Electrum `broadcast_package`) are refused while it is on. Refused at startup unless onion is reachable through `proxy` or `onion` (satd cannot take the proxy from `torcontrol`), and with `connect`. Logs under `debug=privatebroadcast`. |
 | `onion` | = `-proxy` | restart | core | SOCKS5 proxy for `.onion` connections. `onion=0` (`-noonion`) never reaches `.onion`, even through `proxy`. |
 | `torcontrol` | `127.0.0.1:9051` | restart | core | Tor control port for the hidden service. Auth is negotiated via `PROTOCOLINFO`: SAFECOOKIE (stock-Tor default) when no password is set, else password, else null. |
 | `torpassword` | none | restart | core | Tor control port password (for a `HashedControlPassword` setup). Leave unset to use SAFECOOKIE cookie auth. |
@@ -281,7 +296,7 @@ startup error.
 | `assumevalidage` | 86400 | restart | satd | With `assumevalid=all`, still verify scripts for blocks newer than SECS. |
 | `checkpoints` | on | restart | core | Enforce the built-in block checkpoints (mainnet and the default signet; a custom signet has none). A block at a checkpoint height must match it, and a new header forking below the highest checkpoint the block index holds is refused (`bad-fork-prior-to-checkpoint`). `-checkpoints=0` disables both. |
 | `stopatheight` | none | restart | core | Stop once the active-chain tip reaches HEIGHT, during initial block download too, where the node stops at HEIGHT itself. `0` is off, as in Core. |
-| `test` | none | restart | core | Regtest only (refused elsewhere, as in Core): pass a test-only option, repeatable. satd supports `bip94`, which enforces BIP 94's timewarp rule as on testnet4, and `bip54` (satd's own; Core #35793 has BIP 54 always on for regtest), which enforces BIP 54 as on testnet5. Core's `addrman` and `reindex_after_failure_noninteractive_yes` are refused by name; an unknown name is warned about and ignored, as in Core. |
+| `test` | none | restart | core | Regtest only (refused elsewhere, as in Core): pass a test-only option, repeatable. satd supports `bip94`, which enforces BIP 94's timewarp rule as on testnet4, and `bip54` (satd's own; Core #35793 has BIP 54 always on for regtest), which enforces BIP 54 as on testnet5, and Core's `addrman`, which makes the address book deterministic (a fixed slot key and seeded random choices). Core's `reindex_after_failure_noninteractive_yes` is refused by name; an unknown name is warned about and ignored, as in Core. |
 | `testactivationheight` | none | restart | core | Regtest only (warned and ignored elsewhere): `name@height` buried-deployment override (`bip34`\|`dersig`\|`cltv`\|`csv`\|`segwit`), repeatable. Note Core's own asymmetry, which satd matches: this option takes `dersig`/`cltv`, while `getdeploymentinfo` *reports* the same deployments as `bip66`/`bip65`; command-line and config-file occurrences merge, last wins per name. |
 | `vbparams` | none | restart | core | Regtest only (warned and ignored elsewhere): `deployment:start:end[:min_activation_height]` BIP 9 window override. Only `testdummy` is accepted — satd activates taproot at a fixed height and counts no signalling, so an override for it would be reported and not honoured, and is refused by name. |
 | `consensus` | cpp-shadow | restart | satd | Script-verification engines: `cpp-shadow`\|`rust-shadow`\|`rust`\|`cpp`. In `<engine>-shadow` the named engine is the shadow that only checks; the other one decides. The default `cpp-shadow` has Rust deciding and C++ checking. See [Consensus Engines](consensus.md). |
@@ -292,6 +307,8 @@ startup error.
 |---|---|---|---|---|
 | `txindex` | off | restart | core | Maintain a full transaction index. |
 | `addressindex` | on | restart | satd | Maintain an address-history index (backs native Electrum/Esplora). |
+| `addrindexfullrecomputebudget` | 2000 | hot | satd | Milliseconds per block for recomputing the subscribed scripthashes the block did not touch; what is left continues on the next block. Checked between scripthashes: one busy history can overrun it. `0` = no limit. A value that is no whole number, an empty one included, refuses to start. |
+| `addrindexmaxfullrecompute` | 1000 | hot | satd | Most distinct subscribed scripthashes for which every connected block recomputes all of them; above it, only the ones the block touched. `0` = always only the touched ones. Never limits subscribing. A value that is no whole number, an empty one included, refuses to start. See the Electrum chapter's Subscription limits. |
 | `addrindexmaxhistory` | 200000 | restart | satd | Largest scripthash history (transactions) the Electrum and Esplora address queries serve; a busier script is refused. `0` = no cap, which restores whole-history reads. See the Electrum chapter's History cap. |
 | `addrindexsubscriptions` | 50000 | hot | satd | Max concurrent per-scripthash status subscriptions, server-wide: shared by Electrum connections and Esplora SSE streams. See the Electrum chapter for sizing it against `electrummaxconns` × `electrummaxsubsperconn`. |
 | `blockfilterindex` | off | restart | core | BIP 158 compact-block-filter index (`basic`/`0`/`1`, or no value for `basic`). |
@@ -341,10 +358,18 @@ startup error.
 | `esploramtlsclientallow` | any CA-signed | restart | satd | Allowlist of accepted client-cert CN/DNS-SAN values. |
 | `esploraprefix` | `/` | restart | satd | URL prefix to mount the API under (`/api` for blockstream-style). |
 | `esploracors` | none | restart | satd | Allowed CORS origin (repeatable). |
-| `esplorarequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds); also the TLS handshake budget and the idle budget between keep-alive requests. With `0` idle connections stay open and the TLS handshake gets 30 s. Values above a year are treated as a year. A write that makes no progress for 60 s closes the connection. |
+| `esplorarequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds), answered `503` with the body `Request timed out after <n>s`; also the TLS handshake budget and the idle budget between keep-alive requests. With `0` idle connections stay open and the TLS handshake gets 30 s. Values above a year are treated as a year. Writes that wait 60 s on a client reading under 1 KiB/s close the connection. A `POST /tx` body must arrive within this timeout (else `408`) and is read before the request takes an `esploramaxconns` slot. |
 | `esploramaxconns` | 256 | restart | satd | Hard cap on concurrent in-flight Esplora requests. |
 | `esplorasseconns` | = `esploramaxconns` | restart | satd | Hard cap on simultaneously-open SSE streams (`0` disables SSE). |
 | `esploramaxsockets` | 1024 | restart | satd | Hard cap on open sockets across both Esplora listeners, counted at accept with idle keep-alive connections included; over the cap a socket is dropped. `esploramaxconns` bounds requests in flight and never sees a socket that sends nothing. `0` disables. A keep-alive connection idle for longer than `esplorarequesttimeout` is closed. |
+| `esploraproxyprotocol` | false | restart | satd | Read a PROXY protocol (v1/v2) header at the start of every Esplora connection, from loopback peers only, and apply the per-client limits to the client it names; a connection without a valid header within 5 s is closed. For an onion service or reverse proxy in front of Esplora. |
+| `esploraproxybind` | none | restart | satd | Repeatable. An extra Esplora listener that requires a PROXY protocol (v1/v2) header on every connection, as `esploraproxyprotocol=1` does for the others (loopback peers only, the header within 5 s), with the per-client limits at their PROXY-on defaults. Must be a loopback address distinct from the other listeners'. Shares routes, prefix, CORS and the server-wide caps; the other listeners are unchanged. |
+| `esploraproxyauth` | inherit | restart | satd | Auth on the `esploraproxybind` listeners: `inherit` (the server's `esploraauth` / `esploraauthbearer`) or `none` (no credentials there; the other listeners keep theirs). `none` requires `esploraproxybind`. |
+| `esploraratelimit` | 50 with `esploraproxyprotocol=1` or on an `esploraproxybind` listener, else 0 | restart | satd | Esplora requests a second per client, 20 s' worth at once; past it 429 with `Retry-After`. Loopback exempt unless through a PROXY listener. `0` disables. |
+| `esploramaxinflightperclient` | 16 with `esploraproxyprotocol=1` or on an `esploraproxybind` listener, else 0 | restart | satd | Esplora requests in flight per client; past it 429. Loopback exempt unless through a PROXY listener. `0` disables. |
+| `esploramaxsseperclient` | 8 with `esploraproxyprotocol=1` or on an `esploraproxybind` listener, else 0 | restart | satd | Esplora SSE streams per client; past it 429. Loopback exempt unless through a PROXY listener. `0` disables. |
+| `broadcastratelimit` | 30 | restart | satd | Transactions a minute one client may broadcast through Electrum (`broadcast`, `broadcast_package`, each transaction counted) and Esplora `POST /tx` together; every attempt counts, refused or malformed ones included. Loopback exempt unless through a PROXY listener. `0` disables. |
+| `broadcastratelimittotal` | 300 | restart | satd | Transactions a minute all non-exempt clients together may broadcast through Electrum and Esplora. `0` disables. |
 | `esploraauth` | none | restart | satd | Esplora auth mode: `none`\|`cookie`\|`userpass`. |
 | `esploraauthbearer` | false | restart | satd | Honor bearer tokens (`esplora:read`) on the Esplora server (requires `authfile`). |
 | `esploracookiefile` | shared `.cookie` | restart | satd | Cookie file when `esploraauth=cookie`. |
@@ -357,7 +382,7 @@ startup error.
 | Key | Default | Reload | Compat | Description |
 |---|---|---|---|---|
 | `electrum` | off | restart | satd | Run the native Electrum protocol server (requires `addressindex=1` and `txindex=1`). |
-| `electrumbind` | `127.0.0.1:50001` | restart | satd | Bind the Electrum plain-TCP listener. |
+| `electrumbind` | `127.0.0.1:50001`, or none with `electrumproxybind` | restart | satd | Bind the Electrum plain-TCP listener. When `electrumproxybind` is given and this is not, no plain listener opens. |
 | `electrumtlsbind` | none (std port 50002) | restart | satd | Bind the Electrum TLS listener (requires cert+key). |
 | `electrumtlscert` | none | restart | satd | PEM TLS certificate for the Electrum server. |
 | `electrumtlskey` | none | restart | satd | PEM TLS private key for the Electrum server. |
@@ -366,7 +391,13 @@ startup error.
 | `electrummtlsclientallow` | any CA-signed | restart | satd | Allowlist of accepted client-cert CN/DNS-SAN values. |
 | `electrummaxconns` | 64 | restart | satd | Hard cap on simultaneously-open Electrum connections. |
 | `electrummaxsubsperconn` | 10000 | restart | satd | Per-connection scripthash subscription cap. |
-| `electrumrequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds). Past it the client gets a `request timed out` error and the connection is closed; the connection keeps its slot until the handler's work ends. |
+| `electrumproxyprotocol` | false | restart | satd | Read a PROXY protocol (v1/v2) header at the start of every Electrum connection (plain and TLS, before TLS), from loopback peers only, and apply the per-client limits, `electrummaxconnsperip` included, to the client it names; a connection without a valid header within 5 s is closed. |
+| `electrumproxybind` | none | restart | satd | Repeatable. An extra Electrum plain-TCP listener that requires a PROXY protocol (v1/v2) header on every connection, as `electrumproxyprotocol=1` does for the others (loopback peers only, the header within 5 s, `electrummaxconnsperip` counting the header's client), with the per-client limits at their PROXY-on defaults. Must be a loopback address distinct from the other listeners'. Without `electrumbind`, the only plain listeners. |
+| `electrumratelimit` | 100 with `electrumproxyprotocol=1` or on an `electrumproxybind` listener, else 0 | restart | satd | Electrum requests a second per client, each request in a batch counted, 20 s' worth at once. Loopback exempt unless through a PROXY listener. `0` disables. |
+| `electrummaxsubsperclient` | 10000 with `electrumproxyprotocol=1` or on an `electrumproxybind` listener, else 0 | restart | satd | Scripthash subscriptions per client across its Electrum connections. Loopback exempt unless through a PROXY listener. `0` disables. |
+| `electrumrequesttimeout` | 30 | restart | satd | Per-request handler timeout (seconds). Past it the client gets a `request timed out` error under the request's `id` (one per request in a batch) and the connection is closed; the connection keeps its slot until the handler's work ends. |
+| `electrummaxconnsperip` | 12 | restart | satd | Most connections per IPv4 address or IPv6 /64 (an IPv6 host usually holds a whole /64; ElectrumX groups sessions by subnet too), over the plain and TLS listeners together (Fulcrum's `max_clients_per_ip`). One past it is closed at accept and takes no `electrummaxconns` slot. Loopback (`127.0.0.0/8`, `::1`) is exempt, so onion clients arriving from the local Tor daemon are not capped together; with `electrumproxyprotocol=1` it counts the PROXY header's client instead and nothing is exempt. `0` disables. |
+| `electrumidletimeout` | 600 | restart | satd | Close a connection that completes no request for this many seconds (ElectrumX's `SESSION_TIMEOUT`). Notifications sent to it and part of a line do not count. `0` keeps idle connections open. |
 | `electrummaxbatchrequests` | 345 | restart | satd | Max requests per JSON-RPC batch line; a batch over it is refused whole. Sparrow sends up to 250 `get_merkle` calls in one batch. 345 is Fulcrum's default. |
 | `electrummaxreplybytes` | 16777216 | restart | satd | Max bytes in one JSON-RPC batch reply; a batch over it is answered with one `response too large` error. 16 MiB clears Sparrow's largest page and a batch with the largest possible transaction. |
 | `electrummaxbroadcastpackagetxs` | 25 | restart | satd | Max txs per `blockchain.transaction.broadcast_package`. |
@@ -404,7 +435,7 @@ startup error.
 | `upgradechainstate` | off | restart | satd | Rebuild the UTXO set from the block files, unprompted, when the datadir's chainstate schema is older than this satd's or a previous rebuild did not finish; otherwise nothing. Safe to leave on. Pruned nodes are refused (they must resync), and a newer schema is never downgraded. The app-store packages set it. |
 | `checkblockindex` | off (on for regtest) | restart | core | Audit block-index / active-chain consistency at startup (Core `-checkblockindex`). |
 | `dbcache` | 450 MB (or `auto`) | restart | core | Total write-cache size in MB, or `auto` for adaptive sizing within host memory and the node's memory cgroup limit. |
-| `storageprofile` | ssd | restart | satd | Storage class for chainstate tuning: `ssd` or `hdd`. |
+| `storageprofile` | ssd | restart | satd | Storage class for chainstate tuning: `ssd` (aliases `nvme`, `fast`) or `hdd` (aliases `rotational`, `slow`). Any other value refuses startup. |
 | `prefetchworkers` | CPU cores | restart | satd | Number of IBD prefetch worker threads. |
 | `maxahead` | 50000 | restart | satd | Max blocks ahead during IBD: number, `N%`, or `all`. |
 | `maxopenfiles` | 2048 | restart | satd | RocksDB `max_open_files` cap; `-1` = unlimited. |
@@ -427,6 +458,7 @@ startup error.
 |---|---|---|---|---|
 | `blockmaxweight` | 4000000 | restart | core | Maximum block weight for templates, coinbase reserve included (Core's `-blockmaxweight`). Applies to `getblocktemplate`, `generatetoaddress` / `generatetodescriptor` and Stratum jobs (not to `generateblock`, whose caller lists the transactions, as in Core); a transaction package that would bring the template to the cap is left out, as in Core. Above 4,000,000 is refused at startup; below the 8,000 WU coinbase reserve is raised to it, which leaves room for no transactions. `getblocktemplate`'s `weightlimit` still reports the consensus limit, as Core's does. |
 | `blockmintxfee` | 1 sat/kvB | restart | core | Minimum fee rate for a transaction (judged with its package) to enter the block template. A bare integer is sat/kvB; a decimal is BTC/kvB, Bitcoin Core's spelling (`0.00001` = 1000 sat/kvB). |
+| `blockversion` | computed | restart | core | Regtest only, as in Core: the version stamped on block templates. Ignored on other networks. |
 | `par` | unset | restart | core | Script-verification threads (Core name). When `shadowworkers` is unset, a positive value sets the shadow-verification worker count. It does not size the connect path. |
 
 ## Node attestation (NAP)
@@ -450,6 +482,7 @@ the `zmqpub*` keys in [Bitcoin Core ZMQ](#bitcoin-core-zmq) below.)
 | `eventsnodeid` | auto (persisted to `<datadir>/node_id`) | restart | satd | Stable per-node identifier (32-char hex) stamped on events envelopes. |
 | `eventsregion` | none | restart | satd | Optional region tag (≤8 ASCII bytes) on events envelopes. |
 | `eventsgrpcbind` | off | restart | satd | host:port to bind the events gRPC streaming server. |
+| `eventsgrpclocalbind` | none | restart | satd | Repeatable. An extra events gRPC listener beside `eventsgrpcbind`, for a gateway or reverse proxy on the same host: same service, same `eventsgrpcauth`, the server-wide `eventsgrpcmaxconns` and `eventsgrpcmaxsubscriptions` shared with the main listener, but always plain h2c (never TLS, even with `eventsgrpctlscert` set). Must be a loopback address distinct from `eventsgrpcbind`; requires `eventsgrpcbind`. |
 | `eventsgrpcallowremote` | false | restart | satd | Permit `eventsgrpcbind` on a non-loopback address (requires `eventsgrpcauth` or `eventsgrpcmtls`; with `eventsgrpcauth`, also requires `eventsgrpctlscert`/`eventsgrpctlskey` so the bearer token is never sent in cleartext). |
 | `eventsgrpcauth` | false | restart | satd | Require bearer tokens (`stream:subscribe`) on events gRPC (requires `authfile`). |
 | `eventsgrpcmaxconns` | 64 (`0` disables) | restart | satd | Hard cap on simultaneously-open events gRPC connections. |
@@ -605,7 +638,7 @@ warning names the satd equivalent where one exists. This covers the long tail:
 | `logtimemicros` | satd's logger always emits sub-second timestamps; there is no seconds-only mode, so the option has no effect. Use `-logtimestamps=0` to drop timestamps entirely. |
 | `maxorphantx` | Removed in Core v30 too. |
 | `wallet`, `walletdir`, `walletnotify`, … | satd is keyless (no wallet); use external wallets + PSBT, and watch scripts via the streaming/Esplora API. |
-| `coinstatsindex`, `loadblock`, `checkblocks`/`checklevel`, `maxsigcachesize`, `blockversion`, `printpriority`, `txreconciliation`, `persistmempoolv1`, `acceptstalefeeestimates`, `settings`, `daemonwait`, `rpcdoccheck`, … | Recognized Core v30 options satd does not implement; skipped (generic warning). |
+| `coinstatsindex`, `loadblock`, `checkblocks`/`checklevel`, `maxsigcachesize`, `printpriority`, `txreconciliation`, `persistmempoolv1`, `acceptstalefeeestimates`, `settings`, `daemonwait`, `rpcdoccheck`, … | Recognized Core v30 options satd does not implement; skipped (generic warning). |
 
 ### Rejected at load (fail-closed)
 

@@ -543,6 +543,161 @@ mod construction {
         assert!(json["error"].is_string());
     }
 
+    /// A transaction spending block 1's coinbase (mature at height 101)
+    /// into `outputs`. Signatures are not checked (`NoopVerifier`).
+    fn spend_first_coinbase(ctx: &McpContext, outputs: Vec<bitcoin::TxOut>) -> String {
+        let hash = ctx.chain_state.get_block_hash_by_height(1).unwrap();
+        let coinbase = ctx.chain_state.get_block(&hash).unwrap().txdata[0].clone();
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(coinbase.compute_txid(), 0),
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: bitcoin::Witness::new(),
+            }],
+            output: outputs,
+        };
+        hex::encode(bitcoin::consensus::serialize(&tx))
+    }
+
+    /// `send_transaction` applies `sendrawtransaction`'s default
+    /// `maxburnamount` (0) and `maxfeerate` (0.10 BTC/kvB), with its codes
+    /// and messages, as the Electrum and Esplora broadcasts do (#1456).
+    #[test]
+    fn test_send_transaction_applies_the_default_burn_and_fee_caps() {
+        let (ctx, _dir) = make_test_ctx_with_blocks(101);
+        let payout = ctx
+            .chain_state
+            .get_block(&ctx.chain_state.get_block_hash_by_height(1).unwrap())
+            .unwrap()
+            .txdata[0]
+            .output[0]
+            .clone();
+        let pay = |sats: u64| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(sats),
+            script_pubkey: payout.script_pubkey.clone(),
+        };
+        let total = payout.value.to_sat();
+
+        // Burns 1000 sat into an OP_RETURN.
+        let burn = bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::new_op_return([1u8, 2, 3]),
+        };
+        let raw = spend_first_coinbase(&ctx, vec![burn, pay(total - 11_000)]);
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -25, "{json}");
+        assert_eq!(json["error"], node::rpc::rawtx::MAX_BURN_EXCEEDED, "{json}");
+
+        // Pays all but one coin in fees.
+        let raw = spend_first_coinbase(&ctx, vec![pay(100_000_000)]);
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -25, "{json}");
+        assert_eq!(
+            json["error"], "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+            "{json}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 0);
+
+        // Within both, it goes out.
+        let raw = spend_first_coinbase(&ctx, vec![pay(total - 10_000)]);
+        let result = cst::send_transaction(&ctx, &raw, false);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()["error"].is_null(),
+            "{result}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 1);
+    }
+
+    /// Under `-privatebroadcast`, `send_transaction` (the shared broadcast
+    /// core `sendrawtransaction` uses too) never touches the mempool. With
+    /// no proxy that reaches Tor it is refused with Core's text and `-1`;
+    /// with one, the transaction is checked, queued for private broadcast
+    /// and its txid returned, and the pool stays empty.
+    #[test]
+    fn test_send_transaction_under_private_broadcast() {
+        let (mut ctx, _dir) = make_test_ctx_with_blocks(101);
+        let payout = ctx
+            .chain_state
+            .get_block(&ctx.chain_state.get_block_hash_by_height(1).unwrap())
+            .unwrap()
+            .txdata[0]
+            .output[0]
+            .clone();
+        let total = payout.value.to_sat();
+        let raw = spend_first_coinbase(
+            &ctx,
+            vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(total - 10_000),
+                script_pubkey: payout.script_pubkey.clone(),
+            }],
+        );
+
+        ctx.peer_manager.enable_private_broadcast();
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &raw, false)).unwrap();
+        assert_eq!(json["code"], -1, "{json}");
+        assert_eq!(
+            json["error"],
+            node::net::manager::PRIVATE_BROADCAST_UNREACHABLE,
+            "{json}"
+        );
+        assert_eq!(ctx.mempool.acting_count(), 0);
+        assert!(ctx.peer_manager.private_broadcast_info().is_empty());
+
+        // A node whose onion proxy is set (never dialled here: the
+        // connection loop is not started).
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        ctx.peer_manager = PeerManager::with_config(
+            ctx.chain_state.clone(),
+            ctx.mempool.clone(),
+            ctx.fee_estimator.clone(),
+            shutdown_rx,
+            0,
+            125,
+            3,
+            86400,
+            None,
+            Some("127.0.0.1:9".to_string()),
+            1,
+            50_000,
+            0,
+            None,
+        );
+        ctx.peer_manager.enable_private_broadcast();
+        let result = cst::send_transaction(&ctx, &raw, false);
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let tx: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&hex::decode(&raw).unwrap()).unwrap();
+        assert_eq!(json, tx.compute_txid().to_string(), "{result}");
+        assert_eq!(ctx.mempool.acting_count(), 0, "not in the pool");
+        let info = ctx.peer_manager.private_broadcast_info();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].txid, tx.compute_txid());
+        // A second submission of the same transaction is ignored.
+        cst::send_transaction(&ctx, &raw, false);
+        assert_eq!(ctx.peer_manager.private_broadcast_info().len(), 1);
+
+        // An invalid one is refused as testmempoolaccept refuses it, and
+        // not queued: this spends more than the coinbase holds.
+        let bad = spend_first_coinbase(
+            &ctx,
+            vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(total + 1),
+                script_pubkey: payout.script_pubkey.clone(),
+            }],
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&cst::send_transaction(&ctx, &bad, false)).unwrap();
+        assert!(json["error"].is_string(), "{json}");
+        assert_eq!(ctx.peer_manager.private_broadcast_info().len(), 1);
+        assert_eq!(ctx.mempool.acting_count(), 0);
+    }
+
     #[test]
     fn test_psbt_create() {
         let (ctx, _dir) = make_test_ctx();
@@ -791,10 +946,10 @@ mod mining {
         assert!(json["network_hashrate"].is_number());
     }
 
-    #[test]
-    fn test_generate_blocks_regtest() {
+    #[tokio::test]
+    async fn test_generate_blocks_regtest() {
         let (ctx, _dir) = make_test_ctx();
-        let result = mine::generate_blocks(&ctx, 5, REGTEST_ADDR);
+        let result = mine::generate_blocks(&ctx, 5, REGTEST_ADDR).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
 
         assert!(json.is_array());
@@ -802,8 +957,8 @@ mod mining {
         assert_eq!(ctx.chain_state.tip_height(), 5);
     }
 
-    #[test]
-    fn test_generate_blocks_mainnet_rejected() {
+    #[tokio::test]
+    async fn test_generate_blocks_mainnet_rejected() {
         // Create a mainnet context — generate_blocks should refuse
         let dir = tempfile::TempDir::new().unwrap();
         let store = Box::new(InMemoryStore::new());
@@ -852,15 +1007,15 @@ mod mining {
             nap_aggregator: None,
         };
 
-        let result = mine::generate_blocks(&ctx, 1, REGTEST_ADDR);
+        let result = mine::generate_blocks(&ctx, 1, REGTEST_ADDR).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(json["error"].is_string());
     }
 
-    #[test]
-    fn test_get_block_template() {
+    #[tokio::test]
+    async fn test_get_block_template() {
         let (ctx, _dir) = make_test_ctx_with_blocks(1);
-        let result = mine::get_block_template(&ctx);
+        let result = mine::get_block_template(&ctx).await;
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
 
         assert!(json["height"].is_number());

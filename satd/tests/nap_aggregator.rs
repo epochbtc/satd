@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use common::{
     DeterministicWallet, TestNode, build_signed_p2wpkh_spend_of_coinbase, coinbase_txid_at,
-    poll_until, test_timeout,
+    find_available_port, fresh_test_datadir, poll_until, test_timeout,
 };
 
 const BURN: &str = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
@@ -381,6 +381,88 @@ fn nap_report_replays_byte_for_byte_from_an_exported_snapshot() {
     assert_ne!(next["hash"], live["hash"]);
 
     a.stop();
+}
+
+/// Mine a block and return `getnapreport` at it.
+fn report_at_next_tip(node: &mut TestNode) -> Value {
+    node.mine_blocks(1, BURN);
+    poll_until(
+        || node.rpc_ok("getnapreport", vec![])["height"] == height(node),
+        test_timeout(60),
+        "a report at the new tip",
+    );
+    node.rpc_ok("getnapreport", vec![])
+}
+
+/// A node that both publishes and aggregates counts what is submitted to it
+/// in its own aggregate, with no second node: at once, across blocks and
+/// restarts, and no longer once it is removed.
+#[test]
+fn a_node_with_both_roles_counts_its_own_attestations() {
+    let rpcport = find_available_port();
+    let datadir = fresh_test_datadir("satd-nap-both-roles");
+    let flags = ["--nap=1", "--napaggregator=1"];
+    let mut node = TestNode::start_with_datadir(&datadir, rpcport, &flags);
+    let w = wallet();
+    node.mine_blocks(2, &w.address.to_string());
+    node.mine_blocks(ATTESTABLE_AFTER, BURN);
+    let (coin1, coin2) = (coin(&node, 1), coin(&node, 2));
+    let local = |value: &str| Some((value.to_owned(), "local".to_owned()));
+
+    // Submitted, and counted by the time the RPC answers.
+    attest(&node, &coin1, "k", "yes");
+    attest(&node, &coin2, "k", "no");
+    assert_eq!(counted(&node, &coin1, "k"), local("yes"));
+    assert_eq!(counted(&node, &coin2, "k"), local("no"));
+    let report = node.rpc_ok("getnapreport", vec![]);
+    assert_eq!(report["counting"], 2);
+    assert_eq!(report["keys"][0]["weight_sat"], 10_000_000_000u64);
+
+    // A newer attestation for the same coin and key replaces the older one
+    // at the publisher and supersedes it in the aggregate.
+    node.mine_blocks(1, BURN);
+    attest(&node, &coin1, "k", "no");
+    assert_eq!(counted(&node, &coin1, "k"), local("no"));
+    let listed = aggregate(&node);
+    assert_eq!(listed["counting"], 2);
+    assert_eq!(listed["held"], 3, "the superseded one is kept for a reorg");
+
+    // The next tip judges them as any other.
+    assert_eq!(report_at_next_tip(&mut node)["counting"], 2);
+    assert_eq!(aggregate(&node)["counting"], 2);
+
+    // Removed from the publisher, it leaves the aggregate.
+    node.rpc_ok("removenapattestation", vec![json!(coin2), json!("k")]);
+    assert_eq!(counted(&node, &coin2, "k"), None);
+    assert_eq!(counted(&node, &coin1, "k"), local("no"));
+    // A report is served again for a while on the same tip; the next tip's
+    // is on the set as it is then.
+    let report = report_at_next_tip(&mut node);
+    assert_eq!(report["counting"], 1);
+    assert_eq!(report["keys"][0]["weight_sat"], 5_000_000_000u64);
+    let export = node.rpc_ok("exportnapsnapshot", vec![json!("both-roles.dat")]);
+    assert_eq!(export["digest"], report["digest"]);
+    let before = aggregate(&node);
+
+    // A restart counts nothing twice and brings nothing back.
+    node.stop();
+    let mut node = TestNode::start_with_datadir(&datadir, rpcport, &flags);
+    let after = aggregate(&node);
+    assert_eq!(after["attestations"], before["attestations"]);
+    assert_eq!(after["held"], before["held"]);
+    assert_eq!(counted(&node, &coin2, "k"), None);
+    assert_eq!(node.rpc_ok("getnapreport", vec![]), report);
+
+    // Removing the rest, superseded attestation and all, empties the set,
+    // and it stays empty.
+    node.rpc_ok("removenapattestation", vec![json!(coin1), json!("k")]);
+    assert_eq!(aggregate(&node)["held"], 0);
+    node.stop();
+    let mut node = TestNode::start_with_datadir(&datadir, rpcport, &flags);
+    assert_eq!(aggregate(&node)["held"], 0);
+    assert_eq!(node.rpc_ok("getnapreport", vec![])["counting"], 0);
+    node.stop();
+    let _ = std::fs::remove_dir_all(&datadir);
 }
 
 /// A `napatt` with one attestation for `outpoint` whose signature signs

@@ -684,6 +684,10 @@ pub struct Config {
     /// active on regtest; satd keeps it behind this switch until Core
     /// releases it. `main` installs it as it does `regtest_bip94`.
     pub regtest_bip54: bool,
+    /// Core's `-test=addrman` (regtest only): a deterministic address book,
+    /// with a fixed slot key and seeded randomness. `main` sets it on the
+    /// peer manager before `peers.dat` is read.
+    pub test_addrman: bool,
     /// `-mocktime=N`: set the mock clock at startup (regtest only).
     pub mocktime: Option<u64>,
     // Mempool policy
@@ -774,9 +778,12 @@ pub struct Config {
     /// `-peersurveyinterval`, to an address drawn uniformly from the address
     /// book, and keep what each peer showed in `peersurvey.dat`. Default
     /// false. satd-only.
+    /// `-altslots` above 0 turns it on unless it was set off (D26).
     pub peersurvey: bool,
+    /// The survey is on only because `-altslots` turned it on.
+    pub peersurvey_implied: bool,
     /// `-peersurveyinterval`: seconds between survey connections. Default
-    /// 60. satd-only.
+    /// 60, or 120 when `-altslots` turned the survey on. satd-only.
     pub peersurveyinterval: u64,
     /// `-peersurveyprobes`: with `-peersurvey`, send the vetted probes on
     /// each survey connection before it closes. Default true. satd-only.
@@ -795,6 +802,10 @@ pub struct Config {
     /// `-crawlliveness`: seconds between liveness checks of a reachable
     /// address.
     pub crawlliveness: u64,
+    /// `-crawlreachablefor`: seconds after its last completed handshake an
+    /// address still counts as reachable; at least `crawlliveness`, which
+    /// is the default.
+    pub crawlreachablefor: u64,
     /// `-crawlmaxage`: seconds past which an answer's entry is ignored.
     pub crawlmaxage: u64,
     /// `-crawlnet`: the networks the crawl may dial, in canonical names;
@@ -838,6 +849,9 @@ pub struct Config {
     /// `-altfillwait`: seconds an alt-slot waits for a match before an
     /// ordinary fallback peer takes it. Default 600.
     pub altfillwait: u64,
+    /// `-altrotate`: hours a matched alt-slot peer holds its slot before
+    /// another matching candidate replaces it. Default 0 (never).
+    pub altrotate: u64,
     /// Bitcoin Core's `-networkactive`: start with P2P networking enabled.
     /// Default true; `-networkactive=0` boots with networking paused (no
     /// inbound accepts, no outbound dials) until `setnetworkactive true`.
@@ -860,6 +874,15 @@ pub struct Config {
     /// surfaces will serve; a busier script is refused. `0` means no
     /// cap. Default 200000 (`node_index::DEFAULT_MAX_HISTORY_ENTRIES`).
     pub addrindexmaxhistory: usize,
+    /// Most distinct subscribed scripthashes every connected block
+    /// recomputes in full; above it, only those the block touched. `0` is
+    /// always the touched ones. Default
+    /// [`node_index::config::DEFAULT_MAX_FULL_RECOMPUTE`].
+    pub addrindexmaxfullrecompute: usize,
+    /// Milliseconds a full recompute spends on the scripthashes the block
+    /// did not touch; the rest continue on the next block. `0` is no limit.
+    /// Default [`node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS`].
+    pub addrindexfullrecomputebudget: u64,
     /// Native Esplora REST server (see `docs/manual/src/native-protocol-surfaces.md`). On by
     /// default; `--esplora=0` disables. Requires `--addressindex=1`.
     pub esplora: bool,
@@ -905,6 +928,42 @@ pub struct Config {
     /// requests in flight and never sees a socket that sends nothing;
     /// this one does. `0` disables the cap.
     pub esplora_max_sockets: usize,
+    /// `-esploraproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Esplora connection and key the per-client limits on it.
+    pub esplora_proxy_protocol: bool,
+    /// `-esploraratelimit`: requests a second per client key (`0` off;
+    /// default 50 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_rate_limit: u32,
+    /// `-esploramaxinflightperclient`: requests in flight per client key
+    /// (`0` off; default 16 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient`: SSE streams per client key (`0` off;
+    /// default 8 with `-esploraproxyprotocol=1`, else 0).
+    pub esplora_max_sse_per_client: usize,
+    /// `-esploraproxybind` (repeatable): extra Esplora listeners that
+    /// require a PROXY protocol header, on loopback addresses only. The
+    /// other listeners are unchanged by them.
+    pub esplora_proxy_binds: Vec<String>,
+    /// `-esploraproxyauth`: `inherit` (the default, the server's auth) or
+    /// `none`, for the `-esploraproxybind` listeners.
+    pub esplora_proxy_auth: esplora_handlers::ProxyBindAuth,
+    /// `-esploraratelimit` on the `-esploraproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (50).
+    pub esplora_proxy_bind_rate_limit: u32,
+    /// `-esploramaxinflightperclient` on the `-esploraproxybind` listeners:
+    /// the explicit value, else the PROXY-on default (16).
+    pub esplora_proxy_bind_max_inflight_per_client: usize,
+    /// `-esploramaxsseperclient` on the `-esploraproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (8).
+    pub esplora_proxy_bind_max_sse_per_client: usize,
+    /// `-broadcastratelimit`: transactions a minute one client key may
+    /// broadcast through Electrum and Esplora together. Local clients
+    /// (loopback, not through a PROXY listener) are exempt. `0` disables.
+    pub broadcast_rate_limit: u32,
+    /// `-broadcastratelimittotal`: transactions a minute all non-local
+    /// clients together may broadcast through Electrum and Esplora. `0`
+    /// disables.
+    pub broadcast_rate_limit_total: u32,
     /// Hard cap on simultaneously-open SSE streams. Separate from
     /// `esplora_max_conns` because the request concurrency layer
     /// does not bound long-lived streaming bodies (review M2). `0`
@@ -934,7 +993,9 @@ pub struct Config {
     /// loopback on port 50001 (Electrum's standard plain-TCP port);
     /// expose via Tor / .onion rather than directly on the LAN per
     /// the operator advice in `docs/manual/src/configuration.md`.
-    pub electrum_bind: String,
+    /// `None` when `-electrumproxybind` is given without `-electrumbind`:
+    /// then no plain listener opens.
+    pub electrum_bind: Option<String>,
     /// Optional TLS bind. When set, `electrum_tls_cert` and
     /// `electrum_tls_key` MUST also be set. Standard Electrum TLS
     /// port is 50002.
@@ -961,6 +1022,28 @@ pub struct Config {
     pub electrum_mtls_client_allow: Vec<String>,
     /// Hard cap on simultaneously-open connections.
     pub electrum_max_conns: usize,
+    /// `-electrummaxconnsperip`: connections one IPv4 address or IPv6 /64
+    /// may hold at once (loopback exempt). `0` disables.
+    pub electrum_max_conns_per_ip: usize,
+    /// `-electrumproxyprotocol`: read a PROXY protocol header at the start
+    /// of every Electrum connection and key the per-client limits on it.
+    pub electrum_proxy_protocol: bool,
+    /// `-electrumratelimit`: requests a second per client key (`0` off;
+    /// default 100 with `-electrumproxyprotocol=1`, else 0).
+    pub electrum_rate_limit: u32,
+    /// `-electrummaxsubsperclient`: scripthash subscriptions per client key
+    /// across its connections (`0` off; default 10000 with
+    /// `-electrumproxyprotocol=1`, else 0).
+    pub electrum_max_subs_per_client: usize,
+    /// `-electrumproxybind` (repeatable): extra Electrum listeners that
+    /// require a PROXY protocol header, on loopback addresses only.
+    pub electrum_proxy_binds: Vec<String>,
+    /// `-electrumratelimit` on the `-electrumproxybind` listeners: the
+    /// explicit value, else the PROXY-on default (100).
+    pub electrum_proxy_bind_rate_limit: u32,
+    /// `-electrummaxsubsperclient` on the `-electrumproxybind` listeners:
+    /// the explicit value, else the PROXY-on default (10000).
+    pub electrum_proxy_bind_max_subs_per_client: usize,
     /// Per-connection scripthash subscription cap.
     pub electrum_max_subs_per_conn: usize,
     /// Per-request timeout (seconds). Wraps the dispatch path
@@ -969,6 +1052,9 @@ pub struct Config {
     /// connection slot indefinitely. A timed-out dispatch returns
     /// `bad_request("request timed out after Ns")` on the wire.
     pub electrum_request_timeout: u64,
+    /// `-electrumidletimeout` (seconds): close a connection that completes
+    /// no request line for this long. `0` leaves idle connections open.
+    pub electrum_idle_timeout: u64,
     /// Max requests in a single JSON-RPC batch line. Excess batches
     /// are rejected with `bad_request`.
     pub electrum_max_batch_requests: usize,
@@ -1179,6 +1265,10 @@ pub struct Config {
     /// per outbound connection so Tor isolates each peer on its own circuit.
     /// Default true; only has effect when `-proxy`/`-onion` is set.
     pub proxyrandomize: bool,
+    /// Bitcoin Core's `-privatebroadcast`: a locally submitted transaction
+    /// is checked, kept out of the mempool and sent only over short-lived
+    /// connections through Tor, each to one random peer. Default false.
+    pub privatebroadcast: bool,
     pub onion: Option<String>,
     pub torcontrol: Option<String>,
     pub torpassword: Option<String>,
@@ -1475,6 +1565,13 @@ pub struct Config {
     /// **unauthenticated and unencrypted**; non-loopback bindings are
     /// rejected unless `events_grpc_allow_remote` is also set.
     pub events_grpc_bind: Option<String>,
+    /// `--events-grpc-local-bind` (repeatable): extra events gRPC listeners
+    /// beside `events_grpc_bind`, serving the same service with the same
+    /// auth and the same server-wide caps, but always plain h2c (never TLS,
+    /// even when `events_grpc_tls_cert` is set) and on loopback addresses
+    /// only. For a gateway or reverse proxy on the same host. Requires
+    /// `events_grpc_bind`.
+    pub events_grpc_local_binds: Vec<String>,
     /// Permit `events_grpc_bind` to point at a non-loopback address.
     /// Default `false`. Operators must enable this explicitly *and*
     /// place the server behind a firewall, mTLS terminator, or auth
@@ -1636,6 +1733,45 @@ impl std::fmt::Debug for Config {
     }
 }
 
+/// A typed setting's value from the config file, through `get` (the
+/// `file_get` lookup in [`Config::load`]): `Ok(None)` when the file does not
+/// set it, an error naming the key and the value when the value does not
+/// parse. Every typed setting reads the file through here; the old
+/// `.and_then(|v| v.parse().ok())` turned `maxmempool=300MB` into the
+/// default without a word.
+fn file_value<T: std::str::FromStr>(
+    key: &str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<T>, String> {
+    match get(key) {
+        None => Ok(None),
+        Some(v) => v.parse().map(Some).map_err(|_| {
+            format!("Error reading configuration file: invalid value {v:?} for {key}")
+        }),
+    }
+}
+
+/// `-maxahead`: a block count, `N%` (stored as the sentinel
+/// `1_000_000_000 + N`, N capped at 100, resolved when the scheduler is
+/// built) or `all` (`u32::MAX`). Anything else is refused rather than read as
+/// the default.
+fn parse_maxahead(raw: &str) -> Result<u32, String> {
+    let invalid = || {
+        format!(
+            "invalid value {raw:?} for maxahead: expected a block count, \
+             a percentage (`N%`) or `all`"
+        )
+    };
+    if raw == "all" {
+        Ok(u32::MAX)
+    } else if let Some(pct) = raw.strip_suffix('%') {
+        let pct: u32 = pct.parse().map_err(|_| invalid())?;
+        Ok(1_000_000_000 + pct.min(100))
+    } else {
+        raw.parse().map_err(|_| invalid())
+    }
+}
+
 /// An integer option read the way Core's `GetArg<int>` reads an oversized
 /// one: a value past `int`'s range saturates to `i32::MAX` / `i32::MIN`
 /// (`LocaleIndependentAtoi`, `src/util/strencodings.h`) instead of failing
@@ -1662,6 +1798,12 @@ fn parse_maxconnections_arg(raw: &str) -> Result<usize, String> {
             .map_err(|_| "-maxconnections must be greater or equal than zero".to_string()),
         None => Err(format!("invalid value '{raw}' for -maxconnections")),
     }
+}
+
+/// `-blockversion` on the command line: Core's `GetIntArg<int>`, so a value
+/// past `int`'s range saturates instead of failing the parse.
+fn parse_blockversion_arg(raw: &str) -> Result<i64, String> {
+    saturating_int_arg(raw).ok_or_else(|| format!("invalid value {raw:?} for blockversion"))
 }
 
 /// Core v32.1's `-maxconnections` cap (bitcoin/bitcoin#35919,
@@ -1830,9 +1972,8 @@ impl Config {
     ///   key can never crash the daemon),
     /// - never panics on operator input.
     ///
-    /// The only side effect is a pair of benign `eprintln!` warnings on a
-    /// malformed `storageprofile`/`consensus` value (it falls back to the
-    /// default). These are idempotent and acceptable; do not add others.
+    /// The only side effects are idempotent `eprintln!` warnings; do not add
+    /// others.
     pub fn from_cli(cli: CliArgs) -> Result<Self, String> {
         // Resolve named profile (if any). Fields from the profile flow
         // through as a lower-priority default: CLI flags always override,
@@ -2128,7 +2269,7 @@ impl Config {
         // Merge: CLI > config file > defaults
         let rpcport = cli
             .rpcport
-            .or_else(|| file_get("rpcport").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcport", &file_get)?)
             .unwrap_or_else(|| default_rpc_port(chain));
 
         // --rpcbind resolution: command line, then config file
@@ -2301,11 +2442,11 @@ impl Config {
         // Defaults match Bitcoin Core (16 / 64).
         let rpc_threads = cli
             .rpcthreads
-            .or_else(|| file_get("rpcthreads").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcthreads", &file_get)?)
             .unwrap_or(16);
         let rpc_workqueue = cli
             .rpcworkqueue
-            .or_else(|| file_get("rpcworkqueue").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcworkqueue", &file_get)?)
             .unwrap_or(64);
 
         // Per-connection request timeout.  Bitcoin Core's libevent surface
@@ -2314,7 +2455,7 @@ impl Config {
         // default).  A value of 0 disables the timeout.
         let rpc_server_timeout_secs: u64 = cli
             .rpcservertimeout
-            .or_else(|| file_get("rpcservertimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcservertimeout", &file_get)?)
             .unwrap_or(30);
         let rpc_server_timeout = if rpc_server_timeout_secs > 0 {
             Some(std::time::Duration::from_secs(rpc_server_timeout_secs))
@@ -2331,7 +2472,7 @@ impl Config {
         // host benefits from more than this many API worker threads.
         let api_threads = cli
             .apithreads
-            .or_else(|| file_get("apithreads").and_then(|v| v.parse().ok()))
+            .or(file_value("apithreads", &file_get)?)
             .unwrap_or_else(default_api_threads)
             .clamp(1, 1024);
 
@@ -2343,7 +2484,7 @@ impl Config {
         // any, replaces the config file's.
         let rpc_readonly_port = cli
             .rpcreadonlyport
-            .or_else(|| file_get("rpcreadonlyport").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlyport", &file_get)?)
             .unwrap_or(8330);
         let rpc_readonly_bind_raw: Vec<String> = if !cli.rpcreadonlybind.is_empty() {
             cli.rpcreadonlybind.clone()
@@ -2387,12 +2528,12 @@ impl Config {
         // Read-only admission budget defaults to the main listener's values.
         let rpc_readonly_threads = cli
             .rpcreadonlythreads
-            .or_else(|| file_get("rpcreadonlythreads").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlythreads", &file_get)?)
             .unwrap_or(rpc_threads)
             .max(1);
         let rpc_readonly_workqueue = cli
             .rpcreadonlyworkqueue
-            .or_else(|| file_get("rpcreadonlyworkqueue").and_then(|v| v.parse().ok()))
+            .or(file_value("rpcreadonlyworkqueue", &file_get)?)
             .unwrap_or(rpc_workqueue);
 
         // Read-only listener TLS + optional mTLS. Independent of the main
@@ -2596,7 +2737,7 @@ impl Config {
             .unwrap_or(false);
         let rpc_tls_handshake_timeout = cli
             .rpctlshandshaketimeout
-            .or_else(|| file_get("rpctlshandshaketimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("rpctlshandshaketimeout", &file_get)?)
             .unwrap_or(10);
 
         // mTLS validation, mirroring the other surfaces.
@@ -2795,7 +2936,7 @@ impl Config {
 
         let port = cli
             .port
-            .or_else(|| file_get("port").and_then(|v| v.parse().ok()))
+            .or(file_value("port", &file_get)?)
             .unwrap_or_else(|| default_p2p_port(chain));
 
         // -bind: every listener the operator asked for. An explicit -bind
@@ -2973,10 +3114,18 @@ impl Config {
         // accepting peers where Core would have taken none.
         let mut maxconnections: usize = cli
             .maxconnections
-            .or_else(|| {
-                file_get("maxconnections")
-                    .and_then(|v| saturating_int_arg(&v))
-                    .map(|n| usize::try_from(n).unwrap_or(0))
+            .or(match file_get("maxconnections") {
+                Some(v) => Some(
+                    saturating_int_arg(&v)
+                        .map(|n| usize::try_from(n).unwrap_or(0))
+                        .ok_or_else(|| {
+                            format!(
+                                "Error reading configuration file: invalid value {v:?} \
+                                 for maxconnections"
+                            )
+                        })?,
+                ),
+                None => None,
             })
             .or(profile_defaults.maxconnections)
             .unwrap_or(node::net::manager::DEFAULT_MAX_PEER_CONNECTIONS);
@@ -3038,6 +3187,18 @@ impl Config {
             noonion,
             listenonion,
         })?;
+        let privatebroadcast = cli
+            .privatebroadcast
+            .or_else(|| file_get("privatebroadcast").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        check_private_broadcast(&PrivateBroadcastInputs {
+            privatebroadcast,
+            reachable: &reachable,
+            proxy: proxy.is_some(),
+            onion: onion.is_some(),
+            noonion,
+            automatic_outbound,
+        })?;
         // DNS seeds answer with IPv4/IPv6 only. Core soft-sets `-dnsseed=0`
         // when `-onlynet` excludes both, and refuses an explicit
         // `-dnsseed=1` (`InitParameterInteraction`, `AppInitMain`).
@@ -3066,7 +3227,7 @@ impl Config {
         // by the time it reaches the `alert_peer_floor` field.
         let alert_peer_floor = cli
             .alert_peer_floor
-            .or_else(|| file_get("alertpeerfloor").and_then(|v| v.parse().ok()))
+            .or(file_value("alertpeerfloor", &file_get)?)
             .unwrap_or_else(|| {
                 if automatic_outbound {
                     node::health::defaults::peer_floor_for(chain, 0)
@@ -3083,14 +3244,14 @@ impl Config {
 
         let assumevalidage = cli
             .assumevalidage
-            .or_else(|| file_get("assumevalidage").and_then(|v| v.parse().ok()))
+            .or(file_value("assumevalidage", &file_get)?)
             .unwrap_or(86400); // default: 24 hours
 
         // `0`, Core's default, is off (`m_stop_at_height && ...`). Taken as
         // a target, it stopped the node at the first block it connected.
         let stopatheight = cli
             .stopatheight
-            .or_else(|| file_get("stopatheight").and_then(|v| v.parse().ok()))
+            .or(file_value("stopatheight", &file_get)?)
             .filter(|&height| height != 0);
 
         // `-testactivationheight=name@height` (Core-compatible, regtest
@@ -3149,12 +3310,12 @@ impl Config {
 
         // `-test=<option>` (Core-compatible, regtest only). Core refuses to
         // start when it is given on another chain, and warns about a name
-        // it does not know. satd has `bip94`, and `bip54` of its own (Core
-        // #35793 has BIP 54 always on for regtest instead): Core's other
-        // options (`addrman`, `reindex_after_failure_noninteractive_yes`) are
-        // refused by name, since accepting and ignoring them would run the
+        // it does not know. satd has `bip94`, `addrman`, and `bip54` of its
+        // own (Core #35793 has BIP 54 always on for regtest instead): Core's
+        // other option (`reindex_after_failure_noninteractive_yes`) is
+        // refused by name, since accepting and ignoring it would run the
         // node differently from what the caller asked for.
-        let (regtest_bip94, regtest_bip54) = {
+        let (regtest_bip94, regtest_bip54, test_addrman) = {
             let mut values: Vec<String> = cli.test.clone();
             values.extend(file_get_all("test"));
             if !values.is_empty() && chain != Chain::Regtest {
@@ -3162,13 +3323,15 @@ impl Config {
             }
             let mut bip94 = false;
             let mut bip54 = false;
+            let mut addrman = false;
             for v in &values {
                 match v.as_str() {
                     "bip94" => bip94 = true,
                     "bip54" => bip54 = true,
-                    "addrman" | "reindex_after_failure_noninteractive_yes" => {
+                    "addrman" => addrman = true,
+                    "reindex_after_failure_noninteractive_yes" => {
                         return Err(format!(
-                            "satd does not support -test={v}; it supports -test=bip94 and -test=bip54 only."
+                            "satd does not support -test={v}; it supports -test=addrman, -test=bip94 and -test=bip54 only."
                         ));
                     }
                     _ => eprintln!(
@@ -3176,7 +3339,7 @@ impl Config {
                     ),
                 }
             }
-            (bip94, bip54)
+            (bip94, bip54, addrman)
         };
 
         // `-vbparams=deployment:start:end[:min_activation_height]`
@@ -3241,9 +3404,7 @@ impl Config {
             }
         };
 
-        let mocktime = cli
-            .mocktime
-            .or_else(|| file_get("mocktime").and_then(|v| v.parse().ok()));
+        let mocktime = cli.mocktime.or(file_value("mocktime", &file_get)?);
 
         // Mempool policy: CLI > config file > defaults
         let mempoolfullrbf = cli
@@ -3255,7 +3416,7 @@ impl Config {
 
         let maxmempool = cli
             .maxmempool
-            .or_else(|| file_get("maxmempool").and_then(|v| v.parse().ok()))
+            .or(file_value("maxmempool", &file_get)?)
             .unwrap_or(300); // MB
         // Core's floor (`CTxMemPool` `Flatten`): room for 40 of the largest
         // cluster (`-limitclustersize`, 101 kvB by default), rounded up to
@@ -3271,7 +3432,7 @@ impl Config {
 
         let quarantinemempool = cli
             .quarantinemempool
-            .or_else(|| file_get("quarantinemempool").and_then(|v| v.parse().ok()))
+            .or(file_value("quarantinemempool", &file_get)?)
             .unwrap_or(50); // MB (matches DEFAULT_QUARANTINE_MEMPOOL_SIZE)
 
         // Transaction-filtering policy file. CLI > file > unset. Absolute paths
@@ -3387,7 +3548,7 @@ impl Config {
         // and the `mempool_datacarrier` functional test passes.
         let datacarriersize = cli
             .datacarriersize
-            .or_else(|| file_get("datacarriersize").and_then(|v| v.parse().ok()))
+            .or(file_value("datacarriersize", &file_get)?)
             .unwrap_or(100_000);
 
         let datacarrier = cli
@@ -3398,13 +3559,13 @@ impl Config {
         let limitancestorcount = cli
             .policy_size_args
             .limitancestorcount
-            .or_else(|| file_get("limitancestorcount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitancestorcount", &file_get)?)
             .unwrap_or(25);
 
         let limitdescendantcount = cli
             .policy_size_args
             .limitdescendantcount
-            .or_else(|| file_get("limitdescendantcount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitdescendantcount", &file_get)?)
             .unwrap_or(25);
 
         // Core clamps rather than defaults: `mempool_args.cpp` errors when the
@@ -3413,7 +3574,7 @@ impl Config {
         let limitclustercount = cli
             .policy_size_args
             .limitclustercount
-            .or_else(|| file_get("limitclustercount").and_then(|v| v.parse().ok()))
+            .or(file_value("limitclustercount", &file_get)?)
             .unwrap_or(node::mempool::policy::MAX_CLUSTER_COUNT);
         if limitclustercount > node::mempool::policy::MAX_CLUSTER_COUNT {
             return Err(format!(
@@ -3424,7 +3585,7 @@ impl Config {
 
         let mempoolexpiry = cli
             .mempoolexpiry
-            .or_else(|| file_get("mempoolexpiry").and_then(|v| v.parse().ok()))
+            .or(file_value("mempoolexpiry", &file_get)?)
             .unwrap_or(336); // hours
 
         let maxtipage = match cli.maxtipage {
@@ -3521,8 +3682,12 @@ impl Config {
         // raise this.
         // Resolved in a helper, to keep `from_cli`'s debug-build stack frame
         // from growing.
-        let (addrindexsubscriptions, addrindexmaxhistory) =
-            resolve_addrindex_limits(cli.addrindex_args, &file_get);
+        let AddrIndexLimits {
+            subscriptions: addrindexsubscriptions,
+            max_history: addrindexmaxhistory,
+            max_full_recompute: addrindexmaxfullrecompute,
+            full_recompute_budget: addrindexfullrecomputebudget,
+        } = resolve_addrindex_limits(cli.addrindex_args, &file_get)?;
 
         // BIP 158 compact-block-filter index + peerblockfilters: see
         // the resolution block below near line 833 (it includes the
@@ -3554,20 +3719,101 @@ impl Config {
         };
         let esplora_request_timeout = cli
             .esplorarequesttimeout
-            .or_else(|| file_get("esplorarequesttimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("esplorarequesttimeout", &file_get)?)
             .unwrap_or(30);
         let esplora_max_conns = cli
             .esploramaxconns
-            .or_else(|| file_get("esploramaxconns").and_then(|v| v.parse().ok()))
+            .or(file_value("esploramaxconns", &file_get)?)
             .unwrap_or(256);
         let esplora_max_sockets = cli
             .esploramaxsockets
-            .or_else(|| file_get("esploramaxsockets").and_then(|v| v.parse().ok()))
+            .or(file_value("esploramaxsockets", &file_get)?)
             .unwrap_or(1024);
         let esplora_sse_max_conns = cli
             .esplorasseconns
-            .or_else(|| file_get("esplorasseconns").and_then(|v| v.parse().ok()))
+            .or(file_value("esplorasseconns", &file_get)?)
             .unwrap_or(esplora_max_conns);
+        // The per-client limits default on behind a PROXY listener, where
+        // every client arrives from the proxy, and off otherwise, so a
+        // listener without one serves as before.
+        let esplora_proxy_protocol = cli
+            .esploraproxyprotocol
+            .or_else(|| file_get("esploraproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        // A `-esploraproxybind` listener is always a PROXY listener, so
+        // its limits take the PROXY-on defaults whatever
+        // `-esploraproxyprotocol` says; the other listeners keep theirs.
+        let esplora_rate_limit_set = cli
+            .esploraratelimit
+            .or(file_value("esploraratelimit", &file_get)?);
+        let esplora_rate_limit = esplora_rate_limit_set.unwrap_or(if esplora_proxy_protocol {
+            esplora_handlers::config::DEFAULT_PROXY_RATE_LIMIT
+        } else {
+            0
+        });
+        let esplora_proxy_bind_rate_limit =
+            esplora_rate_limit_set.unwrap_or(esplora_handlers::config::DEFAULT_PROXY_RATE_LIMIT);
+        let esplora_max_inflight_per_client_set = cli
+            .esploramaxinflightperclient
+            .or(file_value("esploramaxinflightperclient", &file_get)?);
+        let esplora_max_inflight_per_client =
+            esplora_max_inflight_per_client_set.unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT
+            } else {
+                0
+            });
+        let esplora_proxy_bind_max_inflight_per_client = esplora_max_inflight_per_client_set
+            .unwrap_or(esplora_handlers::config::DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT);
+        let esplora_max_sse_per_client_set = cli
+            .esploramaxsseperclient
+            .or(file_value("esploramaxsseperclient", &file_get)?);
+        let esplora_max_sse_per_client =
+            esplora_max_sse_per_client_set.unwrap_or(if esplora_proxy_protocol {
+                esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT
+            } else {
+                0
+            });
+        let esplora_proxy_bind_max_sse_per_client = esplora_max_sse_per_client_set
+            .unwrap_or(esplora_handlers::config::DEFAULT_PROXY_MAX_SSE_PER_CLIENT);
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let esplora_proxy_binds = merge_list(
+            cli.esploraproxybind.clone(),
+            file_get_all("esploraproxybind"),
+            None,
+        );
+        validate_proxy_binds(
+            "esploraproxybind",
+            &esplora_proxy_binds,
+            &[("esplorabind", Some(&esplora_bind))],
+        )?;
+        let esplora_proxy_auth = cli
+            .esploraproxyauth
+            .clone()
+            .or_else(|| file_get("esploraproxyauth"))
+            .map(|s| {
+                s.parse::<esplora_handlers::ProxyBindAuth>()
+                    .map_err(|e| format!("--esploraproxyauth: {e}"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if esplora_proxy_auth == esplora_handlers::ProxyBindAuth::None
+            && esplora_proxy_binds.is_empty()
+        {
+            return Err(
+                "--esploraproxyauth=none requires --esploraproxybind (it sets the auth of \
+                 those listeners only)"
+                    .to_string(),
+            );
+        }
+        let broadcast_rate_limit = cli
+            .broadcastratelimit
+            .or(file_value("broadcastratelimit", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_PER_CLIENT_PER_MIN);
+        let broadcast_rate_limit_total = cli
+            .broadcastratelimittotal
+            .or(file_value("broadcastratelimittotal", &file_get)?)
+            .unwrap_or(node::client_limits::DEFAULT_BROADCAST_TOTAL_PER_MIN);
         let esplora_auth = cli
             .esploraauth
             .or_else(|| file_get("esploraauth"))
@@ -3653,7 +3899,7 @@ impl Config {
         };
         let events_grpc_tls_handshake_timeout = cli
             .events_grpc_tls_handshake_timeout
-            .or_else(|| file_get("eventsgrpctlshandshaketimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("eventsgrpctlshandshaketimeout", &file_get)?)
             .unwrap_or(30);
         // mTLS requires the TLS cert/key and a client CA bundle; a non-empty
         // allowlist is meaningless without an mTLS handshake (no peer cert to
@@ -3712,6 +3958,18 @@ impl Config {
                     .to_string(),
             );
         }
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind`; an address
+        // given twice is refused below.
+        let events_grpc_local_binds = merge_list(
+            cli.events_grpc_local_bind.clone(),
+            file_get_all("eventsgrpclocalbind"),
+            None,
+        );
+        let events_grpc_bind = cli
+            .events_grpc_bind
+            .clone()
+            .or_else(|| file_get("eventsgrpcbind"));
+        validate_events_grpc_local_binds(&events_grpc_local_binds, events_grpc_bind.as_ref())?;
         let streamws_auth = cli
             .streamws_auth
             .or_else(|| file_get("streamwsauth").map(|v| conf_bool(&v)))
@@ -3898,6 +4156,11 @@ impl Config {
                 "--esploratlsbind requires --esploratlscert AND --esploratlskey".to_string(),
             );
         }
+        validate_proxy_binds(
+            "esploraproxybind",
+            &esplora_proxy_binds,
+            &[("esploratlsbind", esplora_tls_bind.as_ref())],
+        )?;
 
         // ── Metrics TLS ──────────────────────────────────────────
         // Same shape and the same partial-config refusals as the Esplora
@@ -3931,10 +4194,8 @@ impl Config {
                 })
                 .collect()
         };
-        let metrics_port_set = cli.metricsport.is_some()
-            || file_get("metricsport")
-                .and_then(|v| v.parse::<u16>().ok())
-                .is_some();
+        let metrics_port_set =
+            cli.metricsport.is_some() || file_value::<u16>("metricsport", &file_get)?.is_some();
         if metrics_tls_bind.is_some() && !metrics_port_set {
             // The TLS listener is an addition to the plain one, never a
             // replacement: without the plain listener the image's
@@ -3966,10 +4227,25 @@ impl Config {
             .electrum
             .or_else(|| file_get("electrum").map(|v| conf_bool(&v)))
             .unwrap_or(false);
+        // CLI and `bitcoin.conf` values add up, as for `-rpcbind` and
+        // `-whitebind`; an address given twice is refused below.
+        let electrum_proxy_binds = merge_list(
+            cli.electrumproxybind.clone(),
+            file_get_all("electrumproxybind"),
+            None,
+        );
+        // With `-electrumproxybind` and no `-electrumbind`, no plain
+        // listener opens: an Electrum server reachable only through its
+        // PROXY listeners (and a TLS one, if set). Otherwise the plain
+        // listener is as before, on its default address unless set.
         let electrum_bind = cli
             .electrumbind
             .or_else(|| file_get("electrumbind"))
-            .unwrap_or_else(|| "127.0.0.1:50001".to_string());
+            .or_else(|| {
+                electrum_proxy_binds
+                    .is_empty()
+                    .then(|| "127.0.0.1:50001".to_string())
+            });
         let electrum_tls_bind = cli.electrumtlsbind.or_else(|| file_get("electrumtlsbind"));
         let electrum_tls_cert = cli
             .electrumtlscert
@@ -4009,31 +4285,74 @@ impl Config {
         // ElectrumConfig::default().
         let electrum_max_conns = cli
             .electrummaxconns
-            .or_else(|| file_get("electrummaxconns").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxconns", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS);
+        let electrum_max_conns_per_ip = cli
+            .electrummaxconnsperip
+            .or(file_value("electrummaxconnsperip", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_MAX_CONNS_PER_IP);
         let electrum_max_subs_per_conn = cli
             .electrummaxsubsperconn
-            .or_else(|| file_get("electrummaxsubsperconn").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxsubsperconn", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_SUBS_PER_CONN);
+        let electrum_proxy_protocol = cli
+            .electrumproxyprotocol
+            .or_else(|| file_get("electrumproxyprotocol").map(|v| conf_bool(&v)))
+            .unwrap_or(false);
+        // As for Esplora: a `-electrumproxybind` listener's limits take
+        // their PROXY-on defaults; the other listeners keep theirs.
+        let electrum_rate_limit_set = cli
+            .electrumratelimit
+            .or(file_value("electrumratelimit", &file_get)?);
+        let electrum_rate_limit = electrum_rate_limit_set.unwrap_or(if electrum_proxy_protocol {
+            electrum_proto::config::DEFAULT_PROXY_RATE_LIMIT
+        } else {
+            0
+        });
+        let electrum_proxy_bind_rate_limit =
+            electrum_rate_limit_set.unwrap_or(electrum_proto::config::DEFAULT_PROXY_RATE_LIMIT);
+        let electrum_max_subs_per_client_set = cli
+            .electrummaxsubsperclient
+            .or(file_value("electrummaxsubsperclient", &file_get)?);
+        let electrum_max_subs_per_client =
+            electrum_max_subs_per_client_set.unwrap_or(if electrum_proxy_protocol {
+                electrum_proto::config::DEFAULT_PROXY_MAX_SUBS_PER_CLIENT
+            } else {
+                0
+            });
+        let electrum_proxy_bind_max_subs_per_client = electrum_max_subs_per_client_set
+            .unwrap_or(electrum_proto::config::DEFAULT_PROXY_MAX_SUBS_PER_CLIENT);
+        validate_proxy_binds(
+            "electrumproxybind",
+            &electrum_proxy_binds,
+            &[
+                ("electrumbind", electrum_bind.as_ref()),
+                ("electrumtlsbind", electrum_tls_bind.as_ref()),
+            ],
+        )?;
         let electrum_request_timeout = cli
             .electrumrequesttimeout
-            .or_else(|| file_get("electrumrequesttimeout").and_then(|v| v.parse().ok()))
+            .or(file_value("electrumrequesttimeout", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_REQUEST_TIMEOUT_SECS);
+        let electrum_idle_timeout = cli
+            .electrumidletimeout
+            .or(file_value("electrumidletimeout", &file_get)?)
+            .unwrap_or(electrum_proto::config::DEFAULT_IDLE_TIMEOUT_SECS);
         let electrum_max_batch_requests = cli
             .electrummaxbatchrequests
-            .or_else(|| file_get("electrummaxbatchrequests").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxbatchrequests", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_BATCH_REQUESTS);
         let electrum_max_reply_bytes = cli
             .electrummaxreplybytes
-            .or_else(|| file_get("electrummaxreplybytes").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxreplybytes", &file_get)?)
             .unwrap_or(electrum_proto::config::DEFAULT_MAX_REPLY_BYTES);
         let electrum_max_broadcast_package_txs = cli
             .electrummaxbroadcastpackagetxs
-            .or_else(|| file_get("electrummaxbroadcastpackagetxs").and_then(|v| v.parse().ok()))
+            .or(file_value("electrummaxbroadcastpackagetxs", &file_get)?)
             .unwrap_or(25);
         let electrum_fee_histogram_ttl = cli
             .electrumfeehistogramttl
-            .or_else(|| file_get("electrumfeehistogramttl").and_then(|v| v.parse().ok()))
+            .or(file_value("electrumfeehistogramttl", &file_get)?)
             .unwrap_or(10);
         let electrum_banner = cli.electrumbanner.or_else(|| file_get("electrumbanner"));
         // A blank override (`electrumservername=` with nothing after it, the
@@ -4158,7 +4477,7 @@ impl Config {
 
         let prune = cli
             .prune
-            .or_else(|| file_get("prune").and_then(|v| v.parse().ok()))
+            .or(file_value("prune", &file_get)?)
             .or(profile_defaults.prune)
             .unwrap_or(0); // 0 = no pruning
         // Core reserves `-prune=1` for *manual* pruning (`blockmanager_args.cpp`
@@ -4413,9 +4732,7 @@ impl Config {
 
         // Parsed here rather than inline below: `statuspage` is validated
         // against it.
-        let metricsport: Option<u16> = cli
-            .metricsport
-            .or_else(|| file_get("metricsport").and_then(|v| v.parse().ok()));
+        let metricsport: Option<u16> = cli.metricsport.or(file_value("metricsport", &file_get)?);
         let statuspage = cli
             .statuspage
             .or_else(|| file_get("statuspage").map(|v| conf_bool(&v)))
@@ -4450,10 +4767,103 @@ impl Config {
         let alt_slots =
             resolve_alt_slots(&cli.alt_slot_args, &file_get, &file_get_all, maxconnections)?;
         let crawl = resolve_crawl(&cli.crawl_args, &file_get, &file_get_all, chain)?;
+        let survey = resolve_survey(&cli.peer_survey_args, &file_get, alt_slots.altslots)?;
         // Literal addresses only here: this runs on every SIGHUP reload
         // too, where a name lookup could stall. Names are compared once, at
         // startup (`Config::check_crawlproxy_tor_names`).
         check_crawlproxy_not_tor(crawl.proxy, proxy.as_deref(), onion.as_deref(), false)?;
+
+        // `-dbcache`: MiB or `auto`. Resolved ahead of the struct below so an
+        // unparsable value, on the command line or in the file, is refused
+        // instead of read as the 450 MiB default.
+        // `-dbcache` (MiB or `auto`) and `-maxahead` (blocks, `N%` or `all`):
+        // resolved ahead of the struct below so an unparsable value is refused
+        // instead of read as the default. The file's value is checked even when
+        // the command line sets the key, as for every other typed setting
+        // ([`file_value`]).
+        // `-storageprofile` and `-consensus` (#1500): a value that names no
+        // profile or engine is refused, on the command line or in the file,
+        // rather than warned about and read as the default.
+        // `-blockversion`: Core reads it as an `int` (`GetIntArg`), so a value
+        // past its range saturates rather than wrapping. The file's value is
+        // checked even when the command line sets the key.
+        let blockversion = {
+            let from_file = file_get("blockversion")
+                .map(|v| {
+                    saturating_int_arg(&v).ok_or_else(|| {
+                        format!(
+                            "Error reading configuration file: invalid value {v:?} \
+                             for blockversion"
+                        )
+                    })
+                })
+                .transpose()?;
+            cli.blockversion.or(from_file)
+        };
+        let storage_profile = {
+            let parse = |raw: &str| {
+                raw.parse::<node::storage::profile::StorageProfile>()
+                    .map_err(|_| {
+                        format!(
+                            "invalid value {raw:?} for storageprofile: expected `ssd` \
+                             (or `nvme`, `fast`) or `hdd` (or `rotational`, `slow`)"
+                        )
+                    })
+            };
+            let from_file = file_get("storageprofile")
+                .map(|v| parse(&v).map_err(|e| format!("Error reading configuration file: {e}")))
+                .transpose()?;
+            match cli.storageprofile.as_deref() {
+                Some(v) => parse(v)?,
+                None => from_file.unwrap_or_default(),
+            }
+        };
+        let consensus = {
+            let parse = |raw: &str| {
+                ConsensusEngine::from_str(raw).ok_or_else(|| {
+                    format!(
+                        "invalid value {raw:?} for consensus: expected `cpp-shadow`, \
+                         `rust-shadow`, `cpp` or `rust`"
+                    )
+                })
+            };
+            let from_file = file_get("consensus")
+                .map(|v| parse(&v).map_err(|e| format!("Error reading configuration file: {e}")))
+                .transpose()?;
+            match cli.consensus.as_deref() {
+                Some(v) => parse(v)?,
+                None => from_file.unwrap_or(ConsensusEngine::CppShadow),
+            }
+        };
+
+        let dbcache_size = {
+            let parse = |raw: &str| {
+                DbCacheSize::parse(raw).ok_or_else(|| {
+                    format!("invalid value {raw:?} for dbcache: expected a size in MiB or `auto`")
+                })
+            };
+            let from_file = file_get("dbcache").map(|v| parse(&v)).transpose()?;
+            match cli.dbcache.as_deref() {
+                Some(v) => parse(v)?,
+                None => match from_file {
+                    Some(size) => size,
+                    None => parse(
+                        &profile_defaults
+                            .dbcache
+                            .map_or_else(|| "450".to_string(), |v| v.to_string()),
+                    )?,
+                },
+            }
+        };
+        let max_ahead = {
+            let from_file = file_get("maxahead")
+                .map(|v| parse_maxahead(&v))
+                .transpose()?;
+            match cli.maxahead.as_deref() {
+                Some(v) => parse_maxahead(v)?,
+                None => from_file.unwrap_or(50_000),
+            }
+        };
 
         Ok(Config {
             chain,
@@ -4518,6 +4928,7 @@ impl Config {
             test_activation_overrides,
             vbparams_testdummy,
             regtest_bip94,
+            test_addrman,
             regtest_bip54,
             mocktime,
             mempoolfullrbf,
@@ -4564,11 +4975,9 @@ impl Config {
                 node::nap::aggregate::DEFAULT_MAX_ATTESTATIONS,
                 &file_get,
             )?,
-            peersurvey: resolve_nap(&cli.peer_survey_args.peersurvey, "peersurvey", &file_get),
-            peersurveyinterval: resolve_survey_interval(
-                &cli.peer_survey_args.peersurveyinterval,
-                &file_get,
-            )?,
+            peersurvey: survey.on,
+            peersurvey_implied: survey.implied,
+            peersurveyinterval: survey.interval,
             peersurveyprobes: cli
                 .peer_survey_args
                 .peersurveyprobes
@@ -4580,6 +4989,7 @@ impl Config {
             crawltorconcurrency: crawl.tor_concurrency,
             crawlrate: crawl.rate,
             crawlliveness: crawl.liveness,
+            crawlreachablefor: crawl.reachable_for,
             crawlmaxage: crawl.max_age,
             crawlnet: crawl.nets,
             crawlbind: crawl.binds,
@@ -4595,12 +5005,15 @@ impl Config {
             altprefer: alt_slots.altprefer,
             altuatrust: alt_slots.altuatrust,
             altfillwait: alt_slots.altfillwait,
+            altrotate: alt_slots.altrotate,
             networkactive,
             txindex,
             addressindex,
             silentpaymentindex,
             addrindexsubscriptions,
             addrindexmaxhistory,
+            addrindexmaxfullrecompute,
+            addrindexfullrecomputebudget,
             esplora,
             esplora_bind,
             esplora_tls_bind,
@@ -4614,6 +5027,17 @@ impl Config {
             esplora_request_timeout,
             esplora_max_conns,
             esplora_max_sockets,
+            esplora_proxy_protocol,
+            esplora_rate_limit,
+            esplora_max_inflight_per_client,
+            esplora_max_sse_per_client,
+            esplora_proxy_binds,
+            esplora_proxy_auth,
+            esplora_proxy_bind_rate_limit,
+            esplora_proxy_bind_max_inflight_per_client,
+            esplora_proxy_bind_max_sse_per_client,
+            broadcast_rate_limit,
+            broadcast_rate_limit_total,
             esplora_sse_max_conns,
             esplora_auth,
             esplora_cookie_file,
@@ -4628,8 +5052,16 @@ impl Config {
             electrum_mtls_client_ca,
             electrum_mtls_client_allow,
             electrum_max_conns,
+            electrum_max_conns_per_ip,
+            electrum_proxy_protocol,
+            electrum_rate_limit,
+            electrum_max_subs_per_client,
+            electrum_proxy_binds,
+            electrum_proxy_bind_rate_limit,
+            electrum_proxy_bind_max_subs_per_client,
             electrum_max_subs_per_conn,
             electrum_request_timeout,
+            electrum_idle_timeout,
             electrum_max_batch_requests,
             electrum_max_reply_bytes,
             electrum_max_broadcast_package_txs,
@@ -4706,15 +5138,13 @@ impl Config {
             maxconnections,
             maxinboundperip: cli
                 .maxinboundperip
-                .or_else(|| file_get("maxinboundperip").and_then(|v| v.parse().ok()))
+                .or(file_value("maxinboundperip", &file_get)?)
                 .unwrap_or(3),
             // Core: `std::clamp(GetIntArg("-inboundrelaypercent", 50), 0, 100)`
             // (v32.1 `init.cpp`).
             inboundrelaypercent: cli
                 .inboundrelaypercent
-                .or_else(|| {
-                    file_get("inboundrelaypercent").and_then(|v| v.trim().parse::<i64>().ok())
-                })
+                .or(file_value::<i64>("inboundrelaypercent", &file_get)?)
                 .map_or(node::net::manager::DEFAULT_INBOUND_RELAY_PERCENT, |n| {
                     n.clamp(0, 100) as usize
                 }),
@@ -4791,15 +5221,15 @@ impl Config {
                 .unwrap_or(true),
             bantime: cli
                 .bantime
-                .or_else(|| file_get("bantime").and_then(|v| v.parse().ok()))
+                .or(file_value("bantime", &file_get)?)
                 .unwrap_or(86400),
             rebroadcastinterval: cli
                 .rebroadcastinterval
-                .or_else(|| file_get("rebroadcastinterval").and_then(|v| v.parse().ok()))
+                .or(file_value("rebroadcastinterval", &file_get)?)
                 .unwrap_or(0),
             broadcastconfirmpeers: cli
                 .broadcastconfirmpeers
-                .or_else(|| file_get("broadcastconfirmpeers").and_then(|v| v.parse().ok()))
+                .or(file_value("broadcastconfirmpeers", &file_get)?)
                 .unwrap_or(1),
             txannouncedelay: resolve_tx_announce_delay(&cli.tx_announce_args, &file_get),
             proxy,
@@ -4807,6 +5237,7 @@ impl Config {
                 .proxyrandomize
                 .or_else(|| file_get("proxyrandomize").map(|v| conf_bool(&v)))
                 .unwrap_or(true),
+            privatebroadcast,
             onion,
             torcontrol,
             torpassword: cli.torpassword.or_else(|| file_get("torpassword")),
@@ -4817,16 +5248,12 @@ impl Config {
             noonion,
             blockmaxweight,
             blockmintxfee,
-            blockversion: cli
-                .blockversion
-                .or_else(|| file_get("blockversion").and_then(|v| v.parse().ok())),
+            blockversion,
             pid: cli.pid.or_else(|| file_get("pid")),
             mcp: cli
                 .mcp
                 .unwrap_or_else(|| file_get("mcp").map(|v| conf_bool(&v)).unwrap_or(false)),
-            mcp_port: cli
-                .mcpport
-                .or_else(|| file_get("mcpport").and_then(|v| v.parse().ok())),
+            mcp_port: cli.mcpport.or(file_value("mcpport", &file_get)?),
             mcp_bind: cli
                 .mcpbind
                 .or_else(|| file_get("mcpbind"))
@@ -4839,130 +5266,67 @@ impl Config {
             mcp_mtls_client_ca,
             mcp_mtls_client_allow,
             mcp_allowed_hosts,
-            dbcache: {
-                // Pre-compute static-partition size: the initial budget that
-                // the coin/rocksdb partition is built from. For Auto we use
-                // the max cap, and the adaptive controller shrinks from there.
-                let raw = cli
-                    .dbcache
-                    .clone()
-                    .or_else(|| file_get("dbcache"))
-                    .or_else(|| profile_defaults.dbcache.map(|v| v.to_string()))
-                    .unwrap_or_else(|| "450".to_string());
-                DbCacheSize::parse(&raw)
-                    .unwrap_or(DbCacheSize::Fixed(450))
-                    .initial_mb()
-            },
-            dbcache_mode: {
-                let raw = cli
-                    .dbcache
-                    .or_else(|| file_get("dbcache"))
-                    .or_else(|| profile_defaults.dbcache.map(|v| v.to_string()))
-                    .unwrap_or_else(|| "450".to_string());
-                DbCacheSize::parse(&raw).unwrap_or(DbCacheSize::Fixed(450))
-            },
+            dbcache: dbcache_size.initial_mb(),
+            dbcache_mode: dbcache_size,
             prefetch_workers: cli
                 .prefetchworkers
-                .or_else(|| file_get("prefetchworkers").and_then(|v| v.parse().ok()))
+                .or(file_value("prefetchworkers", &file_get)?)
                 .unwrap_or_else(|| {
                     std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(4)
                 }),
-            max_ahead: {
-                let raw = cli
-                    .maxahead
-                    .or_else(|| file_get("maxahead"))
-                    .unwrap_or_else(|| "50000".to_string());
-                if raw == "all" {
-                    u32::MAX
-                } else if raw.ends_with('%') {
-                    // Store as a sentinel — will be computed at scheduler creation time
-                    // Values > 1_000_000_000 are percentages encoded as 1_000_000_000 + pct
-                    let pct: u32 = raw.trim_end_matches('%').parse().unwrap_or(100);
-                    1_000_000_000 + pct.min(100)
-                } else {
-                    raw.parse().unwrap_or(50_000)
-                }
-            },
+            max_ahead,
             max_open_files: cli
                 .maxopenfiles
-                .or_else(|| file_get("maxopenfiles").and_then(|v| v.parse().ok()))
+                .or(file_value("maxopenfiles", &file_get)?)
                 .unwrap_or(2048),
-            storage_profile: {
-                let raw = cli
-                    .storageprofile
-                    .clone()
-                    .or_else(|| file_get("storageprofile"))
-                    .unwrap_or_else(|| "ssd".to_string());
-                raw.parse().unwrap_or_else(|e| {
-                    eprintln!("warning: {}, falling back to 'ssd'", e);
-                    node::storage::profile::StorageProfile::default()
-                })
-            },
+            storage_profile,
             rocksdb_background_jobs: cli
                 .rocksdbbackgroundjobs
-                .or_else(|| file_get("rocksdbbackgroundjobs").and_then(|v| v.parse().ok())),
+                .or(file_value("rocksdbbackgroundjobs", &file_get)?),
             rocksdb_subcompactions: cli
                 .rocksdbsubcompactions
-                .or_else(|| file_get("rocksdbsubcompactions").and_then(|v| v.parse().ok())),
-            rocksdb_wal_mb: cli
-                .rocksdbwalmb
-                .or_else(|| file_get("rocksdbwalmb").and_then(|v| v.parse().ok())),
+                .or(file_value("rocksdbsubcompactions", &file_get)?),
+            rocksdb_wal_mb: cli.rocksdbwalmb.or(file_value("rocksdbwalmb", &file_get)?),
             compaction_diag_interval_secs: cli
                 .compactiondiagintervalsecs
-                .or_else(|| file_get("compactiondiagintervalsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("compactiondiagintervalsecs", &file_get)?)
                 .unwrap_or(60),
             ibd_l0_pause_at: cli
                 .ibdl0pauseat
-                .or_else(|| file_get("ibdl0pauseat").and_then(|v| v.parse().ok()))
+                .or(file_value("ibdl0pauseat", &file_get)?)
                 .unwrap_or(64),
             compaction_interval_secs: cli
                 .compactionintervalsecs
-                .or_else(|| file_get("compactionintervalsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("compactionintervalsecs", &file_get)?)
                 .unwrap_or(1800),
             compaction_l0_at: cli
                 .compactionl0at
-                .or_else(|| file_get("compactionl0at").and_then(|v| v.parse().ok()))
+                .or(file_value("compactionl0at", &file_get)?)
                 .unwrap_or(16),
             stall_watchdog_secs: cli
                 .stallwatchdogsecs
-                .or_else(|| file_get("stallwatchdogsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("stallwatchdogsecs", &file_get)?)
                 .unwrap_or(300),
             stall_abort_secs: cli
                 .stallabortsecs
-                .or_else(|| file_get("stallabortsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("stallabortsecs", &file_get)?)
                 .unwrap_or(300),
-            consensus: {
-                let raw = cli
-                    .consensus
-                    .or_else(|| file_get("consensus"))
-                    .unwrap_or_else(|| "cpp-shadow".to_string());
-                ConsensusEngine::from_str(&raw).unwrap_or_else(|| {
-                    eprintln!(
-                        "Warning: unknown consensus engine '{}', using default 'cpp-shadow'",
-                        raw
-                    );
-                    ConsensusEngine::CppShadow
-                })
-            },
+            consensus,
             shadow_queue_size: cli
                 .shadowqueuesize
-                .or_else(|| file_get("shadowqueuesize").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowqueuesize", &file_get)?)
                 .unwrap_or(4_194_304),
             shadow_queue_mb: cli
                 .shadowqueuemb
-                .or_else(|| file_get("shadowqueuemb").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowqueuemb", &file_get)?)
                 .unwrap_or(node::validation::script::DEFAULT_SHADOW_QUEUE_MB),
             shadow_workers: cli
                 .shadowworkers
-                .or_else(|| file_get("shadowworkers").and_then(|v| v.parse().ok()))
+                .or(file_value("shadowworkers", &file_get)?)
                 // --par as fallback for shadow workers (was previously a no-op)
-                .or_else(|| {
-                    cli.par
-                        .or_else(|| file_get("par").and_then(|v| v.parse().ok()))
-                        .filter(|&n| n > 0)
-                })
+                .or(cli.par.or(file_value("par", &file_get)?).filter(|&n| n > 0))
                 .unwrap_or(4),
             server: cli
                 .server
@@ -4990,7 +5354,7 @@ impl Config {
             }),
             max_shutdown_secs: cli
                 .maxshutdownsecs
-                .or_else(|| file_get("maxshutdownsecs").and_then(|v| v.parse().ok()))
+                .or(file_value("maxshutdownsecs", &file_get)?)
                 .unwrap_or(30),
             rpc_default_units: {
                 let raw = cli
@@ -5040,20 +5404,20 @@ impl Config {
                 .or_else(|| file_get("alertfile").map(PathBuf::from)),
             alert_tip_stall_seconds: cli
                 .alert_tip_stall_seconds
-                .or_else(|| file_get("alerttipstallseconds").and_then(|v| v.parse().ok()))
+                .or(file_value("alerttipstallseconds", &file_get)?)
                 .unwrap_or_else(|| node::health::defaults::tip_stall_for(chain)),
             alert_disk_free_mb: cli
                 .alert_disk_free_mb
-                .or_else(|| file_get("alertdiskfreemb").and_then(|v| v.parse().ok()))
+                .or(file_value("alertdiskfreemb", &file_get)?)
                 .unwrap_or(node::health::defaults::DISK_FREE_MB),
             alert_mempool_full_pct: cli
                 .alert_mempool_full_pct
-                .or_else(|| file_get("alertmempoolfullpct").and_then(|v| v.parse().ok()))
+                .or(file_value("alertmempoolfullpct", &file_get)?)
                 .unwrap_or(node::health::defaults::MEMPOOL_FULL_PCT),
             alert_peer_floor,
             alert_reorg_depth: cli
                 .alert_reorg_depth
-                .or_else(|| file_get("alertreorgdepth").and_then(|v| v.parse().ok()))
+                .or(file_value("alertreorgdepth", &file_get)?)
                 .unwrap_or(node::health::defaults::reorg_depth_for(chain)),
             startup_notify: cli
                 .startupnotify
@@ -5067,16 +5431,17 @@ impl Config {
             fast_start_sha256,
             events_node_id: cli.events_node_id.or_else(|| file_get("eventsnodeid")),
             events_region: cli.events_region.or_else(|| file_get("eventsregion")),
-            events_grpc_bind: cli.events_grpc_bind.or_else(|| file_get("eventsgrpcbind")),
+            events_grpc_bind,
+            events_grpc_local_binds,
             events_grpc_allow_remote,
             events_grpc_max_conns: cli
                 .events_grpc_max_conns
-                .or_else(|| file_get("eventsgrpcmaxconns").and_then(|v| v.parse().ok()))
+                .or(file_value("eventsgrpcmaxconns", &file_get)?)
                 .unwrap_or(64),
             events_grpc_auth,
             events_grpc_max_subscriptions: cli
                 .events_grpc_max_subscriptions
-                .or_else(|| file_get("eventsgrpcmaxsubscriptions").and_then(|v| v.parse().ok()))
+                .or(file_value("eventsgrpcmaxsubscriptions", &file_get)?)
                 .unwrap_or(256),
             events_grpc_tls_cert,
             events_grpc_tls_key,
@@ -5089,31 +5454,31 @@ impl Config {
             streamws_auth,
             streamws_max_conns: cli
                 .streamws_max_conns
-                .or_else(|| file_get("streamwsmaxconns").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxconns", &file_get)?)
                 .unwrap_or(256),
             streamws_max_sockets: cli
                 .streamws_max_sockets
-                .or_else(|| file_get("streamwsmaxsockets").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxsockets", &file_get)?)
                 .unwrap_or(1024),
             streamws_max_subscriptions: cli
                 .streamws_max_subscriptions
-                .or_else(|| file_get("streamwsmaxsubscriptions").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxsubscriptions", &file_get)?)
                 .unwrap_or(256),
             streamws_max_message_bytes: cli
                 .streamws_max_message_bytes
-                .or_else(|| file_get("streamwsmaxmessagebytes").and_then(|v| v.parse().ok()))
+                .or(file_value("streamwsmaxmessagebytes", &file_get)?)
                 .unwrap_or(262_144),
             stream_max_resync_blocks: cli
                 .stream_max_resync_blocks
-                .or_else(|| file_get("streammaxresyncblocks").and_then(|v| v.parse().ok()))
+                .or(file_value("streammaxresyncblocks", &file_get)?)
                 .unwrap_or(10_000),
             stream_prefix_min_bits: cli
                 .stream_prefix_min_bits
-                .or_else(|| file_get("streamprefixminbits").and_then(|v| v.parse().ok()))
+                .or(file_value("streamprefixminbits", &file_get)?)
                 .unwrap_or(8),
             stream_prefix_max_bits: cli
                 .stream_prefix_max_bits
-                .or_else(|| file_get("streamprefixmaxbits").and_then(|v| v.parse().ok()))
+                .or(file_value("streamprefixmaxbits", &file_get)?)
                 .unwrap_or(32),
             stream_prevout_meta: {
                 let raw = cli
@@ -5302,6 +5667,7 @@ impl Config {
             },
             "peer_survey": {
                 "enabled": self.peersurvey,
+                "implied_by_altslots": self.peersurvey_implied,
                 "interval_secs": self.peersurveyinterval,
                 "probes": self.peersurveyprobes,
             },
@@ -5343,6 +5709,7 @@ impl Config {
             "tor": {
                 "proxy": self.proxy,
                 "proxyrandomize": self.proxyrandomize,
+                "privatebroadcast": self.privatebroadcast,
                 "onion": self.onion,
                 "control": self.torcontrol,
                 "password": if self.torpassword.is_some() { "(set)" } else { "(none)" },
@@ -5361,7 +5728,7 @@ impl Config {
             },
             "electrum": {
                 "enabled": self.electrum,
-                "bind": if self.electrum { Some(self.electrum_bind.clone()) } else { None },
+                "bind": if self.electrum { self.electrum_bind.clone() } else { None },
                 "tls_bind": if self.electrum { self.electrum_tls_bind.clone() } else { None },
                 "mtls": if self.electrum { Some(self.electrum_mtls) } else { None },
                 "mtls_client_allow_count": if self.electrum {
@@ -5378,12 +5745,19 @@ impl Config {
         });
         // Set apart: more keys inside the macro above pass its recursion
         // limit.
+        if self.esplora {
+            out["esplora"]["proxy_binds"] = serde_json::json!(self.esplora_proxy_binds);
+        }
+        if self.electrum {
+            out["electrum"]["proxy_binds"] = serde_json::json!(self.electrum_proxy_binds);
+        }
         out["crawl"] = serde_json::json!({
             "enabled": self.crawl,
             "concurrency": self.crawlconcurrency,
             "tor_concurrency": self.crawltorconcurrency,
             "rate": self.crawlrate,
             "liveness_secs": self.crawlliveness,
+            "reachable_for_secs": self.crawlreachablefor,
             "max_age_secs": self.crawlmaxage,
             "networks": self.crawlnet,
             "bind": self.crawlbind.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
@@ -5403,6 +5777,7 @@ impl Config {
             "prefer": self.altprefer,
             "ua_trust": self.altuatrust,
             "fill_wait_secs": self.altfillwait,
+            "rotate_hours": self.altrotate,
         });
         out
     }
@@ -6023,7 +6398,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "OPTION",
-        help = "Regtest only: pass a test-only option (repeatable). satd supports bip94 (enforce BIP94 consensus rules) and bip54 (enforce BIP54 consensus rules); matches Core's -test"
+        help = "Regtest only: pass a test-only option (repeatable). satd supports addrman (use deterministic addrman), bip94 (enforce BIP94 consensus rules) and bip54 (enforce BIP54 consensus rules); matches Core's -test"
     )]
     pub test: Vec<String>,
 
@@ -6332,6 +6707,65 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Esplora connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Esplora."
+    )]
+    pub esploraproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests a second per client, with 20 seconds' worth at once; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 50 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploraratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora requests in flight per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 16 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxinflightperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Esplora SSE streams per client; past it 429; loopback exempt without PROXY protocol; 0 disables (default: 8 with --esploraproxyprotocol=1, else 0)"
+    )]
+    pub esploramaxsseperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "ADDR:PORT",
+        help = "Open an extra Esplora listener that requires a PROXY protocol (v1/v2) header on every connection, on a loopback address only, with the per-client limits at their PROXY-on defaults; the other listeners are unchanged (repeat for several)"
+    )]
+    pub esploraproxybind: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "MODE",
+        help = "Auth on the --esploraproxybind listeners: inherit (the server's --esploraauth / --esploraauthbearer) or none (default: inherit)"
+    )]
+    pub esploraproxyauth: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute one client may broadcast through Electrum and Esplora together (a package counts each); loopback exempt without PROXY protocol; 0 disables (default: 30)"
+    )]
+    pub broadcastratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Transactions a minute all non-loopback clients together may broadcast through Electrum and Esplora; 0 disables (default: 300)"
+    )]
+    pub broadcastratelimittotal: Option<u32>,
+
+    #[arg(
+        long,
         value_name = "MODE",
         help = "Esplora authentication: none|cookie|userpass (default: none)"
     )]
@@ -6375,7 +6809,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "ADDR:PORT",
-        help = "Bind the Electrum plain-TCP listener (default: 127.0.0.1:50001)"
+        help = "Bind the Electrum plain-TCP listener (default: 127.0.0.1:50001, or none when --electrumproxybind is given)"
     )]
     pub electrumbind: Option<String>,
 
@@ -6434,6 +6868,44 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
+        help = "Most Electrum connections per IPv4 address or IPv6 /64, loopback exempt; 0 disables (default: 12)"
+    )]
+    pub electrummaxconnsperip: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Read a PROXY protocol (v1/v2) header at the start of every Electrum connection, from loopback only, and apply the per-client limits to the client it names (default: false). For an onion service or reverse proxy in front of Electrum."
+    )]
+    pub electrumproxyprotocol: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Electrum requests a second per client, each request in a batch counted, with 20 seconds' worth at once; loopback exempt without PROXY protocol; 0 disables (default: 100 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrumratelimit: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Scripthash subscriptions per client across its Electrum connections; loopback exempt without PROXY protocol; 0 disables (default: 10000 with --electrumproxyprotocol=1, else 0)"
+    )]
+    pub electrummaxsubsperclient: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "ADDR:PORT",
+        help = "Open an extra Electrum listener that requires a PROXY protocol (v1/v2) header on every connection, on a loopback address only, with the per-client limits at their PROXY-on defaults (repeat for several). Without --electrumbind no plain listener opens."
+    )]
+    pub electrumproxybind: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "N",
         help = "Per-connection scripthash subscription cap (default: 10000)"
     )]
     pub electrummaxsubsperconn: Option<usize>,
@@ -6444,6 +6916,13 @@ pub struct CliArgs {
         help = "Per-request handler timeout for Electrum (default: 30)"
     )]
     pub electrumrequesttimeout: Option<u64>,
+
+    #[arg(
+        long,
+        value_name = "SECS",
+        help = "Close an Electrum connection that sends no request for this long; 0 never closes one (default: 600)"
+    )]
+    pub electrumidletimeout: Option<u64>,
 
     #[arg(
         long,
@@ -6513,8 +6992,8 @@ pub struct CliArgs {
     #[command(flatten)]
     pub policy_size_args: PolicySizeArgs,
 
-    /// `-addrindexsubscriptions` and `-addrindexmaxhistory`, hand-built for
-    /// the same stack-frame reason as [`StratumArgs`].
+    /// `-addrindexsubscriptions`, `-addrindexmaxhistory`,
+    /// `-addrindexmaxfullrecompute` and `-addrindexfullrecomputebudget`, hand-built for the same stack-frame reason as [`StratumArgs`].
     #[command(flatten)]
     pub addrindex_args: AddrIndexArgs,
 
@@ -6850,6 +7329,16 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        value_name = "BOOL",
+        value_parser = parse_bool_arg,
+        num_args = 0..=1,
+        default_missing_value = "1",
+        help = "Broadcast transactions submitted locally (sendrawtransaction, Esplora POST /tx, Electrum broadcast, MCP send_transaction) only over short-lived connections through Tor, without putting them in the mempool first (default: false)"
+    )]
+    pub privatebroadcast: Option<bool>,
+
+    #[arg(
+        long,
         value_name = "ADDR:PORT",
         help = "SOCKS5 proxy for .onion connections (defaults to -proxy)"
     )]
@@ -6912,7 +7401,8 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Override block version to test forking scenarios (regtest only)"
+        help = "Override block version to test forking scenarios (regtest only)",
+        value_parser = parse_blockversion_arg
     )]
     pub blockversion: Option<i64>,
 
@@ -7499,6 +7989,13 @@ pub struct CliArgs {
         help = "host:port to bind the events gRPC streaming server. Loopback bind is unauthenticated by default; a remote bind requires --events-grpc-allow-remote AND either --events-grpc-mtls, or --events-grpc-auth together with --events-grpc-tls-cert/--events-grpc-tls-key. Default: disabled"
     )]
     pub events_grpc_bind: Option<String>,
+
+    #[arg(
+        long = "events-grpc-local-bind",
+        value_name = "ADDR",
+        help = "Open an extra events gRPC listener beside --events-grpc-bind, on a loopback address only, always plain h2c (never TLS), with the same auth and server-wide caps; for a gateway or reverse proxy on the same host. Requires --events-grpc-bind (repeat for several)"
+    )]
+    pub events_grpc_local_bind: Vec<String>,
 
     #[arg(
         long = "events-grpc-allow-remote",
@@ -8654,26 +9151,53 @@ impl clap::FromArgMatches for NapArgs {
     }
 }
 
-/// `-peersurveyinterval`, out of `CliArgs` for the same reason as
-/// [`resolve_nap`]. Whole seconds, at least one; a config-file value that
+/// `-peersurvey` and `-peersurveyinterval` as they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurveyResolved {
+    on: bool,
+    /// On only because `-altslots` is above 0.
+    implied: bool,
+    interval: u64,
+}
+
+/// `-peersurvey` and `-peersurveyinterval`, out of `CliArgs` for the same
+/// reason as [`resolve_nap`]. `-altslots` above 0 turns the survey on unless
+/// `-peersurvey` was set (D26), at [`IMPLIED_SURVEY_INTERVAL_SECS`] unless
+/// `-peersurveyinterval` was set: the alt-slots draw their candidates from
+/// it. The interval is whole seconds, at least one; a config-file value that
 /// is not one is refused, as the command line refuses one.
 #[inline(never)]
-fn resolve_survey_interval(
-    cli: &Option<u64>,
+fn resolve_survey(
+    cli: &PeerSurveyArgs,
     file_get: &dyn Fn(&str) -> Option<String>,
-) -> Result<u64, String> {
-    let secs = match (cli, file_get("peersurveyinterval")) {
-        (Some(n), _) => *n,
+    altslots: usize,
+) -> Result<SurveyResolved, String> {
+    let set = cli
+        .peersurvey
+        .or_else(|| file_get("peersurvey").map(|v| conf_bool(&v)));
+    let implied = set.is_none() && altslots > 0;
+    let on = set.unwrap_or(implied);
+    let interval = match (cli.peersurveyinterval, file_get("peersurveyinterval")) {
+        (Some(n), _) => n,
         (None, Some(v)) => v.trim().parse().map_err(|_| {
             format!("-peersurveyinterval must be a whole number of seconds, not \"{v}\"")
         })?,
+        (None, None) if implied => IMPLIED_SURVEY_INTERVAL_SECS,
         (None, None) => node::net::survey::DEFAULT_INTERVAL_SECS,
     };
-    if secs == 0 {
+    if interval == 0 {
         return Err("-peersurveyinterval must be at least 1 second".to_string());
     }
-    Ok(secs)
+    Ok(SurveyResolved {
+        on,
+        implied,
+        interval,
+    })
 }
+
+/// `-peersurveyinterval`'s default when `-altslots` turned the survey on: a
+/// feeler's pace, one survey connection every two minutes.
+const IMPLIED_SURVEY_INTERVAL_SECS: u64 = 120;
 
 /// `-peerflagpolicy`, the command line over the file. A value other than
 /// `observe` or `evict` is a startup error, as the command line refuses one.
@@ -8704,13 +9228,13 @@ const PEER_SURVEY_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         "peersurvey",
         "BOOL",
         StratumArgKind::Bool,
-        "Survey the network: one short outbound connection at a time to an address drawn uniformly from the address book, recording which implementation each peer runs in peersurvey.dat, which holds peer addresses. See getpeersurvey (default: 0)",
+        "Survey the network: one short outbound connection at a time to an address drawn uniformly from the address book, recording which implementation each peer runs in peersurvey.dat, which holds peer addresses. See getpeersurvey (default: 0, or 1 with -altslots above 0)",
     ),
     (
         "peersurveyinterval",
         "SECS",
         StratumArgKind::U64,
-        "With -peersurvey, seconds between survey connections (default: 60)",
+        "With -peersurvey, seconds between survey connections (default: 60, or 120 when -altslots turned the survey on)",
     ),
     (
         "peersurveyprobes",
@@ -8771,6 +9295,7 @@ pub struct CrawlArgs {
     pub crawltorconcurrency: Option<usize>,
     pub crawlrate: Option<u64>,
     pub crawlliveness: Option<u64>,
+    pub crawlreachablefor: Option<u64>,
     pub crawlmaxage: Option<u64>,
     pub crawlnet: Vec<String>,
     pub crawlbind: Vec<String>,
@@ -8812,6 +9337,12 @@ const CRAWL_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         "SECS",
         StratumArgKind::U64,
         "With -crawl, seconds between handshake-only checks of a reachable address, at least 7200 (default: 7200)",
+    ),
+    (
+        "crawlreachablefor",
+        "SECS",
+        StratumArgKind::U64,
+        "With -crawl, seconds after its last completed handshake an address still counts as reachable, at least -crawlliveness (default: -crawlliveness)",
     ),
     (
         "crawlmaxage",
@@ -8899,6 +9430,7 @@ impl clap::FromArgMatches for CrawlArgs {
             crawltorconcurrency: m.remove_one("crawltorconcurrency"),
             crawlrate: m.remove_one("crawlrate"),
             crawlliveness: m.remove_one("crawlliveness"),
+            crawlreachablefor: m.remove_one("crawlreachablefor"),
             crawlmaxage: m.remove_one("crawlmaxage"),
             crawlnet: list(m, "crawlnet"),
             crawlbind: list(m, "crawlbind"),
@@ -8928,6 +9460,7 @@ struct CrawlSettings {
     tor_concurrency: usize,
     rate: u32,
     liveness: u64,
+    reachable_for: u64,
     max_age: u64,
     nets: Vec<String>,
     binds: Vec<std::net::IpAddr>,
@@ -8942,7 +9475,8 @@ struct CrawlSettings {
 /// `-crawl` and its options. Each limit is refused past its ceiling
 /// (concurrency 256, rate 100 a second), which no option lifts; the
 /// liveness interval below two hours (more than 14 sessions a target a
-/// day), a `-crawlnet` that names a network the crawl never dials, two
+/// day), a reachable window shorter than the liveness interval (a node
+/// would leave the reachable set before its recheck is due), a `-crawlnet` that names a network the crawl never dials, two
 /// `-crawlbind` addresses of one family, a `-crawlproxy` that is not an IP
 /// address and port, a `-crawlseed` that is not an IP address or onion, and
 /// a `-crawluacomment` that cannot go in a user agent are refused too. Command-line lists replace the config file's.
@@ -8998,6 +9532,19 @@ fn resolve_crawl(
         crawl::MIN_LIVENESS_SECS,
         u64::from(u32::MAX),
     )?;
+    let reachable_for = number(
+        cli.crawlreachablefor,
+        "crawlreachablefor",
+        liveness,
+        0,
+        u64::from(u32::MAX),
+    )?;
+    if reachable_for < liveness {
+        return Err(format!(
+            "-crawlreachablefor={reachable_for} is shorter than -crawlliveness={liveness}: \
+             a reachable node would leave the reachable set before its recheck is due"
+        ));
+    }
     let max_age = number(
         cli.crawlmaxage,
         "crawlmaxage",
@@ -9108,6 +9655,7 @@ fn resolve_crawl(
         tor_concurrency,
         rate,
         liveness,
+        reachable_for,
         max_age,
         nets,
         binds,
@@ -9219,6 +9767,7 @@ impl Config {
                 self.crawlrate,
             ),
             liveness_secs: self.crawlliveness,
+            reachable_for_secs: Some(self.crawlreachablefor),
             max_age_secs: self.crawlmaxage,
             networks,
             bind_v4: self.crawlbind.iter().find_map(|ip| match ip {
@@ -9253,8 +9802,8 @@ impl Config {
 }
 
 /// `-maxoutboundfullrelay`, `-enable-dangerously-large-outbound-peer-limit`,
-/// `-altslots`, `-altprefer`, `-altuatrust` and `-altfillwait` (see
-/// [`CliArgs::alt_slot_args`]).
+/// `-altslots`, `-altprefer`, `-altuatrust`, `-altfillwait` and
+/// `-altrotate` (see [`CliArgs::alt_slot_args`]).
 #[derive(Debug, Clone, Default)]
 pub struct AltSlotArgs {
     pub maxoutboundfullrelay: Option<usize>,
@@ -9263,6 +9812,7 @@ pub struct AltSlotArgs {
     pub altprefer: Vec<String>,
     pub altuatrust: Option<String>,
     pub altfillwait: Option<u64>,
+    pub altrotate: Option<u64>,
 }
 
 const ALT_SLOT_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
@@ -9302,6 +9852,12 @@ const ALT_SLOT_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         StratumArgKind::U64,
         "Seconds an alt-slot waits for a matching peer before an ordinary peer fills it, until a match turns up (default: 600)",
     ),
+    (
+        "altrotate",
+        "HOURS",
+        StratumArgKind::U64,
+        "Hours a matched alt-slot peer keeps its slot before another matching peer replaces it, connected before the old one is dropped; with no other match the peer keeps it. 0 never rotates (default: 0)",
+    ),
 ];
 
 impl clap::Args for AltSlotArgs {
@@ -9333,6 +9889,7 @@ impl clap::FromArgMatches for AltSlotArgs {
                 .unwrap_or_default(),
             altuatrust: m.remove_one("altuatrust"),
             altfillwait: m.remove_one("altfillwait"),
+            altrotate: m.remove_one("altrotate"),
         })
     }
 
@@ -9354,6 +9911,7 @@ struct AltSlotSettings {
     altprefer: Vec<String>,
     altuatrust: String,
     altfillwait: u64,
+    altrotate: u64,
 }
 
 /// `-maxoutboundfullrelay` and the alt-slot options, the command line over
@@ -9418,6 +9976,20 @@ fn resolve_alt_slots(
             .map_err(|_| format!("-altfillwait must be a whole number of seconds, not \"{v}\""))?,
         (None, None) => altslots::DEFAULT_ALT_FILL_WAIT_SECS,
     };
+    let altrotate = match (cli.altrotate, file_get("altrotate")) {
+        (Some(n), _) => n,
+        (None, Some(v)) => v
+            .trim()
+            .parse()
+            .map_err(|_| format!("-altrotate must be a whole number of hours, not \"{v}\""))?,
+        (None, None) => 0,
+    };
+    if altrotate > altslots::MAX_ALT_ROTATE_HOURS {
+        return Err(format!(
+            "-altrotate={altrotate} is above {} hours",
+            altslots::MAX_ALT_ROTATE_HOURS
+        ));
+    }
     Ok(AltSlotSettings {
         maxoutboundfullrelay,
         dangerous_outbound_limit,
@@ -9425,6 +9997,7 @@ fn resolve_alt_slots(
         altprefer,
         altuatrust,
         altfillwait,
+        altrotate,
     })
 }
 
@@ -9447,6 +10020,7 @@ impl Config {
             altslots::UaTrust::parse(&self.altuatrust).unwrap_or_default(),
             std::time::Duration::from_secs(self.altfillwait),
         )
+        .with_rotate(std::time::Duration::from_secs(self.altrotate * 3600))
     }
 }
 
@@ -9455,6 +10029,8 @@ impl Config {
 pub struct AddrIndexArgs {
     pub addrindexsubscriptions: Option<usize>,
     pub addrindexmaxhistory: Option<usize>,
+    pub addrindexmaxfullrecompute: Option<usize>,
+    pub addrindexfullrecomputebudget: Option<u64>,
 }
 
 const ADDRINDEX_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
@@ -9469,6 +10045,18 @@ const ADDRINDEX_ARG_SPECS: &[(&str, &str, StratumArgKind, &str)] = &[
         "N",
         StratumArgKind::Usize,
         "Refuse Electrum and Esplora queries for a script with more than N transactions; 0 = no cap (default: 200000)",
+    ),
+    (
+        "addrindexmaxfullrecompute",
+        "N",
+        StratumArgKind::Usize,
+        "Recompute every subscribed script on each block while at most N are subscribed; above that, only the scripts the block touched; 0 = always only those (default: 1000)",
+    ),
+    (
+        "addrindexfullrecomputebudget",
+        "MS",
+        StratumArgKind::U64,
+        "Milliseconds per block for recomputing the subscribed scripts the block did not touch; the rest continue on the next block; 0 = no limit (default: 2000)",
     ),
 ];
 
@@ -9494,6 +10082,8 @@ impl clap::FromArgMatches for AddrIndexArgs {
         Ok(Self {
             addrindexsubscriptions: m.remove_one("addrindexsubscriptions"),
             addrindexmaxhistory: m.remove_one("addrindexmaxhistory"),
+            addrindexmaxfullrecompute: m.remove_one("addrindexmaxfullrecompute"),
+            addrindexfullrecomputebudget: m.remove_one("addrindexfullrecomputebudget"),
         })
     }
 
@@ -9856,22 +10446,66 @@ fn resolve_rpc_whitelist(
     Ok(node::rpc::whitelist::RpcWhitelist::new(&entries, default))
 }
 
-/// Resolve `-addrindexsubscriptions` and `-addrindexmaxhistory` from CLI
+/// A whole number from the command line, else the config file, else
+/// `default`. A file value that is not one is an error, an empty value
+/// included: 0 can mean something an operator did not ask for.
+fn file_whole_number<T: std::str::FromStr>(
+    cli: Option<T>,
+    key: &str,
+    default: T,
+    file_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<T, String> {
+    match (cli, file_get(key)) {
+        (Some(n), _) => Ok(n),
+        (None, Some(v)) => v
+            .parse()
+            .map_err(|_| format!("invalid {key} {v:?}: expected a non-negative integer")),
+        (None, None) => Ok(default),
+    }
+}
+
+/// The address-index limits, resolved.
+struct AddrIndexLimits {
+    subscriptions: usize,
+    max_history: usize,
+    max_full_recompute: usize,
+    full_recompute_budget: u64,
+}
+
+/// Resolve `-addrindexsubscriptions`, `-addrindexmaxhistory`,
+/// `-addrindexmaxfullrecompute` and `-addrindexfullrecomputebudget` from CLI
 /// then config file.
 #[inline(never)]
 fn resolve_addrindex_limits(
     cli: AddrIndexArgs,
     file_get: &dyn Fn(&str) -> Option<String>,
-) -> (usize, usize) {
+) -> Result<AddrIndexLimits, String> {
     let subscriptions = cli
         .addrindexsubscriptions
-        .or_else(|| file_get("addrindexsubscriptions").and_then(|v| v.parse().ok()))
+        .or(file_value("addrindexsubscriptions", &file_get)?)
         .unwrap_or(node_index::config::DEFAULT_MAX_SUBSCRIPTIONS);
     let max_history = cli
         .addrindexmaxhistory
-        .or_else(|| file_get("addrindexmaxhistory").and_then(|v| v.parse().ok()))
+        .or(file_value("addrindexmaxhistory", &file_get)?)
         .unwrap_or(node_index::DEFAULT_MAX_HISTORY_ENTRIES);
-    (subscriptions, max_history)
+    let max_full_recompute = file_whole_number(
+        cli.addrindexmaxfullrecompute,
+        "addrindexmaxfullrecompute",
+        node_index::config::DEFAULT_MAX_FULL_RECOMPUTE,
+        file_get,
+    )?;
+    let full_recompute_budget = file_whole_number(
+        cli.addrindexfullrecomputebudget,
+        "addrindexfullrecomputebudget",
+        node_index::config::DEFAULT_FULL_RECOMPUTE_BUDGET_MS,
+        file_get,
+    )?;
+    Ok(AddrIndexLimits {
+        subscriptions,
+        max_history,
+        max_full_recompute,
+        full_recompute_budget,
+    })
 }
 
 /// Resolve `-cmpctblockprefill` and `-cmpctblockprefillbytes` from CLI then
@@ -9956,7 +10590,7 @@ fn resolve_stratum(
     };
     let stratum_max_conns = cli
         .stratummaxconns
-        .or_else(|| file_get("stratummaxconns").and_then(|v| v.parse().ok()))
+        .or(file_value("stratummaxconns", &file_get)?)
         .unwrap_or(64);
     let stratum_allow_plaintext_remote = cli
         .stratumallowplaintextremote
@@ -9968,7 +10602,7 @@ fn resolve_stratum(
         .or_else(|| file_get("stratumv2key").map(std::path::PathBuf::from));
     let stratum_v2_max_channels = cli
         .stratumv2maxchannels
-        .or_else(|| file_get("stratumv2maxchannels").and_then(|v| v.parse().ok()))
+        .or(file_value("stratumv2maxchannels", &file_get)?)
         .unwrap_or(16);
     let stratum_v2_jd = cli
         .stratumv2jd
@@ -10168,6 +10802,7 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "fixedseeds",
     "listenonion",
     "proxyrandomize",
+    "privatebroadcast",
     "txannouncedelay",
     "txindex",
     "addressindex",
@@ -10192,9 +10827,11 @@ const NEGATABLE_BOOL_FLAGS: &[&str] = &[
     "networkactive",
     "esplora",
     "esploramtls",
+    "esploraproxyprotocol",
     "esploraauthbearer",
     "electrum",
     "electrummtls",
+    "electrumproxyprotocol",
     "rpcmtls",
     "rpcdisableauth",
     "rpcauthbearer",
@@ -10250,6 +10887,53 @@ fn parse_minimum_chain_work(value: &str) -> Result<[u8; 32], String> {
     let mut work = [0u8; 32];
     hex::decode_to_slice(&padded, &mut work).map_err(|_| err())?;
     Ok(work)
+}
+
+/// What [`check_private_broadcast`] reads.
+struct PrivateBroadcastInputs<'a> {
+    privatebroadcast: bool,
+    reachable: &'a node::net::reachable::ReachableNets,
+    proxy: bool,
+    onion: bool,
+    noonion: bool,
+    automatic_outbound: bool,
+}
+
+/// Core's startup refusals for `-privatebroadcast` (`AppInitMain`,
+/// `src/init.cpp`), in Core's words.
+///
+/// - Onion must be reachable: allowed by `-onlynet` and with a proxy that
+///   reaches it (`-onion`, or `-proxy` without `-onion=0`). Core also
+///   accepts `-listenonion` alone, since its Tor controller can supply the
+///   proxy later; satd's does not, so `-listenonion` alone is refused here
+///   too. satd has no I2P, so Tor is the only private network.
+/// - `-connect` is refused: private broadcast opens its own connections.
+///
+/// With `-proxyrandomize=0` Core warns that the circuits may be correlated;
+/// satd does not, because it gives every private broadcast connection
+/// credentials of its own whatever `-proxyrandomize` says.
+fn check_private_broadcast(i: &PrivateBroadcastInputs<'_>) -> Result<(), String> {
+    if !i.privatebroadcast {
+        return Ok(());
+    }
+    let onion_proxy = i.onion || (i.proxy && !i.noonion);
+    if !(i.reachable.onion && onion_proxy) {
+        return Err(
+            "Private broadcast of own transactions requested (-privatebroadcast), but none of Tor \
+             or I2P networks is reachable"
+                .to_string(),
+        );
+    }
+    if !i.automatic_outbound {
+        return Err(
+            "Private broadcast of own transactions requested (-privatebroadcast), but -connect is \
+             also configured. They are incompatible because the private broadcast needs to open \
+             new connections to randomly chosen Tor or I2P peers. Consider using \
+             -maxconnections=0 -addnode=... instead"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// What [`resolve_reachable`] reads.
@@ -10342,6 +11026,108 @@ fn resolve_reachable(
     Ok(nets)
 }
 
+/// Check `--events-grpc-local-bind` values: each an `addr:port` on a
+/// loopback address, none repeated, none the same as `--events-grpc-bind`
+/// (`main`), and only with `main` set. A local listener is plain h2c, so one
+/// off loopback would expose an unencrypted stream (and any bearer token
+/// sent on it) to the network; that is refused, not warned about.
+fn validate_events_grpc_local_binds(binds: &[String], main: Option<&String>) -> Result<(), String> {
+    if binds.is_empty() {
+        return Ok(());
+    }
+    if main.is_none() {
+        return Err(
+            "--events-grpc-local-bind requires --events-grpc-bind (it adds a listener beside \
+             that one). For a loopback-only events gRPC server, set --events-grpc-bind to a \
+             loopback address instead."
+                .to_string(),
+        );
+    }
+    let main_addr = main.and_then(|m| m.parse::<SocketAddr>().ok());
+    let mut seen: Vec<SocketAddr> = Vec::with_capacity(binds.len());
+    for raw in binds {
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            format!(
+                "invalid --events-grpc-local-bind {raw:?}: {e}. Use [host]:port notation for IPv6."
+            )
+        })?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} is not a loopback address. A local listener is \
+                 plain h2c with no TLS; bind it to 127.0.0.1 or [::1], and use \
+                 --events-grpc-bind with TLS for remote clients."
+            ));
+        }
+        // Port 0 asks the OS for a free port, so it never clashes.
+        if addr.port() == 0 {
+            continue;
+        }
+        let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if seen.contains(&canonical) {
+            return Err(format!("--events-grpc-local-bind={raw} is given twice"));
+        }
+        // The same address, or the same port under a wildcard main bind
+        // (0.0.0.0 or [::], which also takes loopback), would fail later at
+        // bind time with a vaguer error.
+        let overlaps_main = main_addr.is_some_and(|m| {
+            let (mi, ai) = (m.ip().to_canonical(), addr.ip().to_canonical());
+            m.port() == addr.port() && (mi == ai || mi.is_unspecified())
+        });
+        if overlaps_main {
+            return Err(format!(
+                "--events-grpc-local-bind={raw} overlaps --events-grpc-bind (same address, or \
+                 the same port under a wildcard bind); a local listener needs a port of its own"
+            ));
+        }
+        seen.push(canonical);
+    }
+    Ok(())
+}
+
+/// Check `-esploraproxybind` / `-electrumproxybind` values (`flag`): each
+/// an `addr:port` on a loopback address, none repeated, none the same as
+/// one of the server's other listeners (`others`, by flag name). A PROXY
+/// listener admits only loopback peers (the local proxy or Tor daemon), so
+/// one bound to any other address would refuse every connection while
+/// looking open; that is refused here rather than warned about.
+fn validate_proxy_binds(
+    flag: &str,
+    binds: &[String],
+    others: &[(&str, Option<&String>)],
+) -> Result<(), String> {
+    let mut seen: Vec<SocketAddr> = Vec::with_capacity(binds.len());
+    for raw in binds {
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            format!("invalid --{flag} {raw:?}: {e}. Use [host]:port notation for IPv6.")
+        })?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "--{flag}={raw} is not a loopback address. A PROXY listener admits only \
+                 loopback peers (the local proxy or Tor daemon); bind it to 127.0.0.1 or [::1]."
+            ));
+        }
+        // Port 0 asks the OS for a free port, so it never clashes.
+        if addr.port() == 0 {
+            continue;
+        }
+        if seen.contains(&addr) {
+            return Err(format!("--{flag}={raw} is given twice"));
+        }
+        for (other_flag, other) in others {
+            if let Some(other) = other
+                && other.parse::<SocketAddr>().ok() == Some(addr)
+            {
+                return Err(format!(
+                    "--{flag}={raw} is the same address as --{other_flag}; a PROXY listener \
+                     needs an address of its own"
+                ));
+            }
+        }
+        seen.push(addr);
+    }
+    Ok(())
+}
+
 pub fn normalize_args(args: Vec<String>) -> Vec<String> {
     // Translate index-control aliases first so the rest of the
     // pipeline sees the canonical `--addressindex` form.
@@ -10421,6 +11207,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "crawltorconcurrency",
         "crawlrate",
         "crawlliveness",
+        "crawlreachablefor",
         "crawlmaxage",
         "crawlnet",
         "crawlbind",
@@ -10436,6 +11223,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "altprefer",
         "altuatrust",
         "altfillwait",
+        "altrotate",
         "minrelaytxfee",
         "dustrelayfee",
         "datacarriersize",
@@ -10459,6 +11247,8 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "silentpaymentindex",
         "addrindexsubscriptions",
         "addrindexmaxhistory",
+        "addrindexmaxfullrecompute",
+        "addrindexfullrecomputebudget",
         "esplora",
         "esplorabind",
         "esploratlsbind",
@@ -10473,6 +11263,14 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "esploramaxconns",
         "esplorasseconns",
         "esploramaxsockets",
+        "esploraproxyprotocol",
+        "esploraratelimit",
+        "esploramaxinflightperclient",
+        "esploramaxsseperclient",
+        "esploraproxybind",
+        "esploraproxyauth",
+        "broadcastratelimit",
+        "broadcastratelimittotal",
         "esploraauth",
         "esploraauthbearer",
         "esploracookiefile",
@@ -10486,8 +11284,14 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "electrummtlsclientca",
         "electrummtlsclientallow",
         "electrummaxconns",
+        "electrummaxconnsperip",
+        "electrumproxyprotocol",
+        "electrumratelimit",
+        "electrummaxsubsperclient",
+        "electrumproxybind",
         "electrummaxsubsperconn",
         "electrumrequesttimeout",
+        "electrumidletimeout",
         "electrummaxbatchrequests",
         "electrummaxreplybytes",
         "electrummaxbroadcastpackagetxs",
@@ -10551,6 +11355,7 @@ pub fn normalize_args(args: Vec<String>) -> Vec<String> {
         "txannouncedelay",
         "proxy",
         "proxyrandomize",
+        "privatebroadcast",
         "onion",
         "torcontrol",
         "torpassword",
@@ -10880,6 +11685,10 @@ pub fn filter_unsupported_core_cli_args(
     Ok((kept, warnings))
 }
 
+/// The `bitcoin.conf` sections satd reads: each network's [`Chain::chain_name`].
+/// A key qualified with one of these (`regtest.rpcport=`) belongs to it.
+const NETWORK_SECTIONS: &[&str] = &["main", "test", "testnet4", "testnet5", "signet", "regtest"];
+
 /// Trim a `bitcoin.conf` line, key or value the way Bitcoin Core does
 /// (`TrimString(str, " \t\r\n")` in src/common/config.cpp): spaces, tabs,
 /// CRs and LFs only, not every Unicode whitespace character.
@@ -10935,14 +11744,25 @@ impl ConfigFile {
                 continue;
             }
 
-            // Key=value or bare key
-            let (key, value) = if let Some(eq_pos) = trimmed.find('=') {
-                let k = trim_conf_whitespace(&trimmed[..eq_pos]).to_string();
-                let v = trim_conf_whitespace(&trimmed[eq_pos + 1..]).to_string();
-                (k, v)
-            } else {
-                (trimmed.to_string(), "1".to_string())
+            // `key=value`. A line without `=` is a parse error, as in Core's
+            // GetConfigOptions; it used to be read as `key=1`, which made a
+            // bare `maxmempool` a 1 MB mempool. Core's hint for a `no…` line
+            // is kept word for word.
+            let Some(eq_pos) = trimmed.find('=') else {
+                let mut err = format!(
+                    "Error reading configuration file: parse error on line {line_no}: {trimmed}"
+                );
+                // Core's hint here is `use no<key>=1`, which satd's file does
+                // not take (no `no` negation in the file): point at `<key>=0`.
+                if let Some(base) = trimmed.strip_prefix("no").filter(|b| !b.is_empty()) {
+                    err.push_str(&format!(
+                        ", if you intended to specify a negated option, use {base}=0 instead"
+                    ));
+                }
+                return Err(err);
             };
+            let key = trim_conf_whitespace(&trimmed[..eq_pos]).to_string();
+            let value = trim_conf_whitespace(&trimmed[eq_pos + 1..]).to_string();
 
             // Core refuses a `#` on an rpcpassword line rather than guess
             // whether it starts a comment or belongs to the password. Its
@@ -10953,6 +11773,29 @@ impl ConfigFile {
                      in rpcpassword can be ambiguous and should be avoided"
                 ));
             }
+
+            // A network-qualified key outside a section (`regtest.rpcport=`)
+            // means the key inside that section, as in Core, where a section
+            // header only prefixes `<section>.` to the keys under it and
+            // `InterpretKey` (common/args.cpp) splits the name at its first
+            // `.`. Inside a section the prefix comes on top of the section's,
+            // so Core reads `[main]` + `regtest.rpcport=` as the key
+            // `regtest.rpcport` and refuses it as unknown; so does satd, below.
+            // Every check from here on is on the key without its prefix. A
+            // key qualified for another network lands in that network's
+            // section and is never read on this one. Only a network's name
+            // is split off: Core takes any prefix and only warns about an
+            // unknown one ("Section [regetst] is not recognized"), but a
+            // typo'd prefix would make the key silently unread, so here
+            // `regetst.rpcport` stays one key and is refused as unknown.
+            let (scope, key) = match (&current_section, key.split_once('.')) {
+                (None, Some((prefix, rest))) if NETWORK_SECTIONS.contains(&prefix) => {
+                    (Some(prefix.to_string()), rest.to_string())
+                }
+                // A leading `.` names the default section, as in Core.
+                (None, Some(("", rest))) => (None, rest.to_string()),
+                _ => (current_section.clone(), key),
+            };
 
             // Accept Bitcoin Core's hyphenated `reindex-chainstate` config
             // spelling — Core's own conf-file key is hyphenated, so a
@@ -11012,8 +11855,8 @@ impl ConfigFile {
                 }
             }
 
-            let map = match &current_section {
-                Some(section) => file.sections.entry(section.clone()).or_default(),
+            let map = match scope {
+                Some(section) => file.sections.entry(section).or_default(),
                 None => &mut file.global,
             };
             map.entry(key).or_default().push(value);
@@ -11244,6 +12087,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     // Proxy / Tor
     "proxy",
     "proxyrandomize",
+    "privatebroadcast",
     "onion",
     "torcontrol",
     "torpassword",
@@ -11263,6 +12107,8 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "silentpaymentindex",
     "addrindexsubscriptions",
     "addrindexmaxhistory",
+    "addrindexmaxfullrecompute",
+    "addrindexfullrecomputebudget",
     "blockfilterindex",
     "coinstatsindex",
     "txospenderindex",
@@ -11304,6 +12150,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "crawltorconcurrency",
     "crawlrate",
     "crawlliveness",
+    "crawlreachablefor",
     "crawlmaxage",
     "crawlnet",
     "crawlbind",
@@ -11319,6 +12166,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "altprefer",
     "altuatrust",
     "altfillwait",
+    "altrotate",
     "networkactive",
     // Esplora
     "esplora",
@@ -11335,6 +12183,14 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "esploramaxconns",
     "esplorasseconns",
     "esploramaxsockets",
+    "esploraproxyprotocol",
+    "esploraratelimit",
+    "esploramaxinflightperclient",
+    "esploramaxsseperclient",
+    "esploraproxybind",
+    "esploraproxyauth",
+    "broadcastratelimit",
+    "broadcastratelimittotal",
     "esploraauth",
     "esploraauthbearer",
     "esploracookiefile",
@@ -11349,8 +12205,14 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "electrummtlsclientca",
     "electrummtlsclientallow",
     "electrummaxconns",
+    "electrummaxconnsperip",
+    "electrumproxyprotocol",
+    "electrumratelimit",
+    "electrummaxsubsperclient",
+    "electrumproxybind",
     "electrummaxsubsperconn",
     "electrumrequesttimeout",
+    "electrumidletimeout",
     "electrummaxbatchrequests",
     "electrummaxreplybytes",
     "electrummaxbroadcastpackagetxs",
@@ -11405,11 +12267,14 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     // Mining
     "blockmaxweight",
     "blockmintxfee",
+    // Regtest only, as in Core: main.rs applies it on regtest alone.
+    "blockversion",
     "par",
     // Events
     "eventsnodeid",
     "eventsregion",
     "eventsgrpcbind",
+    "eventsgrpclocalbind",
     "eventsgrpcallowremote",
     "eventsgrpcauth",
     "eventsgrpcmaxconns",
@@ -11513,10 +12378,6 @@ const FATAL_UNSUPPORTED_KEYS: &[(&str, &str)] = &[
     (
         "i2pacceptincoming",
         "I2P is out of scope (see i2psam); Tor is satd's supported anonymity network.",
-    ),
-    (
-        "privatebroadcast",
-        "satd does not implement Bitcoin Core's private broadcast. Leaving this in place would announce transactions submitted by sendrawtransaction to every peer instead of only through short-lived Tor or I2P connections.",
     ),
 ];
 
@@ -11838,6 +12699,7 @@ pub const DEBUG_CATEGORIES: &[&str] = &[
     "mempool",
     "mempoolrej",
     "net",
+    "privatebroadcast",
     "proxy",
     "prune",
     "reindex",
@@ -11863,6 +12725,9 @@ pub(crate) fn debug_category_target(category: &str) -> Option<&'static str> {
         "stratum" => Some("node::stratum"),
         // Both ZMQ publishers: Core's `-zmqpub*` and satd's `-eventszmqbind`.
         "zmq" => Some("events::zmq"),
+        // `-privatebroadcast`'s connections and queue, as Core's
+        // `privatebroadcast` category.
+        "privatebroadcast" => Some("privatebroadcast"),
         _ => None,
     }
 }
@@ -12474,6 +13339,10 @@ mod onlynet_tests;
 #[cfg(test)]
 #[path = "config_addrindexmaxhistory_tests.rs"]
 mod addrindexmaxhistory_tests;
+
+#[cfg(test)]
+#[path = "config_addrindexmaxfullrecompute_tests.rs"]
+mod addrindexmaxfullrecompute_tests;
 
 #[cfg(test)]
 #[path = "config_bytespersigop_tests.rs"]
@@ -13448,6 +14317,19 @@ blockmintxfee=0.00001
             (3, 2, node::net::altslots::UaTrust::Strict)
         );
         assert_eq!(alt.fill_wait, std::time::Duration::from_secs(30));
+        assert_eq!(alt.rotate, std::time::Duration::ZERO, "-altrotate is off");
+        let c = load(&["-altslots=2", "-altrotate=6"]).unwrap();
+        assert_eq!(c.altrotate, 6);
+        assert_eq!(
+            c.alt_slot_config().rotate,
+            std::time::Duration::from_secs(6 * 3600)
+        );
+        assert_eq!(c.effective_view()["p2p"]["alt_slots"]["rotate_hours"], 6);
+        assert!(
+            load(&["-altrotate=87601"])
+                .unwrap_err()
+                .contains("-altrotate")
+        );
         std::fs::write(
             dir.path().join("bitcoin.conf"),
             "altslots=2\naltprefer=family:floresta\naltprefer=family:btcd\n",
@@ -13465,6 +14347,54 @@ blockmintxfee=0.00001
         );
         std::fs::write(dir.path().join("bitcoin.conf"), "altslots=lots\n").unwrap();
         assert!(load(&[]).is_err());
+    }
+
+    /// D26: `-altslots` above 0 turns the survey on at 120 s unless
+    /// `-peersurvey` was set, on either source; `-peersurveyinterval` still
+    /// sets the pace; with no alt-slots the survey stays off at 60 s.
+    #[test]
+    fn altslots_turn_the_survey_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "satd",
+                "--regtest",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            Config::from_cli(
+                parse_cli(normalize_args(args.iter().map(|a| a.to_string()).collect())).unwrap(),
+            )
+            .unwrap()
+        };
+        let got = |c: Config| (c.peersurvey, c.peersurvey_implied, c.peersurveyinterval);
+        assert_eq!(got(load(&[])), (false, false, 60));
+        assert_eq!(got(load(&["-altslots=0"])), (false, false, 60));
+        assert_eq!(got(load(&["-altslots=2"])), (true, true, 120));
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurveyinterval=30"])),
+            (true, true, 30)
+        );
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurvey=0"])),
+            (false, false, 60)
+        );
+        assert_eq!(
+            got(load(&["-altslots=2", "-peersurvey=1"])),
+            (true, false, 60)
+        );
+        assert_eq!(got(load(&["-peersurvey=1"])), (true, false, 60));
+        std::fs::write(dir.path().join("bitcoin.conf"), "peersurvey=0\n").unwrap();
+        assert_eq!(
+            got(load(&["-altslots=1"])),
+            (false, false, 60),
+            "set off in the file"
+        );
+        std::fs::write(dir.path().join("bitcoin.conf"), "altslots=1\n").unwrap();
+        assert_eq!(got(load(&[])), (true, true, 120), "alt-slots from the file");
+        let json = load(&[]).effective_view();
+        assert_eq!(json["peer_survey"]["implied_by_altslots"], true);
     }
 
     /// `-crawl` and its options: off by default with the plan's defaults;
@@ -13493,6 +14423,10 @@ blockmintxfee=0.00001
             (32, 8, 10)
         );
         assert_eq!((c.crawlliveness, c.crawlmaxage), (7200, 432000));
+        assert_eq!(
+            c.crawlreachablefor, 7200,
+            "the liveness interval by default"
+        );
         assert!(
             c.crawlprobes
                 && c.crawlnet.is_empty()
@@ -13563,6 +14497,24 @@ blockmintxfee=0.00001
         assert_eq!(cc.ua_comment.as_deref(), Some("census"));
         assert!(!cc.probes);
         assert_eq!(cc.liveness_secs, 10800);
+        assert_eq!(cc.reachable_for_secs, Some(10800), "follows -crawlliveness");
+
+        // -crawlreachablefor: at least the liveness interval.
+        let c = load(&["-crawlreachablefor=28800"]).unwrap();
+        assert_eq!((c.crawlliveness, c.crawlreachablefor), (7200, 28800));
+        assert_eq!(c.crawl_config(None).reachable_for_secs, Some(28800));
+        assert_eq!(
+            load(&["-crawlliveness=10800", "-crawlreachablefor=10800"])
+                .unwrap()
+                .crawlreachablefor,
+            10800
+        );
+        let refused = load(&["-crawlliveness=10800", "-crawlreachablefor=7200"]).unwrap_err();
+        assert!(
+            refused.contains("-crawlreachablefor=7200 is shorter than -crawlliveness=10800"),
+            "{refused}"
+        );
+        assert!(load(&["-crawlreachablefor=3600"]).is_err());
 
         std::fs::write(
             dir.path().join("bitcoin.conf"),
@@ -14630,11 +15582,10 @@ rpcport=8332
     }
 
     #[test]
-    fn test_config_file_bare_keys() {
-        let content = "listen\nserver\n";
-        let cf = ConfigFile::parse(content).unwrap();
-        assert_eq!(cf.global.get("listen").unwrap().last().unwrap(), "1");
-        assert_eq!(cf.global.get("server").unwrap().last().unwrap(), "1");
+    fn test_config_file_bare_keys_are_refused() {
+        // Core refuses a key without `=`; see
+        // `a_line_without_equals_is_a_parse_error`.
+        assert!(ConfigFile::parse("listen\nserver\n").is_err());
     }
 
     #[test]
@@ -14795,6 +15746,35 @@ rpcport=8332
         assert_eq!(cfg.alert_mempool_full_pct, 75);
         assert_eq!(cfg.alert_peer_floor, 0, "0 must disable, not fall back");
         assert_eq!(cfg.alert_reorg_depth, 6);
+    }
+
+    /// Core's `-test=addrman`: accepted on regtest (it was refused by name),
+    /// refused elsewhere with Core's message, as every `-test` option is.
+    /// `reindex_after_failure_noninteractive_yes` is still refused.
+    #[test]
+    fn test_addrman_is_accepted_on_regtest_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = |args: &[&str]| {
+            let mut argv = vec!["satd", "--datadir", dir.path().to_str().unwrap()];
+            argv.extend_from_slice(args);
+            Config::from_cli(parse_cli(argv).unwrap())
+        };
+        assert!(!with(&["--regtest"]).unwrap().test_addrman);
+        let cfg = with(&["--regtest", "--test=addrman"]).unwrap();
+        assert!(cfg.test_addrman && !cfg.regtest_bip94 && !cfg.regtest_bip54);
+        let cfg = with(&["--regtest", "--test=addrman", "--test=bip94"]).unwrap();
+        assert!(cfg.test_addrman && cfg.regtest_bip94);
+        let err = with(&["--signet", "--test=addrman"]).unwrap_err();
+        assert!(
+            err.contains("-test=<option> can only be used with regtest"),
+            "{err}"
+        );
+        let err = with(&[
+            "--regtest",
+            "--test=reindex_after_failure_noninteractive_yes",
+        ])
+        .unwrap_err();
+        assert!(err.contains("does not support"), "{err}");
     }
 
     /// Core's `-testactivationheight=name@height` (#548): regtest-only,
@@ -15573,6 +16553,14 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            esploraproxybind: vec![],
+            esploraproxyauth: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -15586,8 +16574,14 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
+            electrumproxybind: vec![],
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
             electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
@@ -15636,6 +16630,7 @@ testactivationheight=bip34@2
             par: None,
             proxy: None,
             proxyrandomize: None,
+            privatebroadcast: None,
             onion: None,
             torcontrol: None,
             torpassword: None,
@@ -15711,6 +16706,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -15903,6 +16899,14 @@ testactivationheight=bip34@2
             esploramaxconns: None,
             esplorasseconns: None,
             esploramaxsockets: None,
+            esploraproxyprotocol: None,
+            esploraratelimit: None,
+            esploramaxinflightperclient: None,
+            esploramaxsseperclient: None,
+            esploraproxybind: vec![],
+            esploraproxyauth: None,
+            broadcastratelimit: None,
+            broadcastratelimittotal: None,
             esploraauth: None,
             esploracookiefile: None,
             esploraauthbearer: None,
@@ -15916,8 +16920,14 @@ testactivationheight=bip34@2
             electrummtlsclientca: None,
             electrummtlsclientallow: vec![],
             electrummaxconns: None,
+            electrummaxconnsperip: None,
+            electrumproxyprotocol: None,
+            electrumratelimit: None,
+            electrummaxsubsperclient: None,
+            electrumproxybind: vec![],
             electrummaxsubsperconn: None,
             electrumrequesttimeout: None,
+            electrumidletimeout: None,
             electrummaxbatchrequests: None,
             electrummaxreplybytes: None,
             electrummaxbroadcastpackagetxs: None,
@@ -15966,6 +16976,7 @@ testactivationheight=bip34@2
             par: None,
             proxy: None,
             proxyrandomize: None,
+            privatebroadcast: None,
             onion: None,
             torcontrol: None,
             torpassword: None,
@@ -16041,6 +17052,7 @@ testactivationheight=bip34@2
             events_node_id: None,
             events_region: None,
             events_grpc_bind: None,
+            events_grpc_local_bind: vec![],
             events_grpc_allow_remote: Some(false),
             events_grpc_auth: None,
             events_grpc_max_conns: None,
@@ -16181,6 +17193,343 @@ testactivationheight=bip34@2
             config.fast_start_sha256.as_deref(),
             Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
         );
+    }
+
+    /// Load a config from `extra` flags and, when given, a `bitcoin.conf`.
+    fn proxy_bind_config(extra: &[&str], conf: Option<&str>) -> Result<Config, String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        if let Some(body) = conf {
+            std::fs::write(dir.path().join("bitcoin.conf"), body).unwrap();
+        }
+        let mut args = vec![
+            "satd".to_string(),
+            "--regtest".to_string(),
+            format!("--datadir={}", dir.path().display()),
+        ];
+        args.extend(extra.iter().map(|a| a.to_string()));
+        Config::from_cli(parse_cli(normalize_args(args)).unwrap())
+    }
+
+    /// With no new flag nothing changes: no PROXY listeners, Electrum's
+    /// plain listener on its default, the per-client limits off on the
+    /// ordinary listeners, and the PROXY-on defaults kept for PROXY binds.
+    #[test]
+    fn proxy_binds_default_to_none() {
+        let c = proxy_bind_config(&[], None).unwrap();
+        assert!(c.esplora_proxy_binds.is_empty() && c.electrum_proxy_binds.is_empty());
+        assert_eq!(
+            c.esplora_proxy_auth,
+            esplora_handlers::ProxyBindAuth::Inherit
+        );
+        assert_eq!(c.electrum_bind.as_deref(), Some("127.0.0.1:50001"));
+        assert_eq!(c.esplora_bind, "127.0.0.1:3000");
+        assert_eq!(
+            (
+                c.esplora_rate_limit,
+                c.esplora_max_inflight_per_client,
+                c.esplora_max_sse_per_client
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (c.electrum_rate_limit, c.electrum_max_subs_per_client),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                c.esplora_proxy_bind_rate_limit,
+                c.esplora_proxy_bind_max_inflight_per_client,
+                c.esplora_proxy_bind_max_sse_per_client
+            ),
+            (50, 16, 8)
+        );
+        assert_eq!(
+            (
+                c.electrum_proxy_bind_rate_limit,
+                c.electrum_proxy_bind_max_subs_per_client
+            ),
+            (100, 10_000)
+        );
+    }
+
+    /// PROXY binds, repeatable from the command line or the file; their
+    /// limits take the PROXY-on defaults while the ordinary listeners' stay
+    /// off, and an explicit value applies to both.
+    #[test]
+    fn proxy_binds_are_read_with_their_own_limit_defaults() {
+        let c = proxy_bind_config(
+            &[
+                "-esploraproxybind=127.0.0.1:3010",
+                "-esploraproxybind=[::1]:3011",
+                "-esploraproxyauth=none",
+                "-electrumproxybind=127.0.0.1:50010",
+                "-electrumratelimit=7",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "[::1]:3011"]);
+        assert_eq!(c.esplora_proxy_auth, esplora_handlers::ProxyBindAuth::None);
+        assert_eq!(c.esplora_rate_limit, 0, "the ordinary listeners unchanged");
+        assert_eq!(c.esplora_proxy_bind_rate_limit, 50);
+        assert_eq!(c.electrum_proxy_binds, ["127.0.0.1:50010"]);
+        assert_eq!(
+            (c.electrum_rate_limit, c.electrum_proxy_bind_rate_limit),
+            (7, 7)
+        );
+        assert_eq!(c.electrum_proxy_bind_max_subs_per_client, 10_000);
+
+        let c = proxy_bind_config(
+            &[],
+            Some("esploraproxybind=127.0.0.1:3010\nesploraproxybind=127.0.0.1:3012\nelectrumproxybind=127.0.0.1:50010\n"),
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "127.0.0.1:3012"]);
+        assert_eq!(c.electrum_proxy_binds, ["127.0.0.1:50010"]);
+    }
+
+    /// `-electrumproxybind` without `-electrumbind` opens no plain Electrum
+    /// listener; with it, both. Esplora's plain listener is never dropped.
+    #[test]
+    fn an_electrum_proxy_bind_alone_opens_no_plain_listener() {
+        let c = proxy_bind_config(&["-electrum=1", "-electrumproxybind=127.0.0.1:50010"], None)
+            .unwrap();
+        assert_eq!(c.electrum_bind, None);
+        let c = proxy_bind_config(
+            &[
+                "-electrum=1",
+                "-electrumproxybind=127.0.0.1:50010",
+                "-electrumbind=127.0.0.1:50001",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.electrum_bind.as_deref(), Some("127.0.0.1:50001"));
+        let c = proxy_bind_config(&["-esploraproxybind=127.0.0.1:3010"], None).unwrap();
+        assert_eq!(c.esplora_bind, "127.0.0.1:3000");
+    }
+
+    /// Refused: a PROXY bind off loopback, one that does not parse, one
+    /// given twice or equal to another listener of the server, an unknown
+    /// `-esploraproxyauth`, and `-esploraproxyauth=none` with no PROXY bind.
+    /// Binds from `bitcoin.conf` and the command line add up, as for
+    /// `-rpcbind`; an address in both is refused as given twice.
+    #[test]
+    fn proxy_binds_merge_the_conf_file_and_the_command_line() {
+        let c = proxy_bind_config(
+            &[
+                "-electrum=1",
+                "-esploraproxybind=127.0.0.1:3010",
+                "-electrumproxybind=127.0.0.1:50010",
+            ],
+            Some("esploraproxybind=127.0.0.1:3011\nelectrumproxybind=127.0.0.1:50011\n"),
+        )
+        .unwrap();
+        assert_eq!(c.esplora_proxy_binds, ["127.0.0.1:3010", "127.0.0.1:3011"]);
+        assert_eq!(
+            c.electrum_proxy_binds,
+            ["127.0.0.1:50010", "127.0.0.1:50011"]
+        );
+        let err = proxy_bind_config(
+            &["-esploraproxybind=127.0.0.1:3010"],
+            Some("esploraproxybind=127.0.0.1:3010\n"),
+        )
+        .expect_err("the same bind in the file and on the command line");
+        assert!(err.contains("given twice"), "{err}");
+    }
+
+    #[test]
+    fn proxy_bind_misconfigurations_are_refused() {
+        for (args, needle) in [
+            (
+                vec!["-esploraproxybind=0.0.0.0:3010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-esploraproxybind=192.0.2.1:3010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-electrumproxybind=[::]:50010"],
+                "not a loopback address",
+            ),
+            (
+                vec!["-electrumproxybind=localhost:50010"],
+                "invalid --electrumproxybind",
+            ),
+            (
+                vec![
+                    "-esploraproxybind=127.0.0.1:3010",
+                    "-esploraproxybind=127.0.0.1:3010",
+                ],
+                "given twice",
+            ),
+            (
+                vec!["-esploraproxybind=127.0.0.1:3000"],
+                "same address as --esplorabind",
+            ),
+            (
+                vec![
+                    "-electrumproxybind=127.0.0.1:50001",
+                    "-electrumbind=127.0.0.1:50001",
+                ],
+                "same address as --electrumbind",
+            ),
+            (vec!["-esploraproxyauth=open"], "--esploraproxyauth"),
+            (
+                vec!["-esploraproxyauth=none"],
+                "requires --esploraproxybind",
+            ),
+        ] {
+            let err = proxy_bind_config(&args, None).expect_err(&format!("{args:?} refused"));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+        // `inherit` (the default) is accepted without a bind.
+        assert!(proxy_bind_config(&["-esploraproxyauth=inherit"], None).is_ok());
+    }
+
+    /// Without `--events-grpc-local-bind` nothing changes: no local
+    /// listeners, the main bind as given.
+    #[test]
+    fn events_grpc_local_binds_default_to_none() {
+        let c = proxy_bind_config(&[], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind, None);
+        let c = proxy_bind_config(&["--events-grpc-bind=127.0.0.1:50051"], None).unwrap();
+        assert!(c.events_grpc_local_binds.is_empty());
+        assert_eq!(c.events_grpc_bind.as_deref(), Some("127.0.0.1:50051"));
+    }
+
+    /// Local binds beside a main bind, repeatable, from the command line
+    /// (both spellings) and `bitcoin.conf`, which add up.
+    #[test]
+    fn events_grpc_local_binds_are_read_and_merged() {
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=0.0.0.0:50051",
+                "--events-grpc-local-bind=127.0.0.1:50052",
+                "-events-grpc-local-bind=[::1]:50053",
+                "--events-grpc-allow-remote=1",
+                "--events-grpc-mtls=1",
+                "--events-grpc-tls-cert=/nonexistent/cert.pem",
+                "--events-grpc-tls-key=/nonexistent/key.pem",
+                "--events-grpc-mtls-client-ca=/nonexistent/ca.pem",
+            ],
+            Some("eventsgrpclocalbind=127.0.0.1:50054\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.events_grpc_local_binds,
+            ["127.0.0.1:50052", "[::1]:50053", "127.0.0.1:50054"]
+        );
+        // From the file alone, with the main bind there too.
+        let c = proxy_bind_config(
+            &[],
+            Some("eventsgrpcbind=127.0.0.1:50051\neventsgrpclocalbind=127.0.0.1:50052\n"),
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds, ["127.0.0.1:50052"]);
+        // Port 0 may repeat: the OS picks a free port for each.
+        let c = proxy_bind_config(
+            &[
+                "--events-grpc-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+                "--events-grpc-local-bind=127.0.0.1:0",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.events_grpc_local_binds.len(), 2);
+    }
+
+    /// Refused: a local bind off loopback, one that does not parse, one
+    /// given twice (also across the file and the command line), one on the
+    /// main bind's address, and a local bind with no main bind.
+    #[test]
+    fn events_grpc_local_bind_misconfigurations_are_refused() {
+        let main = "--events-grpc-bind=127.0.0.1:50051";
+        for (args, conf, needle) in [
+            (
+                vec![main, "--events-grpc-local-bind=0.0.0.0:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=192.0.2.7:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=[::]:50052"],
+                None,
+                "not a loopback address",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=localhost:50052"],
+                None,
+                "invalid --events-grpc-local-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                ],
+                None,
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50052"],
+                Some("eventsgrpclocalbind=127.0.0.1:50052\n"),
+                "given twice",
+            ),
+            (
+                vec![main, "--events-grpc-local-bind=127.0.0.1:50051"],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=0.0.0.0:50051",
+                    "--events-grpc-local-bind=127.0.0.1:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=[::]:50051",
+                    "--events-grpc-local-bind=[::1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    "--events-grpc-bind=127.0.0.1:50051",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50051",
+                ],
+                None,
+                "overlaps --events-grpc-bind",
+            ),
+            (
+                vec![
+                    main,
+                    "--events-grpc-local-bind=127.0.0.1:50052",
+                    "--events-grpc-local-bind=[::ffff:127.0.0.1]:50052",
+                ],
+                None,
+                "given twice",
+            ),
+            (
+                vec!["--events-grpc-local-bind=127.0.0.1:50052"],
+                None,
+                "requires --events-grpc-bind",
+            ),
+        ] {
+            let err = proxy_bind_config(&args, conf).expect_err(&format!("{args:?} refused"));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
     }
 
     #[test]
@@ -19836,8 +21185,8 @@ notarealkey=1
 
     /// Core v32.1's own test framework writes `prevoutfetchthreads=1` into
     /// every node's `bitcoin.conf`, so a Core v31/v32.1 key must load (warned
-    /// and skipped), not be refused as a typo. `privatebroadcast` is the
-    /// exception: skipping it would broadcast publicly, so it is fatal.
+    /// and skipped), not be refused as a typo. `privatebroadcast` is
+    /// implemented: it loads and is honoured, not skipped.
     #[test]
     fn core_v32_keys_load_with_a_warning() {
         for k in ["prevoutfetchthreads", "rpcmaxconnections", "txsendrate"] {
@@ -19849,10 +21198,18 @@ notarealkey=1
                 cf.ignored
             );
         }
-        let err = ConfigFile::parse("privatebroadcast=1\n").unwrap_err();
+        let cf = ConfigFile::parse("privatebroadcast=1\n").expect("privatebroadcast loads");
+        assert_eq!(
+            cf.global
+                .get("privatebroadcast")
+                .and_then(|v| v.last())
+                .map(String::as_str),
+            Some("1")
+        );
         assert!(
-            err.contains("privatebroadcast") && err.contains("Remove this line"),
-            "{err}"
+            !cf.ignored.iter().any(|m| m.contains("privatebroadcast")),
+            "honoured, not skipped: {:?}",
+            cf.ignored
         );
     }
 
@@ -20022,6 +21379,304 @@ notarealkey=1
         }
     }
 
+    /// #1466: a line without `=` is refused as Core's GetConfigOptions
+    /// refuses it, with Core's hint on a `no…` line. It used to read as
+    /// `key=1`, so a bare `maxmempool` meant a 1 MB mempool.
+    #[test]
+    fn a_line_without_equals_is_a_parse_error() {
+        assert_eq!(
+            ConfigFile::parse("server=1\nmaxmempool\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 2: maxmempool"
+        );
+        assert_eq!(
+            ConfigFile::parse("  nolisten  # off\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 1: nolisten, if you \
+             intended to specify a negated option, use listen=0 instead"
+        );
+        // `n` alone is too short for the hint, as in Core.
+        assert_eq!(
+            ConfigFile::parse("[regtest]\nn\n").unwrap_err(),
+            "Error reading configuration file: parse error on line 2: n"
+        );
+        // An empty value is still a value.
+        assert!(ConfigFile::parse("server=\n").is_ok());
+    }
+
+    /// #1465: `regtest.rpcport=` outside a section is `rpcport=` in
+    /// `[regtest]`, as Core's `InterpretKey` reads it; the key checks apply
+    /// to the key without its prefix; a key qualified for another network is
+    /// not read on this one; inside a section the prefix is not split off.
+    #[test]
+    fn network_qualified_keys_are_read_as_core_reads_them() {
+        let cf = ConfigFile::parse("regtest.rpcport=19000\nmain.rpcport=19001\n").unwrap();
+        assert_eq!(cf.sections["regtest"]["rpcport"], ["19000"]);
+        assert_eq!(cf.sections["main"]["rpcport"], ["19001"]);
+        assert!(cf.global.is_empty());
+
+        let (_d, cfg) = load_with_files(
+            "main.rpcport=19001\nregtest.rpcport=19000\ntest.maxmempool=garbage\n",
+            &[],
+        );
+        assert_eq!(cfg.unwrap().rpcport, 19000);
+        // Inside a section the prefix stays on the key, which is unknown.
+        let (_d, cfg) = load_with_files("[regtest]\nrpcport=19002\n[main]\nregtest.x=1\n", &[]);
+        let err = cfg.unwrap_err();
+        assert!(err.contains("unrecognized key 'regtest.x'"), "{err}");
+
+        let err = ConfigFile::parse("regtest.rpcusser=alice\n").unwrap_err();
+        assert!(err.contains("unrecognized key 'rpcusser'"), "{err}");
+        let err = ConfigFile::parse("signet.i2psam=127.0.0.1:7656\n").unwrap_err();
+        assert!(err.contains("'i2psam' is a Bitcoin Core option"), "{err}");
+        let cf = ConfigFile::parse("testnet4.reindex-chainstate=1\n").unwrap();
+        assert_eq!(cf.sections["testnet4"]["reindexchainstate"], ["1"]);
+        // A prefix that names no network is not split off: a typo'd network
+        // is refused rather than leaving the key silently unread.
+        let err = ConfigFile::parse("regetst.rpcport=8332\n").unwrap_err();
+        assert!(err.contains("unrecognized key 'regetst.rpcport'"), "{err}");
+        // A leading `.` names the default section, as in Core.
+        let cf = ConfigFile::parse(".server=1\n").unwrap();
+        assert_eq!(cf.global["server"], ["1"]);
+    }
+
+    /// #1464: every typed setting refuses a value it cannot parse, naming
+    /// the key and the value, instead of starting on the default.
+    #[test]
+    fn an_unparsable_typed_value_refuses_to_start() {
+        let mut failures = Vec::new();
+        for key in [
+            "addrindexmaxhistory",
+            "addrindexsubscriptions",
+            "alertdiskfreemb",
+            "alertmempoolfullpct",
+            "alertpeerfloor",
+            "alertreorgdepth",
+            "alerttipstallseconds",
+            "apithreads",
+            "assumevalidage",
+            "bantime",
+            "broadcastconfirmpeers",
+            "broadcastratelimit",
+            "broadcastratelimittotal",
+            "compactiondiagintervalsecs",
+            "compactionintervalsecs",
+            "compactionl0at",
+            "datacarriersize",
+            "electrumfeehistogramttl",
+            "electrumidletimeout",
+            "electrummaxbatchrequests",
+            "electrummaxbroadcastpackagetxs",
+            "electrummaxconns",
+            "electrummaxconnsperip",
+            "electrummaxreplybytes",
+            "electrummaxsubsperclient",
+            "electrummaxsubsperconn",
+            "electrumratelimit",
+            "electrumrequesttimeout",
+            "esploramaxconns",
+            "esploramaxinflightperclient",
+            "esploramaxsockets",
+            "esploramaxsseperclient",
+            "esploraratelimit",
+            "esplorarequesttimeout",
+            "esplorasseconns",
+            "eventsgrpcmaxconns",
+            "eventsgrpcmaxsubscriptions",
+            "eventsgrpctlshandshaketimeout",
+            "ibdl0pauseat",
+            "inboundrelaypercent",
+            "limitancestorcount",
+            "limitclustercount",
+            "limitdescendantcount",
+            "maxinboundperip",
+            "maxmempool",
+            "maxopenfiles",
+            "maxshutdownsecs",
+            "mcpport",
+            "mempoolexpiry",
+            "metricsport",
+            "mocktime",
+            "par",
+            "port",
+            "prefetchworkers",
+            "prune",
+            "quarantinemempool",
+            "rebroadcastinterval",
+            "rocksdbbackgroundjobs",
+            "rocksdbsubcompactions",
+            "rocksdbwalmb",
+            "rpcport",
+            "rpcreadonlyport",
+            "rpcreadonlythreads",
+            "rpcreadonlyworkqueue",
+            "rpcservertimeout",
+            "rpcthreads",
+            "rpctlshandshaketimeout",
+            "rpcworkqueue",
+            "shadowqueuemb",
+            "shadowqueuesize",
+            "shadowworkers",
+            "stallabortsecs",
+            "stallwatchdogsecs",
+            "stopatheight",
+            "stratummaxconns",
+            "stratumv2maxchannels",
+            "streammaxresyncblocks",
+            "streamprefixmaxbits",
+            "streamprefixminbits",
+            "streamwsmaxconns",
+            "streamwsmaxmessagebytes",
+            "streamwsmaxsockets",
+            "streamwsmaxsubscriptions",
+            "maxconnections",
+        ] {
+            let (_d, cfg) = load_with_files(&format!("{key}=300MB\n"), &[]);
+            match cfg {
+                Err(err) if err.contains(key) && err.contains("\"300MB\"") => {}
+                other => failures.push(format!("{key}: {:?}", other.err())),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        for (key, value) in [
+            ("dbcache", "lots"),
+            ("maxahead", "x%"),
+            ("maxahead", "many"),
+        ] {
+            let (_d, cfg) = load_with_files(&format!("{key}={value}\n"), &[]);
+            let err = cfg.expect_err(key);
+            assert!(err.contains(key) && err.contains(value), "{key}: {err}");
+        }
+        // A parsable value still loads.
+        let (_d, cfg) = load_with_files("maxmempool=300\ndbcache=auto\nmaxahead=50%\n", &[]);
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.maxmempool, 300);
+    }
+
+    /// #1464: the command-line `-dbcache` and `-maxahead`, read through the
+    /// same path as the file, refuse an unparsable value too.
+    #[test]
+    fn an_unparsable_dbcache_or_maxahead_on_the_command_line_is_refused() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        // A bad file value is refused even when the command line sets the
+        // key, as for every other typed setting.
+        for (key, arg) in [("dbcache", "--dbcache=100"), ("maxahead", "--maxahead=10")] {
+            std::fs::write(tmpdir.path().join("bitcoin.conf"), format!("{key}=lots\n")).unwrap();
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            assert!(Config::from_cli(cli).is_err(), "{key}");
+        }
+        std::fs::remove_file(tmpdir.path().join("bitcoin.conf")).unwrap();
+        for arg in ["--dbcache=lots", "--maxahead=many"] {
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            assert!(Config::from_cli(cli).is_err(), "{arg}");
+        }
+    }
+
+    /// #1500: a `-storageprofile` or `-consensus` value that names no
+    /// profile or engine refuses startup, from the file or the command line,
+    /// instead of warning and starting on the default.
+    #[test]
+    fn an_unknown_storageprofile_or_consensus_refuses_to_start() {
+        for (key, value) in [("storageprofile", "nvme2"), ("consensus", "rust-only")] {
+            let (_d, cfg) = load_with_files(&format!("{key}={value}\n"), &[]);
+            let err = cfg.expect_err(key);
+            assert_eq!(
+                err.split(':').take(2).collect::<Vec<_>>().join(":"),
+                format!("Error reading configuration file: invalid value \"{value}\" for {key}"),
+            );
+        }
+        let tmpdir = tempfile::tempdir().unwrap();
+        for (key, arg) in [
+            ("storageprofile", "--storageprofile=nvme2"),
+            ("consensus", "--consensus=rust-only"),
+        ] {
+            let cli = parse_cli([
+                "satd",
+                "--regtest",
+                "--datadir",
+                tmpdir.path().to_str().unwrap(),
+                arg,
+            ])
+            .unwrap();
+            let err = Config::from_cli(cli).expect_err(arg);
+            assert!(
+                err.starts_with("invalid value") && err.contains(key),
+                "{err}"
+            );
+        }
+        // A good value still loads, from either place.
+        let (_d, cfg) = load_with_files("storageprofile=hdd\nconsensus=rust\n", &[]);
+        let cfg = cfg.unwrap();
+        assert_eq!(
+            cfg.storage_profile,
+            node::storage::profile::StorageProfile::Hdd
+        );
+        assert_eq!(cfg.consensus, ConsensusEngine::Rust);
+    }
+
+    /// #1500: `blockversion` in `bitcoin.conf` is read, not skipped as a
+    /// recognised but unsupported Core key.
+    #[test]
+    fn blockversion_is_read_from_the_file() {
+        let (_d, cfg) = load_with_files("blockversion=536870913\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(536_870_913));
+        let (_d, cfg) = load_with_files("blockversion=high\n", &[]);
+        assert!(cfg.unwrap_err().contains("for blockversion"));
+        // Out of `int` range saturates, as Core's `GetIntArg<int>` does.
+        let (_d, cfg) = load_with_files("blockversion=4294967296\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(i64::from(i32::MAX)));
+        let (_d, cfg) = load_with_files("blockversion=-99999999999999999999\n", &[]);
+        assert_eq!(cfg.unwrap().blockversion, Some(i64::from(i32::MIN)));
+        let tmpdir = tempfile::tempdir().unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=4294967296",
+        ])
+        .unwrap();
+        assert_eq!(
+            Config::from_cli(cli).unwrap().blockversion,
+            Some(i64::from(i32::MAX))
+        );
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=-99999999999999999999",
+        ])
+        .unwrap();
+        assert_eq!(
+            Config::from_cli(cli).unwrap().blockversion,
+            Some(i64::from(i32::MIN))
+        );
+        // A bad file value is refused even when the command line sets it.
+        std::fs::write(tmpdir.path().join("bitcoin.conf"), "blockversion=abc\n").unwrap();
+        let cli = parse_cli([
+            "satd",
+            "--regtest",
+            "--datadir",
+            tmpdir.path().to_str().unwrap(),
+            "--blockversion=4",
+        ])
+        .unwrap();
+        assert!(Config::from_cli(cli).is_err());
+    }
+
     #[test]
     fn includeconf_is_now_a_recognised_key() {
         // includeconf used to hard-error (not-yet-implemented). It is
@@ -20095,6 +21750,69 @@ notarealkey=1
 
     // ---- config-migration completeness: listenonion / seeds / debug /
     //      persistmempool ----
+
+    /// `-privatebroadcast` loads only where it can work: onion reachable
+    /// through a proxy (`-proxy`, or `-onion`), and no `-connect`. Refused,
+    /// in Core's words, without a proxy, with `-listenonion` alone (satd
+    /// cannot take the proxy from the control port), with `-onion=0`, with
+    /// `-onlynet` excluding onion, and with `-connect`. `-proxyrandomize=0`
+    /// is accepted without a warning: isolation is forced for these
+    /// connections.
+    #[test]
+    fn privatebroadcast_needs_tor_and_no_connect() {
+        let load = |extra: &[&str]| {
+            let mut args = vec!["satd", "--regtest", "--datadir=/tmp/satd-pb-cfg"];
+            args.extend_from_slice(extra);
+            Config::from_cli(parse_cli(args).unwrap())
+        };
+        assert!(!load(&[]).unwrap().privatebroadcast, "off by default");
+        for ok in [
+            &["--privatebroadcast", "--proxy=127.0.0.1:9050"][..],
+            &["--privatebroadcast=1", "--onion=127.0.0.1:9050"],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--onlynet=onion",
+            ],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--proxyrandomize=0",
+            ],
+        ] {
+            let c = load(ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            assert!(c.privatebroadcast, "{ok:?}");
+        }
+        let unreachable = "Private broadcast of own transactions requested (-privatebroadcast), but none of Tor or I2P networks is reachable";
+        for bad in [
+            &["--privatebroadcast"][..],
+            &["--privatebroadcast", "--listenonion=1"],
+            &["--privatebroadcast", "--proxy=127.0.0.1:9050", "--onion=0"],
+            &[
+                "--privatebroadcast",
+                "--proxy=127.0.0.1:9050",
+                "--onlynet=ipv4",
+            ],
+        ] {
+            let e = load(bad).map(|_| ()).unwrap_err();
+            assert_eq!(e, unreachable, "{bad:?}");
+        }
+        let e = load(&[
+            "--privatebroadcast",
+            "--proxy=127.0.0.1:9050",
+            "--connect=127.0.0.1:18444",
+        ])
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            e.starts_with(
+                "Private broadcast of own transactions requested (-privatebroadcast), but -connect is also configured."
+            ),
+            "{e}"
+        );
+        // Off, none of it is checked.
+        assert!(load(&["--privatebroadcast=0", "--connect=127.0.0.1:18444"]).is_ok());
+    }
 
     #[test]
     fn listenonion_defaults_off() {

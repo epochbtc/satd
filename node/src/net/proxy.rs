@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio_socks::IntoTargetAddr;
 use tokio_socks::tcp::Socks5Stream;
+use tokio_socks::{IntoTargetAddr, TargetAddr};
 
 /// Per-connection SOCKS5 username/password. Tor treats the auth pair as a
 /// stream-isolation token (`IsolateSOCKSAuth`, on by default): connections that
@@ -29,15 +29,27 @@ pub struct DialTimeouts {
     pub exchange: Duration,
 }
 
-/// Connect to a target address through a SOCKS5 proxy.
-/// Returns a TcpStream tunneled through the proxy.
+/// An IP target as Core's `Socks5` sends it: a domain-name CONNECT
+/// (address type 0x03) carrying the address as text, `ToStringAddr`'s form
+/// (an IPv4-mapped address as its IPv4, an IPv6 one bare, without
+/// brackets), never the binary IPv4 or IPv6 types. Proxies take either;
+/// Core's functional-test proxy reads only the text form.
+pub fn core_target(target: SocketAddr) -> TargetAddr<'static> {
+    TargetAddr::Domain(
+        crate::net::addrman::addr_string(target.ip()).into(),
+        target.port(),
+    )
+}
+
+/// Connect to a target address through a SOCKS5 proxy, sent as Core sends
+/// it ([`core_target`]). Returns a TcpStream tunneled through the proxy.
 pub async fn connect_socks5(
     proxy_addr: &str,
     target: SocketAddr,
     cred: SocksCred<'_>,
     timeouts: DialTimeouts,
 ) -> Result<TcpStream, String> {
-    socks5_connect(proxy_addr, target, cred, timeouts)
+    socks5_connect(proxy_addr, core_target(target), cred, timeouts)
         .await
         .map_err(|e| format!("SOCKS5 connect to {} failed: {}", target, e))
 }
@@ -87,21 +99,26 @@ pub async fn connect_socks5_onion_classified(
     cred: SocksCred<'_>,
     timeouts: DialTimeouts,
 ) -> Result<TcpStream, Socks5Failure> {
+    connect_socks5_classified(proxy_addr, (onion_host, port), cred, timeouts).await
+}
+
+/// [`connect_socks5_onion_classified`] for any target the proxy takes: an
+/// onion or other name with its port, or a socket address.
+pub async fn connect_socks5_classified<'t>(
+    proxy_addr: &str,
+    target: impl IntoTargetAddr<'t>,
+    cred: SocksCred<'_>,
+    timeouts: DialTimeouts,
+) -> Result<TcpStream, Socks5Failure> {
     let socket = proxy_socket(proxy_addr, timeouts)
         .await
         .map_err(|_| Socks5Failure::Proxy("the onion proxy could not be reached".into()))?;
     let exchange = async {
         match cred {
             Some((user, pass)) => {
-                Socks5Stream::connect_with_password_and_socket(
-                    socket,
-                    (onion_host, port),
-                    user,
-                    pass,
-                )
-                .await
+                Socks5Stream::connect_with_password_and_socket(socket, target, user, pass).await
             }
-            None => Socks5Stream::connect_with_socket(socket, (onion_host, port)).await,
+            None => Socks5Stream::connect_with_socket(socket, target).await,
         }
     };
     match tokio::time::timeout(timeouts.exchange, exchange).await {
@@ -171,14 +188,16 @@ async fn socks5_connect<'t>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Socks5Failure {
     /// The proxy itself: it could not be reached, its greeting failed, or
-    /// it answered the CONNECT in a way that says it cannot serve it
-    /// (command or address type not supported, an unassigned reply code,
-    /// a malformed reply). Nothing is known of the target.
+    /// it answered the CONNECT in a way that says it cannot serve any
+    /// (command not supported, an unassigned reply code, a malformed
+    /// reply). Nothing is known of the target.
     Proxy(String),
     /// The proxy took the CONNECT and got no answer from the target: reply
     /// 0x01 (general failure), 0x02 (not allowed by ruleset: the proxy's
     /// own policy, given without contacting the target), 0x03 (network
-    /// unreachable), 0x04 (host unreachable) or 0x06 (TTL expired), no
+    /// unreachable), 0x04 (host unreachable), 0x06 (TTL expired) or 0x08
+    /// (address type not supported, which a proxy gives for one target it
+    /// will not dial, such as port 0), no
     /// reply by the deadline, or the proxy closing the connection instead
     /// of replying. The target's, but also what a proxy whose own uplink is
     /// down gives for every target.
@@ -295,7 +314,11 @@ pub async fn connect_socks5_staged(
         0x05 => Some("connection refused"),
         0x06 => Some("TTL expired"),
         0x07 => return Err(proxy_err("CONNECT not supported")),
-        0x08 => return Err(proxy_err("address type not supported")),
+        // The target's: a proxy can refuse one destination this way while
+        // it serves the rest (some answer 0x08 for port 0 or for an
+        // unspecified address). Held against the proxy, that one address
+        // stayed due and paused every proxied dial each time it came round.
+        0x08 => Some("address type not supported"),
         code => return Err(proxy_err(&format!("unassigned reply code {code:#04x}"))),
     };
     if let Some(reason) = reason {
@@ -349,9 +372,13 @@ mod tests {
         let mut methods = vec![0u8; head[1] as usize];
         sock.read_exact(&mut methods).await.expect("methods");
         sock.write_all(&[0x05, 0x00]).await.expect("select no-auth");
-        // VER CMD RSV ATYP=IPv4, 4 address bytes, 2 port bytes.
-        let mut req = [0u8; 10];
-        sock.read_exact(&mut req).await.expect("request");
+        // VER CMD RSV ATYP=domain name, its length, the address as text,
+        // 2 port bytes: an IP target goes as Core sends it.
+        let mut req = [0u8; 5];
+        sock.read_exact(&mut req).await.expect("request head");
+        assert_eq!(req[3], 0x03, "an IP target goes as text");
+        let mut rest = vec![0u8; usize::from(req[4]) + 2];
+        sock.read_exact(&mut rest).await.expect("request");
         tokio::time::sleep(delay).await;
         let _ = sock
             .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -535,6 +562,35 @@ mod tests {
         assert_eq!(atyp, 0x03);
         assert_eq!(host_bytes, b"seed.example.org");
         assert_eq!(port, 8333);
+    }
+
+    /// An IP target goes as Core's `Socks5` sends it: a domain-name CONNECT
+    /// (0x03) carrying the address as text, IPv6 bare and an IPv4-mapped
+    /// address as its IPv4. Core's functional-test proxy reads only that
+    /// form. Perturbation: hand `tokio_socks` the `SocketAddr` itself and
+    /// the address type is 0x01 or 0x04.
+    #[tokio::test]
+    async fn an_ip_dial_sends_the_address_as_text_as_core_does() {
+        for (target, text) in [
+            ("203.0.113.7:8333", "203.0.113.7"),
+            ("[2001:db8::1]:18444", "2001:db8::1"),
+            ("[::ffff:198.51.100.9]:8333", "198.51.100.9"),
+        ] {
+            let target: SocketAddr = target.parse().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let proxy_addr = listener.local_addr().expect("addr").to_string();
+            let server = tokio::spawn(fake_socks5_capture(listener));
+            let dial = connect_socks5(&proxy_addr, target, None, roomy()).await;
+            assert!(dial.is_ok(), "ip dial should succeed: {dial:?}");
+            let (atyp, host_bytes, port) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                    .await
+                    .expect("server did not finish")
+                    .expect("server task panicked");
+            assert_eq!(atyp, 0x03, "{target}");
+            assert_eq!(host_bytes, text.as_bytes(), "{target}");
+            assert_eq!(port, target.port());
+        }
     }
 
     /// A fake SOCKS5 server that *requires* username/password auth (method
@@ -733,12 +789,13 @@ mod tests {
     /// A staged dial tells the proxy's failures from the target's: a
     /// proxy nothing listens on, one that never greets, or one that refuses
     /// the greeting fails as the proxy; a CONNECT the proxy cannot serve
-    /// (0x07, 0x08, an unassigned code) too, and a request the proxy does
-    /// not take by the deadline. Replies 0x01, 0x03, 0x04 and 0x06, no reply
+    /// (0x07, an unassigned code) too, and a request the proxy does not
+    /// take by the deadline. Replies 0x01, 0x03, 0x04, 0x06 and 0x08, no reply
     /// in time, and a close instead of a reply are the target's, no answer;
     /// 0x02 (the proxy's ruleset, which never asked the target) too; 0x05
     /// the target's, a refusal.
     /// Perturbation: map 0x05 to `Proxy` and the refused case fails here;
+    /// map 0x08 to `Proxy` and the target's case fails;
     /// leave the request's write unbounded and the blocked write outlives
     /// the test's own bound.
     #[tokio::test]
@@ -765,7 +822,7 @@ mod tests {
                 Err(Socks5Failure::Proxy(_))
             ));
         }
-        for code in [0x07u8, 0x08, 0x09, 0xff] {
+        for code in [0x07u8, 0x09, 0xff] {
             let (p, _t) = staged_proxy(Staged::Reply(code)).await;
             let got = staged(p, "203.0.113.7:8333").await;
             assert!(
@@ -773,7 +830,7 @@ mod tests {
                 "{code:#04x}: {got:?}"
             );
         }
-        for code in [0x01u8, 0x02, 0x03, 0x04, 0x06] {
+        for code in [0x01u8, 0x02, 0x03, 0x04, 0x06, 0x08] {
             let (p, _t) = staged_proxy(Staged::Reply(code)).await;
             let got = staged(p, "203.0.113.7:8333").await;
             assert!(

@@ -1,4 +1,5 @@
 use bitcoin::hashes::Hash as _;
+use bitcoin::p2p::address::{AddrV2, AddrV2Message};
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_network::VersionMessage;
@@ -24,6 +25,7 @@ use crate::mempool::pool::{Mempool, MempoolError};
 use crate::net::addrman::NetAddr;
 use crate::net::bg_catchup::BgDownloader;
 use crate::net::compact;
+use crate::net::connecting::Defer;
 use crate::net::connection::{Connection, ConnectionWriter};
 use crate::net::ibd::IbdScheduler;
 use crate::net::peer::{
@@ -33,6 +35,7 @@ use crate::net::proxy;
 use crate::net::stats::{NetTotals, PeerStats};
 use crate::net::sync;
 use crate::net::txrequest::{AnnouncerInfo, GETDATA_TX_INTERVAL, GenTxid, MAX_GETDATA_SZ};
+use crate::warn_budget::WarnBudget;
 
 /// The full-relay outbound target's default, `-maxoutboundfullrelay`'s:
 /// Core's `MAX_OUTBOUND_FULL_RELAY_CONNECTIONS`.
@@ -691,6 +694,9 @@ const NODE_NETWORK_LIMITED_MIN_BLOCKS: u32 = 288;
 /// blocks): a pruned node's `getblocks` answer stops above this depth.
 const PRUNED_BLOCKS_LIKELY_TO_HAVE: u32 = 288 - 6;
 
+/// Blocks one `getblocks` answer invs at most (Core's `nLimit`).
+const GETBLOCKS_LIMIT: usize = 500;
+
 /// How far [`PeerManager::peer_has_header`] walks parent links from a peer's
 /// known block off the active chain before it gives up. Core's skip list
 /// answers any depth; a side branch this long is not one a block
@@ -701,6 +707,9 @@ const ANNOUNCE_ANCESTRY_WALK_LIMIT: u32 = 2000;
 enum BlockRefusal {
     Ignore,
     Disconnect,
+    /// It was announced and is being connected: to be looked at again when
+    /// that has ended ([`crate::net::connecting`]).
+    Connecting,
 }
 /// Core serves a NODE_NETWORK_LIMITED peer's blocks only this far below its
 /// tip: `NODE_NETWORK_LIMITED_MIN_BLOCKS` (288) less Core's two-block margin
@@ -1215,11 +1224,19 @@ mod peerpunish_tests;
 mod addrdials_tests;
 
 #[cfg(test)]
+#[path = "manager_addrrelay_tests.rs"]
+mod addrrelay_tests;
+
+#[cfg(test)]
 #[path = "manager_getaddr_tests.rs"]
 mod getaddr_tests;
 #[cfg(test)]
 #[path = "manager_serveblk_tests.rs"]
 mod serveblk_tests;
+
+#[cfg(test)]
+#[path = "manager_connecting_tests.rs"]
+mod connecting_tests;
 
 #[cfg(test)]
 #[path = "manager_netgroup_tests.rs"]
@@ -1250,12 +1267,15 @@ mod bgcatchup_tests;
 mod txinbound_tests;
 
 /// How a transaction is announced to a peer: `MSG_WTX` carrying the wtxid
-/// to a peer that negotiated BIP 339 wtxid relay, the txid to the rest.
+/// to a peer that negotiated BIP 339 wtxid relay, `MSG_TX` with the txid to
+/// the rest, as Core's `SendMessages` does. BIP 144 defines
+/// `MSG_WITNESS_TX` for `getdata` only, and older clients refuse it in an
+/// `inv`.
 fn tx_announcement(wtxid_relay: bool, txid: bitcoin::Txid, wtxid: bitcoin::Wtxid) -> Inventory {
     if wtxid_relay {
         Inventory::WTx(wtxid)
     } else {
-        Inventory::WitnessTransaction(txid)
+        Inventory::Transaction(txid)
     }
 }
 
@@ -1480,6 +1500,9 @@ pub struct PeerManager {
     survey: std::sync::OnceLock<survey_conn::SurveyRun>,
     /// The crawl (`-crawl`), when it is on.
     crawl: std::sync::OnceLock<crawl_conn::CrawlRun>,
+    /// Private broadcast: its queue and connections. Idle until a
+    /// transaction is queued.
+    private_broadcast: privbcast_conn::PrivateBroadcastState,
     /// The run `fingerprintnode` dials with while the crawl is off
     /// (`enable_fingerprint`); unset, it is refused with the crawl off.
     fingerprint: std::sync::OnceLock<crawl_conn::CrawlRun>,
@@ -1549,6 +1572,9 @@ pub struct PeerManager {
     /// The anchors read from `anchors.dat` at startup and not yet tried,
     /// the next one last: Core's `m_anchors`. See [`Self::open_anchor_peers`].
     anchors: parking_lot::Mutex<Vec<crate::net::anchors::Anchor>>,
+    /// The anchors the run loop held when it dropped its peers for the
+    /// shutdown, for [`Self::dump_anchors`]. `None` while it runs.
+    anchors_at_stop: parking_lot::Mutex<Option<Vec<crate::net::anchors::Anchor>>>,
     /// The networks automatic outbound connections may use, and gossiped
     /// addresses are kept from (Core's `g_reachable_nets`, from `-onlynet`).
     /// See [`crate::net::reachable`].
@@ -1708,11 +1734,17 @@ pub struct PeerManager {
     /// uses the same nonce, and `getblocktxn` for it needs no disk read.
     /// Core's `m_most_recent_block` / `m_most_recent_compact_block`.
     most_recent_block: RwLock<Option<RecentBlock>>,
+    /// The block announced before its connect, while the connect lasts, and
+    /// the peers whose `getdata` waits for it.
+    connecting: crate::net::connecting::Connecting,
     /// Core's `m_next_inv_to_inbounds_per_network_key`: the next flush of
     /// announcements to inbound peers, one timer for each network and
     /// listener they reached the node on, so the timing tells no two
     /// networks apart.
     next_inv_to_inbounds: parking_lot::Mutex<HashMap<u64, u64>>,
+    /// The node's key for choosing address relay peers (Core's
+    /// `RANDOMIZER_ID_ADDRESS_RELAY` randomizer).
+    addr_relay_secret: (u64, u64),
     /// `-txannouncedelay=0`, a satd extension: every peer is flushed at
     /// every tick of the flush loop, as Core flushes a `noban` peer, and a
     /// transaction queued for a peer wakes the loop at once. Off by default.
@@ -1782,6 +1814,10 @@ pub struct PeerManager {
     /// Maximum simultaneous inbound peers from the same source IP
     /// (Core-style flood guard). Atomic for live SIGHUP reload.
     max_inbound_per_ip: AtomicUsize,
+    /// The warning budget for refusals at `max_inbound_per_ip`, shared by
+    /// every listener: the flood it bounds comes from one host, whichever
+    /// listener it dials.
+    per_ip_refusals: WarnBudget,
     /// `-inboundrelaypercent`, 0 to 100: the share of the inbound slots
     /// transaction-relaying peers may hold (Core's
     /// `m_full_relay_inbound_percent`). Atomic for live SIGHUP reload.
@@ -2113,6 +2149,7 @@ impl PeerManager {
             inbound_netgroups: Default::default(),
             survey: Default::default(),
             crawl: Default::default(),
+            private_broadcast: Default::default(),
             fingerprint: Default::default(),
             fingerprinting: Default::default(),
             checking: Default::default(),
@@ -2129,6 +2166,7 @@ impl PeerManager {
             unreadable_refetch_at: parking_lot::Mutex::new(HashMap::new()),
             automatic_outbound: std::sync::atomic::AtomicBool::new(true),
             anchors: parking_lot::Mutex::new(Vec::new()),
+            anchors_at_stop: parking_lot::Mutex::new(None),
             reachable: RwLock::new(Default::default()),
             onion_disabled: std::sync::atomic::AtomicBool::new(false),
             addr_response_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -2193,7 +2231,9 @@ impl PeerManager {
             compact_stats: CompactBlockStats::default(),
             hb_peers: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             most_recent_block: RwLock::new(None),
+            connecting: Default::default(),
             next_inv_to_inbounds: parking_lot::Mutex::new(HashMap::new()),
+            addr_relay_secret: (rand::random(), rand::random()),
             immediate_tx_announce: AtomicBool::new(false),
             tx_inv_wake: Arc::new(tokio::sync::Notify::new()),
             compact_prefill: std::sync::atomic::AtomicBool::new(false),
@@ -2212,6 +2252,7 @@ impl PeerManager {
             prune_target_mb,
             max_connections: AtomicUsize::new(max_connections),
             max_inbound_per_ip: AtomicUsize::new(max_inbound_per_ip),
+            per_ip_refusals: WarnBudget::new(5, Duration::from_secs(60)),
             inbound_relay_percent: AtomicUsize::new(DEFAULT_INBOUND_RELAY_PERCENT),
             netgroup_key: (rand::random(), rand::random()),
             pending_connections: RwLock::new(HashSet::new()),
@@ -2288,6 +2329,20 @@ impl PeerManager {
                 .set_pow_valid_block_hook(Box::new(move |block, height| {
                     if let Some(pm) = pm.upgrade() {
                         pm.fast_announce(block, height);
+                    }
+                }));
+        }
+
+        // The connect of a block announced above has ended: resume the peers
+        // whose `getdata` waited for it, on the P2P loop.
+        {
+            let pm = Arc::downgrade(&mgr);
+            mgr.chain_state
+                .set_connect_ended_hook(Box::new(move |hash| {
+                    if let Some(pm) = pm.upgrade()
+                        && pm.connecting.end(hash)
+                    {
+                        pm.drain_now.notify_one();
                     }
                 }));
         }
@@ -3229,8 +3284,23 @@ impl PeerManager {
         self.learn_addr(
             PeerAddr::Socket(addr),
             now_unix_secs(),
+            0,
             services,
             NetAddr::Ip(source),
+        );
+    }
+
+    /// Record an address from an `addr` / `addrv2` message, dated by the
+    /// time the message gave it ([`gossip_seen`]) less Core's two-hour
+    /// penalty for an address heard of from another peer
+    /// (`ProcessAddrs` → `AddrMan::Add(vAddrOk, pfrom.addr, 2h)`).
+    fn learn_gossiped_addr(&self, addr: PeerAddr, n_time: u32, services: u64, source: NetAddr) {
+        self.learn_addr(
+            addr,
+            gossip_seen(n_time, now_unix_secs()),
+            crate::net::addrman::GOSSIP_TIME_PENALTY_SECS,
+            services,
+            source,
         );
     }
 
@@ -3242,7 +3312,10 @@ impl PeerManager {
     /// An onion address goes in the book too, as Core keeps every network
     /// in one. satd kept the onions it learned on a list of their own, in
     /// memory only, so a restart forgot every one of them.
-    fn learn_addr(&self, addr: PeerAddr, seen: u64, services: u64, source: NetAddr) {
+    ///
+    /// `penalty` is Core's `time_penalty`
+    /// ([`AddrMan::add_seen_replacing`](crate::net::addrman::AddrMan::add_seen_replacing)).
+    fn learn_addr(&self, addr: PeerAddr, seen: u64, penalty: u64, services: u64, source: NetAddr) {
         // Record in the persistent address book (peers.dat) as a *new*
         // address. This is the chokepoint for gossiped addresses, and the
         // book's rule decides what the node learns at all, and so what it
@@ -3264,8 +3337,14 @@ impl PeerManager {
                 tracing::debug!(%addr, "Ignoring a learned address the address book does not take");
                 return;
             }
-            let (inserted, evicted) =
-                book.add_seen_replacing(addr.clone(), seen, now_unix_secs(), services, source);
+            let (inserted, evicted) = book.add_seen_replacing(
+                addr.clone(),
+                seen,
+                penalty,
+                now_unix_secs(),
+                services,
+                source,
+            );
             if !inserted && !book.contains(&addr) {
                 tracing::debug!(%addr, "Not keeping a learned address the address book has no room for");
             }
@@ -3331,6 +3410,7 @@ impl PeerManager {
         self.learn_addr(
             addr.clone(),
             now_unix_secs().saturating_sub(age),
+            0,
             crate::net::addrman::DEFAULT_SERVICES,
             source,
         );
@@ -3417,6 +3497,13 @@ impl PeerManager {
         NetAddr::of(&PeerAddr::Onion { host, port: 0 })
     }
 
+    /// Core's `-test=addrman`: make the address book deterministic (a fixed
+    /// slot key and seeded randomness). Call before [`Self::load_addrman`]
+    /// and before anything is added, as Core builds its addrman so.
+    pub fn set_addrman_deterministic(&self) {
+        self.addrman.write().set_deterministic();
+    }
+
     /// Load the persistent address book from `path` (peers.dat). No-op if
     /// the file is absent. The automatic dials draw from the whole book, as
     /// Core's `ThreadOpenConnections` does; satd put only 256 of its entries
@@ -3465,23 +3552,17 @@ impl PeerManager {
         *self.anchors.lock() = read;
     }
 
-    /// Write the block-relay-only peers held now to `path` (`anchors.dat`),
-    /// at most [`MAX_BLOCK_RELAY_ONLY_ANCHORS`], oldest connection first:
-    /// Core's `StopNodes` (v31.1 `src/net.cpp:3675`), on a clean shutdown
-    /// only. Nothing is written under `-connect`.
+    /// The block-relay-only peers among `peers`, at most
+    /// [`MAX_BLOCK_RELAY_ONLY_ANCHORS`], oldest connection first: what Core's
+    /// `StopNodes` takes of `GetCurrentBlockRelayOnlyConns`.
     ///
-    /// An onion anchor is written with its port; one whose `version` has
-    /// not arrived, with no services, as in Core.
+    /// An onion anchor has its port; one whose `version` has not arrived has
+    /// no services, as in Core.
     ///
     /// [`MAX_BLOCK_RELAY_ONLY_ANCHORS`]: crate::net::anchors::MAX_BLOCK_RELAY_ONLY_ANCHORS
-    pub fn dump_anchors(&self, path: &std::path::Path) {
+    fn held_anchors(peers: &HashMap<PeerId, PeerHandle>) -> Vec<crate::net::anchors::Anchor> {
         use crate::net::anchors::{self, Anchor};
-        if !self.automatic_outbound.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut held: Vec<(PeerId, Anchor)> = self
-            .peers
-            .read()
+        let mut held: Vec<(PeerId, Anchor)> = peers
             .values()
             .filter(|h| {
                 h.info.conn_type == ConnType::BlockRelay && h.info.state != PeerState::Disconnected
@@ -3505,7 +3586,38 @@ impl PeerManager {
             .collect();
         held.sort_by_key(|(id, _)| *id);
         held.truncate(anchors::MAX_BLOCK_RELAY_ONLY_ANCHORS);
-        let held: Vec<Anchor> = held.into_iter().map(|(_, a)| a).collect();
+        held.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// The run loop stops: take the anchors, then drop every peer, under one
+    /// lock. Core's `StopNodes` (v32.1 `src/net.cpp:3748`) writes
+    /// `anchors.dat` before it closes the connections. satd writes it near
+    /// the end of the shutdown, when these peers are long gone.
+    fn stop_peers(&self) {
+        let mut peers = self.peers.write();
+        *self.anchors_at_stop.lock() = Some(Self::held_anchors(&peers));
+        self.drop_all_peers(&mut peers, "shutdown");
+    }
+
+    /// Write the block-relay-only peers the run loop held when it stopped,
+    /// or holds now if it has not, to `path` (`anchors.dat`),
+    /// at most [`MAX_BLOCK_RELAY_ONLY_ANCHORS`], oldest connection first:
+    /// Core's `StopNodes` (v31.1 `src/net.cpp:3675`), on a clean shutdown
+    /// only. Nothing is written under `-connect`.
+    ///
+    /// [`MAX_BLOCK_RELAY_ONLY_ANCHORS`]: crate::net::anchors::MAX_BLOCK_RELAY_ONLY_ANCHORS
+    pub fn dump_anchors(&self, path: &std::path::Path) {
+        use crate::net::anchors;
+        if !self.automatic_outbound.load(Ordering::Relaxed) {
+            return;
+        }
+        let held = {
+            // Under the peers lock, as `stop_peers` sets it: either the peers
+            // are still there or the anchors have been taken from them.
+            let peers = self.peers.read();
+            let taken = self.anchors_at_stop.lock().take();
+            taken.unwrap_or_else(|| Self::held_anchors(&peers))
+        };
         tracing::info!(
             "Flush {} outbound block-relay-only peer addresses to anchors.dat",
             held.len()
@@ -3977,6 +4089,23 @@ impl PeerManager {
             .count()
     }
 
+    /// Private broadcast connections in the peer table: `getnetworkinfo`
+    /// counts them among the outbound connections, as Core counts every
+    /// node it holds (`GetNodeCount`). They never reach the connected state,
+    /// which would hand them an ordinary peer's work, so
+    /// [`Self::outbound_count`] (which the health check reads) leaves them
+    /// out.
+    pub fn private_broadcast_peer_count(&self) -> usize {
+        self.peers
+            .read()
+            .values()
+            .filter(|h| {
+                h.info.conn_type == ConnType::PrivateBroadcast
+                    && h.info.state != PeerState::Disconnected
+            })
+            .count()
+    }
+
     /// Full-relay outbound peers past the handshake: Core's
     /// `GetFullOutboundConnCount`. Manual, block-relay-only, feeler and
     /// addr-fetch connections are not counted.
@@ -4048,6 +4177,182 @@ impl PeerManager {
     fn note_getaddr_sent(&self, id: PeerId) {
         if let Some(handle) = self.peers.write().get_mut(&id) {
             handle.info.addr_rate.getaddr_sent();
+            handle.info.addr_relay.getaddr_sent = true;
+        }
+    }
+
+    /// Core's `ProcessAddrs`: an `addr` or `addrv2` of fewer than 1000
+    /// entries is the whole answer to our `getaddr`, and what the peer sends
+    /// after it is unsolicited again (`m_getaddr_sent = false`).
+    fn note_addr_answer(&self, id: PeerId, count: usize) {
+        if count < crate::net::limits::MAX_ADDR_TO_SEND
+            && let Some(handle) = self.peers.write().get_mut(&id)
+        {
+            handle.info.addr_relay.getaddr_sent = false;
+        }
+    }
+
+    /// Whether the addresses of a `count`-entry message from `id` are
+    /// relayed: an unsolicited message (no `getaddr` of ours outstanding)
+    /// of at most ten, as Core's `ProcessAddrs` decides.
+    fn addr_relay_allowed(&self, id: PeerId, count: usize) -> bool {
+        count <= crate::net::addr_relay::MAX_ADDRS_RELAYED_PER_MESSAGE
+            && self
+                .peers
+                .read()
+                .get(&id)
+                .is_some_and(|h| !h.info.addr_relay.getaddr_sent)
+    }
+
+    /// Core's `AddAddressKnown`: peer `id` has `addr`, so it is never sent
+    /// back to it.
+    fn note_addr_known(&self, id: PeerId, addr: &AddrV2Message) {
+        if let Some(h) = self.peers.write().get_mut(&id) {
+            h.info
+                .addr_relay
+                .add_known(&crate::net::addr_relay::addr_key(&addr.addr, addr.port));
+        }
+    }
+
+    /// Every address in our `addr` / `addrv2` message to `id` is known to
+    /// it, as Core's `PushAddress` marks what it sends: our own
+    /// self-advertisements are never relayed back to a peer we told.
+    fn note_addrs_known(&self, id: PeerId, msg: &NetworkMessage) {
+        match msg {
+            NetworkMessage::Addr(a) => {
+                for (time, a) in a {
+                    if let Ok(sa) = a.socket_addr() {
+                        self.note_addr_known(id, &socket_addrv2(*time, a.services, sa));
+                    }
+                }
+            }
+            NetworkMessage::AddrV2(a) => {
+                for m in a {
+                    self.note_addr_known(id, m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Core's relay test in `ProcessAddrs` and `RelayAddress`: an address
+    /// dated within ten minutes (after the clamp of [`gossip_seen`]) and
+    /// routable is queued for one or two other peers that relay addresses
+    /// and can carry it (an onion only to an `addrv2` peer), chosen by
+    /// [`crate::net::addr_relay::relay_targets`].
+    fn maybe_relay_address(&self, originator: PeerId, mut addr: AddrV2Message) {
+        use crate::net::addr_relay;
+        let now = now_unix_secs();
+        let seen = gossip_seen(addr.time, now);
+        addr.time = u32::try_from(seen).unwrap_or(u32::MAX);
+        if seen + addr_relay::ADDR_RELAY_FRESH_SECS <= now {
+            return;
+        }
+        let peer_addr = match &addr.addr {
+            AddrV2::Ipv4(v4) => {
+                if !crate::net::is_routable(IpAddr::V4(*v4)) {
+                    return;
+                }
+                PeerAddr::Socket(SocketAddr::new(IpAddr::V4(*v4), addr.port))
+            }
+            AddrV2::Ipv6(v6) => {
+                if !crate::net::is_routable(IpAddr::V6(*v6)) {
+                    return;
+                }
+                PeerAddr::Socket(SocketAddr::new(IpAddr::V6(*v6), addr.port))
+            }
+            AddrV2::TorV3(key) => PeerAddr::Onion {
+                host: crate::net::peer::torv3_to_onion_host(key),
+                port: addr.port,
+            },
+            // Networks satd does not speak are not passed on.
+            _ => return,
+        };
+        // Core skips an entry that is neither a full nor a pruned node
+        // (`!MayHaveUsefulAddressDB && !HasAllDesirableServiceFlags`), and
+        // one banned or discouraged, before `RelayAddress`. Here at the one
+        // choke point, so an onion the node cannot reach is held to it too.
+        if !addr.services.has(ServiceFlags::NETWORK)
+            && !addr.services.has(ServiceFlags::NETWORK_LIMITED)
+        {
+            return;
+        }
+        if self.is_peer_addr_banned_or_discouraged(&peer_addr) {
+            return;
+        }
+        let reachable = self.reachable.read().contains_peer(&peer_addr);
+        let v1 = addr_relay::v1_compatible(&addr.addr);
+        let key = addr_relay::addr_key(&addr.addr, addr.port);
+        let mut peers = self.peers.write();
+        let candidates: Vec<PeerId> = peers
+            .iter()
+            .filter(|(id, h)| {
+                **id != originator
+                    && h.info.state == PeerState::Connected
+                    && h.info.addr_relay_enabled
+                    && (v1 || h.info.wants_addrv2)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in
+            addr_relay::relay_targets(self.addr_relay_secret, &key, reachable, now, candidates)
+        {
+            if let Some(h) = peers.get_mut(&id) {
+                h.info.addr_relay.push(addr.clone());
+            }
+        }
+    }
+
+    /// Core's `MaybeSendAddr`, for every peer whose timer is due: what is
+    /// queued for it, less what it is known to have, goes out as one `addr`
+    /// or `addrv2` message (a legacy `addr` carries no onion).
+    pub(crate) fn send_addrs(&self) {
+        let now = crate::time::now_micros();
+        let mut due = Vec::new();
+        {
+            let mut peers = self.peers.write();
+            for (id, h) in peers.iter_mut() {
+                if h.info.state != PeerState::Connected
+                    || !h.info.addr_relay_enabled
+                    || !h.info.addr_relay.due(now)
+                {
+                    continue;
+                }
+                let addrs = h.info.addr_relay.take();
+                if !addrs.is_empty() {
+                    due.push((*id, h.info.wants_addrv2, addrs));
+                }
+            }
+        }
+        for (id, wants_v2, addrs) in due {
+            let msg = if wants_v2 {
+                NetworkMessage::AddrV2(addrs)
+            } else {
+                NetworkMessage::Addr(
+                    addrs
+                        .iter()
+                        .filter_map(|m| {
+                            let ip = match m.addr {
+                                AddrV2::Ipv4(v4) => IpAddr::V4(v4),
+                                AddrV2::Ipv6(v6) => IpAddr::V6(v6),
+                                _ => return None,
+                            };
+                            Some((
+                                m.time,
+                                Address::new(&SocketAddr::new(ip, m.port), m.services),
+                            ))
+                        })
+                        .collect(),
+                )
+            };
+            let count = match &msg {
+                NetworkMessage::AddrV2(a) => a.len(),
+                NetworkMessage::Addr(a) => a.len(),
+                _ => 0,
+            };
+            if count > 0 && self.send_to_peer(id, msg) {
+                self.note_addrs_sent(id, count);
+            }
         }
     }
 
@@ -4110,7 +4415,8 @@ impl PeerManager {
             | ConnType::Manual
             | ConnType::NapPull
             | ConnType::Survey
-            | ConnType::Crawl => {
+            | ConnType::Crawl
+            | ConnType::PrivateBroadcast => {
                 return Err(format!(
                     "cannot open a {} connection this way",
                     conn_type.as_str()
@@ -4154,8 +4460,14 @@ impl PeerManager {
             // Core exempts MANUAL: `-addnode` peers have their own semaphore
             // (`semAddnode`) and do not consume an automatic slot. Nor does a
             // NAP pull, which the aggregator bounds itself, nor a survey
-            // connection, which is outside every budget.
-            .filter(|h| !matches!(h.info.conn_type, ConnType::Manual | ConnType::NapPull) && !h.info.conn_type.is_measurement())
+            // connection, which is outside every budget, nor a private
+            // broadcast connection, which has a cap of its own.
+            .filter(|h| {
+                !matches!(
+                    h.info.conn_type,
+                    ConnType::Manual | ConnType::NapPull | ConnType::PrivateBroadcast
+                ) && !h.info.conn_type.is_measurement()
+            })
             .count()
             + pending.len()
             // The reconnect loop's dials in flight hold grants too.
@@ -4475,6 +4787,7 @@ impl PeerManager {
                             | ConnType::BlockRelay
                             | ConnType::Survey
                             | ConnType::Crawl
+                            | ConnType::PrivateBroadcast
                     )
                     && h.info.state != PeerState::Disconnected
             })
@@ -4576,7 +4889,10 @@ impl PeerManager {
             .values()
             .filter(|h| {
                 h.info.direction == Direction::Outbound
-                    && !matches!(h.info.conn_type, ConnType::Manual | ConnType::NapPull)
+                    && !matches!(
+                        h.info.conn_type,
+                        ConnType::Manual | ConnType::NapPull | ConnType::PrivateBroadcast
+                    )
                     && !h.info.conn_type.is_measurement()
                     && h.info.state != PeerState::Disconnected
             })
@@ -5221,8 +5537,11 @@ impl PeerManager {
                 self.connect_outbound_as(*sa, Some(ConnType::Manual), use_v2)
                     .await
             }
+            // `addnode`'s `v2transport` holds for an onion as for an IP
+            // address, as in Core: it was dropped here, so an onion dial
+            // asked for v1 tried v2 first.
             PeerAddr::Onion { host, port } => {
-                self.connect_outbound_onion(host, *port, Some(ConnType::Manual))
+                self.connect_outbound_onion_inner(host, *port, Some(ConnType::Manual), use_v2, true)
                     .await
             }
         }
@@ -5253,8 +5572,14 @@ impl PeerManager {
                     .await
             }
             PeerAddr::Onion { host, port } => {
-                self.connect_outbound_onion_inner(host, *port, Some(ConnType::Manual), None, false)
-                    .await
+                self.connect_outbound_onion_inner(
+                    host,
+                    *port,
+                    Some(ConnType::Manual),
+                    use_v2,
+                    false,
+                )
+                .await
             }
         }
     }
@@ -5320,6 +5645,11 @@ impl PeerManager {
             tracing::debug!(%addr, "networkactive=false: refusing inbound connection");
             return;
         }
+        // Core's `AcceptConnection` (`MaybeFlipIPv6toIPv4`): an IPv4 peer
+        // that reached a dual-stack socket as `::ffff:a.b.c.d` is the IPv4
+        // peer `a.b.c.d` from here on, so the whitelist, the ban list, the
+        // per-IP inbound count and `getpeerinfo` all see one address.
+        let addr = canonical_socket_addr(addr);
         let ip = addr.ip();
         // Core: `AddWhitelistPermissionFlags(permission_flags, inbound_onion ?
         // std::optional<CNetAddr>{} : addr, vWhitelistedRangeIncoming)`.
@@ -5388,12 +5718,26 @@ impl PeerManager {
                 if !ip.is_loopback()
                     && same_ip_count >= self.max_inbound_per_ip.load(Ordering::Relaxed)
                 {
-                    tracing::warn!(
-                        %addr,
-                        same_ip_count,
-                        limit = self.max_inbound_per_ip.load(Ordering::Relaxed),
-                        "Per-IP inbound limit reached, dropping connection",
-                    );
+                    // Any host can reach this line once per socket, so it is
+                    // a warning only within a budget, and a debug line past
+                    // it, where Core logs its own connection drops (#1430).
+                    let limit = self.max_inbound_per_ip.load(Ordering::Relaxed);
+                    if let Some(suppressed) = self.per_ip_refusals.tick() {
+                        tracing::warn!(
+                            %addr,
+                            same_ip_count,
+                            limit,
+                            suppressed,
+                            "Per-IP inbound limit reached, dropping connection",
+                        );
+                    } else {
+                        tracing::debug!(
+                            %addr,
+                            same_ip_count,
+                            limit,
+                            "Per-IP inbound limit reached, dropping connection",
+                        );
+                    }
                     return;
                 }
                 // Core's `CreateNodeFromAcceptedSocket` (v32.1
@@ -5485,10 +5829,30 @@ impl PeerManager {
     /// discovering it asynchronously after the daemon already reported a clean
     /// start. The accept loop never returns, so folding bind into it makes the
     /// only observable failure a log line on a detached task.
+    ///
+    /// An IPv6 listener takes IPv6 connections only (`IPV6_V6ONLY`), as
+    /// Core's `CreateSock` sets it: a dual-stack socket would take IPv4
+    /// peers as IPv4-mapped IPv6 addresses. Every inbound address is also
+    /// normalized on accept, so a mapped one never reaches the whitelist or
+    /// the ban list.
     pub async fn bind_listener(bind_addr: SocketAddr) -> Result<TcpListener, String> {
-        TcpListener::bind(bind_addr)
-            .await
-            .map_err(|e| format!("listen failed: {}", e))
+        let fail = |e: std::io::Error| format!("listen failed: {e}");
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(bind_addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .map_err(fail)?;
+        // As tokio's `TcpListener::bind` sets it on Unix, and Core does.
+        #[cfg(unix)]
+        socket.set_reuse_address(true).map_err(fail)?;
+        if bind_addr.is_ipv6() {
+            socket.set_only_v6(true).map_err(fail)?;
+        }
+        socket.set_nonblocking(true).map_err(fail)?;
+        socket.bind(&bind_addr.into()).map_err(fail)?;
+        socket.listen(1024).map_err(fail)?;
+        TcpListener::from_std(socket.into()).map_err(fail)
     }
 
     /// Run the inbound accept loop on an already-bound listener, granting every
@@ -5506,16 +5870,16 @@ impl PeerManager {
         let bind_addr = listener.local_addr().ok();
         tracing::info!(?bind_addr, whitebind = bind_perms.any(), "P2P listening");
 
-        loop {
-            match listener.accept().await {
-                Ok((stream, addr)) => {
-                    self.accept_inbound_with_perms(stream, addr, bind_perms, inbound_onion);
-                }
-                Err(e) => {
-                    tracing::warn!("Accept error: {}", e);
-                }
-            }
-        }
+        // One budget per listener, so a flood on one does not silence
+        // another's report. A failed accept waits before the next (#1430).
+        let accept_errors = WarnBudget::new(5, Duration::from_secs(60));
+        crate::warn_budget::serve_accepts(
+            "p2p",
+            &accept_errors,
+            || listener.accept(),
+            |stream, addr| self.accept_inbound_with_perms(stream, addr, bind_perms, inbound_onion),
+        )
+        .await
     }
 
     /// Bind and serve inbound connections in one call. Convenience wrapper over
@@ -5611,6 +5975,7 @@ impl PeerManager {
                 // Requests still waiting on its filter queue go unanswered.
                 #[cfg(feature = "block-filter-index")]
                 self.filter_queues.forget(id);
+                self.connecting.forget(id);
                 tracing::info!(
                     id,
                     addr = %handle.info.addr_string(),
@@ -5639,6 +6004,7 @@ impl PeerManager {
             self.retire_behavior(*id, &mut handle.info, reason);
         }
         peers.clear();
+        self.connecting.forget_all();
     }
 
     /// Get info about all peers — connected *or* still connecting — sorted by
@@ -8126,6 +8492,7 @@ impl PeerManager {
         if let Some(handle) = peers.remove(&id) {
             handle.disconnect.notify_one();
         }
+        self.connecting.forget(id);
         if let Some(key) = ban {
             drop(peers); // release peers lock before taking the discourage lock
             // Core's `BanMan::Discourage`: in memory, bounded, never written
@@ -8199,6 +8566,7 @@ impl PeerManager {
                         _ = pm.tx_inv_wake.notified() => {}
                     }
                     pm.send_tx_invs();
+                    pm.send_addrs();
                 }
             });
         }
@@ -8226,9 +8594,10 @@ impl PeerManager {
             if *shutdown.borrow() {
                 tracing::info!("P2P manager shutting down");
                 // Drop all peers to close connections
-                self.drop_all_peers(&mut self.peers.write(), "shutdown");
+                self.stop_peers();
                 return;
             }
+            self.resume_deferred_getdata();
             // Process up to 64 events per iteration, then yield for sync
             let mut processed = 0;
             loop {
@@ -8625,6 +8994,7 @@ impl PeerManager {
             }
         }
         drop(peers);
+        self.connecting.forget(id);
         self.end_headers_sync(id);
         #[cfg(feature = "block-filter-index")]
         self.filter_queues.forget(id);
@@ -8875,26 +9245,38 @@ impl PeerManager {
                     Vec::new()
                 };
                 let source = self.peer_ip(id);
+                let relay = self.addr_relay_allowed(id, count);
                 let mut processed = 0u64;
-                for (_, addr) in &admitted {
-                    let sock_addr = addr.socket_addr().ok();
+                for (n_time, addr) in &admitted {
+                    // A mapped IPv4 address is the IPv4 address, as Core's
+                    // `CNetAddr` reads it: one book entry per host.
+                    let sock_addr = addr.socket_addr().ok().map(canonical_socket_addr);
+                    let relayed = sock_addr.map(|sa| socket_addrv2(*n_time, addr.services, sa));
+                    if let Some(m) = &relayed {
+                        self.note_addr_known(id, m);
+                    }
                     // Core looks no further at a banned address, and does
                     // not count it processed.
                     if sock_addr.is_some_and(|sa| self.is_addr_banned_or_discouraged(&sa)) {
                         continue;
                     }
                     processed += 1;
+                    if relay && let Some(m) = relayed {
+                        self.maybe_relay_address(id, m);
+                    }
                     if let Some(sock_addr) = sock_addr
                         && !self.is_addr_connected(&sock_addr)
                     {
-                        self.add_learned_addr_from(
-                            sock_addr,
+                        self.learn_gossiped_addr(
+                            PeerAddr::Socket(sock_addr),
+                            *n_time,
                             addr.services.to_u64(),
-                            source.unwrap_or(sock_addr.ip()),
+                            NetAddr::Ip(source.unwrap_or(sock_addr.ip())),
                         );
                     }
                 }
                 self.note_addrs_processed(id, processed);
+                self.note_addr_answer(id, count);
                 self.note_addr_fetch_answered(id, count);
             }
             NetworkMessage::GetAddr => {
@@ -8954,6 +9336,15 @@ impl PeerManager {
                     return;
                 }
                 let entries = self.getaddr_reply(listener, uncached);
+                // Core sends the reply through `PushAddress`, so the peer is
+                // known to have each address and none is relayed back to it.
+                if let Some(h) = self.peers.write().get_mut(&id) {
+                    for m in entries.iter().filter_map(GetAddrEntry::to_addrv2) {
+                        h.info
+                            .addr_relay
+                            .add_known(&crate::net::addr_relay::addr_key(&m.addr, m.port));
+                    }
+                }
                 if wants_v2 {
                     let addrs: Vec<bitcoin::p2p::address::AddrV2Message> =
                         entries.iter().filter_map(GetAddrEntry::to_addrv2).collect();
@@ -8998,8 +9389,14 @@ impl PeerManager {
                 // `peers` while it is processed, and its later onions must
                 // still count against its share.
                 let source = self.addr_source(id);
+                let relay = self.addr_relay_allowed(id, count);
                 let mut processed = 0u64;
                 for addr_msg in &admitted {
+                    let addr_msg = &AddrV2Message {
+                        addr: canonical_addrv2(&addr_msg.addr),
+                        ..addr_msg.clone()
+                    };
+                    self.note_addr_known(id, addr_msg);
                     match &addr_msg.addr {
                         // BIP 155 TorV3: `socket_addr()` can't represent these,
                         // so derive the .onion host for the book.
@@ -9016,13 +9413,16 @@ impl PeerManager {
                                 continue;
                             }
                             processed += 1;
+                            if relay {
+                                self.maybe_relay_address(id, addr_msg.clone());
+                            }
                             if !self.is_onion_connected(&host) {
-                                self.learn_addr(
+                                self.learn_gossiped_addr(
                                     PeerAddr::Onion {
                                         host,
                                         port: addr_msg.port,
                                     },
-                                    now_unix_secs(),
+                                    addr_msg.time,
                                     addr_msg.services.to_u64(),
                                     source.clone().unwrap_or(NetAddr::Onion(*pubkey)),
                                 );
@@ -9031,18 +9431,21 @@ impl PeerManager {
                         // IPv4 / IPv6 (and, under a proxy, anything else with a
                         // socket form) flow through the clearnet address book.
                         _ => {
-                            let sock_addr = addr_msg.socket_addr().ok();
+                            let sock_addr = addr_msg.socket_addr().ok().map(canonical_socket_addr);
                             // As for `addr`.
                             if sock_addr.is_some_and(|sa| self.is_addr_banned_or_discouraged(&sa)) {
                                 continue;
                             }
                             processed += 1;
+                            if relay {
+                                self.maybe_relay_address(id, addr_msg.clone());
+                            }
                             if let Some(sock_addr) = sock_addr
                                 && !self.is_addr_connected(&sock_addr)
                             {
-                                self.learn_addr(
+                                self.learn_gossiped_addr(
                                     PeerAddr::Socket(sock_addr),
-                                    now_unix_secs(),
+                                    addr_msg.time,
                                     addr_msg.services.to_u64(),
                                     source.clone().unwrap_or(NetAddr::Ip(sock_addr.ip())),
                                 );
@@ -9051,6 +9454,7 @@ impl PeerManager {
                     }
                 }
                 self.note_addrs_processed(id, processed);
+                self.note_addr_answer(id, count);
                 self.note_addr_fetch_answered(id, count);
             }
             NetworkMessage::SendAddrV2 => {
@@ -10238,8 +10642,7 @@ impl PeerManager {
         if let Some(e) = err {
             match e {
                 crate::chain::state::ChainError::Duplicate => {}
-                crate::chain::state::ChainError::PrevBlockNotFound
-                | crate::chain::state::ChainError::BadPrevBlock => {
+                crate::chain::state::ChainError::PrevBlockNotFound => {
                     // The announced header builds on a chain we haven't seen —
                     // a competing/longer chain forking below our knowledge, or,
                     // far more often, a peer mining ahead of headers we have
@@ -10278,16 +10681,23 @@ impl PeerManager {
                 ) => {
                     tracing::debug!(id, "Header rejected: time-too-new");
                 }
-                // A header forking below the last checkpoint: Core's
-                // `MaybePunishNodeForBlock` answers `BLOCK_CHECKPOINT` with
-                // `Misbehaving`, which discourages and disconnects the peer.
-                // No honest peer sends one: its main-chain headers below the
-                // checkpoint are already known and skipped before the check.
-                crate::chain::state::ChainError::ForkBeforeCheckpoint(_) => {
-                    self.add_ban_score(id, BAN_THRESHOLD, &format!("Header rejected: {}", e));
+                // An invalid header (Core's `BLOCK_INVALID_HEADER`:
+                // high-hash, bad-diffbits, time-too-old, bad-version), one on
+                // an invalid block (`BLOCK_INVALID_PREV`, bad-prevblk), or one
+                // forking below the last checkpoint (`BLOCK_CHECKPOINT`):
+                // Core's `MaybePunishNodeForBlock` answers each with
+                // `Misbehaving` at once, which discourages and disconnects the
+                // peer. satd charged 20 points for the first two, so a peer
+                // could send four invalid batches before it was disconnected.
+                other
+                    if other.is_verdict_on_block()
+                        || matches!(other, crate::chain::state::ChainError::BadPrevBlock) =>
+                {
+                    self.add_ban_score(id, BAN_THRESHOLD, &format!("Header rejected: {}", other));
                 }
+                // The node's own failure (a store write), not the peer's.
                 other => {
-                    self.add_ban_score(id, 20, &format!("Header rejected: {}", other));
+                    tracing::debug!(id, error = %other, "Headers not stored");
                 }
             }
         }
@@ -14228,6 +14638,11 @@ impl PeerManager {
             };
             h.tx_relay.add_known(&hash);
         }
+        // Our own privately broadcast transaction, back from the network:
+        // private broadcast of it ends, and it is processed below as any
+        // transaction from a peer, into the pool and relayed. Core's
+        // `TX` handler, after `AddKnownTx`.
+        self.private_broadcast_received(id, txid, &wtxid);
         // Core's `TxDownloadManagerImpl::ReceivedTx`: the peer answered, by
         // txid and by wtxid.
         {
@@ -14994,6 +15409,11 @@ impl PeerManager {
         source: crate::mempool::pool::TxSource,
         allow_quarantined: bool,
     ) -> Result<bitcoin::Txid, MempoolError> {
+        // `-privatebroadcast`: checked, queued and sent only over private
+        // connections; never into the pool, never announced to our peers.
+        if self.private_broadcast_enabled() {
+            return self.private_broadcast_submit(tx, allow_quarantined);
+        }
         let resubmit_txid = tx.compute_txid();
         let txid = match self.mempool.accept_transaction(
             tx,
@@ -15274,9 +15694,8 @@ impl PeerManager {
     /// `max_height_diff` heights or more. satd used to ignore them all.
     ///
     /// A stop hash off the active chain that Core would still serve (a block
-    /// its `BlockRequestAllowed` admits) is ignored without a disconnect:
-    /// satd keeps filters for the active chain only, so it has nothing to
-    /// send, but the request is not one Core would hold against the peer.
+    /// its `BlockRequestAllowed` admits) is served as Core serves it, from the
+    /// filters a reorg kept under each disconnected block's hash.
     #[cfg(feature = "block-filter-index")]
     fn prepare_block_filter_request(
         &self,
@@ -15295,10 +15714,7 @@ impl PeerManager {
         }
         let stop_height = match self.chain_state.get_block_index(&stop_hash) {
             Some(e) if self.chain_state.active_chain_contains(&stop_hash, e.height) => e.height,
-            Some(e) if self.stale_block_request_allowed(&e) => {
-                tracing::debug!("no filters for block {stop_hash} off the active chain, peer={id}");
-                return None;
-            }
+            Some(e) if self.stale_block_request_allowed(&e) => e.height,
             _ => {
                 tracing::debug!(
                     "peer requested invalid block hash: {stop_hash}, disconnecting peer={id}"
@@ -15640,7 +16056,7 @@ impl PeerManager {
 
         let start = self.locator_fork_height(&msg.locator_hashes) + 1;
         let tip = self.chain_state.tip_height();
-        let end = std::cmp::min(start + 500, tip + 1);
+        let end = std::cmp::min(start + GETBLOCKS_LIMIT as u32, tip + 1);
 
         let mut inv = Vec::new();
         for h in start..end {
@@ -15673,8 +16089,43 @@ impl PeerManager {
             }
         }
 
+        // Core: "When this block is requested, we'll send an inv that'll
+        // trigger the peer to getblocks the next batch of inventory."
+        if inv.len() >= GETBLOCKS_LIMIT
+            && let Some(Inventory::Block(last)) = inv.last()
+            && let Some(h) = self.peers.write().get_mut(&id)
+        {
+            h.info.continuation_block = Some(*last);
+        }
         if !inv.is_empty() {
             self.send_to_peer(id, NetworkMessage::Inv(inv));
+        }
+    }
+
+    /// Core's `m_continuation_block` (`ProcessGetBlockData`): the peer has
+    /// asked for the last block of a full `getblocks` answer, so `inv` it
+    /// the tip, right behind the block, even if it already has it.
+    fn send_getblocks_continuation(
+        &self,
+        id: PeerId,
+        sender: &crate::net::send_queue::PeerSender,
+        hash: &bitcoin::BlockHash,
+    ) {
+        let due = self
+            .peers
+            .read()
+            .get(&id)
+            .is_some_and(|h| h.info.continuation_block == Some(*hash));
+        if !due {
+            return;
+        }
+        let tip = self.chain_state.tip_hash();
+        if sender
+            .try_send(NetworkMessage::Inv(vec![Inventory::Block(tip)]))
+            .is_ok()
+            && let Some(h) = self.peers.write().get_mut(&id)
+        {
+            h.info.continuation_block = None;
         }
     }
 
@@ -15750,6 +16201,16 @@ impl PeerManager {
         self.serve_getdata(id, &sender);
     }
 
+    /// Serve the peers whose `getdata` waited for a block connect that has
+    /// ended ([`crate::net::connecting`]).
+    fn resume_deferred_getdata(&self) {
+        for id in self.connecting.take_ready() {
+            if let Some(sender) = self.peer_sender(id) {
+                self.serve_getdata(id, &sender);
+            }
+        }
+    }
+
     /// The sending end of a peer's queue, while the peer is connected.
     fn peer_sender(&self, id: PeerId) -> Option<crate::net::send_queue::PeerSender> {
         self.peers.read().get(&id).map(|h| h.msg_tx.clone())
@@ -15810,12 +16271,26 @@ impl PeerManager {
     /// entry. [`ChainState::active_chain_contains`] walks from the tip before
     /// it answers "no", and a `getdata` can name the same old side-branch
     /// block 50000 times, none of which queues a reply to stop the loop.
+    ///
+    /// A block announced and not yet connected is neither: the request waits
+    /// for the connect to end, and is then judged here like any other.
     fn block_request_refusal(&self, id: PeerId, hash: &bitcoin::BlockHash) -> Option<BlockRefusal> {
-        let entry = self.chain_state.get_block_index(hash)?;
+        // Read before the index and the tip. A connect that ends between the
+        // two is then taken as still running, and `Connecting::defer` finds
+        // out; read after them, the block would be refused for good.
+        let connecting = self.connecting.is(hash);
+        let Some(entry) = self.chain_state.get_block_index(hash) else {
+            // A block that came without its header first (`submitblock`) has
+            // no entry until it is stored.
+            return connecting.then_some(BlockRefusal::Connecting);
+        };
         let on_active_chain = self
             .chain_state
             .active_chain_hash_at_height_indexed(entry.height)
             == Some(*hash);
+        if !on_active_chain && connecting {
+            return Some(BlockRefusal::Connecting);
+        }
         if !on_active_chain && !self.stale_block_request_allowed(&entry) {
             tracing::debug!(
                 "ignoring request from peer={id} for old block that isn't in the main chain"
@@ -15883,8 +16358,22 @@ impl PeerManager {
             Inventory::Block(hash)
             | Inventory::WitnessBlock(hash)
             | Inventory::CompactBlock(hash) => {
-                match self.block_request_refusal(id, &hash) {
-                    Some(BlockRefusal::Ignore) => return true,
+                let refusal = loop {
+                    let refusal = self.block_request_refusal(id, &hash);
+                    if refusal != Some(BlockRefusal::Connecting) {
+                        break refusal;
+                    }
+                    match self.connecting.defer(id, &hash) {
+                        // Left first in the backlog, as when the queue is
+                        // full: nothing behind it is answered, and nothing
+                        // more is read from the peer, until it is.
+                        Defer::Waiting => return false,
+                        Defer::Ended => {}
+                        Defer::Full => break Some(BlockRefusal::Ignore),
+                    }
+                };
+                match refusal {
+                    Some(BlockRefusal::Ignore | BlockRefusal::Connecting) => return true,
                     // The peer is gone; the entry is left where it is.
                     Some(BlockRefusal::Disconnect) => {
                         self.disconnect_peer(id, "block-request-refused");
@@ -15899,7 +16388,7 @@ impl PeerManager {
                 {
                     return queued;
                 }
-                let Some(block) = self.chain_state.get_block(&hash) else {
+                let Some(mut block) = self.chain_state.get_block(&hash) else {
                     not_found.push(inv);
                     return true;
                 };
@@ -15911,12 +16400,20 @@ impl PeerManager {
                     not_found.push(inv);
                     return true;
                 }
+                // Core's `ProcessGetBlockData`: `MSG_BLOCK` is answered
+                // without witness data (`TX_NO_WITNESS`), as a pre-segwit
+                // peer asks and can parse; `MSG_WITNESS_BLOCK`, and the full
+                // block a deep `MSG_CMPCT_BLOCK` gets, with it.
+                if matches!(inv, Inventory::Block(_)) {
+                    strip_block_witness(&mut block);
+                }
                 let size = block.total_size() as u64;
                 if sender.try_send(NetworkMessage::Block(block)).is_err() {
                     return false;
                 }
-                // Charged for a block that was queued, not one that was read.
+                // Charged for the bytes queued, not the block that was read.
                 self.record_upload(size);
+                self.send_getblocks_continuation(id, sender, &hash);
             }
             // Core's `FindTxForGetData`: from the mempool if the transaction
             // entered before the peer's last announcement flush, so a peer
@@ -15952,7 +16449,7 @@ impl PeerManager {
                         .is_some_and(|h| h.tx_relay.was_announced(e.entry_sequence, &hash))
                 };
                 let pooled = pooled.filter(|(_, e)| e.scope.assists_relay() && announced(e));
-                let (tx, pooled_txid) = match pooled {
+                let (mut tx, pooled_txid) = match pooled {
                     Some((txid, entry)) => (entry.tx, Some(txid)),
                     None => match self.recent_block_tx(&inv) {
                         Some(tx) => (tx, None),
@@ -15968,6 +16465,14 @@ impl PeerManager {
                 // rebroadcast. Only once the Tx is actually enqueued:
                 // retiring the tx on a send that did not happen would
                 // defeat the exact failure mode rebroadcast exists to cover.
+                //
+                // Core's `ProcessGetData`: `MSG_TX` is answered without the
+                // witness (`TX_NO_WITNESS`); `MSG_WITNESS_TX` and `MSG_WTX`
+                // with it. rust-bitcoin writes a transaction with no witness
+                // in the legacy form.
+                if matches!(inv, Inventory::Transaction(_)) {
+                    strip_tx_witness(&mut tx);
+                }
                 if sender.try_send(NetworkMessage::Tx(tx)).is_err() {
                     return false;
                 }
@@ -16130,6 +16635,9 @@ impl PeerManager {
         if !wanted {
             return;
         }
+        // Before any peer can ask for it. Not for a block nobody is told
+        // about: a request for that one is answered as if it were unknown.
+        self.connecting.begin(hash);
         let mut announced = 0usize;
         {
             // The mark is set with the send; see `send_headers_reply`.
@@ -18051,10 +18559,26 @@ impl PeerManager {
             conn.set_counters(stats);
         }
 
+        // The peer may already be gone: `setnetworkactive false` or shutdown
+        // cleared the table between its registration and here. Its type is
+        // then unknown, and guessing (`conn_type_of`'s full-relay default)
+        // would send our real `version` over a connection that may have
+        // been a private broadcast or survey one. Close it unused, and free
+        // a private broadcast slot it held.
+        let Some(conn_type) = self.peers.read().get(&id).map(|h| h.info.conn_type) else {
+            tracing::debug!("peer={id} left the peer table before its handshake, closing");
+            self.private_broadcast_conn_ended(id);
+            return Ok(());
+        };
         // A survey connection runs a session of its own past the handshake
         // and never joins the connected peers (`survey_conn`).
-        if self.conn_type_of(id) == ConnType::Survey {
+        if conn_type == ConnType::Survey {
             return self.run_survey_connection(id, conn, connected_at).await;
+        }
+        // So does a private broadcast connection, from its own blank
+        // `version` on.
+        if conn_type == ConnType::PrivateBroadcast {
+            return self.run_private_broadcast_session(id, conn).await;
         }
 
         // Perform handshake with timeout
@@ -18228,6 +18752,7 @@ impl PeerManager {
                 NetworkMessage::AddrV2(a) => a.len(),
                 _ => 0,
             };
+            self.note_addrs_known(id, &msg);
             match writer.send(msg).await {
                 Ok(()) => self.note_addrs_sent(id, count),
                 Err(e) => tracing::debug!(id, "self-advertise addr send failed: {}", e),
@@ -18244,7 +18769,9 @@ impl PeerManager {
                 let host = crate::net::peer::torv3_to_onion_host(pubkey);
                 tracing::debug!("Advertising address {host}:{} to peer={id}", addr_msg.port);
             }
-            match writer.send(NetworkMessage::AddrV2(vec![addr_msg])).await {
+            let msg = NetworkMessage::AddrV2(vec![addr_msg]);
+            self.note_addrs_known(id, &msg);
+            match writer.send(msg).await {
                 Ok(()) => self.note_addrs_sent(id, 1),
                 Err(e) => tracing::debug!(id, "self-advertise addrv2 send failed: {}", e),
             }
@@ -19002,6 +19529,18 @@ impl PeerManager {
                 }
                 self.send_feature_negotiation(conn, wtxid_relay_version)
                     .await?;
+                // An outbound onion peer answered our `version`: the onion
+                // proxy reaches Tor, which lets private broadcast reach
+                // clearnet peers through it (Core sets the same flag as it
+                // sends this `verack`).
+                if self
+                    .peers
+                    .read()
+                    .get(&id)
+                    .is_some_and(|h| h.info.onion_host.is_some())
+                {
+                    self.private_broadcast.note_tor_handshake();
+                }
                 conn.send(NetworkMessage::Verack)
                     .await
                     .map_err(|e| format!("send verack: {}", e))?;
@@ -19197,6 +19736,7 @@ impl PeerManager {
             return false;
         }
         handle.info.addr_relay_enabled = true;
+        handle.info.addr_relay.set_up();
         true
     }
 
@@ -19303,7 +19843,64 @@ fn nap_pull_via(conn_type: ConnType) -> Option<crate::nap::pull::Via> {
         | ConnType::AddrFetch
         | ConnType::Feeler
         | ConnType::Survey
-        | ConnType::Crawl => None,
+        | ConnType::Crawl
+        | ConnType::PrivateBroadcast => None,
+    }
+}
+
+/// `sa` as an `addrv2` entry, an IPv4-mapped address as IPv4.
+fn socket_addrv2(time: u32, services: ServiceFlags, sa: SocketAddr) -> AddrV2Message {
+    AddrV2Message {
+        time,
+        services,
+        addr: match sa.ip().to_canonical() {
+            IpAddr::V4(v4) => AddrV2::Ipv4(v4),
+            IpAddr::V6(v6) => AddrV2::Ipv6(v6),
+        },
+        port: sa.port(),
+    }
+}
+
+/// An `addrv2` address with an IPv4-mapped IPv6 address as the IPv4
+/// address it maps, as Core reads one.
+fn canonical_addrv2(addr: &AddrV2) -> AddrV2 {
+    match addr {
+        AddrV2::Ipv6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => AddrV2::Ipv4(v4),
+            None => addr.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// `addr` with an IPv4-mapped IPv6 address as the IPv4 address it maps.
+fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+/// Drop `tx`'s witness, so it serializes as Core's `TX_NO_WITNESS` does.
+fn strip_tx_witness(tx: &mut bitcoin::Transaction) {
+    for input in &mut tx.input {
+        input.witness.clear();
+    }
+}
+
+/// [`strip_tx_witness`] for every transaction in `block`.
+fn strip_block_witness(block: &mut bitcoin::Block) {
+    for tx in &mut block.txdata {
+        strip_tx_witness(tx);
+    }
+}
+
+/// The time an `addr` / `addrv2` entry is dated by, Core's `ProcessAddrs`:
+/// the time the message gave it, unless that is before 1973 (at or below
+/// 100000000) or more than ten minutes ahead, which reads as five days ago.
+fn gossip_seen(n_time: u32, now: u64) -> u64 {
+    let t = u64::from(n_time);
+    if t <= 100_000_000 || t > now + 10 * 60 {
+        now.saturating_sub(5 * 24 * 60 * 60)
+    } else {
+        t
     }
 }
 
@@ -19388,8 +19985,12 @@ pub use fingerprint_conn::{FingerprintRefused, MAX_FINGERPRINT_SESSIONS};
 
 #[path = "manager_altslots.rs"]
 mod altslot_conn;
+
+#[path = "manager_privbcast.rs"]
+mod privbcast_conn;
 pub use altslot_conn::AltSlotCounts;
 pub use crawl_conn::{CrawlHold, CrawlMetrics};
+pub use privbcast_conn::UNREACHABLE as PRIVATE_BROADCAST_UNREACHABLE;
 pub use survey_conn::{SurveyConfig, SurveyMetrics};
 
 #[cfg(test)]
@@ -19553,6 +20154,12 @@ pub trait TxBroadcaster: Send + Sync {
     /// Announce `txid`, already accepted into the mempool by the caller (a
     /// package accept), to peers.
     fn announce(&self, txid: bitcoin::Txid);
+
+    /// Whether `-privatebroadcast` is on: single transactions are then
+    /// broadcast privately, and packages are refused.
+    fn private_broadcast(&self) -> bool {
+        false
+    }
 }
 
 impl TxBroadcaster for PeerManager {
@@ -19567,6 +20174,10 @@ impl TxBroadcaster for PeerManager {
 
     fn announce(&self, txid: bitcoin::Txid) {
         self.announce_tx(txid);
+    }
+
+    fn private_broadcast(&self) -> bool {
+        self.private_broadcast_enabled()
     }
 }
 
@@ -20244,7 +20855,7 @@ mod tests {
         // Connected + fee-permitting peer gets exactly one tx inv.
         match rx1.try_recv() {
             Ok(NetworkMessage::Inv(inv)) => {
-                assert_eq!(inv, vec![Inventory::WitnessTransaction(txid)]);
+                assert_eq!(inv, vec![Inventory::Transaction(txid)]);
             }
             other => panic!("connected fee-permitting peer should receive a tx inv, got {other:?}"),
         }
@@ -20459,7 +21070,7 @@ mod tests {
         flush_invs(&pm);
         match rx1.try_recv() {
             Ok(NetworkMessage::Inv(inv)) => {
-                assert_eq!(inv, vec![Inventory::WitnessTransaction(template_q)]);
+                assert_eq!(inv, vec![Inventory::Transaction(template_q)]);
             }
             other => panic!("on-template tx must still be announced, got {other:?}"),
         }
@@ -22571,7 +23182,7 @@ mod tests {
         flush_invs(&pm);
         match rx1.try_recv() {
             Ok(NetworkMessage::Inv(inv)) => {
-                assert_eq!(inv, vec![Inventory::WitnessTransaction(txid)]);
+                assert_eq!(inv, vec![Inventory::Transaction(txid)]);
             }
             other => panic!("promoted tx must be announced on drain, got {other:?}"),
         }
@@ -22709,7 +23320,7 @@ mod tests {
         );
         match rx1.try_recv() {
             Ok(NetworkMessage::Inv(inv)) => {
-                assert_eq!(inv, vec![Inventory::WitnessTransaction(txid)]);
+                assert_eq!(inv, vec![Inventory::Transaction(txid)]);
             }
             other => panic!("resubmit must re-announce the tx, got {other:?}"),
         }
@@ -22812,7 +23423,7 @@ mod tests {
         flush_invs(&pm);
         match rx1.try_recv() {
             Ok(NetworkMessage::Inv(inv)) => {
-                assert_eq!(inv, vec![Inventory::WitnessTransaction(txid)]);
+                assert_eq!(inv, vec![Inventory::Transaction(txid)]);
             }
             other => panic!("rebroadcast should re-announce the unbroadcast tx, got {other:?}"),
         }
@@ -22921,7 +23532,7 @@ mod tests {
         flush_invs(&pm);
         match rx1.try_recv() {
             Ok(NetworkMessage::Inv(inv)) => {
-                assert_eq!(inv, vec![Inventory::WitnessTransaction(txid)]);
+                assert_eq!(inv, vec![Inventory::Transaction(txid)]);
             }
             other => panic!("connected peer should receive the unbroadcast inv, got {other:?}"),
         }
@@ -23006,7 +23617,7 @@ mod tests {
         match rx2.try_recv() {
             Ok(NetworkMessage::Inv(inv)) => {
                 assert!(
-                    inv.contains(&Inventory::WitnessTransaction(txid)),
+                    inv.contains(&Inventory::Transaction(txid)),
                     "mempool inv should list the resident tx"
                 );
             }
@@ -23123,8 +23734,57 @@ mod tests {
             }],
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(1_000),
-                script_pubkey: bitcoin::ScriptBuf::new_op_return([seed]),
+                // Three bytes of data: 65 bytes without the witness, at
+                // `tx-size-small`'s floor.
+                script_pubkey: bitcoin::ScriptBuf::new_op_return([seed; 3]),
             }],
+        }
+    }
+
+    /// #1422 and #1424 (1): a transaction is announced to a peer without
+    /// wtxid relay as `MSG_TX`, and a `getdata` for it is answered without
+    /// the witness for `MSG_TX` and with it for `MSG_WITNESS_TX`, as Core's
+    /// `ProcessGetData` serializes it. Perturbation: serve `entry.tx` as is
+    /// and the `MSG_TX` answer carries the witness.
+    #[test]
+    fn msg_tx_is_announced_and_served_without_the_witness() {
+        use bitcoin::hashes::Hash;
+        let (pm, _dir) = mk_test_pm();
+        let (h1, mut rx1) =
+            mk_handle_rx(1, "10.0.0.1:8333".parse().unwrap(), PeerState::Connected, 0);
+        pm.peers.write().insert(1, h1);
+        let mut tx = witness_tx(5, 0xaa);
+        tx.output[0].script_pubkey =
+            bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0x42u8; 20]));
+        let txid = tx.compute_txid();
+        pm.mempool.insert_entry_for_test(txid, tx.clone(), 0);
+        assert!(
+            pm.submit_and_announce(tx.clone(), crate::mempool::pool::TxSource::Rpc, false)
+                .is_ok()
+        );
+        flush_invs(&pm);
+        expect_inv(
+            &mut rx1,
+            &[Inventory::Transaction(txid)],
+            "MSG_TX announcement",
+        );
+
+        pm.handle_getdata(1, vec![Inventory::Transaction(txid)]);
+        match rx1.try_recv() {
+            Ok(NetworkMessage::Tx(got)) => {
+                assert!(got.input.iter().all(|i| i.witness.is_empty()), "{got:?}");
+                let bytes = bitcoin::consensus::serialize(&got);
+                assert_eq!(bytes.len(), tx.base_size(), "the legacy serialization");
+                assert_eq!(got.compute_txid(), txid);
+            }
+            other => panic!("MSG_TX should be served, got {other:?}"),
+        }
+        pm.handle_getdata(1, vec![Inventory::WitnessTransaction(txid)]);
+        match rx1.try_recv() {
+            Ok(NetworkMessage::Tx(got)) => {
+                assert_eq!(got, tx, "MSG_WITNESS_TX keeps the witness");
+            }
+            other => panic!("MSG_WITNESS_TX should be served, got {other:?}"),
         }
     }
 
@@ -23155,7 +23815,7 @@ mod tests {
             .mempool
             .insert_tx_scoped_for_test(tx.clone(), crate::mempool::pool::QuarantineScope::acting());
         let by_wtxid = [Inventory::WTx(tx.compute_wtxid())];
-        let by_txid = [Inventory::WitnessTransaction(txid)];
+        let by_txid = [Inventory::Transaction(txid)];
 
         // Each path gets two new peers, a wtxid relay peer (odd id) and
         // another: a peer that has been announced a transaction knows it and

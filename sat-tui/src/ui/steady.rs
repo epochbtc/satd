@@ -634,6 +634,7 @@ fn draw_middle_row(f: &mut Frame, area: Rect, state: &AppState) {
         f.render_widget(fee_block, cols[1]);
 
         let tiers: [(&str, Option<f64>, Color); 4] = [
+            // High's bar is the default; its figure adds the median.
             ("High    (next block)", state.fees.high, Color::Red),
             ("Medium  (~30 min)   ", state.fees.medium, Color::LightRed),
             ("Low     (~1 hour)   ", state.fees.low, Color::Yellow),
@@ -650,16 +651,19 @@ fn draw_middle_row(f: &mut Frame, area: Rect, state: &AppState) {
                 break;
             }
             let fee = fee_opt.unwrap_or(0.0);
-            let bar_budget = (fee_inner.width as isize - 32).max(0) as f64;
+            // Room for the label and the widest figure, High's
+            // `default / median`.
+            let bar_budget = (fee_inner.width as isize - 38).max(0) as f64;
             let bar_width = if max_fee > 0.0 {
                 ((fee / max_fee) * bar_budget).round() as usize
             } else {
                 0
             };
             let bar: String = "\u{2588}".repeat(bar_width);
-            let fee_label = match fee_opt {
-                Some(_) => format!("  {:.1}", fee),
-                None => "  -".into(),
+            let fee_label = match (i, fee_opt) {
+                (0, _) => format!("  {}", state.fees.high_text()),
+                (_, Some(_)) => format!("  {:.1}", fee),
+                (_, None) => "  -".into(),
             };
 
             let line = Line::from(vec![
@@ -692,6 +696,14 @@ fn draw_middle_row(f: &mut Frame, area: Rect, state: &AppState) {
                 Span::styled(mode.to_string(), Style::default().fg(Color::Cyan)),
                 Span::styled("  confidence: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(conf.to_string(), Style::default().fg(conf_color)),
+                Span::styled(
+                    if state.fees.high_median.is_some() {
+                        "  high: default / median"
+                    } else {
+                        ""
+                    },
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]);
             let footer_area = Rect {
                 x: fee_inner.x,

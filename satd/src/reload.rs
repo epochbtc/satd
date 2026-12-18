@@ -563,6 +563,22 @@ fn field_specs() -> Vec<FieldSpec> {
             }
         };
     }
+    // restart-required, for a key that resolves to two fields (a per-client
+    // limit's value on the ordinary listeners and on the PROXY binds).
+    macro_rules! restart_pair {
+        ($key:expr, $a:ident, $b:ident) => {
+            FieldSpec {
+                key: $key,
+                diff: |old, new| {
+                    let o = format!("{:?}", (&old.$a, &old.$b));
+                    let n = format!("{:?}", (&new.$a, &new.$b));
+                    if o != n { Some((o, n)) } else { None }
+                },
+                apply: None,
+                sensitive: false,
+            }
+        };
+    }
     // restart-required AND secret: report the change but redact the values.
     macro_rules! restart_secret {
         ($key:expr, $field:ident) => {
@@ -886,6 +902,7 @@ fn field_specs() -> Vec<FieldSpec> {
         live!("altprefer", altprefer, apply_outbound_slots),
         live!("altuatrust", altuatrust, apply_outbound_slots),
         live!("altfillwait", altfillwait, apply_outbound_slots),
+        live!("altrotate", altrotate, apply_outbound_slots),
         live!("maxinboundperip", maxinboundperip, |c, h| {
             h.peer_manager.set_max_inbound_per_ip(c.maxinboundperip)
         }),
@@ -942,6 +959,7 @@ fn field_specs() -> Vec<FieldSpec> {
         // ---- Proxy / Tor ----
         restart!("proxy", proxy),
         restart!("proxyrandomize", proxyrandomize),
+        restart!("privatebroadcast", privatebroadcast),
         restart!("onion", onion),
         restart!("torcontrol", torcontrol),
         restart_secret!("torpassword", torpassword),
@@ -952,12 +970,18 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("stopatheight", stopatheight),
         restart!("testactivationheight", test_activation_overrides),
         restart!("vbparams", vbparams_testdummy),
-        // `-test` carries both switches; either changing needs a restart.
+        // `-test` carries all three switches; any changing needs a restart.
         FieldSpec {
             key: "test",
             diff: |old, new| {
-                let o = format!("{:?}", (old.regtest_bip94, old.regtest_bip54));
-                let n = format!("{:?}", (new.regtest_bip94, new.regtest_bip54));
+                let o = format!(
+                    "{:?}",
+                    (old.regtest_bip94, old.regtest_bip54, old.test_addrman)
+                );
+                let n = format!(
+                    "{:?}",
+                    (new.regtest_bip94, new.regtest_bip54, new.test_addrman)
+                );
                 if o != n { Some((o, n)) } else { None }
             },
             apply: None,
@@ -972,6 +996,20 @@ fn field_specs() -> Vec<FieldSpec> {
         live!("addrindexsubscriptions", addrindexsubscriptions, |c, h| h
             .addr_sub_registry
             .set_max_subs(c.addrindexsubscriptions)),
+        live!(
+            "addrindexmaxfullrecompute",
+            addrindexmaxfullrecompute,
+            |c, h| h
+                .addr_sub_registry
+                .set_max_full_recompute(c.addrindexmaxfullrecompute)
+        ),
+        live!(
+            "addrindexfullrecomputebudget",
+            addrindexfullrecomputebudget,
+            |c, h| h
+                .addr_sub_registry
+                .set_full_recompute_budget_ms(c.addrindexfullrecomputebudget)
+        ),
         restart!("blockfilterindex", blockfilterindex),
         restart!("coinstatsindex", coinstatsindex),
         restart!("txospenderindex", txospenderindex),
@@ -1064,6 +1102,7 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("crawltorconcurrency", crawltorconcurrency),
         restart!("crawlrate", crawlrate),
         restart!("crawlliveness", crawlliveness),
+        restart!("crawlreachablefor", crawlreachablefor),
         restart!("crawlmaxage", crawlmaxage),
         restart!("crawlnet", crawlnet),
         restart!("crawlbind", crawlbind),
@@ -1108,6 +1147,28 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("esploramaxconns", esplora_max_conns),
         restart!("esplorasseconns", esplora_sse_max_conns),
         restart!("esploramaxsockets", esplora_max_sockets),
+        restart!("esploraproxyprotocol", esplora_proxy_protocol),
+        // Each per-client limit resolves to two values, one for the PROXY
+        // binds; a change to either needs a restart.
+        restart_pair!(
+            "esploraratelimit",
+            esplora_rate_limit,
+            esplora_proxy_bind_rate_limit
+        ),
+        restart_pair!(
+            "esploramaxinflightperclient",
+            esplora_max_inflight_per_client,
+            esplora_proxy_bind_max_inflight_per_client
+        ),
+        restart_pair!(
+            "esploramaxsseperclient",
+            esplora_max_sse_per_client,
+            esplora_proxy_bind_max_sse_per_client
+        ),
+        restart!("esploraproxybind", esplora_proxy_binds),
+        restart!("esploraproxyauth", esplora_proxy_auth),
+        restart!("broadcastratelimit", broadcast_rate_limit),
+        restart!("broadcastratelimittotal", broadcast_rate_limit_total),
         restart!("esploraauth", esplora_auth),
         restart!("esploraauthbearer", esplora_auth_bearer),
         restart!("esploracookiefile", esplora_cookie_file),
@@ -1123,8 +1184,22 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("electrummtlsclientallow", electrum_mtls_client_allow),
         restart!("addrindexmaxhistory", addrindexmaxhistory),
         restart!("electrummaxconns", electrum_max_conns),
+        restart!("electrummaxconnsperip", electrum_max_conns_per_ip),
+        restart!("electrumproxyprotocol", electrum_proxy_protocol),
+        restart_pair!(
+            "electrumratelimit",
+            electrum_rate_limit,
+            electrum_proxy_bind_rate_limit
+        ),
+        restart_pair!(
+            "electrummaxsubsperclient",
+            electrum_max_subs_per_client,
+            electrum_proxy_bind_max_subs_per_client
+        ),
+        restart!("electrumproxybind", electrum_proxy_binds),
         restart!("electrummaxsubsperconn", electrum_max_subs_per_conn),
         restart!("electrumrequesttimeout", electrum_request_timeout),
+        restart!("electrumidletimeout", electrum_idle_timeout),
         restart!("electrummaxbatchrequests", electrum_max_batch_requests),
         restart!("electrummaxreplybytes", electrum_max_reply_bytes),
         restart!(
@@ -1204,10 +1279,12 @@ fn field_specs() -> Vec<FieldSpec> {
         // ---- Mining ----
         restart!("blockmaxweight", blockmaxweight),
         restart!("blockmintxfee", blockmintxfee),
+        restart!("blockversion", blockversion),
         // ---- Events ----
         restart!("eventsnodeid", events_node_id),
         restart!("eventsregion", events_region),
         restart!("eventsgrpcbind", events_grpc_bind),
+        restart!("eventsgrpclocalbind", events_grpc_local_binds),
         restart!("eventsgrpcallowremote", events_grpc_allow_remote),
         restart!("eventsgrpcauth", events_grpc_auth),
         // gRPC admission caps are applied when the sink is built at
@@ -1653,6 +1730,8 @@ mod tests {
             "seednode",
             "peerblockfilters",
             "addrindexsubscriptions",
+            "addrindexmaxfullrecompute",
+            "addrindexfullrecomputebudget",
             "persistmempool",
             "maxshutdownsecs",
             "reorgwebhook",

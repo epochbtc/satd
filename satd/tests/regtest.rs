@@ -3557,6 +3557,17 @@ fn the_package_rpcs_bound_their_array_and_check_topology() {
             "{method}"
         );
 
+        // The array is bounded before `maxfeerate` is parsed, as Core does:
+        // an empty array with a bad fee rate is still the array error.
+        let empty_bad_rate = node
+            .rpc_call_with_params(method, vec![json!([]), json!(-1)])
+            .unwrap();
+        assert_eq!(
+            empty_bad_rate["error"]["message"].as_str(),
+            Some("Array must contain between 1 and 25 transactions."),
+            "{method}: {empty_bad_rate}"
+        );
+
         let too_many: Vec<serde_json::Value> = (0..26).map(|_| json!(TX_WITHOUT_SIGDATA)).collect();
         let over = node
             .rpc_call_with_params(method, vec![json!(too_many)])
@@ -4636,8 +4647,8 @@ fn wtxid_relay_is_negotiated_and_announces_by_wtxid() {
         })
     };
     assert_eq!(announced(&mut by_wtxid), Inventory::WTx(wtxid));
-    assert_eq!(announced(&mut by_txid), Inventory::WitnessTransaction(txid));
-    assert_eq!(announced(&mut too_old), Inventory::WitnessTransaction(txid));
+    assert_eq!(announced(&mut by_txid), Inventory::Transaction(txid));
+    assert_eq!(announced(&mut too_old), Inventory::Transaction(txid));
 
     by_wtxid.send(NetworkMessage::GetData(vec![Inventory::WTx(wtxid)]));
     let served = by_wtxid.recv_until(Duration::from_secs(30), |m| match m {
@@ -7147,6 +7158,126 @@ fn test_getblockfilter_rejects_non_active_hash() {
     node.stop();
 }
 
+/// A block a reorg took off the active chain keeps its filter under its hash,
+/// as Core's `CopyHeightIndexToHashIndex` does, so `getblockfilter` still
+/// answers for it with the filter and header it had; a block never
+/// connected is refused with Core's text (#1428).
+#[test]
+fn getblockfilter_answers_for_a_block_reorged_out() {
+    use serde_json::json;
+    let mut node = TestNode::start(&["--blockfilterindex=basic"]);
+    let addr = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+    let other = "bcrt1q6rhpng9evdsfnn833a4f4vej0asu6dk5srld6x";
+    let mined = node.rpc_ok("generatetoaddress", vec![json!(2), json!(addr)]);
+    let stale = mined[1].as_str().unwrap().to_string();
+    let filter = |node: &TestNode, hash: &str| {
+        node.rpc_call_with_params("getblockfilter", vec![json!(hash)])
+            .unwrap()
+    };
+    let before = filter(&node, &stale)["result"].clone();
+    assert!(before["filter"].is_string(), "{before}");
+
+    // Reorg it out: a heavier branch from height 1 replaces it.
+    node.rpc_ok("invalidateblock", vec![json!(stale)]);
+    let branch = node.rpc_ok("generatetoaddress", vec![json!(2), json!(other)]);
+    node.rpc_ok("reconsiderblock", vec![json!(stale)]);
+    assert_eq!(
+        node.rpc_ok("getbestblockhash", vec![]),
+        branch[1],
+        "the heavier branch stays active"
+    );
+    let replaced = branch[0].as_str().unwrap();
+    assert_ne!(replaced, stale);
+
+    let after = filter(&node, &stale);
+    assert_eq!(after["result"], before, "{after}");
+    // The block that replaced it at height 2 has its own.
+    let active = filter(&node, replaced)["result"].clone();
+    assert!(active["filter"].is_string(), "{active}");
+    assert_ne!(active["header"], before["header"]);
+
+    // A header-only block was never connected.
+    let tip = node.rpc_ok("getbestblockhash", vec![]);
+    let header_hex = node
+        .rpc_ok("getblockheader", vec![tip.clone(), json!(false)])
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut header: bitcoin::block::Header =
+        bitcoin::consensus::encode::deserialize(&hex::decode(header_hex).unwrap()).unwrap();
+    header.prev_blockhash = tip.as_str().unwrap().parse().unwrap();
+    header.time += 1;
+    while header.validate_pow(header.target()).is_err() {
+        header.nonce += 1;
+    }
+    node.rpc_ok(
+        "submitheader",
+        vec![json!(hex::encode(bitcoin::consensus::serialize(&header)))],
+    );
+    let refused = filter(&node, &header.block_hash().to_string());
+    assert_eq!(refused["error"]["code"], -5, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "Filter not found. Block was not connected to active chain."
+    );
+    node.stop();
+}
+
+/// A block reorged out while the filter index was off (or before 0.8.0 kept
+/// filters under the block hash) has no filter at all. That is not index
+/// corruption: `getblockfilter` answers -5 "Block was not connected to
+/// active chain." rather than -32603 (#1502).
+#[test]
+fn getblockfilter_for_a_block_reorged_out_before_the_index_ran() {
+    use serde_json::json;
+    let addr = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+    let other = "bcrt1q6rhpng9evdsfnn833a4f4vej0asu6dk5srld6x";
+    let datadir = fresh_test_datadir("satd-stale-filter-norow");
+    let rpcport = find_available_port();
+
+    // A heavier branch, mined apart, so the reorg below is an ordinary one:
+    // the blocks it disconnects stay connected-valid, as Core's
+    // `BLOCK_VALID_SCRIPTS` does (invalidateblock would mark them otherwise).
+    let mut miner = TestNode::start(&[]);
+    let branch = miner.rpc_ok("generatetoaddress", vec![json!(3), json!(other)]);
+    let branch_hex: Vec<serde_json::Value> = branch
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| miner.rpc_ok("getblock", vec![h.clone(), json!(0)]))
+        .collect();
+    miner.stop();
+
+    // Index off: the reorg writes no hash row for the blocks it disconnects.
+    let mut node = TestNode::start_with_datadir(&datadir, rpcport, &[]);
+    let mined = node.rpc_ok("generatetoaddress", vec![json!(2), json!(addr)]);
+    let stale = mined[1].as_str().unwrap().to_string();
+    for hex in branch_hex {
+        node.rpc_ok("submitblock", vec![hex]);
+    }
+    assert_eq!(node.rpc_ok("getbestblockhash", vec![]), branch[2]);
+    node.stop();
+
+    // Index on: the backfill covers the active chain only.
+    let mut node = TestNode::start_with_datadir(&datadir, rpcport, &["--blockfilterindex=basic"]);
+    let _ = node.rpc_call_with_params("backfillindex", vec![json!("blockfilter")]);
+    poll_filter_backfill_state(&node, &["completed"], Duration::from_secs(30));
+    let filter = |hash: &str| {
+        node.rpc_call_with_params("getblockfilter", vec![json!(hash)])
+            .unwrap()
+    };
+    let active = filter(branch[2].as_str().unwrap());
+    assert!(active["result"]["filter"].is_string(), "{active}");
+    let refused = filter(&stale);
+    assert_eq!(refused["error"]["code"], -5, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "Filter not found. Block was not connected to active chain."
+    );
+    node.stop();
+    let _ = std::fs::remove_dir_all(&datadir);
+}
+
 #[test]
 fn test_getindexinfo_includes_basic_block_filter_index_key() {
     // With --blockfilterindex=basic, the Core-compat getindexinfo must
@@ -8727,6 +8858,110 @@ fn test_sighup_config_reload_applies_and_survives_bad_config() {
     );
 
     node.stop();
+}
+
+/// A bad `-addrindexfullrecomputebudget` in the config file stops satd from
+/// starting, as does a bad `-addrindexmaxfullrecompute`. On a running node a reload with one is refused whole: the node
+/// keeps running and keeps the value in use, as the next reload's old value
+/// shows.
+#[test]
+fn a_bad_full_recompute_setting_refuses_startup_but_not_the_running_node() {
+    const KEYS: [&str; 2] = ["addrindexmaxfullrecompute", "addrindexfullrecomputebudget"];
+    struct Killed(Child, PathBuf);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    let datadir = fresh_test_datadir("satd-fullrecompute-conf");
+    let conf = |text: &str| {
+        std::fs::write(datadir.join("bitcoin.conf"), format!("[regtest]\n{text}\n")).unwrap()
+    };
+    let datadir_arg = format!("--datadir={}", datadir.display());
+    let log = datadir.join("satd.log");
+    let out = std::fs::File::create(&log).unwrap();
+
+    for key in KEYS {
+        for bad in [
+            "abc",
+            "-1",
+            "1.5",
+            "2s",
+            "1 000",
+            "18446744073709551616",
+            "",
+        ] {
+            conf(&format!("{key}={bad}"));
+            let refused = Command::new(env!("CARGO_BIN_EXE_satd"))
+                .args(["--regtest", &datadir_arg])
+                .output()
+                .expect("spawn satd");
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success(), "{key}={bad}: satd started");
+            let want = format!("invalid {key} {bad:?}: expected a non-negative integer");
+            assert!(stderr.contains(&want), "{key}={bad}: {stderr}");
+        }
+    }
+
+    conf("addrindexfullrecomputebudget=250");
+    let child = Command::new(env!("CARGO_BIN_EXE_satd"))
+        .arg("--regtest")
+        .arg(&datadir_arg)
+        .arg(format!("--rpcport={}", find_available_port()))
+        .arg(format!("--port={}", find_available_port()))
+        .args(["--esplora=0", "--loglevel=info", "--log-format=json"])
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .expect("spawn satd");
+    let pid = child.id();
+    let mut node = Killed(child, datadir.clone());
+    let cookie = datadir.join("regtest").join(".cookie");
+    // Wait until `done`, failing if the node exits.
+    let mut until = |what: &str, done: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + test_timeout(120);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if done(&text) {
+                return text;
+            }
+            let exited = node.0.try_wait().unwrap();
+            assert!(exited.is_none(), "{what}: satd exited\n{text}");
+            assert!(Instant::now() < deadline, "{what}: timed out\n{text}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("startup", &|_| cookie.exists());
+    let hup = || {
+        let status = Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .expect("spawn kill");
+        assert!(status.success(), "kill -HUP returned {status:?}");
+    };
+    for key in KEYS {
+        conf(&format!("{key}=\nrpcextendederrors=1"));
+        hup();
+        // Whole conditions, so that a line caught half written is read again.
+        let text = until("bad reload", &|t| {
+            t.contains("SIGHUP config reload failed") && t.contains(&format!("invalid {key}"))
+        });
+        assert!(!text.contains("applied live"), "refused whole: {text}");
+    }
+
+    conf("addrindexfullrecomputebudget=500");
+    hup();
+    until("good reload, from the value in use", &|t| {
+        t.lines().any(|l| {
+            l.contains("applied live")
+                && l.contains("addrindexfullrecomputebudget")
+                && l.contains("\"old\":\"250\"")
+                && l.contains("\"new\":\"500\"")
+        })
+    });
 }
 
 /// A reload sent while the node is still starting is held until startup
@@ -14489,16 +14724,22 @@ fn test_esplora_tx_hex_roundtrip() {
     node.stop();
 }
 
-/// Unknown txid → 404 across all `/tx/:txid` shapes.
+/// Unknown txid → 404 across the `/tx/:txid` shapes, except `/status`, which
+/// answers unconfirmed as Blockstream's electrs and mempool.space do.
 #[test]
 fn test_esplora_tx_unknown_returns_404() {
     let esplora_port = find_available_port();
     let bind = format!("--esplorabind=127.0.0.1:{}", esplora_port);
     let mut node = TestNode::start(&["--esplora=1", &bind, "--txindex"]);
     let zero = "0".repeat(64);
+    let r = esplora_get(esplora_port, &format!("/tx/{}/status", zero));
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().unwrap(),
+        serde_json::json!({"confirmed": false})
+    );
     for path in [
         format!("/tx/{}", zero),
-        format!("/tx/{}/status", zero),
         format!("/tx/{}/hex", zero),
         format!("/tx/{}/raw", zero),
     ] {
@@ -17110,6 +17351,63 @@ fn test_getserverstatus_esplora_bound_carries_bind() {
         "expected esplora bind to end in :{}, got {bind}",
         esplora_port
     );
+    node.stop();
+}
+
+/// `--electrumproxybind` without `--electrumbind` runs Electrum with only
+/// its PROXY listener open: `getserverstatus` reports no plain listener and
+/// the PROXY one, which serves a connection that opens with a header. An
+/// `--esploraproxybind` listener is reported beside the plain Esplora one.
+#[test]
+fn test_getserverstatus_reports_proxy_only_electrum() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let electrum_port = find_available_port();
+    let esplora_port = find_available_port();
+    let esplora_proxy_port = find_available_port();
+    let electrum_arg = format!("--electrumproxybind=127.0.0.1:{electrum_port}");
+    let esplora_arg = format!("--esplorabind=127.0.0.1:{esplora_port}");
+    let esplora_proxy_arg = format!("--esploraproxybind=127.0.0.1:{esplora_proxy_port}");
+    let mut node = TestNode::start(&[
+        "--electrum=1",
+        &electrum_arg,
+        "--esplora=1",
+        &esplora_arg,
+        &esplora_proxy_arg,
+    ]);
+    let v = node.rpc_call("getserverstatus").unwrap();
+    let res = &v["result"];
+    assert!(
+        res["electrum"].is_null(),
+        "no plain listener; got {}",
+        res["electrum"]
+    );
+    assert_eq!(
+        res["electrum_proxy"]["binds"],
+        serde_json::json!([format!("127.0.0.1:{electrum_port}")])
+    );
+    assert_eq!(
+        res["esplora_proxy"]["binds"],
+        serde_json::json!([format!("127.0.0.1:{esplora_proxy_port}")])
+    );
+    assert!(
+        res["esplora"]["bind"].is_string(),
+        "the plain Esplora listener stays"
+    );
+
+    let mut sock = TcpStream::connect(format!("127.0.0.1:{electrum_port}")).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    sock.write_all(b"PROXY TCP6 fc00:dead:beef:4dad::1 ::1 65535 50001\r\n")
+        .unwrap();
+    sock.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.ping\",\"params\":[]}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&sock).read_line(&mut line).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(line.trim_end()).expect("a JSON line");
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert!(reply["error"].is_null(), "{reply}");
     node.stop();
 }
 

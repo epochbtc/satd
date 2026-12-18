@@ -106,9 +106,12 @@ fn a_transaction_in_the_most_recent_block_is_served() {
             Inventory::Transaction(tx.compute_txid()),
         ],
     );
-    for _ in 0..2 {
+    // `MSG_TX` gets it without its witness (#1422).
+    let mut stripped = tx.clone();
+    stripped.input.iter_mut().for_each(|i| i.witness.clear());
+    for want in [&tx, &stripped] {
         match rx.try_recv() {
-            Ok(NetworkMessage::Tx(got)) => assert_eq!(got, tx),
+            Ok(NetworkMessage::Tx(got)) => assert_eq!(&got, want),
             other => panic!("expected the tx, got {other:?}"),
         }
     }

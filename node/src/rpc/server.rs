@@ -189,6 +189,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("setban", "Network"),
     ("setnetworkactive", "Network"),
     // == Rawtransactions ==
+    ("abortprivatebroadcast", "Rawtransactions"),
     ("analyzepsbt", "Rawtransactions"),
     ("combinepsbt", "Rawtransactions"),
     ("combinerawtransaction", "Rawtransactions"),
@@ -199,6 +200,7 @@ const HELP_METHODS: &[(&str, &str)] = &[
     ("decoderawtransaction", "Rawtransactions"),
     ("decodescript", "Rawtransactions"),
     ("finalizepsbt", "Rawtransactions"),
+    ("getprivatebroadcastinfo", "Rawtransactions"),
     ("getrawtransaction", "Rawtransactions"),
     ("joinpsbts", "Rawtransactions"),
     ("policytest", "Rawtransactions"),
@@ -310,11 +312,16 @@ struct ServerListenerStatusInner {
     esplora: Option<String>,
     electrum: Option<String>,
     electrum_tls: Option<String>,
+    /// `-esploraproxybind` / `-electrumproxybind` listeners, once bound.
+    esplora_proxy: Option<Vec<String>>,
+    electrum_proxy: Option<Vec<String>>,
     stratum: Option<String>,
     stratum_tls: Option<String>,
     stratum_v2: Option<String>,
     rpc_tls: Option<String>,
     events_grpc: Option<String>,
+    /// `--events-grpc-local-bind` listeners, once bound.
+    events_grpc_local: Option<Vec<String>>,
     streamws: Option<String>,
 }
 
@@ -330,6 +337,12 @@ impl ServerListenerStatus {
     }
     pub fn set_electrum_tls(&self, bind: String) {
         self.inner.write().electrum_tls = Some(bind);
+    }
+    pub fn set_esplora_proxy(&self, binds: Vec<String>) {
+        self.inner.write().esplora_proxy = Some(binds);
+    }
+    pub fn set_electrum_proxy(&self, binds: Vec<String>) {
+        self.inner.write().electrum_proxy = Some(binds);
     }
     pub fn set_stratum(&self, bind: String) {
         self.inner.write().stratum = Some(bind);
@@ -360,6 +373,9 @@ impl ServerListenerStatus {
     pub fn set_events_grpc(&self, bind: String) {
         self.inner.write().events_grpc = Some(bind);
     }
+    pub fn set_events_grpc_local(&self, binds: Vec<String>) {
+        self.inner.write().events_grpc_local = Some(binds);
+    }
     pub fn set_streamws(&self, bind: String) {
         self.inner.write().streamws = Some(bind);
     }
@@ -375,10 +391,11 @@ impl ServerListenerStatus {
     pub fn esplora_serving(&self) -> bool {
         self.inner.read().esplora.is_some()
     }
-    /// Whether the Electrum server is bound, on its plain or TLS listener.
+    /// Whether the Electrum server is bound, on its plain, TLS or PROXY
+    /// listeners.
     pub fn electrum_serving(&self) -> bool {
         let inner = self.inner.read();
-        inner.electrum.is_some() || inner.electrum_tls.is_some()
+        inner.electrum.is_some() || inner.electrum_tls.is_some() || inner.electrum_proxy.is_some()
     }
 }
 
@@ -626,6 +643,19 @@ fn parse_btc_amount_arg(
         ));
     }
     Ok(sat as u64)
+}
+
+/// `submitpackage`'s refusal under `-privatebroadcast`, naming the option.
+pub const PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST: &str = "Package submission is not available with -privatebroadcast: satd broadcasts single transactions privately but has no private package broadcast, and does not announce a package to every peer instead. Submit the transactions one at a time, or restart without -privatebroadcast.";
+
+/// `getprivatebroadcastinfo` and `abortprivatebroadcast` with
+/// `-privatebroadcast` off: Core v32.1's method-not-found error, its text
+/// naming satd in place of Bitcoin Core.
+pub const PRIVATE_BROADCAST_NOT_ENABLED: &str =
+    "Private broadcast is not enabled. Ensure you're running satd with -privatebroadcast=1.";
+
+fn private_broadcast_method_not_found() -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32601, PRIVATE_BROADCAST_NOT_ENABLED, None::<()>)
 }
 
 /// Core's `ParseFeeRate` (`rpc/util.cpp`): `AmountFromValue`, then a hard
@@ -921,7 +951,9 @@ fn parse_estimatesmartfee_options(
 /// non-loopback bind from ever running without an allowlist.
 #[allow(clippy::too_many_arguments)]
 pub async fn start(
-    bind_addrs: Vec<SocketAddr>,
+    // One per `-rpcbind`. A bind the startup listener hands over carries its
+    // socket, still bound, so the port never closes between the two (#1503).
+    binds: Vec<RpcBind>,
     allowip: Vec<crate::rpc::allowip::IpAllowEntry>,
     tls: Option<RpcTlsConfig>,
     auth: Arc<RpcAuth>,
@@ -1729,7 +1761,10 @@ pub async fn start(
             .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
-    module.register_method("generatetoaddress", |params, ctx, _extensions| {
+    // The generate calls build their blocks from templates, whose assembly
+    // may wait seconds for a reorg to settle (#1506), and grind the nonce:
+    // both on a blocking thread, not on a runtime worker.
+    module.register_blocking_method("generatetoaddress", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
         // Core: `getInt<int>` for both, and a count at or below 0 mines
         // nothing (rpc/mining.cpp `generatetoaddress`).
@@ -1759,7 +1794,7 @@ pub async fn start(
         .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
-    module.register_method("generatetodescriptor", |params, ctx, _extensions| {
+    module.register_blocking_method("generatetodescriptor", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
         // Core: `Arg<int>` for the count (at or below 0 mines nothing) and
         // `Arg<uint64_t>` for the budget (rpc/mining.cpp).
@@ -1781,7 +1816,7 @@ pub async fn start(
         .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))
     })?;
 
-    module.register_method("generateblock", |params, ctx, _extensions| {
+    module.register_blocking_method("generateblock", |params, ctx, _extensions| {
         let mut args = Args::new(&params);
         let output: String = args.required("output")?;
         let raw_txs: Option<Vec<serde_json::Value>> = args.optional("transactions")?;
@@ -1971,7 +2006,18 @@ pub async fn start(
             .unwrap_or_default();
         mining::check_client_rules(ctx.chain_state.chain, &client_rules)
             .map_err(|(code, message)| ErrorObjectOwned::owned(code, message, None::<()>))?;
-        mining::get_block_template(&ctx.chain_state, &ctx.mempool)
+        // On a blocking thread: assembly may wait seconds for a reorg to
+        // settle (#1506), which must not hold up a runtime worker.
+        let (chain_state, mempool) = (ctx.chain_state.clone(), ctx.mempool.clone());
+        tokio::task::spawn_blocking(move || mining::get_block_template(&chain_state, &mempool))
+            .await
+            .map_err(|e| {
+                ErrorObjectOwned::owned(
+                    -32603,
+                    format!("block template task failed: {e}"),
+                    None::<()>,
+                )
+            })?
             .map_err(|(code, message)| ErrorObjectOwned::owned(code, message, None::<()>))
     })?;
 
@@ -2062,6 +2108,18 @@ pub async fn start(
             )?,
         };
 
+        // `-privatebroadcast` with no private network to send through: Core
+        // refuses here, after reading the fee rate and before its checks.
+        if ctx.peer_manager.private_broadcast_enabled()
+            && !ctx.peer_manager.private_broadcast_reachable()
+        {
+            return Err(ErrorObjectOwned::owned(
+                -1,
+                crate::net::manager::PRIVATE_BROADCAST_UNREACHABLE,
+                None::<()>,
+            ));
+        }
+
         // Already confirmed (`-27`), and the `maxfeerate` cap.
         rawtx::send_raw_transaction_preflight(
             &ctx.chain_state,
@@ -2119,6 +2177,83 @@ pub async fn start(
             "weight": orphanage.weight(),
             "max_weight": orphanage.max_weight(),
         }))
+    })?;
+
+    // Core v32.1's `getprivatebroadcastinfo` (`src/rpc/mempool.cpp`): the
+    // transactions tracked for private broadcast that have not come back
+    // from the network, when each was added, the send attempts it has
+    // left, and the peers it went to. One that has used up its attempts
+    // stays listed with none left. Method not found with
+    // `-privatebroadcast` off.
+    module.register_method("getprivatebroadcastinfo", |params, ctx, _extensions| {
+        if !ctx.peer_manager.private_broadcast_enabled() {
+            return Err(private_broadcast_method_not_found());
+        }
+        let mut args = Args::new(&params);
+        args.check()?;
+        let transactions: Vec<serde_json::Value> = ctx
+            .peer_manager
+            .private_broadcast_info()
+            .into_iter()
+            .map(|info| {
+                let peers: Vec<serde_json::Value> = info
+                    .peers
+                    .iter()
+                    .map(|p| {
+                        let mut o = serde_json::json!({
+                            "address": p.addr.to_string(),
+                            "sent": p.sent / 1_000_000,
+                        });
+                        if let Some(received) = p.received {
+                            o["received"] = serde_json::json!(received / 1_000_000);
+                        }
+                        o
+                    })
+                    .collect();
+                serde_json::json!({
+                    "txid": info.txid.to_string(),
+                    "wtxid": info.wtxid.to_string(),
+                    "hex": bitcoin::consensus::encode::serialize_hex(info.tx.as_ref()),
+                    "time_added": info.time_added / 1_000_000,
+                    "attempts_remaining": info.attempts_remaining,
+                    "peers": peers,
+                })
+            })
+            .collect();
+        Ok::<_, ErrorObjectOwned>(serde_json::json!({ "transactions": transactions }))
+    })?;
+
+    // Core's `abortprivatebroadcast`: stop broadcasting every queued
+    // transaction whose txid or wtxid is `id`.
+    module.register_method("abortprivatebroadcast", |params, ctx, _extensions| {
+        if !ctx.peer_manager.private_broadcast_enabled() {
+            return Err(private_broadcast_method_not_found());
+        }
+        let mut args = Args::new(&params);
+        let id: String = args.required("id")?;
+        args.check()?;
+        let id: bitcoin::Txid = crate::rpc::util::parse_hash_v(&id, "id")
+            .map_err(|(code, msg)| ErrorObjectOwned::owned(code, msg, None::<()>))?;
+        use bitcoin::hashes::Hash as _;
+        let removed = ctx.peer_manager.private_broadcast_abort(id.as_byte_array());
+        if removed.is_empty() {
+            return Err(ErrorObjectOwned::owned(
+                -5,
+                "Transaction not in private broadcast queue. Check getprivatebroadcastinfo.",
+                None::<()>,
+            ));
+        }
+        let removed: Vec<serde_json::Value> = removed
+            .iter()
+            .map(|tx| {
+                serde_json::json!({
+                    "txid": tx.compute_txid().to_string(),
+                    "wtxid": crate::validation::decode::wtxid(tx).to_string(),
+                    "hex": bitcoin::consensus::encode::serialize_hex(tx.as_ref()),
+                })
+            })
+            .collect();
+        Ok::<_, ErrorObjectOwned>(serde_json::json!({ "removed_transactions": removed }))
     })?;
 
     // Core's hidden `getorphantxs` (`src/rpc/mempool.cpp`): the orphanage,
@@ -2355,16 +2490,10 @@ pub async fn start(
         // Optional maxfeerate (AMOUNT: numeric or string, BTC/kvB, default 0.10).
         let maxfeerate_raw: Option<serde_json::Value> = args.raw("maxfeerate")?;
         args.check()?;
-        // Core's `ParseFeeRate`. The old parser silently substituted the
-        // default for anything it could not read, so a negative rate, a rate
-        // above Core's 1 BTC/kvB ceiling, and a typo all became 0.10 —
-        // exactly the values a caller passes `maxfeerate` to be protected
-        // from.
-        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
-
-        // Core (`rpc/mempool.cpp`) bounds the array before decoding anything:
-        // an empty array was accepted and answered with `[]`, and 26 became a
-        // package-level error instead of an argument error.
+        // Core (`rpc/mempool.cpp`) bounds the array before decoding anything,
+        // and before parsing `maxfeerate`: an empty array was accepted and
+        // answered with `[]`, and 26 became a package-level error instead of
+        // an argument error.
         if rawtxs.is_empty() || rawtxs.len() > crate::mempool::pool::MAX_PACKAGE_COUNT {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -2375,6 +2504,12 @@ pub async fn start(
                 None::<()>,
             ));
         }
+        // Core's `ParseFeeRate`. The old parser silently substituted the
+        // default for anything it could not read, so a negative rate, a rate
+        // above Core's 1 BTC/kvB ceiling, and a typo all became 0.10 —
+        // exactly the values a caller passes `maxfeerate` to be protected
+        // from.
+        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
 
         let mut decoded: Vec<bitcoin::Transaction> = Vec::with_capacity(rawtxs.len());
         for hex_tx in &rawtxs {
@@ -2533,10 +2668,17 @@ pub async fn start(
         let maxfeerate_raw: Option<serde_json::Value> = args.raw("maxfeerate")?;
         let maxburnamount_raw: Option<serde_json::Value> = args.raw("maxburnamount")?;
         args.check()?;
-        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
-        let maxburnamount_sat = parse_btc_amount_arg(maxburnamount_raw.as_ref(), 0)?;
-
-        // Core bounds the array before decoding anything.
+        // satd has no private package broadcast, and a node that promised
+        // private broadcast does not announce a package to every peer.
+        if ctx.peer_manager.private_broadcast_enabled() {
+            return Err(ErrorObjectOwned::owned(
+                -1,
+                PACKAGES_REFUSED_UNDER_PRIVATE_BROADCAST,
+                None::<()>,
+            ));
+        }
+        // Core bounds the array before decoding anything, and before parsing
+        // `maxfeerate` and `maxburnamount`.
         if rawtxs.is_empty() || rawtxs.len() > crate::mempool::pool::MAX_PACKAGE_COUNT {
             return Err(ErrorObjectOwned::owned(
                 -8,
@@ -2547,6 +2689,8 @@ pub async fn start(
                 None::<()>,
             ));
         }
+        let maxfeerate_sat_per_kvb = parse_fee_rate_arg(maxfeerate_raw.as_ref(), 10_000_000)?;
+        let maxburnamount_sat = parse_btc_amount_arg(maxburnamount_raw.as_ref(), 0)?;
 
         // Decode all transactions, applying `maxburnamount` per output as
         // Core does at decode time — an unspendable output above the ceiling
@@ -4329,6 +4473,18 @@ pub async fn start(
         resp.insert("esplora".into(), listener(snap.esplora));
         resp.insert("electrum".into(), listener(snap.electrum));
         resp.insert("electrum_tls".into(), listener(snap.electrum_tls));
+        // The PROXY listeners: `null`, or `{"binds": [...]}`.
+        let proxy_listeners = |binds: Option<Vec<String>>| -> serde_json::Value {
+            match binds {
+                Some(b) => serde_json::json!({ "binds": b }),
+                None => serde_json::Value::Null,
+            }
+        };
+        resp.insert("esplora_proxy".into(), proxy_listeners(snap.esplora_proxy));
+        resp.insert(
+            "electrum_proxy".into(),
+            proxy_listeners(snap.electrum_proxy),
+        );
         resp.insert("stratum".into(), listener(snap.stratum));
         resp.insert("stratum_tls".into(), listener(snap.stratum_tls));
         resp.insert("stratum_v2".into(), listener(snap.stratum_v2));
@@ -4339,6 +4495,12 @@ pub async fn start(
         // also lets the streaming E2E harness discover the port without a
         // fixed-port TOCTOU.
         resp.insert("events_grpc".into(), listener(snap.events_grpc));
+        // The plain loopback listeners beside it: `null`, or
+        // `{"binds": [...]}` like the PROXY listeners above.
+        resp.insert(
+            "events_grpc_local".into(),
+            proxy_listeners(snap.events_grpc_local),
+        );
         resp.insert("streamws".into(), listener(snap.streamws));
         #[cfg(feature = "block-filter-index")]
         {
@@ -4870,7 +5032,13 @@ pub async fn start(
         let signature: String = args.required("signature")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::submit(nap, &ctx.chain_state, &message, &signature)
+        crate::rpc::nap::submit(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &message,
+            &signature,
+        )
     })?;
 
     module.register_method("listnapattestations", |params, ctx, _extensions| {
@@ -4953,7 +5121,13 @@ pub async fn start(
         let key: String = args.required("key")?;
         args.check()?;
         let nap = crate::rpc::nap::enabled(ctx.nap.as_deref())?;
-        crate::rpc::nap::remove(nap, &outpoint, &key)
+        crate::rpc::nap::remove(
+            nap,
+            ctx.nap_aggregator.as_deref(),
+            &ctx.chain_state,
+            &outpoint,
+            &key,
+        )
     })?;
 
     module.register_method("signmessagewithprivkey", |params, ctx, _extensions| {
@@ -5173,8 +5347,8 @@ pub async fn start(
             "RPC methods missing from rpc::named_params::ALL_METHODS: {unenumerated:?}"
         );
     }
-    if bind_addrs.is_empty() {
-        return Err("rpc::server::start: bind_addrs is empty".into());
+    if binds.is_empty() {
+        return Err("rpc::server::start: binds is empty".into());
     }
     // `-rpcallowip` is enforced at the TCP accept boundary, so the
     // plain-HTTP path uses a manual accept loop (one per bind) rather
@@ -5185,10 +5359,10 @@ pub async fn start(
     // One shared admission budget (`-rpcthreads` / `-rpcworkqueue`) across
     // every plain-HTTP and TLS surface: a single node-wide RPC work queue.
     let admission = AdmissionState::new(rpc_threads, rpc_workqueue);
-    let mut plain_handles: Vec<ServerHandle> = Vec::with_capacity(bind_addrs.len());
-    for bind_addr in &bind_addrs {
-        let handle = spawn_plain_surface(
-            *bind_addr,
+    let mut plain_handles: Vec<ServerHandle> = Vec::with_capacity(binds.len());
+    for bind in binds {
+        let surface = spawn_plain_surface(
+            bind,
             server_cfg.clone(),
             auth.clone(),
             allowip.clone(),
@@ -5203,7 +5377,7 @@ pub async fn start(
             header_read_timeout,
         )
         .await?;
-        plain_handles.push(handle);
+        plain_handles.push(surface.into_handle());
     }
 
     let tls_handle = if let Some(tls_cfg) = tls {
@@ -5315,7 +5489,7 @@ async fn spawn_readonly_listeners(
         let (tx, rx) = tokio::sync::oneshot::channel();
         ro.api_handle.spawn(async move {
             let res = spawn_plain_surface(
-                bind_addr,
+                RpcBind::from(bind_addr),
                 server_cfg,
                 auth,
                 allowip,
@@ -5331,7 +5505,8 @@ async fn spawn_readonly_listeners(
                 None,
                 header_read_timeout,
             )
-            .await;
+            .await
+            .map(PlainSurface::into_handle);
             let _ = tx.send(res);
         });
         let handle = rx
@@ -5812,7 +5987,7 @@ where
 /// pass [`RPC_MAX_CONNECTIONS`], which `server_cfg` is also built from.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_plain_surface(
-    bind_addr: SocketAddr,
+    bind: RpcBind,
     server_cfg: ServerConfig,
     auth: Arc<RpcAuth>,
     allowip: Arc<Vec<crate::rpc::allowip::IpAllowEntry>>,
@@ -5838,16 +6013,86 @@ pub async fn spawn_plain_surface(
     // head within the window, and the compat layer closes one whose body does
     // not arrive within it.
     header_read_timeout: Option<Duration>,
-) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
-    // Bind synchronously so a port conflict is a startup-fatal error
-    // rather than a silently-dropped task that never accepts.
-    let tcp = tokio::net::TcpListener::bind(bind_addr).await.map_err(
-        |e| -> Box<dyn std::error::Error + Send + Sync> {
-            format!("failed to bind RPC server on {bind_addr}: {e}").into()
-        },
-    )?;
+) -> Result<PlainSurface, Box<dyn std::error::Error + Send + Sync>> {
+    let RpcBind {
+        addr: bind_addr,
+        listener,
+    } = bind;
+    let tcp = match listener {
+        // Handed over by the startup listener, still bound: a connection
+        // queued on it is accepted here, and none is ever refused.
+        Some(tcp) => tcp,
+        // Bind synchronously so a port conflict is a startup-fatal error
+        // rather than a silently-dropped task that never accepts.
+        None => tokio::net::TcpListener::bind(bind_addr).await.map_err(
+            |e| -> Box<dyn std::error::Error + Send + Sync> {
+                format!("failed to bind RPC server on {bind_addr}: {e}").into()
+            },
+        )?,
+    };
+    Ok(serve_plain_listener(
+        bind_addr,
+        tcp,
+        server_cfg,
+        auth,
+        allowip,
+        methods,
+        shutdown_rx,
+        max_connections,
+        admission,
+        bearer,
+        rpc_filter,
+        warmup,
+        header_read_timeout,
+    ))
+}
 
+/// [`spawn_plain_surface`] on a listener that is already bound.
+///
+/// The startup listener (the one with a `warmup` layer) is stopped while the
+/// node keeps running, on the hand-off to the full server, so a client may
+/// have just connected to it and be about to send its request: Core's
+/// functional-test framework, for one, polls with a new connection each try.
+/// Closing such a connection unanswered makes the client's write fail with a
+/// broken pipe, which Core's `wait_for_rpc_connection` does not retry; Core
+/// never closes one, since its HTTP server outlives the warmup. So a stop
+/// does not close the startup listener's connections: each answers its next
+/// request, `-28` as before, with `Connection: close`, and a connection that
+/// sends nothing is closed by `-rpcservertimeout`. Every other listener
+/// closes idle connections as soon as it stops.
+///
+/// Nor does the stop close the listening socket: the accept loop gives it
+/// back, still bound, and [`PlainSurface::hand_off`] passes it to the full
+/// server, so a connection still in the listen queue is answered by the full
+/// server rather than reset, and none is refused in between (#1503).
+#[allow(clippy::too_many_arguments)]
+fn serve_plain_listener(
+    bind_addr: SocketAddr,
+    tcp: tokio::net::TcpListener,
+    server_cfg: ServerConfig,
+    auth: Arc<RpcAuth>,
+    allowip: Arc<Vec<crate::rpc::allowip::IpAllowEntry>>,
+    methods: Methods,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    max_connections: usize,
+    admission: Arc<AdmissionState>,
+    bearer: Option<Arc<satd_auth::TokenStore>>,
+    rpc_filter: Option<ReadOnlyLayer>,
+    warmup: Option<crate::rpc::warmup::WarmupLayer>,
+    header_read_timeout: Option<Duration>,
+) -> PlainSurface {
     let (stop_handle, server_handle) = stop_channel();
+    // Set once the startup listener is stopped; see above.
+    let answer_then_close = warmup.is_some();
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if answer_then_close {
+        let stopped = stopped.clone();
+        let on_stop = stop_handle.clone();
+        tokio::spawn(async move {
+            on_stop.shutdown().await;
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 
     let capability_filter = bearer.as_ref().map(|_| CapabilityLayer::new());
     // Charges a batch per call against the token's rate limit; must sit
@@ -5921,7 +6166,7 @@ pub async fn spawn_plain_surface(
     // See the TLS surface: `-rpcservertimeout` bounds a stalled write too.
     let write_timeout = header_read_timeout.unwrap_or(crate::http_serve::WRITE_STALL_TIMEOUT);
     let accept_stop = stop_handle.clone();
-    tokio::spawn(async move {
+    let accept = tokio::spawn(async move {
         loop {
             let (stream, peer) = tokio::select! {
                 res = tcp.accept() => match res {
@@ -5987,6 +6232,7 @@ pub async fn spawn_plain_surface(
 
             let rpc_svc = rpc_svc.clone();
             let conn_stop = accept_stop.clone();
+            let conn_stopped = stopped.clone();
             // `service_fn` returns an explicitly boxed future so the
             // spawn site sees a `Send + 'static` future (sidesteps the
             // HRTB-inference quirk the TLS path documents).
@@ -5997,11 +6243,23 @@ pub async fn spawn_plain_surface(
                     req.extensions_mut()
                         .insert(crate::rpc::auth::RpcPeerAddr(peer));
                     let mut rpc_svc = rpc_svc.clone();
+                    let conn_stopped = conn_stopped.clone();
                     Box::pin(async move {
-                        tower::Service::<
+                        let mut resp = tower::Service::<
                             jsonrpsee::server::HttpRequest<hyper::body::Incoming>,
                         >::call(&mut rpc_svc, req)
-                        .await
+                        .await?;
+                        // Only ever set on the startup listener: the answer
+                        // to a request made after the stop ends the
+                        // connection, so the client's next one reaches the
+                        // full server.
+                        if conn_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                            resp.headers_mut().insert(
+                                hyper::header::CONNECTION,
+                                hyper::header::HeaderValue::from_static("close"),
+                            );
+                        }
+                        Ok(resp)
                     })
                         as std::pin::Pin<
                             Box<
@@ -6025,19 +6283,89 @@ pub async fn spawn_plain_surface(
             // (`http_serve::Permitted`), so it is held until the socket
             // closes, including after a WebSocket upgrade, when this serve
             // future has already completed.
-            tokio::spawn(serve_http_connection(
-                crate::http_serve::Permitted::new(
-                    crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
-                    permit,
-                ),
-                svc,
-                conn_stop.shutdown(),
-                header_read_timeout,
-            ));
+            let io = crate::http_serve::Permitted::new(
+                crate::http_serve::WriteDeadline::new(stream, Some(write_timeout)),
+                permit,
+            );
+            if answer_then_close {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    std::future::pending::<()>(),
+                    header_read_timeout,
+                ));
+            } else {
+                tokio::spawn(serve_http_connection(
+                    io,
+                    svc,
+                    conn_stop.shutdown(),
+                    header_read_timeout,
+                ));
+            }
         }
+        // Stopped: the socket goes back to the owner, still bound.
+        tcp
     });
 
-    Ok(server_handle)
+    PlainSurface {
+        addr: bind_addr,
+        handle: server_handle,
+        accept,
+    }
+}
+
+/// One plain-HTTP RPC bind (`-rpcbind`): its address and, when the startup
+/// listener hands it over, the socket already bound to it. `None` binds the
+/// address afresh.
+pub struct RpcBind {
+    pub addr: SocketAddr,
+    pub listener: Option<tokio::net::TcpListener>,
+}
+
+impl From<SocketAddr> for RpcBind {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            listener: None,
+        }
+    }
+}
+
+/// A running plain-HTTP RPC listener: its stop handle, and its accept loop,
+/// which gives the listening socket back when it stops.
+pub struct PlainSurface {
+    addr: SocketAddr,
+    handle: ServerHandle,
+    accept: tokio::task::JoinHandle<tokio::net::TcpListener>,
+}
+
+impl PlainSurface {
+    /// The handle that stops the listener; its socket closes with the accept
+    /// loop.
+    pub fn into_handle(self) -> ServerHandle {
+        self.handle
+    }
+
+    /// Stop the listener and take its socket back, still bound, for the next
+    /// server on the same address: the startup listener's hand-off to the
+    /// full server (#1503). Until that server accepts, a new connection waits
+    /// in the listen queue rather than being refused, and one already queued
+    /// is not reset. A listener whose accept loop panicked comes back
+    /// without a socket, and the next server binds the address again.
+    pub async fn hand_off(self) -> RpcBind {
+        let _ = self.handle.stop();
+        let listener = match self.accept.await {
+            Ok(tcp) => Some(tcp),
+            Err(e) => {
+                tracing::warn!(addr = %self.addr, error = %e, "RPC accept loop ended without its listener; binding again");
+                None
+            }
+        };
+        RpcBind {
+            addr: self.addr,
+            listener,
+        }
+    }
 }
 
 /// Core's `getblocktemplate` long poll: hold the call until the tip moves
@@ -6646,5 +6974,290 @@ mod tls_surface_tests {
 
         let _ = shutdown_tx.send(true);
         let _ = handle.stop();
+    }
+}
+
+#[cfg(test)]
+mod startup_handoff_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct Loading;
+    impl crate::rpc::warmup::WarmupStatus for Loading {
+        fn message(&self) -> String {
+            "Loading block index...".to_string()
+        }
+    }
+
+    /// `getblockcount` as Core's framework sends it, credentials `u:p`.
+    async fn send_request(stream: &mut TcpStream) {
+        let body = r#"{"version":"1.1","method":"getblockcount","params":[],"id":0}"#;
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+    }
+
+    /// One reply: its lower-cased head and its body.
+    async fn read_reply(stream: &mut TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("a reply within 5s")
+                .expect("a reply, not a reset");
+            assert!(n > 0, "the connection was closed without a reply");
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
+                return (head, body);
+            }
+        }
+    }
+
+    /// A client that has connected to the startup listener when it is stopped
+    /// for the hand-off to the full server is answered, not cut off: Core's
+    /// functional-test framework polls with a new connection each try and
+    /// does not retry a broken pipe. Both a fresh connection and an idle one
+    /// that has already been answered get the `-28` for their next request,
+    /// with `Connection: close`, and then the server closes them.
+    #[tokio::test]
+    async fn the_startup_listener_answers_its_connections_after_it_stops() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let handle = serve_plain_listener(
+            addr,
+            tcp,
+            ServerConfig::default(),
+            Arc::new(RpcAuth::from_user_pass("u".into(), "p".into())),
+            Arc::new(Vec::new()),
+            Methods::new(),
+            None,
+            8,
+            AdmissionState::new(4, 16),
+            None,
+            None,
+            Some(crate::rpc::warmup::WarmupLayer::new(Arc::new(Loading))),
+            Some(Duration::from_secs(30)),
+        )
+        .into_handle();
+
+        // Answered once, then idle on keep-alive.
+        let mut used = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut used).await;
+        let (head, body) = read_reply(&mut used).await;
+        assert!(body.contains("-28"), "{head}\n{body}");
+        assert!(!head.contains("connection: close"), "{head}");
+        // Connected, nothing sent yet. One accept loop takes connections off
+        // the listen backlog in order, so once a connection made after this
+        // one is answered, this one has been accepted too.
+        let mut fresh = TcpStream::connect(addr).await.unwrap();
+        let mut later = TcpStream::connect(addr).await.unwrap();
+        send_request(&mut later).await;
+        read_reply(&mut later).await;
+        drop(later);
+
+        handle.stop().unwrap();
+
+        // The stop reaches the connections through a task of its own, so
+        // `used` may be answered once more without the close first; every
+        // answer is `-28`, and one with the close ends it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            send_request(&mut used).await;
+            let (head, body) = read_reply(&mut used).await;
+            assert!(body.contains("-28"), "used: {head}\n{body}");
+            if head.contains("connection: close") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "used: no close 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // From here on the stop is seen, so `fresh` is answered with the
+        // close on its first request.
+        send_request(&mut fresh).await;
+        let (head, body) = read_reply(&mut fresh).await;
+        assert!(body.contains("-28"), "fresh: {head}\n{body}");
+        assert!(head.contains("connection: close"), "fresh: {head}");
+        for (name, stream) in [("fresh", &mut fresh), ("used", &mut used)] {
+            let mut rest = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest))
+                .await
+                .expect("closed within 5s")
+                .unwrap_or(0);
+            assert_eq!(n, 0, "{name}: closed after the reply");
+        }
+        // The listener itself goes once the accept loop sees the stop.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(addr).await.is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the listener still accepts 10 s after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A JSON-RPC 1.1 `getblockcount` reply's result from the full server.
+    const FULL_ANSWER: &str = r#""result":7"#;
+
+    /// The startup listener on `tcp`: `-28` for everything.
+    fn startup_surface(tcp: tokio::net::TcpListener) -> PlainSurface {
+        let addr = tcp.local_addr().unwrap();
+        serve_plain_listener(
+            addr,
+            tcp,
+            ServerConfig::default(),
+            Arc::new(RpcAuth::from_user_pass("u".into(), "p".into())),
+            Arc::new(Vec::new()),
+            Methods::new(),
+            None,
+            8,
+            AdmissionState::new(4, 16),
+            None,
+            None,
+            Some(crate::rpc::warmup::WarmupLayer::new(Arc::new(Loading))),
+            Some(Duration::from_secs(30)),
+        )
+    }
+
+    /// The full server on `bind`, answering `getblockcount` with 7.
+    async fn full_surface(bind: RpcBind) -> PlainSurface {
+        let mut module = RpcModule::new(());
+        module
+            .register_method("getblockcount", |_params, _ctx, _extensions| {
+                Ok::<_, ErrorObjectOwned>(7u64)
+            })
+            .unwrap();
+        spawn_plain_surface(
+            bind,
+            ServerConfig::default(),
+            Arc::new(RpcAuth::from_user_pass("u".into(), "p".into())),
+            Arc::new(Vec::new()),
+            module.into(),
+            None,
+            8,
+            AdmissionState::new(4, 16),
+            None,
+            None,
+            None,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("the full server starts")
+    }
+
+    /// The loopback binds this host has: IPv4 always, IPv6 where it exists,
+    /// as `-rpcbind`'s defaults are.
+    async fn loopback_listeners() -> Vec<tokio::net::TcpListener> {
+        let mut listeners = vec![tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
+        if let Ok(v6) = tokio::net::TcpListener::bind("[::1]:0").await {
+            listeners.push(v6);
+        }
+        listeners
+    }
+
+    /// A connection that reaches the port during the hand-off, with nothing
+    /// accepting it, waits in the listen queue of the socket the startup
+    /// listener hands over, and the full server answers it: it is neither
+    /// reset when the startup listener stops nor refused before the full
+    /// server binds (#1503). Every bind, IPv4 and IPv6, is handed over.
+    #[tokio::test]
+    async fn a_connection_queued_at_the_hand_off_is_answered_by_the_full_server() {
+        let mut queued = Vec::new();
+        let mut binds = Vec::new();
+        for tcp in loopback_listeners().await {
+            let addr = tcp.local_addr().unwrap();
+            let startup = startup_surface(tcp);
+            let mut early = TcpStream::connect(addr).await.unwrap();
+            send_request(&mut early).await;
+            let (head, body) = read_reply(&mut early).await;
+            assert!(body.contains("-28"), "{addr}: warmup first: {head}\n{body}");
+
+            let bind = startup.hand_off().await;
+            // Nothing accepts now: the connection sits in the listen queue.
+            let mut stream = TcpStream::connect(addr)
+                .await
+                .unwrap_or_else(|e| panic!("{addr}: refused during the hand-off: {e}"));
+            send_request(&mut stream).await;
+            queued.push((addr, stream));
+            binds.push(bind);
+        }
+        // The node's remaining setup before the full server starts.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut full = Vec::new();
+        for bind in binds {
+            full.push(full_surface(bind).await);
+        }
+        for (addr, mut stream) in queued {
+            let (head, body) = read_reply(&mut stream).await;
+            assert!(body.contains(FULL_ANSWER), "{addr}: {head}\n{body}");
+        }
+        for surface in full {
+            let _ = surface.into_handle().stop();
+        }
+    }
+
+    /// A client connecting again and again across the hand-off is never
+    /// refused, and every connection it makes is answered: `-28` by the
+    /// startup listener, then the full server's answer (#1503).
+    #[tokio::test]
+    async fn connections_across_the_hand_off_are_never_refused() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let startup = startup_surface(tcp);
+
+        let prober = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let (mut refused, mut warmup, mut full) = (0u32, 0u32, 0u32);
+            while full < 5 && tokio::time::Instant::now() < deadline {
+                match TcpStream::connect(addr).await {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => refused += 1,
+                    // A reset is the other failure the hand-off must not cause.
+                    Err(e) => panic!("connect failed: {e}"),
+                    Ok(mut stream) => {
+                        send_request(&mut stream).await;
+                        let (head, body) = read_reply(&mut stream).await;
+                        if body.contains(FULL_ANSWER) {
+                            full += 1;
+                        } else {
+                            assert!(body.contains("-28"), "{head}\n{body}");
+                            warmup += 1;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (refused, warmup, full)
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let bind = startup.hand_off().await;
+        // The node's remaining setup before the full server starts.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let full_server = full_surface(bind).await;
+
+        let (refused, warmup, full) = prober.await.unwrap();
+        assert!(warmup > 0, "the startup listener answered first");
+        assert_eq!(full, 5, "the full server answered");
+        assert_eq!(refused, 0, "a connection was refused during the hand-off");
+        let _ = full_server.into_handle().stop();
     }
 }

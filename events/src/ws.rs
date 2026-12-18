@@ -280,7 +280,9 @@ fn authorize(
         })?;
     let mut scratch = String::new();
     let principal = match satd_auth::Credential::from_authorization(hdr, &mut scratch) {
-        Some(satd_auth::Credential::Bearer { token }) => store.resolve(token, now_unix()),
+        Some(satd_auth::Credential::Bearer { token }) => store
+            .resolve(token, now_unix())
+            .map(|p| p.on_surface(satd_auth::Surface::Ws)),
         _ => None,
     }
     .ok_or_else(|| {
@@ -2946,6 +2948,7 @@ mod tests {
                 time: 1,
                 mempool_sequence: 1,
                 raw_tx: None,
+                prev_amounts: None,
             }),
         )
     }

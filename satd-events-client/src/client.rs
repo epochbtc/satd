@@ -871,9 +871,13 @@ pub struct StreamClientBuilder {
     /// has explicitly accepted sending the token over an unencrypted endpoint.
     allow_insecure_token: bool,
     keepalive: Option<(Duration, Duration)>,
+    connect_timeout: Option<Duration>,
     allow_old_node: bool,
     #[cfg(feature = "tls")]
     tls: Option<TlsSettings>,
+    /// Checked `host:port` of a SOCKS5 proxy; checked at connect.
+    #[cfg(feature = "socks")]
+    socks5_proxy: Option<String>,
 }
 
 impl std::fmt::Debug for StreamClientBuilder {
@@ -885,9 +889,12 @@ impl std::fmt::Debug for StreamClientBuilder {
             // the plaintext waiver is in force.
             .field("allow_insecure_token", &self.allow_insecure_token)
             .field("keepalive", &self.keepalive)
+            .field("connect_timeout", &self.connect_timeout)
             .field("allow_old_node", &self.allow_old_node);
         #[cfg(feature = "tls")]
         d.field("tls", &self.tls.is_some());
+        #[cfg(feature = "socks")]
+        d.field("socks5_proxy", &self.socks5_proxy);
         d.finish()
     }
 }
@@ -1011,6 +1018,49 @@ impl StreamClientBuilder {
         self
     }
 
+    /// Give up connecting after `timeout`. Without it an unreachable host can
+    /// leave [`connect`](Self::connect) waiting on the operating system's own
+    /// (long) timeout. The whole initial connect is bounded, TCP and TLS
+    /// handshake together: a refusal is [`StreamError::Connect`], a timeout is a
+    /// retryable [`StreamError::Transport`] with `DEADLINE_EXCEEDED`. The value
+    /// also bounds the TCP connect of every later reconnect the channel makes
+    /// (the resilient helpers' included), though not their TLS handshakes.
+    /// It never limits an open stream.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Connect through a SOCKS5 proxy at `proxy`: `host:port`, optionally
+    /// written `socks5h://host:port`. For Tor, `127.0.0.1:9050` (or Tor
+    /// Browser's `127.0.0.1:9150`), which reaches a node behind an onion
+    /// service:
+    ///
+    /// ```no_run
+    /// # async fn f() -> Result<(), satd_events_client::StreamError> {
+    /// let client = satd_events_client::StreamClient::builder("http://<56 characters>.onion")
+    ///     .socks5_proxy("127.0.0.1:9050")
+    ///     .insecure_bearer_token("<token>")
+    ///     .connect()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The proxy is given the endpoint's host name unresolved, so it does
+    /// the lookup (an onion address has no other), and every connection the
+    /// client makes, reconnects included, goes through it. TLS, when
+    /// configured, runs end to end inside the proxied connection, and the
+    /// bearer-token rules are unchanged: an `http://` onion endpoint needs
+    /// [`insecure_bearer_token`](Self::insecure_bearer_token), even though Tor
+    /// encrypts the circuit. No proxy authentication is sent. Requires the
+    /// `socks` feature (on by default).
+    #[cfg(feature = "socks")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "socks")))]
+    pub fn socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.socks5_proxy = Some(proxy.into());
+        self
+    }
+
     /// Connect the transport and return a ready [`StreamClient`].
     pub async fn connect(self) -> Result<StreamClient, StreamError> {
         // Captured before the match below moves `self.token`; the credential
@@ -1066,8 +1116,19 @@ impl StreamClientBuilder {
             )));
         }
 
+        #[cfg(feature = "socks")]
+        let socks5_proxy = self
+            .socks5_proxy
+            .as_deref()
+            .map(crate::socks::parse_proxy)
+            .transpose()
+            .map_err(StreamError::InvalidEndpoint)?;
+
         let mut endpoint = Endpoint::from_shared(self.endpoint)
             .map_err(|e| StreamError::InvalidEndpoint(e.to_string()))?;
+        if let Some(timeout) = self.connect_timeout {
+            endpoint = endpoint.connect_timeout(timeout);
+        }
         if let Some((interval, timeout)) = self.keepalive {
             endpoint = endpoint
                 .http2_keep_alive_interval(interval)
@@ -1093,7 +1154,26 @@ impl StreamClientBuilder {
             endpoint = endpoint.tls_config(cfg)?;
         }
 
-        let channel = endpoint.connect().await?;
+        let connecting = async {
+            #[cfg(feature = "socks")]
+            if let Some(proxy) = socks5_proxy {
+                return endpoint
+                    .connect_with_connector(crate::socks::SocksConnector::new(proxy))
+                    .await;
+            }
+            endpoint.connect().await
+        };
+        // `Endpoint::connect_timeout` bounds only the TCP connect (through a
+        // proxy, the connect to the proxy and its handshake); the outer
+        // timeout also bounds a TLS or h2 handshake that stalls.
+        let channel = match self.connect_timeout {
+            Some(t) => tokio::time::timeout(t, connecting).await.map_err(|_| {
+                StreamError::Transport(Box::new(tonic::Status::deadline_exceeded(
+                    "connect timed out",
+                )))
+            })??,
+            None => connecting.await?,
+        };
         Ok(StreamClient {
             inner: NodeEventStreamClient::new(channel),
             auth,
@@ -1101,6 +1181,49 @@ impl StreamClientBuilder {
             compat: Arc::default(),
         })
     }
+}
+
+/// How long [`StreamClient::refuse_non_grpc`] waits for the status of an
+/// answer that is not gRPC before giving up on it.
+#[cfg(not(test))]
+const NON_GRPC_READ: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const NON_GRPC_READ: Duration = Duration::from_millis(300);
+
+/// The HTTP status tonic names in the error it gives for an answer it could
+/// not decode: "... while receiving response with status: 503 Service
+/// Unavailable". Pinned by `an_error_page_with_a_body_takes_its_code_from_the_http_status`.
+fn http_status_in(message: &str) -> Option<u16> {
+    let (_, rest) = message.rsplit_once("with status: ")?;
+    rest.get(..3)?.parse().ok()
+}
+
+/// The gRPC code for an HTTP status, as tonic maps it for an answer without
+/// a `grpc-status` (gRPC's HTTP-to-gRPC status mapping).
+fn code_for_http(status: u16) -> tonic::Code {
+    match status {
+        400 => tonic::Code::Internal,
+        401 => tonic::Code::Unauthenticated,
+        403 => tonic::Code::PermissionDenied,
+        404 => tonic::Code::Unimplemented,
+        429 | 502 | 503 | 504 => tonic::Code::Unavailable,
+        _ => tonic::Code::Unknown,
+    }
+}
+
+/// Whether a response's content type is gRPC proper, `application/grpc` alone
+/// or with a `+codec` or parameters. grpc-web (`application/grpc-web...`) is
+/// not: tonic does not speak it.
+fn is_grpc_content_type(content_type: &str) -> bool {
+    // Media types compare case-insensitively (RFC 9110 §8.3.1).
+    const GRPC: &str = "application/grpc";
+    content_type
+        .get(..GRPC.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(GRPC))
+        && matches!(
+            content_type.as_bytes().get(GRPC.len()),
+            None | Some(b'+' | b';' | b' ' | b'\t')
+        )
 }
 
 /// Install `ring` as the process-default rustls `CryptoProvider`, once. In this
@@ -1159,9 +1282,12 @@ impl StreamClient {
             token: None,
             allow_insecure_token: false,
             keepalive: None,
+            connect_timeout: None,
             allow_old_node: false,
             #[cfg(feature = "tls")]
             tls: None,
+            #[cfg(feature = "socks")]
+            socks5_proxy: None,
         }
     }
 
@@ -1176,6 +1302,82 @@ impl StreamClient {
             .unwrap_or_else(|e| e.into_inner())
             .node_version
             .clone()
+    }
+
+    /// Turn an answer that is not gRPC into the error it stands for, before
+    /// the version rule reads its headers.
+    ///
+    /// Something between the client and the node (a reverse proxy or CDN
+    /// refusing the request with an HTTP error page) answers with an HTML or
+    /// other non-gRPC content type and no `satd-version` header. tonic opens
+    /// the stream anyway and only reports the HTTP status on the first read,
+    /// so without this the missing header read as a node older than 0.6.0
+    /// ([`StreamError::NodeTooOld`]). The first read gives the status tonic
+    /// infers from the HTTP code (403 `PermissionDenied`, 401
+    /// `Unauthenticated`, 404 `Unimplemented`, 429/502/503/504
+    /// `Unavailable`, ...), classified as any other status. A gRPC answer, or
+    /// one carrying the version header, passes through untouched.
+    async fn refuse_non_grpc<T>(
+        resp: tonic::Response<tonic::Streaming<T>>,
+    ) -> Result<tonic::Response<tonic::Streaming<T>>, StreamError> {
+        let md = resp.metadata();
+        if md.contains_key(compat::VERSION_HEADER) {
+            return Ok(resp);
+        }
+        let content_type = md
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if is_grpc_content_type(content_type) {
+            return Ok(resp);
+        }
+        let shown = if content_type.is_empty() {
+            "no content type".to_string()
+        } else {
+            format!("content type {content_type:?}")
+        };
+        // The answer's headers: tonic's status for it carries none, and a
+        // CDN's `retry-after` is among them.
+        let headers = resp.metadata().clone();
+        let mut stream = resp.into_inner();
+        let what = format!(
+            "the server answered with {shown}, not gRPC (a reverse proxy or CDN in the way?)"
+        );
+        // The code is tonic's: inferred from the HTTP status for an empty
+        // body, `Internal` when it tried to decode an error page as gRPC (its
+        // message then names the HTTP status). An `Internal` at open is not
+        // retried.
+        // Bounded: a responder that sends its headers and then stalls the
+        // body would otherwise hold the open forever.
+        Err(StreamError::from_status(
+            match tokio::time::timeout(NON_GRPC_READ, stream.message()).await {
+                Ok(Err(status)) => {
+                    // The answer's headers, so a CDN's `retry-after`
+                    // reaches `retry_after()`, then anything tonic set.
+                    // With a body, tonic tried to decode the page as gRPC and
+                    // says `Internal`; its message names the HTTP status, so
+                    // take the code from that as it does for an empty body.
+                    let code = match status.code() {
+                        tonic::Code::Internal => http_status_in(status.message())
+                            .map_or(tonic::Code::Internal, code_for_http),
+                        code => code,
+                    };
+                    let mut out = tonic::Status::new(code, format!("{what}: {}", status.message()));
+                    *out.metadata_mut() = headers.clone();
+                    for kv in status.metadata().iter() {
+                        if let tonic::metadata::KeyAndValueRef::Ascii(k, v) = kv {
+                            out.metadata_mut().insert(k.clone(), v.clone());
+                        }
+                    }
+                    out
+                }
+                Ok(Ok(_)) | Err(_) => {
+                    let mut out = tonic::Status::unavailable(what);
+                    *out.metadata_mut() = headers;
+                    out
+                }
+            },
+        ))
     }
 
     /// Apply the SDK ↔ node compatibility rule to a stream-opening response's
@@ -1248,7 +1450,7 @@ impl StreamClient {
     /// capability when the server enforces auth.
     pub async fn subscribe(&mut self, opts: SubscribeOptions) -> Result<EventStream, StreamError> {
         let req = self.authed(opts.into_request());
-        let resp = self.inner.subscribe(req).await?;
+        let resp = Self::refuse_non_grpc(self.inner.subscribe(req).await?).await?;
         self.check_compat(resp.metadata())?;
         let head = crate::compat::head_cursor_from(resp.metadata());
         Ok(EventStream::new(resp.into_inner(), head))
@@ -1282,7 +1484,7 @@ impl StreamClient {
     pub async fn watch(&mut self) -> Result<(WatchHandle, EventStream), StreamError> {
         let (tx, rx) = mpsc::channel::<pb::SubscribeControl>(CONTROL_BUFFER);
         let req = self.authed(ReceiverStream::new(rx));
-        let resp = self.inner.watch(req).await?;
+        let resp = Self::refuse_non_grpc(self.inner.watch(req).await?).await?;
         self.check_compat(resp.metadata())?;
         let head = crate::compat::head_cursor_from(resp.metadata());
         Ok((
@@ -2432,5 +2634,704 @@ mod head_cursor_tests {
         .await;
         let asked = node.from_cursors.lock().unwrap().clone();
         assert_eq!(asked, vec![None, Some(HEAD)]);
+    }
+}
+
+/// Resilient reconnects after a refused open (`retry-after`) and after the
+/// connection is cut under a live stream, plus the connect timeout.
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use satd_events_proto::v1::node_event_stream_server::{NodeEventStream, NodeEventStreamServer};
+    use tokio_stream::Stream;
+
+    use crate::ResilientConfig;
+    use crate::resilience::Backoff;
+
+    type EventResult = Result<pb::NodeEvent, tonic::Status>;
+    type BoxStream = std::pin::Pin<Box<dyn Stream<Item = EventResult> + Send>>;
+
+    /// Refuses the first `refuse` opens with RESOURCE_EXHAUSTED carrying
+    /// `retry-after: 1`; every later stream sends one heartbeat and parks.
+    #[derive(Clone, Default)]
+    struct Node {
+        refuse: usize,
+        /// The stream after the refusals closes at once with no event.
+        empty_open: bool,
+        /// The first stream sends a heartbeat, then a bare `Internal` status.
+        internal_after_event: bool,
+        /// Every stream sends a heartbeat, then a bare `Internal` status.
+        internal_always: bool,
+        /// The refusals are UNAVAILABLE (a gateway's 503) rather than
+        /// RESOURCE_EXHAUSTED.
+        unavailable: bool,
+        /// Every open fails with a bare `Internal` status.
+        internal_at_open: bool,
+        opens: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl NodeEventStream for Node {
+        type SubscribeStream = BoxStream;
+        type WatchStream = BoxStream;
+
+        async fn subscribe(
+            &self,
+            _: tonic::Request<pb::SubscribeRequest>,
+        ) -> Result<tonic::Response<BoxStream>, tonic::Status> {
+            let n = self.opens.fetch_add(1, Ordering::SeqCst);
+            if n < self.refuse {
+                let mut s = if self.unavailable {
+                    tonic::Status::unavailable("busy")
+                } else {
+                    tonic::Status::resource_exhausted("slow down")
+                };
+                s.metadata_mut().insert("retry-after", "1".parse().unwrap());
+                return Err(s);
+            }
+            if self.internal_at_open {
+                return Err(tonic::Status::internal("deliberate"));
+            }
+            let hb = Ok(pb::NodeEvent {
+                schema_version: satd_events_proto::SCHEMA_VERSION,
+                body: Some(pb::node_event::Body::Heartbeat(pb::Heartbeat {
+                    uptime_ns: 1,
+                })),
+                ..Default::default()
+            });
+            let stream: BoxStream = if self.empty_open && n == self.refuse {
+                Box::pin(tokio_stream::iter(Vec::<EventResult>::new()))
+            } else if self.internal_always || (self.internal_after_event && n == 0) {
+                Box::pin(tokio_stream::iter(vec![
+                    hb,
+                    Err(tonic::Status::internal("proxy glitch")),
+                ]))
+            } else {
+                Box::pin(tokio_stream::StreamExt::chain(
+                    tokio_stream::iter(vec![hb]),
+                    tokio_stream::pending(),
+                ))
+            };
+            let mut resp = tonic::Response::new(stream);
+            let md = resp.metadata_mut();
+            md.insert(compat::VERSION_HEADER, compat::SDK_VERSION.parse().unwrap());
+            md.insert(compat::SCHEMA_HEADER, "1".parse().unwrap());
+            Ok(resp)
+        }
+
+        async fn watch(
+            &self,
+            _: tonic::Request<tonic::Streaming<pb::SubscribeControl>>,
+        ) -> Result<tonic::Response<BoxStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+    }
+
+    async fn serve(node: Node) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(NodeEventStreamServer::new(node))
+                .serve_with_incoming(incoming),
+        );
+        addr
+    }
+
+    fn fast() -> Backoff {
+        Backoff {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(5),
+            multiplier: 2.0,
+            max_retries: None,
+        }
+    }
+
+    /// A minimal SOCKS5 proxy (no auth, CONNECT only) that records each
+    /// target it is asked for, unresolved, and forwards every one to `to`.
+    #[cfg(feature = "socks")]
+    async fn socks5_proxy_to(
+        to: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<(String, u16)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    c.read_exact(&mut head).await?;
+                    let mut methods = vec![0u8; head[1] as usize];
+                    c.read_exact(&mut methods).await?;
+                    c.write_all(&[5, 0]).await?;
+                    let mut req = [0u8; 4];
+                    c.read_exact(&mut req).await?;
+                    let host = match req[3] {
+                        3 => {
+                            let mut len = [0u8; 1];
+                            c.read_exact(&mut len).await?;
+                            let mut name = vec![0u8; len[0] as usize];
+                            c.read_exact(&mut name).await?;
+                            String::from_utf8(name).unwrap()
+                        }
+                        1 => {
+                            let mut ip = [0u8; 4];
+                            c.read_exact(&mut ip).await?;
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        other => panic!("address type {other}"),
+                    };
+                    let port = c.read_u16().await?;
+                    log.lock().unwrap().push((host, port));
+                    let mut upstream = tokio::net::TcpStream::connect(to).await?;
+                    c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                    tokio::io::copy_bidirectional(&mut c, &mut upstream).await?;
+                    Ok::<_, std::io::Error>(())
+                });
+            }
+        });
+        (addr, asked)
+    }
+
+    /// The client reaches the node only through the proxy and hands it the
+    /// host name unresolved, as an onion address needs; the resilient helper
+    /// reopens its stream over the proxied channel after an error.
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn a_socks5_proxy_carries_every_connection_with_the_name_unresolved() {
+        let node = Node {
+            internal_after_event: true,
+            ..Default::default()
+        };
+        let addr = serve(node.clone()).await;
+        let (proxy, asked) = socks5_proxy_to(addr).await;
+        let onion = format!("{}.onion", "a".repeat(56));
+        let client = StreamClient::builder(format!("http://{onion}"))
+            .socks5_proxy(format!("socks5h://{proxy}"))
+            .insecure_bearer_token("t")
+            .connect_timeout(Duration::from_secs(10))
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        );
+        sub.next().await.expect("an event through the proxy");
+        sub.next().await.expect("an event after the reopen");
+        assert!(node.opens.load(Ordering::SeqCst) >= 2);
+        assert_eq!(asked.lock().unwrap().first(), Some(&(onion.clone(), 80)));
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|t| t == &(onion.clone(), 80))
+        );
+    }
+
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn a_bad_proxy_address_is_refused_and_a_dead_proxy_fails_to_connect() {
+        let err = StreamClient::builder("http://node.example:50051")
+            .socks5_proxy("http://127.0.0.1:9050")
+            .connect()
+            .await
+            .map(|_| ())
+            .expect_err("http proxy accepted");
+        assert!(matches!(err, StreamError::InvalidEndpoint(_)), "{err:?}");
+
+        // A port nothing listens on: the proxy connect is refused.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let res = StreamClient::builder("http://node.example:50051")
+            .socks5_proxy(dead_addr.to_string())
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await;
+        assert!(res.is_err(), "connected through a dead proxy");
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_surfaced_and_honoured_by_the_resilient_helper() {
+        let node = Node {
+            refuse: 1,
+            ..Default::default()
+        };
+        let addr = serve(node.clone()).await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+
+        // A plain open reports the refusal as RateLimited with the hint.
+        let err = client
+            .subscribe(SubscribeOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(
+            matches!(err, StreamError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(1)),
+            "{err:?}"
+        );
+
+        // The resilient helper waits out the hint, though its own backoff is 5 ms.
+        let node = Node {
+            refuse: 1,
+            ..Default::default()
+        };
+        let addr = serve(node.clone()).await;
+        let client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        );
+        let t = Instant::now();
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("recovers")
+            .expect("no error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert_eq!(node.opens.load(Ordering::SeqCst), 2);
+        assert!(
+            t.elapsed() >= Duration::from_millis(990),
+            "reconnected after {:?}, before the 1 s retry-after",
+            t.elapsed()
+        );
+    }
+
+    /// A TCP relay whose connections can be cut from the test, to model a
+    /// connection dying under a live stream.
+    async fn relay(
+        upstream: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let held = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut down, _)) = listener.accept().await {
+                let Ok(mut up) = tokio::net::TcpStream::connect(upstream).await else {
+                    continue;
+                };
+                let h = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                });
+                held.lock().unwrap().push(h);
+            }
+        });
+        (addr, conns)
+    }
+
+    #[tokio::test]
+    async fn a_connection_cut_under_a_live_stream_is_reconnected() {
+        let node = Node::default();
+        let upstream = serve(node.clone()).await;
+        let (addr, conns) = relay(upstream).await;
+        let client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        );
+        assert!(matches!(sub.next().await, Ok(Event::Heartbeat { .. })));
+
+        // Cut every relayed connection: the stream ends with a local transport
+        // error, not a status from the server.
+        for h in conns.lock().unwrap().drain(..) {
+            h.abort();
+        }
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("reconnects instead of hanging")
+            .expect("the drop is retried, not returned");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert!(node.opens.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// An address nothing answers (TEST-NET-1, reserved for documentation). On a
+    /// host with a route the SYN is dropped and only the timeout ends the wait;
+    /// on one without, the connect fails at once. Either way it must fail, and
+    /// quickly.
+    #[tokio::test]
+    async fn connect_timeout_bounds_an_unreachable_host() {
+        let t = Instant::now();
+        let res = StreamClient::builder("http://192.0.2.1:9")
+            .connect_timeout(Duration::from_millis(300))
+            .connect()
+            .await;
+        assert!(res.is_err(), "connected?");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    async fn sub_for(node: &Node) -> crate::ResilientSubscription {
+        let addr = serve(node.clone()).await;
+        let client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        client.resilient_subscribe(
+            SubscribeOptions::default(),
+            ResilientConfig::new().backoff(fast()),
+        )
+    }
+
+    /// A bare Internal after the stream was healthy (a truncated stream, a
+    /// proxy's mid-stream failure) is a drop; the same status at open is not.
+    #[tokio::test]
+    async fn a_bare_internal_after_an_event_reconnects_but_not_at_open() {
+        let node = Node {
+            internal_after_event: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        assert!(matches!(sub.next().await, Ok(Event::Heartbeat { .. })));
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("reconnects")
+            .expect("not returned as an error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert!(node.opens.load(Ordering::SeqCst) >= 2);
+
+        let node = Node {
+            internal_at_open: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let err = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .expect("must not loop")
+            .expect_err("a deliberate error at open is fatal");
+        assert!(matches!(err, StreamError::Transport(_)), "{err:?}");
+        assert_eq!(node.opens.load(Ordering::SeqCst), 1);
+    }
+
+    /// The retry-after floor belongs to the attempt it answered: after a
+    /// successful connect that closes empty, the next delay is the backoff's.
+    #[tokio::test]
+    async fn retry_after_does_not_floor_a_later_reconnect() {
+        let node = Node {
+            refuse: 1,
+            empty_open: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let t = Instant::now();
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("recovers")
+            .expect("no error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert_eq!(node.opens.load(Ordering::SeqCst), 3);
+        assert!(
+            t.elapsed() >= Duration::from_millis(990),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(1800),
+            "the 1 s hint floored the second reconnect too: {:?}",
+            t.elapsed()
+        );
+    }
+
+    /// A host that accepts the TCP connection and then never answers the TLS
+    /// handshake: only a bound on the whole connect ends the wait.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn connect_timeout_bounds_a_stalled_tls_handshake() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let t = Instant::now();
+        let res = StreamClient::builder(format!("https://{addr}"))
+            .tls()
+            .connect_timeout(Duration::from_millis(300))
+            .connect()
+            .await;
+        assert!(res.is_err(), "connected?");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        drop(silent);
+    }
+
+    /// A server that delivers an event and then fails with a bare `Internal` on
+    /// every stream must surface the error, not be reconnected forever.
+    #[tokio::test]
+    async fn a_repeating_bare_internal_surfaces_after_the_bound() {
+        let node = Node {
+            internal_always: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Err(e) = sub.next().await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("must not reconnect forever");
+        assert!(matches!(err, StreamError::Transport(_)), "{err:?}");
+        assert_eq!(
+            node.opens.load(Ordering::SeqCst) as u32,
+            crate::resilience::BARE_ENDING_LIMIT + 1
+        );
+    }
+
+    /// A gateway's 503 with `Retry-After` reaches the client as UNAVAILABLE with
+    /// the header in the metadata; the helper waits it out.
+    #[tokio::test]
+    async fn retry_after_on_unavailable_floors_the_reconnect() {
+        let node = Node {
+            refuse: 1,
+            unavailable: true,
+            ..Default::default()
+        };
+        let mut sub = sub_for(&node).await;
+        let t = Instant::now();
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("recovers")
+            .expect("no error");
+        assert!(matches!(ev, Event::Heartbeat { .. }), "{ev:?}");
+        assert!(
+            t.elapsed() >= Duration::from_millis(990),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+}
+
+/// Something between the client and the node that answers without speaking
+/// gRPC: a reverse proxy or CDN refusing the request with an HTTP error page.
+#[cfg(test)]
+mod non_grpc_answer_tests {
+    use super::*;
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// Answers every request with `status` and an HTML content type, as a
+    /// CDN's error page does.
+    #[derive(Clone)]
+    struct ErrorPage(u16, &'static str);
+
+    /// The page marker for a body that never sends a frame.
+    const STALL: &str = "stall";
+
+    struct StalledBody;
+
+    impl http_body::Body for StalledBody {
+        type Data = bytes::Bytes;
+        type Error = tonic::Status;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<bytes::Bytes>, tonic::Status>>> {
+            Poll::Pending
+        }
+    }
+
+    impl tonic::server::NamedService for ErrorPage {
+        const NAME: &'static str = "satd.events.v1.NodeEventStream";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for ErrorPage {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+            let (code, page) = (self.0, self.1);
+            Box::pin(async move {
+                let body = if page == STALL {
+                    tonic::body::boxed(StalledBody)
+                } else if page.is_empty() {
+                    tonic::body::empty_body()
+                } else {
+                    use http_body_util::BodyExt;
+                    tonic::body::boxed(
+                        http_body_util::Full::new(bytes::Bytes::from_static(page.as_bytes()))
+                            .map_err(|e: Infallible| match e {}),
+                    )
+                };
+                Ok(tonic::codegen::http::Response::builder()
+                    .status(code)
+                    .header("retry-after", "7")
+                    .header("content-type", "text/html; charset=UTF-8")
+                    .body(body)
+                    .unwrap())
+            })
+        }
+    }
+
+    async fn serve(code: u16, page: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ErrorPage(code, page))
+                .serve_with_incoming(incoming),
+        );
+        addr
+    }
+
+    #[tokio::test]
+    async fn an_http_error_page_is_not_reported_as_an_old_node() {
+        for code in [403u16, 404, 502, 503] {
+            let addr = serve(code, "").await;
+            let mut client = StreamClient::builder(format!("http://{addr}"))
+                .connect()
+                .await
+                .unwrap();
+            let err = client
+                .subscribe(SubscribeOptions::default())
+                .await
+                .map(|_| ())
+                .expect_err("an error page opened a stream");
+            match code {
+                403 => assert!(matches!(err, StreamError::PermissionDenied(_)), "{err:?}"),
+                502 | 503 => assert!(err.is_retryable(), "{code}: {err:?}"),
+                _ => assert!(matches!(err, StreamError::Transport(_)), "{code}: {err:?}"),
+            }
+            let err = client.watch().await.map(|_| ()).expect_err("watch opened");
+            assert!(
+                !matches!(err, StreamError::NodeTooOld { .. }),
+                "{code}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn grpc_web_and_other_types_are_not_grpc() {
+        for ok in [
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc; charset=utf-8",
+            "Application/gRPC",
+            "application/grpc ; charset=utf-8",
+        ] {
+            assert!(is_grpc_content_type(ok), "{ok}");
+        }
+        for not in [
+            "",
+            "text/html; charset=UTF-8",
+            "application/grpc-web",
+            "application/grpc-web+proto",
+            "application/grpc-web-text",
+            "application/grpcx",
+        ] {
+            assert!(!is_grpc_content_type(not), "{not}");
+        }
+    }
+
+    /// Headers with a non-gRPC type, then a body that never comes: the open
+    /// gives up instead of hanging.
+    #[tokio::test]
+    async fn a_stalled_error_page_does_not_hang_the_open() {
+        let addr = serve(200, STALL).await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            NON_GRPC_READ + Duration::from_secs(5),
+            client.subscribe(SubscribeOptions::default()),
+        )
+        .await
+        .expect("the open hung")
+        .map(|_| ())
+        .expect_err("a stalled page opened a stream");
+        assert!(err.to_string().contains("not gRPC"), "{err}");
+    }
+
+    /// A CDN's 429 keeps its `retry-after` hint through the rewrapped status.
+    #[tokio::test]
+    async fn a_non_grpc_answer_keeps_its_retry_after() {
+        let addr = serve(429, "").await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let err = client
+            .subscribe(SubscribeOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("a 429 opened a stream");
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(7)), "{err:?}");
+    }
+
+    /// A page with a body gets its code from the HTTP status, as an empty one
+    /// does: a 503 page is retried, a 403 page is not.
+    #[tokio::test]
+    async fn an_error_page_with_a_body_takes_its_code_from_the_http_status() {
+        for (code, retryable) in [(503u16, true), (502, true), (403, false)] {
+            let addr = serve(code, "<!DOCTYPE html><title>Error</title>").await;
+            let mut client = StreamClient::builder(format!("http://{addr}"))
+                .connect()
+                .await
+                .unwrap();
+            let err = client
+                .subscribe(SubscribeOptions::default())
+                .await
+                .map(|_| ())
+                .expect_err("an error page opened a stream");
+            assert_eq!(err.is_retryable(), retryable, "{code}: {err:?}");
+            if code == 403 {
+                assert!(matches!(err, StreamError::PermissionDenied(_)), "{err:?}");
+            }
+        }
+    }
+
+    /// A CDN's page has a body, which tonic tries to decode as gRPC: the
+    /// error says what came back rather than blaming the node's version.
+    #[tokio::test]
+    async fn an_error_page_with_a_body_says_it_was_not_grpc() {
+        let addr = serve(403, "<!DOCTYPE html><title>Forbidden</title>").await;
+        let mut client = StreamClient::builder(format!("http://{addr}"))
+            .connect()
+            .await
+            .unwrap();
+        let err = client
+            .subscribe(SubscribeOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("an error page opened a stream");
+        assert!(!matches!(err, StreamError::NodeTooOld { .. }), "{err:?}");
+        assert!(!err.is_retryable(), "{err:?}");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("not gRPC") && shown.contains("text/html"),
+            "{shown}"
+        );
     }
 }

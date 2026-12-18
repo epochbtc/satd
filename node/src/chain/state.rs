@@ -125,6 +125,12 @@ pub enum ChainError {
     Disconnect(#[from] disconnect::DisconnectError),
     #[error("snapshot load failed: {0}")]
     Snapshot(String),
+    /// The snapshot's base block is not one Core's `ActivateSnapshot` would
+    /// build on: its header is part of an invalid chain, or the best header
+    /// does not descend from it. The text is Core's, verbatim, so the RPC
+    /// layer can wrap it the way Core does (#1343).
+    #[error("{0}")]
+    SnapshotBaseRejected(String),
     /// A `loadtxoutset` stream is in flight and the chainstate is
     /// deliberately frozen: every chain mutator refuses rather than
     /// interleave with the multi-minute coin stream. Transient — clears
@@ -257,6 +263,7 @@ impl ChainError {
             // of an error the connector does not expect.
             ChainError::Disconnect(_)
             | ChainError::Snapshot(_)
+            | ChainError::SnapshotBaseRejected(_)
             | ChainError::BlockNotFound
             | ChainError::InvalidArgument(_)
             | ChainError::ReactivationFailed(_)
@@ -397,6 +404,25 @@ pub struct UtxoSetInfo {
 
 /// See `ChainState::set_pow_valid_block_hook`.
 pub type PowValidBlockHook = Box<dyn Fn(&Block, u32) + Send + Sync>;
+
+/// See `ChainState::set_connect_ended_hook`.
+pub type ConnectEndedHook = Box<dyn Fn(&BlockHash) + Send + Sync>;
+
+/// Calls the connect-ended hook when `accept_block` is done with a block the
+/// pow-valid hook was called for, by whichever of its exits it leaves.
+struct ConnectEnded<'a> {
+    hook: &'a RwLock<Option<ConnectEndedHook>>,
+    hash: BlockHash,
+}
+
+impl Drop for ConnectEnded<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.read().as_ref() {
+            hook(&self.hash);
+        }
+    }
+}
+
 /// Bitcoin Core's `nSequenceId` (`chain.h`): "(memory only) Sequential id
 /// assigned to distinguish order in which blocks are received." It is the
 /// second key of Core's `CBlockIndexWorkComparator` — equal-work tips are
@@ -665,6 +691,10 @@ pub struct ChainState {
     /// Test hook run as a reorg starts offering its disconnected
     /// transactions back to the mempool. See [`Self::set_reorg_readd_hook`].
     reorg_readd_hook: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// How many [`Self::settled_read`] callers are waiting for a reorg to
+    /// settle. Read by tests only, to release a held reorg once a reader is
+    /// waiting on it. See [`Self::settled_read_waiters`].
+    settle_waiters: AtomicU32,
 
     connect_heartbeat: AtomicU64,
     /// Lock-free monotonic counter bumped on every iteration of the
@@ -706,6 +736,12 @@ pub struct ChainState {
     /// error before it hashes anything.
     #[cfg(test)]
     pub(crate) bg_handoff_faults: AtomicU32,
+    /// Test-only: run once by `load_utxo_snapshot` after the coin stream
+    /// and before it re-checks the base and adopts the tip, so a test can
+    /// change the header chain mid-load (#1343).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) snapshot_pre_adopt_hook: Mutex<Option<Box<dyn FnOnce(&ChainState) + Send>>>,
     /// Custom signet challenge script (BIP 325), set via
     /// `-signetchallenge`. When present (signet only), every accepted
     /// block's signet solution is verified against it and the P2P magic
@@ -784,6 +820,11 @@ pub struct ChainState {
     /// validate its scripts. Runs under `accept_lock`, so it must be quick
     /// and must not call back into chain mutation.
     pow_valid_block_hook: RwLock<Option<PowValidBlockHook>>,
+    /// Called once for every block `pow_valid_block_hook` was called for,
+    /// when `accept_block` is done with it: connected, refused or failed.
+    /// What the connect came to is in the index and the tip by then. Runs
+    /// under `accept_lock`, like the other.
+    connect_ended_hook: RwLock<Option<ConnectEndedHook>>,
     /// True while [`Self::load_utxo_snapshot`] is streaming coins in.
     ///
     /// The snapshot load runs for minutes on an RPC thread, so it cannot
@@ -919,6 +960,17 @@ pub enum PeerBlockGate {
 /// `fTooFarAhead`).
 pub const MIN_BLOCKS_TO_KEEP: u32 = 288;
 
+/// Core's `PRUNE_LOCK_BUFFER` (`validation.cpp`): the blocks below an
+/// index's prune lock that are kept as well, so a reorg the index has to
+/// follow back still finds them.
+pub const PRUNE_LOCK_BUFFER: u32 = 10;
+
+/// The names [`ChainState::prune_locks`] holds its locks under (Core's
+/// `BaseIndex::GetName`, where Core has the index).
+pub const PRUNE_LOCK_ADDRESS: &str = "addressindex";
+pub const PRUNE_LOCK_FILTER: &str = "basic block filter index";
+pub const PRUNE_LOCK_SP: &str = "silentpaymentindex";
+
 /// Core's `DEFAULT_MAX_TIP_AGE`: a tip older than this keeps the node in
 /// initial block download.
 pub const DEFAULT_MAX_TIP_AGE_SECS: i64 = 24 * 60 * 60;
@@ -1035,6 +1087,14 @@ pub enum TemplateVerdict {
 /// thread can loop. Long enough to outlast a slow commit, short enough that a
 /// mutator wedged mid-window cannot pin an RPC thread.
 const COHERENT_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long block-template assembly waits for a reorg's settling window to
+/// close (see [`ChainState::settled_read_within`]) before it falls back to a
+/// coinbase-only template (#1506). Far longer than [`COHERENT_READ_WAIT`]:
+/// giving up costs a miner every fee for as long as the reorg runs, and Core's
+/// template assembly holds `cs_main` through the whole reorg. Its callers run
+/// it on a blocking thread, never on an async runtime worker.
+pub const TEMPLATE_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl ChainState {
     /// Create a new ChainState. If the store is empty, initializes with the genesis block.
@@ -1219,6 +1279,7 @@ impl ChainState {
                 reorg_settles: AtomicU64::new(0),
                 reorg_settle_depth: AtomicU32::new(0),
                 reorg_readd_hook: parking_lot::Mutex::new(None),
+                settle_waiters: AtomicU32::new(0),
                 connect_heartbeat: AtomicU64::new(0),
                 manager_heartbeat: AtomicU64::new(0),
                 connect_phases: std::sync::Arc::new(
@@ -1230,10 +1291,13 @@ impl ChainState {
                 bg_connect_faults: Default::default(),
                 #[cfg(test)]
                 bg_handoff_faults: Default::default(),
+                #[cfg(test)]
+                snapshot_pre_adopt_hook: Mutex::new(None),
                 signet_challenge: None,
                 genesis_hash,
                 accept_lock: std::sync::Arc::new(Mutex::new(())),
                 pow_valid_block_hook: RwLock::new(None),
+                connect_ended_hook: RwLock::new(None),
                 snapshot_load_active: std::sync::atomic::AtomicBool::new(false),
                 startup_stop: std::sync::OnceLock::new(),
                 bulk_load: std::sync::atomic::AtomicBool::new(false),
@@ -1372,6 +1436,7 @@ impl ChainState {
             reorg_settles: AtomicU64::new(0),
             reorg_settle_depth: AtomicU32::new(0),
             reorg_readd_hook: parking_lot::Mutex::new(None),
+            settle_waiters: AtomicU32::new(0),
             connect_heartbeat: AtomicU64::new(0),
             manager_heartbeat: AtomicU64::new(0),
             connect_phases: std::sync::Arc::new(
@@ -1383,10 +1448,13 @@ impl ChainState {
             bg_connect_faults: Default::default(),
             #[cfg(test)]
             bg_handoff_faults: Default::default(),
+            #[cfg(test)]
+            snapshot_pre_adopt_hook: Mutex::new(None),
             signet_challenge: None,
             genesis_hash,
             accept_lock: std::sync::Arc::new(Mutex::new(())),
             pow_valid_block_hook: RwLock::new(None),
+            connect_ended_hook: RwLock::new(None),
             snapshot_load_active: std::sync::atomic::AtomicBool::new(false),
             startup_stop: std::sync::OnceLock::new(),
             bulk_load: std::sync::atomic::AtomicBool::new(false),
@@ -1442,6 +1510,13 @@ impl ChainState {
     /// Replaces any earlier hook.
     pub fn set_pow_valid_block_hook(&self, hook: PowValidBlockHook) {
         *self.pow_valid_block_hook.write() = Some(hook);
+    }
+
+    /// Install the hook `accept_block` calls when it is done with a block the
+    /// pow-valid hook was called for (see `connect_ended_hook`). Replaces any
+    /// earlier hook.
+    pub fn set_connect_ended_hook(&self, hook: ConnectEndedHook) {
+        *self.connect_ended_hook.write() = Some(hook);
     }
 
     /// Hand the startup replays the stop that SIGTERM and SIGINT request
@@ -1670,6 +1745,29 @@ impl ChainState {
         cur == *hash
     }
 
+    /// Core's `m_best_header->GetAncestor(height) == block`: whether the
+    /// best header's ancestor at `height` is `hash` (the best header itself
+    /// counts). Walks parent links from the best header with no limit, so
+    /// it is for one-off checks such as `loadtxoutset`, not hot paths. A
+    /// best header missing from the index, or a broken walk, answers "no".
+    pub fn best_header_descends_from(&self, hash: &BlockHash, height: u32) -> bool {
+        let mut cur = self.best_header_hash();
+        let Some(mut entry) = self.store.get_block_index(&cur) else {
+            return false;
+        };
+        if entry.height < height {
+            return false;
+        }
+        while entry.height > height {
+            cur = entry.header.prev_blockhash;
+            match self.store.get_block_index(&cur) {
+                Some(e) => entry = e,
+                None => return false,
+            }
+        }
+        cur == *hash
+    }
+
     /// The block `hash` as the start of a headers presync: its index entry
     /// and median time past. `None` if it is not in the index.
     pub fn headers_sync_chain_start(
@@ -1737,6 +1835,14 @@ impl ChainState {
     #[doc(hidden)]
     pub fn set_reorg_readd_hook(&self, hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
         *self.reorg_readd_hook.lock() = hook;
+    }
+
+    /// How many [`Self::settled_read`] callers are waiting for a reorg to
+    /// settle right now. For tests that hold a reorg in its settling window
+    /// and release it once a reader is waiting.
+    #[doc(hidden)]
+    pub fn settled_read_waiters(&self) -> u32 {
+        self.settle_waiters.load(Ordering::Acquire)
     }
 
     /// Wire a chain-event broadcaster. Called once at startup so the
@@ -2163,6 +2269,35 @@ impl ChainState {
         Ok(())
     }
 
+    /// Bitcoin Core's `ActivateSnapshot` base checks (#1343): refuse a base
+    /// header that is part of an invalid chain (`BLOCK_FAILED_VALID`), then
+    /// one the best header does not descend from at the snapshot height.
+    /// Core's text, verbatim. The caller holds `accept_lock`, so neither
+    /// `invalidateblock` nor a header commit can move the answer under it.
+    fn check_snapshot_base(
+        &self,
+        anchor: &crate::chain::assumeutxo::AssumeUtxoData,
+    ) -> Result<(), ChainError> {
+        if self
+            .store
+            .get_block_index(&anchor.blockhash)
+            .is_some_and(|e| e.status == BlockStatus::Invalid)
+        {
+            return Err(ChainError::SnapshotBaseRejected(format!(
+                "The base block header ({}) is part of an invalid chain",
+                anchor.blockhash
+            )));
+        }
+        if !self.best_header_descends_from(&anchor.blockhash, anchor.height) {
+            return Err(ChainError::SnapshotBaseRejected(
+                "A forked headers-chain with more work than the chain with the snapshot base \
+                 block header exists. Please proceed to sync without AssumeUtxo."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Re-seed the chainstate rows that describe genesis itself.
     ///
     /// `clear_chainstate` drops `chain_tx` and the transaction-ordinal
@@ -2292,6 +2427,12 @@ impl ChainState {
         //    multi-minute coin stream, after which the rollback below would
         //    wipe its committed work (the #567 shape) or the adoption would
         //    clobber the advanced tip.
+        //
+        //    The base checks of Core's `ActivateSnapshot` (#1343) run here
+        //    too, before any coin is read: `invalidateblock` and header
+        //    commits take `accept_lock`, so neither can change the answer
+        //    between the check and the claim. They run again at step 5,
+        //    since headers keep arriving during the coin stream.
         let _load_guard = {
             let _accept = self.accept_lock.lock();
             if self.tip_height() != 0 {
@@ -2299,6 +2440,7 @@ impl ChainState {
                     "loadtxoutset requires a fresh chainstate (tip at genesis)".into(),
                 ));
             }
+            self.check_snapshot_base(&anchor)?;
             if self.snapshot_load_active.swap(true, Ordering::SeqCst) {
                 return Err(ChainError::Snapshot(
                     "another snapshot load is already in progress".into(),
@@ -2334,8 +2476,25 @@ impl ChainState {
             }
         };
 
-        // 5. Point the tip at the base block.
-        if let Err(e) = self.adopt_snapshot_tip(&anchor) {
+        #[cfg(test)]
+        {
+            let hook = self.snapshot_pre_adopt_hook.lock().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
+
+        // 5. Point the tip at the base block. The base checks run again
+        //    first, under `accept_lock` together with the adoption: header
+        //    commits are not stopped by the load, so a heavier fork that
+        //    left the base off the best header chain, or an invalidated
+        //    ancestor, may have arrived during the coin stream (#1343).
+        let adopted = {
+            let _accept = self.accept_lock.lock();
+            self.check_snapshot_base(&anchor)
+                .and_then(|()| self.adopt_snapshot_tip(&anchor))
+        };
+        if let Err(e) = adopted {
             self.rollback_snapshot_load();
             return Err(e);
         }
@@ -2602,6 +2761,74 @@ impl ChainState {
             }
         }
         None
+    }
+
+    /// Run `read` outside a reorg's settling window: from before the reorg's
+    /// disconnect commits until its disconnected transactions are back in the
+    /// mempool (see [`Self::reorg_settles`]). Inside it, a spend the reorg took
+    /// out of the chain is in neither the chain nor the mempool, so a reader
+    /// pairing the two would see its coin unspent, or no spender for it.
+    /// Bitcoin Core's readers hold `cs_main` and the mempool lock, which the
+    /// whole of `ActivateBestChain`'s disconnect and `MaybeUpdateMempoolForReorg`
+    /// run under, so they never see that gap.
+    ///
+    /// Waits out a window already open, up to [`COHERENT_READ_WAIT`] in all,
+    /// and runs `read` again if one opened while it ran. `read` may run
+    /// more than once and must be side-effect free. `None` when a reorg
+    /// stayed in its window past the wait, or one landed under every run:
+    /// ask again.
+    ///
+    /// Only the settling window: a caller that pairs coins with the tip
+    /// nests a [`Self::coherent_read`] inside `read`.
+    pub fn settled_read<T>(&self, read: impl FnMut() -> T) -> Option<T> {
+        self.settled_read_within(COHERENT_READ_WAIT, read)
+    }
+
+    /// [`Self::settled_read`], waiting up to `wait` rather than
+    /// [`COHERENT_READ_WAIT`] for reorgs to settle. The bound is on every
+    /// wait together, not on each: reorgs landing under one run after
+    /// another do not stretch it. It blocks the calling thread for as long,
+    /// so a long `wait` belongs on a blocking thread, not on an async
+    /// runtime worker.
+    pub fn settled_read_within<T>(
+        &self,
+        wait: std::time::Duration,
+        mut read: impl FnMut() -> T,
+    ) -> Option<T> {
+        let deadline = std::time::Instant::now() + wait;
+        for _ in 0..COHERENT_READ_ATTEMPTS {
+            let before = self.wait_reorg_settled(deadline)?;
+            let value = read();
+            if self.reorg_settles.load(Ordering::Acquire) == before {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// The settle count once no reorg is settling, waiting until `deadline`
+    /// for one in its window. `None` if it stays.
+    fn wait_reorg_settled(&self, deadline: std::time::Instant) -> Option<u64> {
+        let settles = self.reorg_settles.load(Ordering::Acquire);
+        if settles.is_multiple_of(2) {
+            return Some(settles);
+        }
+        self.settle_waiters.fetch_add(1, Ordering::AcqRel);
+        let settled = loop {
+            // A reorg's window spans its script checks and the mempool
+            // re-add, not one store commit: a millisecond's sleep, as the
+            // pinned readers wait (`chain::pin`).
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let settles = self.reorg_settles.load(Ordering::Acquire);
+            if settles.is_multiple_of(2) {
+                break Some(settles);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+        };
+        self.settle_waiters.fetch_sub(1, Ordering::AcqRel);
+        settled
     }
 
     /// One attempt of [`coherent_read`](Self::coherent_read): `None` when the
@@ -3260,6 +3487,11 @@ impl ChainState {
             .store
             .get_block_index(&header.prev_blockhash)
             .ok_or(ChainError::PrevBlockNotFound)?;
+        // Core's `AcceptBlockHeader`: not on a block marked invalid
+        // (`bad-prevblk`, `BLOCK_INVALID_PREV`), as in `accept_headers`.
+        if parent.status == BlockStatus::Invalid {
+            return Err(ChainError::BadPrevBlock);
+        }
 
         let new_height = parent.height + 1;
 
@@ -3590,9 +3822,18 @@ impl ChainState {
                 .or_else(|| batch_index.get(&header.prev_blockhash).cloned());
 
             let parent = match parent {
+                // Core's `AcceptBlockHeader`: a header on an invalid block is
+                // `bad-prevblk` (`BLOCK_INVALID_PREV`), which the sender is
+                // punished for; one on an unknown block is
+                // `prev-blk-not-found` (`BLOCK_MISSING_PREV`), which asks for
+                // the headers between.
+                Some(p) if p.status == BlockStatus::Invalid => {
+                    refused = Some(ChainError::BadPrevBlock);
+                    break;
+                }
                 Some(p) => p,
                 None => {
-                    refused = Some(ChainError::BadPrevBlock);
+                    refused = Some(ChainError::PrevBlockNotFound);
                     break;
                 }
             };
@@ -8953,11 +9194,19 @@ impl ChainState {
         // after `ContextualCheckBlock`): a block with a wrong coinbase height
         // or a non-final transaction is never announced, so peers that check
         // before relaying have nothing to punish us for.
-        if prev_hash == self.tip_hash()
+        let _connect_ended = if prev_hash == self.tip_hash()
             && let Some(hook) = self.pow_valid_block_hook.read().as_ref()
         {
+            // Dropped before `_accept_guard`, declared above it.
+            let ended = ConnectEnded {
+                hook: &self.connect_ended_hook,
+                hash: block_hash,
+            };
             hook(block, new_height);
-        }
+            Some(ended)
+        } else {
+            None
+        };
 
         // ---- Connect-time validation passed. Write the block data. ----
         // Write raw block to flat file, durably enough that the index entry
@@ -11602,6 +11851,25 @@ impl ChainState {
             );
             return 0;
         }
+        // Core's prune locks: no block an index still backfilling will read
+        // goes, nor the `PRUNE_LOCK_BUFFER` blocks below it. Read here, under
+        // `accept_lock`, which every backfill batch (and so every cursor
+        // advance) and every backfill's start check
+        // ([`Self::check_backfill_not_pruned`]) also holds: a backfill either
+        // started before this point and its lock is seen, or starts after
+        // and sees the prune height this round records.
+        let prune_below = match self.prune_lock_limit() {
+            None => prune_below,
+            Some(None) => {
+                tracing::debug!("an index backfill holds every block; not pruning");
+                return 0;
+            }
+            Some(Some(limit)) if limit < prune_below => {
+                tracing::debug!(limit, "an index backfill limited pruning");
+                limit
+            }
+            Some(Some(_)) => prune_below,
+        };
         let mut flat_files = self.flat_files.lock();
         let mut batch = crate::storage::StoreBatch::default();
         let mut removes_a_record = false;
@@ -11699,6 +11967,90 @@ impl ChainState {
         }
 
         deleted
+    }
+
+    /// Core's `m_prune_locks`, for the indexes satd backfills: each enabled
+    /// index whose backfill is running or paused, with the lowest height
+    /// whose block and undo data the backfill will still read. Taken from
+    /// the persisted cursor, which advances with the rows it covers, so it
+    /// never runs ahead of what the backfill has actually written.
+    ///
+    /// The address index's first pass reads every block and its second
+    /// reads them all again, so the first holds the whole chain. The filter
+    /// backfill's tail catch-up reads above its snapshot height, which the
+    /// cursor at that height already holds.
+    pub fn prune_locks(&self) -> Vec<(&'static str, u32)> {
+        let mut locks = Vec::new();
+        if self.address_index.enabled {
+            use crate::index::address::BackfillState as S;
+            let c = self.store.read_backfill_cursor();
+            if matches!(c.state, S::Running | S::Paused) {
+                let first = if c.pass >= 2 { c.cursor_height } else { 0 };
+                locks.push((PRUNE_LOCK_ADDRESS, first));
+            }
+        }
+        #[cfg(feature = "block-filter-index")]
+        if self.filter_index.enabled {
+            use node_filter_index::cursor::BackfillState as S;
+            let c = self.store.read_filter_backfill_cursor();
+            if matches!(c.state, S::Running | S::Paused) {
+                locks.push((PRUNE_LOCK_FILTER, c.cursor_height));
+            }
+        }
+        if self.sp_index.enabled {
+            use node_sp_index::cursor::BackfillState as S;
+            let c = self.store.read_sp_backfill_cursor();
+            if matches!(c.state, S::Running | S::Paused) {
+                // A fresh run starts at taproot activation; a resumed one
+                // just past its cursor.
+                let first = if c.cursor_height == 0 {
+                    crate::index::silent_payments::walk_start(self.chain)
+                } else {
+                    c.cursor_height
+                };
+                locks.push((PRUNE_LOCK_SP, first));
+            }
+        }
+        locks
+    }
+
+    /// The highest height [`Self::prune_up_to`] may prune at or below under
+    /// [`Self::prune_locks`]: `None` when no lock is held, `Some(None)` when a
+    /// lock holds every block. As Core's `FlushStateToDisk`, a lock at
+    /// `first` keeps `first` and the [`PRUNE_LOCK_BUFFER`] blocks below it.
+    fn prune_lock_limit(&self) -> Option<Option<u32>> {
+        self.prune_locks()
+            .into_iter()
+            .map(|(_, first)| first.checked_sub(PRUNE_LOCK_BUFFER + 1))
+            .reduce(|a, b| a.zip(b).map(|(a, b)| a.min(b)))
+    }
+
+    /// Refuse a backfill whose data this node has already pruned. Core
+    /// refuses to start with an index whose best block is below the pruned
+    /// data (`init.cpp`); satd's indexes serve live heights whatever their
+    /// backfill does, so it is the backfill that is refused, at its start
+    /// and on every resume, with Core's reason. `index` is one of the
+    /// `PRUNE_LOCK_*` names; the height checked is its lock's. Under
+    /// `accept_lock`, as `prune_up_to` reads the locks, so the prune height
+    /// read here is final for every block the lock holds.
+    pub fn check_backfill_not_pruned(&self, index: &str) -> Result<(), String> {
+        let _accept = self.accept_lock.lock();
+        let Some(first) = self
+            .prune_locks()
+            .into_iter()
+            .find_map(|(name, first)| (name == index).then_some(first))
+        else {
+            return Ok(());
+        };
+        match self.store.prune_height() {
+            Some(floor) if floor > first => Err(format!(
+                "{index} best block of the index goes beyond pruned data (including undo data): \
+                 the backfill reads from height {first}, and blocks below {floor} are pruned. \
+                 Cancel the backfill with cancelindex, or reindex (which will download the whole \
+                 blockchain again)"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Core's `pruneheight`: the lowest height from which every block up to
@@ -12330,6 +12682,38 @@ pub(crate) mod tests {
     ///
     /// Perturbation: charge the wait to the read attempts (spin and `continue`
     /// in the outer loop) and this fails, because the window outlives them.
+    /// `settled_read_within`'s wait bounds the whole call: a reorg landing
+    /// under every run, each settling well inside the wait, does not let it
+    /// wait the full bound again per run (#1506 review).
+    ///
+    /// Perturbation: give each attempt a fresh deadline and this takes
+    /// about eight windows, far past the bound.
+    #[test]
+    fn settled_read_within_bounds_its_waits_together() {
+        let (cs, dir) = make_chain_state();
+        let wait = std::time::Duration::from_millis(500);
+        let window = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let got = std::thread::scope(|scope| {
+            cs.settled_read_within(wait, || {
+                // A reorg opens its window under this run and settles a
+                // little later.
+                let guard = cs.begin_reorg_settling();
+                scope.spawn(move || {
+                    std::thread::sleep(window);
+                    drop(guard);
+                });
+            })
+        });
+        let waited = started.elapsed();
+        assert!(got.is_none(), "a reorg landed under every run");
+        assert!(
+            waited < wait + window,
+            "waited {waited:?}, past the {wait:?} bound"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_read_waits_out_an_in_flight_commit_rather_than_failing() {
         let (cs, dir) = make_chain_state();
@@ -15961,6 +16345,98 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An index backfilling on a pruning node holds a prune lock at the
+    /// lowest height it will still read, as Core's indexes do
+    /// (`m_prune_locks`): neither the automatic prune nor `pruneblockchain`
+    /// deletes a file holding a block at or above the lock less
+    /// `PRUNE_LOCK_BUFFER`. A backfill whose blocks already went is refused
+    /// with Core's reason rather than walking into "missing block data"
+    /// (#1432).
+    ///
+    /// Perturbation: drop the lock from `prune_up_to` and file 0 goes while
+    /// the backfill still has blocks 6..=12 in it to read.
+    #[cfg(feature = "block-filter-index")]
+    #[test]
+    fn a_backfilling_index_holds_its_blocks_against_pruning() {
+        use node_filter_index::cursor::BackfillState as S;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cs = ChainState::new(
+            Box::new(InMemoryStore::new()),
+            FlatFileManager::new(&dir.path().join("blocks")).unwrap(),
+            Chain::Regtest,
+            Box::new(NoopVerifier),
+            AssumeValid::Disabled,
+            450,
+            4,
+            Default::default(),
+            crate::index::filter::FilterIndexConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let blocks = unaccepted_chain(40);
+        // File 0: blocks 1..=12. File 1: blocks 13..=40.
+        for b in &blocks[..12] {
+            assert!(cs.accept_block(b).expect("accept").connected());
+        }
+        std::fs::write(cs.blocks_dir().join("blk00001.dat"), b"").unwrap();
+        *cs.flat_files.lock() = FlatFileManager::new(cs.blocks_dir()).unwrap();
+        for b in &blocks[12..] {
+            assert!(cs.accept_block(b).expect("accept").connected());
+        }
+        let set_cursor = |state: S, cursor_height: u32| {
+            let batch = crate::storage::StoreBatch {
+                filter_backfill_cursor_advance: Some(crate::storage::FilterBackfillCursorWrite {
+                    state,
+                    cursor_height,
+                    snapshot_height: 40,
+                    started_at_unix: 1,
+                    snapshot_tip_hash: [0; 32],
+                }),
+                ..Default::default()
+            };
+            cs.store
+                .write_batch_mode(batch, crate::storage::WriteMode::Normal)
+                .unwrap();
+        };
+
+        // The backfill has stamped rows up to 5 and reads from there: the
+        // lock with its buffer holds every block.
+        set_cursor(S::Running, 5);
+        assert_eq!(cs.prune_locks(), vec![(PRUNE_LOCK_FILTER, 5)]);
+        assert_eq!(cs.prune_up_to(30), 0, "the backfill still reads file 0");
+        assert!(cs.flat_files.lock().file_exists(0));
+        assert!(cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).is_ok());
+
+        // Paused holds it too: `resumeindex` goes on from the cursor.
+        set_cursor(S::Paused, 20);
+        assert_eq!(
+            cs.prune_up_to(30),
+            0,
+            "20 less the buffer is 9, inside file 0"
+        );
+        assert!(cs.flat_files.lock().file_exists(0));
+
+        // Past file 0 with the buffer to spare, it goes; file 1 holds 13.
+        set_cursor(S::Running, 24);
+        assert_eq!(cs.prune_up_to(30), 1);
+        assert!(!cs.flat_files.lock().file_exists(0));
+        assert!(cs.flat_files.lock().file_exists(1));
+        assert!(cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).is_ok());
+
+        // A backfill that would read the pruned blocks is refused.
+        set_cursor(S::Running, 3);
+        let err = cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).unwrap_err();
+        assert!(err.contains("goes beyond pruned data"), "{err}");
+
+        // A finished backfill holds nothing.
+        set_cursor(S::Completed, 40);
+        assert!(cs.prune_locks().is_empty());
+        assert!(cs.check_backfill_not_pruned(PRUNE_LOCK_FILTER).is_ok());
+    }
+
     /// A writer commits a block's index entry only after its bytes are in and
     /// the flat-file lock is released. A block in that window is on disk but
     /// not in the index, so a scan-based plan calls its file deletable. The
@@ -17268,6 +17744,167 @@ pub(crate) mod tests {
         assert!(!dst.has_background(), "handoff should drop the background");
         assert!(!bg_dir.exists(), "background DB dir should be removed");
         assert_eq!(dst.tip_height(), snap_height);
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    /// A 5-block source chain, its UTXO snapshot at the tip, and a fresh
+    /// node that has accepted the source chain's headers (#1343 tests).
+    fn snapshot_base_fixture() -> (
+        Vec<Block>,
+        crate::chain::assumeutxo::AssumeUtxoData,
+        std::path::PathBuf,
+        ChainState,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (src, src_dir) = make_chain_state();
+        let blocks = build_and_connect_chain(&src, 5);
+        let snap_path = src_dir.join("snap.dat");
+        let dump = src.dump_utxo_snapshot(&snap_path).unwrap();
+        let anchor = crate::chain::assumeutxo::AssumeUtxoData {
+            height: 5,
+            blockhash: src.tip_hash(),
+            nchaintx: 0,
+            hash_serialized_3: dump.hash_serialized_3,
+        };
+        let (dst, dst_dir) = make_chain_state();
+        for b in &blocks {
+            dst.accept_header(&b.header).unwrap();
+        }
+        (blocks, anchor, snap_path, dst, dst_dir, src_dir)
+    }
+
+    /// Accept `n` headers branching off genesis, distinct from the
+    /// `build_and_connect_chain` blocks by their timestamps.
+    fn accept_fork_headers(cs: &ChainState, n: u32) -> BlockHash {
+        let mut parent = bitcoin::constants::genesis_block(Network::Regtest).block_hash();
+        for h in 1..=n {
+            let b = build_test_block(parent, h, 1_400_000_000 + h);
+            cs.accept_header(&b.header).unwrap();
+            parent = b.block_hash();
+        }
+        parent
+    }
+
+    #[test]
+    fn load_utxo_snapshot_refuses_a_base_off_the_best_header_chain() {
+        let (_blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // A competing header chain with more work than the base's.
+        let fork_tip = accept_fork_headers(&dst, 6);
+        assert_eq!(dst.best_header_hash(), fork_tip);
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let err = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir.clone(), 64, -1)
+            .expect_err("a base off the best header chain must be refused");
+        assert!(
+            matches!(&err, ChainError::SnapshotBaseRejected(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "A forked headers-chain with more work than the chain with the snapshot base block \
+             header exists. Please proceed to sync without AssumeUtxo."
+        );
+        // Refused before any state changed.
+        assert_eq!(dst.tip_height(), 0);
+        assert!(!dst.has_background());
+        assert!(!bg_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn load_utxo_snapshot_rolls_back_when_a_heavier_fork_arrives_mid_load() {
+        let (_blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // Headers keep arriving during the coin stream: a heavier fork
+        // lands after the coins are in and before the tip is adopted.
+        *dst.snapshot_pre_adopt_hook.lock() = Some(Box::new(|cs: &ChainState| {
+            accept_fork_headers(cs, 6);
+        }));
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let err = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir.clone(), 64, -1)
+            .expect_err("a base the best header left mid-load must be refused");
+        assert!(
+            matches!(&err, ChainError::SnapshotBaseRejected(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "A forked headers-chain with more work than the chain with the snapshot base block \
+             header exists. Please proceed to sync without AssumeUtxo."
+        );
+        assert!(dst.snapshot_pre_adopt_hook.lock().is_none(), "hook ran");
+        // Rolled back: genesis tip, no background, no loaded coins.
+        assert_eq!(dst.tip_height(), 0);
+        assert_eq!(
+            dst.store.get_tip(),
+            Some(dst.chain.genesis_block().block_hash())
+        );
+        assert!(!dst.has_background());
+        assert!(!bg_dir.exists());
+        let (_, stats) = crate::storage::compressed_coin::hash_utxo_set(&*dst.store).unwrap();
+        assert_eq!(stats.coin_count, 0, "loaded coins must be cleared");
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn load_utxo_snapshot_refuses_a_base_in_an_invalid_chain() {
+        let (blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // Invalidating an ancestor marks the base header invalid too.
+        dst.invalidate_block(blocks[2].block_hash()).unwrap();
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let err = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir.clone(), 64, -1)
+            .expect_err("a base in an invalid chain must be refused");
+        assert!(
+            matches!(&err, ChainError::SnapshotBaseRejected(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The base block header ({}) is part of an invalid chain",
+                anchor.blockhash
+            )
+        );
+        assert_eq!(dst.tip_height(), 0);
+        assert!(!dst.has_background());
+        assert!(!bg_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn load_utxo_snapshot_accepts_a_base_below_the_best_header_beside_a_weaker_fork() {
+        let (blocks, anchor, snap_path, dst, dst_dir, src_dir) = snapshot_base_fixture();
+        // Two more headers on the base's chain, and a lower-work fork.
+        let b6 = build_test_block(blocks[4].block_hash(), 6, 1_300_000_006);
+        let b7 = build_test_block(b6.block_hash(), 7, 1_300_000_007);
+        dst.accept_header(&b6.header).unwrap();
+        dst.accept_header(&b7.header).unwrap();
+        accept_fork_headers(&dst, 4);
+        assert_eq!(dst.best_header_hash(), b7.block_hash());
+
+        let bg_dir = dst_dir.join("chainstate_background");
+        let mut f = std::fs::File::open(&snap_path).unwrap();
+        let summary = dst
+            .load_utxo_snapshot(&mut f, anchor, bg_dir, 64, -1)
+            .expect("a base the best header descends from must load");
+        assert_eq!(summary.tip_height, 5);
+        assert_eq!(dst.tip_hash(), anchor.blockhash);
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);

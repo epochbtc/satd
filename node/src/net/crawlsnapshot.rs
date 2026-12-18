@@ -2,7 +2,7 @@
 //! the export `dumpcrawlsnapshot` returns.
 //!
 //! A snapshot is the reachable set: every address whose last completed
-//! handshake is within the liveness window ([`CrawlBook::snapshot`]).
+//! handshake is within the reachable window ([`CrawlBook::snapshot`]).
 //!
 //! # Hourly files
 //!
@@ -327,7 +327,17 @@ fn asn_text(asn: u32) -> String {
 
 /// The export of `book`'s reachable set as of `ctx.now`.
 pub fn export_json(book: &CrawlBook, ctx: &ExportContext<'_>, mode: &Mode) -> serde_json::Value {
-    let reachable: Vec<(&PeerAddr, &CrawlEntry)> = book.snapshot(ctx.now).collect();
+    export_json_of(book, book.snapshot(ctx.now).collect(), ctx, mode)
+}
+
+/// The export of `reachable`, entries of `book`: [`export_json`]'s set, or
+/// a census's ([`CrawlBook::entries_of`]).
+pub fn export_json_of(
+    book: &CrawlBook,
+    reachable: Vec<(&PeerAddr, &CrawlEntry)>,
+    ctx: &ExportContext<'_>,
+    mode: &Mode,
+) -> serde_json::Value {
     let asn_of = |e: &CrawlEntry| e.observation.as_ref().and_then(|o| o.asn);
     // Nodes per ASN, for the folding.
     let mut per_asn: BTreeMap<u32, u32> = BTreeMap::new();
@@ -372,6 +382,7 @@ pub fn export_json(book: &CrawlBook, ctx: &ExportContext<'_>, mode: &Mode) -> se
         "export": match mode { Mode::Keyed { .. } => "keyed", Mode::Raw => "raw" },
         "chain": ctx.chain,
         "liveness": book.params().liveness_secs,
+        "reachable_for": book.params().reachable_window(),
         "learned_not_dialled": { "i2p": learned(Network::I2p), "cjdns": learned(Network::Cjdns) },
     });
     if let Mode::Keyed { min_k, .. } = mode {
@@ -404,7 +415,14 @@ pub fn export_json(book: &CrawlBook, ctx: &ExportContext<'_>, mode: &Mode) -> se
 /// object, `{"timestamp", "latest_height", "addr", "node"}`, `node` as the
 /// raw export lists it. Sorted by address.
 pub fn snapshot_lines(book: &CrawlBook, ctx: &ExportContext<'_>) -> Vec<u8> {
-    let mut reachable: Vec<(&PeerAddr, &CrawlEntry)> = book.snapshot(ctx.now).collect();
+    snapshot_lines_of(book.snapshot(ctx.now).collect(), ctx)
+}
+
+/// [`snapshot_lines`] over `reachable`: the reachable set, or a census's.
+pub fn snapshot_lines_of(
+    mut reachable: Vec<(&PeerAddr, &CrawlEntry)>,
+    ctx: &ExportContext<'_>,
+) -> Vec<u8> {
     reachable.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let mut out = Vec::new();
     for (peer, e) in reachable {
@@ -467,8 +485,8 @@ pub fn gzip(data: &[u8], mtime: u32) -> Vec<u8> {
     out
 }
 
-/// Read back a member [`gzip`] wrote: for tests.
-#[cfg(test)]
+/// Read back a member [`gzip`] wrote: a census file, when a restart keeps
+/// the last census (D29), and the tests.
 pub fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.len() < 18 || bytes[..4] != [0x1f, 0x8b, 8, 0] {
         return Err("not a gzip member this module wrote".into());
@@ -487,6 +505,44 @@ pub fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
 // ---- the hourly files ----
 
 /// A snapshot's file name at `time`.
+/// A census file's name starts with this, then the census's end time and
+/// [`SNAPSHOT_SUFFIX`]: `census-<unix time>.jsonl.gz`.
+pub const CENSUS_PREFIX: &str = "census-";
+
+/// The census file of a census that completed at `finished`.
+pub fn census_file_name(finished: u64) -> String {
+    format!("{CENSUS_PREFIX}{}", snapshot_file_name(finished))
+}
+
+/// The completion time a census file's name gives, if it is one.
+pub fn parse_census_name(name: &str) -> Option<u64> {
+    parse_snapshot_name(name.strip_prefix(CENSUS_PREFIX)?)
+}
+
+/// The file that names the newest census file written and what its name
+/// does not give: its pass, start and address count. A restart reads it
+/// to keep that census as the last one (D29).
+pub const CENSUS_LAST_FILE: &str = "census-last.json";
+
+/// A restart keeps the last census only if it completed within this long;
+/// an older one gives way to the live view until the next completes.
+pub const CENSUS_KEEP_SECS: u64 = 24 * HOUR;
+
+/// What [`CENSUS_LAST_FILE`] holds: the census's pass, its start and end
+/// (Unix seconds) and the addresses it started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CensusMeta {
+    pub pass: u32,
+    pub started: u64,
+    pub finished: u64,
+    pub addresses: usize,
+}
+
+/// The census files in `dir`, by completion time, oldest first.
+pub fn list_census(dir: &Path) -> Result<Vec<u64>, String> {
+    list_named(dir, parse_census_name)
+}
+
 pub fn snapshot_file_name(time: u64) -> String {
     format!("{time}{SNAPSHOT_SUFFIX}")
 }
@@ -502,6 +558,10 @@ pub fn parse_snapshot_name(name: &str) -> Option<u64> {
 
 /// The snapshots in `dir`, oldest first; none when it does not exist.
 pub fn list_snapshots(dir: &Path) -> Result<Vec<u64>, String> {
+    list_named(dir, parse_snapshot_name)
+}
+
+fn list_named(dir: &Path, parse: fn(&str) -> Option<u64>) -> Result<Vec<u64>, String> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -509,7 +569,7 @@ pub fn list_snapshots(dir: &Path) -> Result<Vec<u64>, String> {
     };
     let mut times: Vec<u64> = rd
         .filter_map(Result::ok)
-        .filter_map(|d| d.file_name().to_str().and_then(parse_snapshot_name))
+        .filter_map(|d| d.file_name().to_str().and_then(parse))
         .collect();
     times.sort_unstable();
     Ok(times)
@@ -617,6 +677,9 @@ impl SnapshotStore {
                 }
             }
         }
+        // The census files age too while no pass completes (a pass held up
+        // by a crawl-proxy outage): prune them with every hourly write.
+        pruned += self.prune_census(now);
         Ok(Written {
             path,
             bytes: gz.len(),
@@ -626,6 +689,97 @@ impl SnapshotStore {
 
     /// Create the directory, with its parent's permissions, if it is not
     /// there.
+    /// Write a census's lines as `census-<finished>.jsonl.gz` and prune
+    /// the census files as the hourly ones are ([`prune_plan`]: all of the
+    /// last 7 days, then the first of each UTC day to 90 days), as of `now`.
+    /// The hourly schedule is not touched; each hourly write prunes the
+    /// census files too.
+    pub fn write_census(
+        &mut self,
+        finished: u64,
+        now: u64,
+        lines: &[u8],
+    ) -> Result<Written, String> {
+        self.ensure_dir()?;
+        let path = self.dir.join(census_file_name(finished));
+        let gz = gzip(lines, finished as u32);
+        survey::write_private_file(&path, &gz)?;
+        let pruned = self.prune_census(now);
+        Ok(Written {
+            path,
+            bytes: gz.len(),
+            pruned,
+        })
+    }
+
+    /// Record `meta` as the newest census written ([`CENSUS_LAST_FILE`]),
+    /// once its file is.
+    pub fn write_census_meta(&self, meta: &CensusMeta) -> Result<(), String> {
+        let json = serde_json::to_vec(meta).expect("a census meta serializes");
+        survey::write_private_file(&self.dir.join(CENSUS_LAST_FILE), &json)
+    }
+
+    /// The newest census written, as [`CENSUS_LAST_FILE`] names it, and
+    /// the addresses its file lists, if it completed within
+    /// [`CENSUS_KEEP_SECS`] of `now`. `None` when there is none, it is
+    /// older, or its file is gone (pruned); an error when either file does
+    /// not read.
+    pub fn read_last_census(
+        &self,
+        now: u64,
+        default_port: u16,
+    ) -> Result<Option<(CensusMeta, Vec<PeerAddr>)>, String> {
+        let meta_path = self.dir.join(CENSUS_LAST_FILE);
+        let meta: CensusMeta = match std::fs::read(&meta_path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| format!("reading {}: {e}", meta_path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("reading {}: {e}", meta_path.display())),
+        };
+        if now.saturating_sub(meta.finished) > CENSUS_KEEP_SECS {
+            return Ok(None);
+        }
+        let path = self.dir.join(census_file_name(meta.finished));
+        let gz = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        let lines = gunzip(&gz).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let mut members = Vec::new();
+        for line in lines.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let v: serde_json::Value = serde_json::from_slice(line)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let addr = v["addr"]
+                .as_str()
+                .and_then(|a| PeerAddr::parse_with_default_port(a, default_port).ok())
+                .ok_or_else(|| {
+                    format!("reading {}: a line without a valid addr", path.display())
+                })?;
+            members.push(addr);
+        }
+        Ok(Some((meta, members)))
+    }
+
+    /// Delete the census files [`prune_plan`] drops as of `now`; how many.
+    fn prune_census(&self, now: u64) -> usize {
+        let existing = list_census(&self.dir).unwrap_or_else(|e| {
+            tracing::warn!(dir = %self.dir.display(), "Could not list the crawl census files to prune: {e}");
+            Vec::new()
+        });
+        let mut pruned = 0;
+        for t in prune_plan(&existing, now) {
+            let p = self.dir.join(census_file_name(t));
+            match std::fs::remove_file(&p) {
+                Ok(()) => pruned += 1,
+                Err(e) => {
+                    tracing::warn!(file = %p.display(), "Could not delete an old crawl census file: {e}")
+                }
+            }
+        }
+        pruned
+    }
+
     fn ensure_dir(&self) -> Result<(), String> {
         if self.dir.is_dir() {
             return Ok(());

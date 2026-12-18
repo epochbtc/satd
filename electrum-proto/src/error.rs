@@ -33,6 +33,10 @@ pub const INVALID_REQUEST_MSG: &str = "invalid request";
 pub const METHOD_NOT_FOUND_MSG: &str = "method not found";
 pub const INVALID_PARAMS_MSG: &str = "invalid params";
 pub const UNAVAILABLE_INDEX_MSG: &str = "unavailable index";
+/// Core's `getrawtransaction` refusal for an unknown txid (with `-txindex`),
+/// which electrs passes through as a code-`2` `DaemonError`.
+pub const TX_NOT_FOUND_MSG: &str =
+    "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.";
 
 /// Wire-format error per JSON-RPC 2.0 §5.1.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,6 +123,14 @@ impl JsonRpcError {
         Self::new(1, message)
     }
 
+    /// `blockchain.transaction.get` for a txid that is neither in the mempool
+    /// nor confirmed. electrs forwards that lookup to Core's
+    /// `getrawtransaction` and answers Core's refusal as a `DaemonError`:
+    /// code `2` with Core's own message, which some clients match on.
+    pub fn tx_not_found() -> Self {
+        Self::new(2, TX_NOT_FOUND_MSG)
+    }
+
     /// A JSON-RPC batch holds more requests than the configured cap
     /// (code `1`, same wire shape as [`bad_request`]). The batch is
     /// counted as it is read and refused at the first element past the
@@ -173,6 +185,28 @@ impl JsonRpcError {
             "subscription cap reached — rejecting subscribe"
         );
         Self::new(3, format!("subscription cap reached ({limit})"))
+    }
+
+    /// The client's key holds `-electrummaxsubsperclient` subscriptions
+    /// across its connections. Same code as [`Self::subscription_cap`]. Not
+    /// logged per refusal: a client drives it.
+    pub fn client_subscription_cap(limit: usize) -> Self {
+        Self::new(
+            3,
+            format!("subscription cap reached ({limit} for this client)"),
+        )
+    }
+
+    /// A per-client limit refused the request (`-electrumratelimit`, the
+    /// broadcast limit, `-electrummaxconnsperip` behind a PROXY listener).
+    /// Code `1` with the words ElectrumX uses for the same refusal
+    /// ("excessive resource usage"), and when to retry. Not logged per
+    /// refusal: a client drives it.
+    pub fn rate_limited(what: &str, retry_after_secs: u64) -> Self {
+        Self::new(
+            1,
+            format!("excessive resource usage: {what}; retry in {retry_after_secs}s"),
+        )
     }
 
     /// Convert a `node_index::IndexError` into the appropriate wire
@@ -230,6 +264,16 @@ mod tests {
         let e = JsonRpcError::bad_request("tx not found: deadbeef");
         assert_eq!(e.code, 1);
         assert_eq!(e.message, "tx not found: deadbeef");
+    }
+
+    #[test]
+    fn tx_not_found_is_electrs_daemon_error() {
+        let e = JsonRpcError::tx_not_found();
+        assert_eq!(e.code, 2);
+        assert_eq!(
+            e.message,
+            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+        );
     }
 
     #[test]

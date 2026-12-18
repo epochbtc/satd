@@ -19,6 +19,7 @@ use super::{
     transaction_get_merkle, transaction_id_from_pos,
 };
 use crate::dispatch::{Request, dispatch_with_subscriptions};
+use crate::error::JsonRpcError;
 use crate::state::ElectrumState;
 use crate::subscribe::Subscriptions;
 use crate::test_support::extend_tip_with;
@@ -736,8 +737,27 @@ fn asof_transaction_get_needs_a_confirmation_by_the_block() {
     let (state, _dir) = electrum_state(100);
     let (txid, height) = chain_with_block_above(&state);
     let req = json!([txid.to_string()]);
-    assert!(transaction_get(&state, req.clone(), &asof(height - 1)).is_err());
+    assert_eq!(
+        transaction_get(&state, req.clone(), &asof(height - 1)).unwrap_err(),
+        JsonRpcError::tx_not_found()
+    );
     assert!(transaction_get(&state, req, &asof(height)).is_ok());
+}
+
+/// An unknown txid answers electrs's code `2` with Core's
+/// `getrawtransaction` message, plain or verbose.
+#[test]
+fn transaction_get_of_an_unknown_txid_is_cores_message_as_code_2() {
+    let (state, _dir) = electrum_state(100);
+    let unknown = "11".repeat(32);
+    for req in [json!([unknown]), json!([unknown, true])] {
+        let err = transaction_get(&state, req, &pin_at(TIP_HEIGHT)).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert_eq!(
+            err.message,
+            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+        );
+    }
 }
 
 fn with_params(method: &str, params: Value) -> Request {

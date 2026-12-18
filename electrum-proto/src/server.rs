@@ -24,6 +24,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use node::client_limits::{BroadcastLimiter, KeyedCount, KeyedRate, RateSpec, retry_secs};
+use node::proxy_protocol::ClientAddr;
 use node::warn_budget::WarnBudget;
 use serde_json::Value;
 use thiserror::Error;
@@ -53,25 +55,54 @@ pub enum ElectrumServerError {
     MtlsWithoutTls,
     #[error("mtls misconfigured: mtls_enabled set without mtls_client_ca")]
     MtlsMissingCa,
+    #[error("no listener: no plain bind, no TLS bind and no PROXY bind")]
+    NoListener,
+    #[error("PROXY bind {0} is not a loopback address")]
+    ProxyBindNotLoopback(SocketAddr),
 }
 
 /// Boxed sync dispatcher owned by a single connection. `FnMut` so the
 /// closure can hold mutable per-connection state ([`Subscriptions`]).
 pub type BoxedDispatch = Box<dyn FnMut(Request) -> Response + Send + 'static>;
 
+/// What the server knows about a connection when it builds the
+/// connection's dispatch.
+#[derive(Clone, Debug)]
+pub struct ConnContext {
+    /// `-electrummaxsubsperconn`.
+    pub max_subs_per_conn: usize,
+    /// Who the connection is: its PROXY header's client, or its peer.
+    pub client: ClientAddr,
+    /// `-electrummaxsubsperclient`'s count, shared by every connection;
+    /// `None` when off or the client is local.
+    pub client_subs: Option<Arc<KeyedCount>>,
+}
+
+impl ConnContext {
+    /// A local connection with no per-client budget, for tests.
+    pub fn local(max_subs_per_conn: usize) -> Self {
+        Self {
+            max_subs_per_conn,
+            client: ClientAddr::direct(std::net::Ipv4Addr::LOCALHOST.into()),
+            client_subs: None,
+        }
+    }
+}
+
 /// Factory invoked once per accepted connection. Returns a fresh
 /// dispatch closure plus the receiver end of the connection's
 /// notification fan-in (subscription-pushed JSON lines).
 pub type ConnectionFactory =
-    Arc<dyn Fn(usize) -> (BoxedDispatch, mpsc::Receiver<String>) + Send + Sync + 'static>;
+    Arc<dyn Fn(ConnContext) -> (BoxedDispatch, mpsc::Receiver<String>) + Send + Sync + 'static>;
 
 /// Production [`ConnectionFactory`]: wraps an [`ElectrumState`] in
 /// per-connection [`Subscriptions`] and protocol [`Session`] + the
 /// session-aware dispatcher.
 pub fn state_connection_factory(state: Arc<ElectrumState>) -> ConnectionFactory {
-    Arc::new(move |max_subs_per_conn: usize| {
+    Arc::new(move |ctx: ConnContext| {
         let (notify_tx, notify_rx) = mpsc::channel(NOTIFY_CHANNEL_CAP);
-        let mut subs = Subscriptions::new(notify_tx, max_subs_per_conn);
+        let mut subs = Subscriptions::new(notify_tx, ctx.max_subs_per_conn)
+            .with_client_budget(ctx.client_subs, ctx.client.key());
         let mut session = Session::new();
         let st = state.clone();
         let chain = state.chain.clone();
@@ -93,13 +124,16 @@ pub fn state_connection_factory(state: Arc<ElectrumState>) -> ConnectionFactory 
 /// Pre-bound Electrum TCP server. Construct via [`Self::bind`]; run
 /// via [`Self::serve`] until the supplied shutdown watch flips.
 ///
-/// Holds two optional listeners — `listener` for plain TCP (always
-/// present unless removed) and `tls` for the rustls-wrapped variant.
-/// Both share the same connection cap, dispatch factory, and
-/// shutdown watch.
+/// Holds up to three kinds of listener — `listener` for plain TCP
+/// (absent when only PROXY listeners were asked for), `tls` for the
+/// rustls-wrapped variant, and `proxy_listeners` (`-electrumproxybind`),
+/// plain TCP listeners that require a PROXY header. All share the same
+/// connection cap, dispatch factory, and shutdown watch.
 pub struct ElectrumServer {
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     tls: Option<(TcpListener, TlsAcceptor)>,
+    /// `-electrumproxybind`: every connection starts with a PROXY header.
+    proxy_listeners: Vec<TcpListener>,
     /// Compiled allowlist applied after a successful mTLS handshake.
     /// `is_empty()` short-circuits to "any CA-signed cert is accepted".
     /// Held alongside the acceptor so `handle_tls_accept` doesn't have
@@ -108,6 +142,113 @@ pub struct ElectrumServer {
     factory: ConnectionFactory,
     config: Arc<ElectrumConfig>,
     semaphore: Arc<Semaphore>,
+    per_ip: Arc<PerIpConns>,
+    /// `-electrumratelimit`, keyed per client.
+    rate: Option<Arc<KeyedRate>>,
+    /// `-electrummaxsubsperclient`.
+    client_subs: Option<Arc<KeyedCount>>,
+    /// `-electrumratelimit` on the PROXY listeners (`proxy_bind_rate_limit`);
+    /// the same limiter as `rate` when the two values agree.
+    proxy_rate: Option<Arc<KeyedRate>>,
+    /// `-electrummaxsubsperclient` on the PROXY listeners; the same count as
+    /// `client_subs` when the two values agree.
+    proxy_client_subs: Option<Arc<KeyedCount>>,
+}
+
+/// Connections held per IPv4 address or IPv6 /64, for `max_conns_per_ip`,
+/// shared by the plain and TLS listeners.
+///
+/// An IPv6 host is usually given a whole /64, so counting single IPv6
+/// addresses would let one client rotate through its /64 for slot after
+/// slot. ElectrumX groups sessions by subnet too (`SESSION_GROUP_BY_SUBNET_IPV6`,
+/// default 48, in `src/electrumx/server/env.py`, used by
+/// `SessionManager._ip_addr_group_name`), though only to share cost
+/// throttling; for a hard cap /64, the conventional one-host boundary, is
+/// the narrower choice. IPv4 stays per address: a /24 hard cap would lock
+/// out users behind a shared NAT.
+///
+/// Keyed by peer-controlled addresses, so a std `HashMap` (randomly keyed
+/// SipHash). An entry lives only while its address holds a connection, so
+/// the map is no larger than `max_conns`.
+#[derive(Debug)]
+struct PerIpConns {
+    max: usize,
+    /// Always true but in tests, whose clients all connect from loopback.
+    exempt_loopback: bool,
+    held: parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+impl PerIpConns {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            exempt_loopback: true,
+            held: Default::default(),
+        }
+    }
+
+    /// The key a direct client from `ip` is counted under: the address for
+    /// IPv4 (an IPv4-mapped IPv6 address counting as the IPv4 address it
+    /// maps), its /64 for IPv6 (see [`node::proxy_protocol::client_key`]).
+    #[cfg(test)]
+    fn group(ip: std::net::IpAddr) -> std::net::IpAddr {
+        node::proxy_protocol::client_key(ip, false)
+    }
+
+    /// A slot for a connection from `client`, or `None` when its address
+    /// (IPv4) or /64 (IPv6) is at the cap. A local client (loopback, not
+    /// through a PROXY listener), and every client with the cap at `0`,
+    /// needs no slot and gets an empty guard.
+    fn try_take(self: &Arc<Self>, client: &ClientAddr) -> Option<PerIpGuard> {
+        // Loopback is judged before grouping: `::1`'s /64 is `::`.
+        if self.max == 0 || (self.exempt_loopback && client.is_local()) {
+            return Some(PerIpGuard(None));
+        }
+        let ip = client.key();
+        let mut held = self.held.lock();
+        let n = held.entry(ip).or_insert(0);
+        if *n >= self.max {
+            return None;
+        }
+        *n += 1;
+        Some(PerIpGuard(Some((Arc::clone(self), ip))))
+    }
+
+    #[cfg(test)]
+    fn held_by(&self, ip: std::net::IpAddr) -> usize {
+        self.held.lock().get(&Self::group(ip)).copied().unwrap_or(0)
+    }
+}
+
+/// One connection's per-IP slot, given back on drop: however the
+/// connection's task ends, a panic included.
+struct PerIpGuard(Option<(Arc<PerIpConns>, std::net::IpAddr)>);
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        if let Some((conns, ip)) = self.0.take() {
+            let mut held = conns.held.lock();
+            if let Some(n) = held.get_mut(&ip) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    held.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Log a refusal for `max_conns_per_ip`, at most 5 lines a minute.
+fn warn_per_ip_refusal(peer: SocketAddr, max: usize, tls: bool) {
+    static REFUSED: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
+    if let Some(suppressed) = REFUSED.tick() {
+        tracing::warn!(
+            peer = %peer,
+            tls,
+            suppressed,
+            "Electrum per-IP rejection ({max} connections from one address)",
+        );
+    }
 }
 
 impl ElectrumServer {
@@ -127,13 +268,26 @@ impl ElectrumServer {
         config: ElectrumConfig,
         factory: ConnectionFactory,
     ) -> Result<Self, ElectrumServerError> {
-        let listener =
-            TcpListener::bind(config.bind)
-                .await
-                .map_err(|source| ElectrumServerError::Bind {
-                    addr: config.bind,
-                    source,
-                })?;
+        if config.bind.is_none() && config.tls_bind.is_none() && config.proxy_binds.is_empty() {
+            return Err(ElectrumServerError::NoListener);
+        }
+        // A PROXY listener admits only loopback peers, so one bound to any
+        // other address could serve nobody but would look open.
+        if let Some(addr) = config
+            .proxy_binds
+            .iter()
+            .find(|a| !node::proxy_protocol::trusted_peer(a.ip()))
+        {
+            return Err(ElectrumServerError::ProxyBindNotLoopback(*addr));
+        }
+        let listener = match config.bind {
+            Some(addr) => Some(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|source| ElectrumServerError::Bind { addr, source })?,
+            ),
+            None => None,
+        };
 
         // Validate mTLS configuration up front so a misconfiguration
         // becomes a startup-fatal error rather than per-handshake
@@ -179,25 +333,91 @@ impl ElectrumServer {
             }
         };
 
+        let mut proxy_listeners = Vec::with_capacity(config.proxy_binds.len());
+        for &addr in &config.proxy_binds {
+            proxy_listeners.push(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|source| ElectrumServerError::Bind { addr, source })?,
+            );
+        }
+
         let allow = tls_config::ClientAllowList::new(config.mtls_client_allow.iter().cloned());
 
         let semaphore = Arc::new(Semaphore::new(
             node::http_serve::clamp_cap(config.max_conns).max(1),
         ));
+        let per_ip = Arc::new(PerIpConns::new(config.max_conns_per_ip));
+        let rate = RateSpec::per_second(config.rate_limit, crate::config::RATE_BURST_SECS)
+            .map(|spec| Arc::new(KeyedRate::new(spec)));
+        let client_subs = KeyedCount::new(config.max_subs_per_client);
+        // The PROXY listeners' limits take their PROXY-on defaults. Where
+        // they come to the same value as the other listeners' (an explicit
+        // setting, or `-electrumproxyprotocol=1`), one limiter serves both,
+        // so a client is one client whichever listener it uses.
+        let proxy_rate = if config.proxy_bind_rate_limit == config.rate_limit {
+            rate.clone()
+        } else {
+            RateSpec::per_second(config.proxy_bind_rate_limit, crate::config::RATE_BURST_SECS)
+                .map(|spec| Arc::new(KeyedRate::new(spec)))
+        };
+        let proxy_client_subs =
+            if config.proxy_bind_max_subs_per_client == config.max_subs_per_client {
+                client_subs.clone()
+            } else {
+                KeyedCount::new(config.proxy_bind_max_subs_per_client)
+            };
         Ok(Self {
             listener,
             tls,
+            proxy_listeners,
             allow,
             factory,
             config: Arc::new(config),
             semaphore,
+            per_ip,
+            rate,
+            client_subs,
+            proxy_rate,
+            proxy_client_subs,
         })
     }
 
+    /// Hold loopback clients to `max_conns_per_ip` too, so a test can.
+    #[cfg(test)]
+    pub(crate) fn count_loopback_per_ip(&mut self) {
+        let mut per_ip = PerIpConns::new(self.config.max_conns_per_ip);
+        per_ip.exempt_loopback = false;
+        self.per_ip = Arc::new(per_ip);
+    }
+
+    /// Connections `ip` holds under `max_conns_per_ip`, for tests.
+    #[cfg(test)]
+    pub(crate) fn per_ip_handle(&self) -> impl Fn(std::net::IpAddr) -> usize + use<> {
+        let per_ip = Arc::clone(&self.per_ip);
+        move |ip| per_ip.held_by(ip)
+    }
+
     /// Returns the plain-TCP bound address. Useful in tests where
-    /// `bind` was `127.0.0.1:0` and the OS picked the port.
+    /// `bind` was `127.0.0.1:0` and the OS picked the port. An error of
+    /// kind `NotFound` when there is no plain listener.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        match &self.listener {
+            Some(l) => l.local_addr(),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no plain Electrum listener",
+            )),
+        }
+    }
+
+    /// The PROXY listeners' bound addresses (`-electrumproxybind`), in the
+    /// order given.
+    pub fn local_proxy_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        self.proxy_listeners
+            .iter()
+            .map(TcpListener::local_addr)
+            .collect()
     }
 
     /// Returns the TLS bound address if TLS is configured.
@@ -212,12 +432,19 @@ impl ElectrumServer {
     /// same per-conn handler regardless of transport.
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) {
         tracing::info!(
-            bind = %self.config.bind,
+            bind = ?self.config.bind,
             tls_bind = ?self.config.tls_bind,
+            proxy_binds = ?self.config.proxy_binds,
             max_conns = self.config.max_conns,
             "Electrum server listening"
         );
         loop {
+            let plain_accept = async {
+                match &self.listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            };
             // Match shape lets us conditionally enable the TLS arm
             // without blocking on a never-ready future when TLS isn't
             // configured.
@@ -233,7 +460,7 @@ impl ElectrumServer {
                     tracing::info!("Electrum server shutdown signal received");
                     return;
                 }
-                accept = self.listener.accept() => {
+                accept = plain_accept => {
                     if !self.handle_plain_accept(accept, &shutdown) {
                         // Brief backoff on a failed accept (EMFILE), so the
                         // loop does not spin.
@@ -245,8 +472,34 @@ impl ElectrumServer {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
+                accept = accept_any(&self.proxy_listeners) => {
+                    if !self.handle_proxy_accept(accept, &shutdown) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
             }
         }
+    }
+
+    /// Handle one accept on a PROXY listener (`-electrumproxybind`); see
+    /// [`Self::handle_plain_accept`].
+    fn handle_proxy_accept(
+        &self,
+        accept: io::Result<(TcpStream, SocketAddr)>,
+        shutdown: &watch::Receiver<bool>,
+    ) -> bool {
+        let (stream, peer) = match accept {
+            Ok(v) => v,
+            Err(e) => {
+                static ACCEPT_ERRORS: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
+                if let Some(suppressed) = ACCEPT_ERRORS.tick() {
+                    tracing::warn!(error = %e, suppressed, "Electrum PROXY listener accept error");
+                }
+                return false;
+            }
+        };
+        self.admit(stream, peer, None, true, shutdown);
+        true
     }
 
     /// Handle one accept on the plain listener. `false` means the accept
@@ -268,37 +521,7 @@ impl ElectrumServer {
                 return false;
             }
         };
-        match self.semaphore.clone().try_acquire_owned() {
-            Ok(permit) => {
-                tracing::debug!(peer = %peer, "Electrum connection accepted");
-                let factory = self.factory.clone();
-                let config = self.config.clone();
-                let conn_shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let (dispatch, notify_rx) = factory(config.max_subs_per_conn);
-                    if let Err(e) =
-                        handle_connection(stream, dispatch, notify_rx, config, conn_shutdown).await
-                    {
-                        tracing::debug!(peer = %peer, error = %e, "Electrum connection ended");
-                    }
-                });
-            }
-            Err(_) => {
-                static AT_CAPACITY: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
-                if let Some(suppressed) = AT_CAPACITY.tick() {
-                    tracing::warn!(
-                        peer = %peer,
-                        suppressed,
-                        "Electrum at-capacity rejection ({} max)",
-                        self.config.max_conns
-                    );
-                }
-                tokio::spawn(async move {
-                    let _ = reject_overflow(stream).await;
-                });
-            }
-        }
+        self.admit(stream, peer, None, false, shutdown);
         true
     }
 
@@ -322,102 +545,307 @@ impl ElectrumServer {
             Some((_, a)) => a.clone(),
             None => return true, // unreachable when accept arm is gated
         };
-        match self.semaphore.clone().try_acquire_owned() {
-            Ok(permit) => {
-                let factory = self.factory.clone();
-                let config = self.config.clone();
-                let conn_shutdown = shutdown.clone();
-                let allow = self.allow.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    // Bound the TLS handshake so a half-open client
-                    // can't sit on a connection permit forever
-                    // (review-round-1 M2).
-                    let handshake_timeout = config.request_timeout;
-                    let tls_stream = match tokio::time::timeout(
-                        handshake_timeout,
-                        acceptor.accept(stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            tracing::debug!(peer = %peer, error = %e, "TLS handshake failed");
-                            return;
-                        }
-                        Err(_elapsed) => {
-                            // One line per silent socket is a client's to
-                            // drive, so it is budgeted.
-                            static TIMEOUTS: WarnBudget =
-                                WarnBudget::new(5, Duration::from_secs(60));
-                            if let Some(suppressed) = TIMEOUTS.tick() {
-                                tracing::warn!(
-                                    target = "electrum::server",
-                                    peer = %peer,
-                                    timeout_secs = handshake_timeout.as_secs(),
-                                    suppressed,
-                                    "TLS handshake timed out — closing connection",
-                                );
-                            }
-                            return;
-                        }
-                    };
-                    // mTLS post-handshake hooks (audit log + allowlist
-                    // check) only run when mTLS is enabled. On a
-                    // plain-TLS surface there is no peer cert, so
-                    // `check_peer_allowed` against any non-empty
-                    // allowlist would reject every connection — review
-                    // C2. Config-load validation (review C3) already
-                    // refuses a non-empty allowlist without mTLS, so
-                    // this gate is also defense-in-depth.
-                    if config.mtls_enabled {
-                        let (_, server_conn) = tls_stream.get_ref();
-                        if let Some(subject) = tls_config::peer_subject_label(server_conn) {
-                            tracing::info!(
-                                peer = %peer,
-                                subject = %subject,
-                                "Electrum mTLS client accepted",
-                            );
-                        }
-                        if let Err(rej) = tls_config::check_peer_allowed(server_conn, &allow) {
-                            tracing::warn!(
-                                peer = %peer,
-                                subject = %rej.subject_label,
-                                "Electrum mTLS client rejected by allowlist",
-                            );
-                            return;
-                        }
-                    }
-                    let (dispatch, notify_rx) = factory(config.max_subs_per_conn);
-                    if let Err(e) =
-                        handle_connection(tls_stream, dispatch, notify_rx, config, conn_shutdown)
-                            .await
-                    {
-                        tracing::debug!(peer = %peer, error = %e, "Electrum TLS connection ended");
-                    }
-                });
+        self.admit(stream, peer, Some(acceptor), false, shutdown);
+        true
+    }
+
+    /// Admit one accepted connection, from any listener (`tls` is the
+    /// TLS listener's acceptor; `proxy_listener` marks a `-electrumproxybind`
+    /// listener), and spawn its task.
+    ///
+    /// Without PROXY protocol the per-IP slot is taken here, before the
+    /// `max_conns` slot, so a refused address takes none. With it (on every
+    /// listener with `-electrumproxyprotocol=1`, on a PROXY listener always),
+    /// only a loopback peer is admitted; the connection takes a `max_conns`
+    /// slot, its task reads the header (before any TLS), and the per-IP slot
+    /// is taken for the header's client.
+    fn admit(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        tls: Option<TlsAcceptor>,
+        proxy_listener: bool,
+        shutdown: &watch::Receiver<bool>,
+    ) {
+        let is_tls = tls.is_some();
+        let per_ip = if self.config.proxy_protocol || proxy_listener {
+            if !node::proxy_protocol::trusted_peer(peer.ip()) {
+                warn_proxy_refusal(peer, "peer is not loopback");
+                drop(stream);
+                return;
             }
+            None
+        } else {
+            match self.per_ip.try_take(&ClientAddr::direct(peer.ip())) {
+                Some(guard) => Some(guard),
+                None => {
+                    warn_per_ip_refusal(peer, self.config.max_conns_per_ip, is_tls);
+                    drop(stream);
+                    return;
+                }
+            }
+        };
+        let permit = match self.semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
             Err(_) => {
                 static AT_CAPACITY: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
-                if let Some(suppressed) = AT_CAPACITY.tick() {
+                static TLS_AT_CAPACITY: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
+                let budget = if is_tls {
+                    &TLS_AT_CAPACITY
+                } else {
+                    &AT_CAPACITY
+                };
+                if let Some(suppressed) = budget.tick() {
                     tracing::warn!(
                         peer = %peer,
                         suppressed,
-                        "Electrum TLS at-capacity rejection ({} max)",
+                        "Electrum{} at-capacity rejection ({} max)",
+                        if is_tls { " TLS" } else { "" },
                         self.config.max_conns
                     );
                 }
+                // Over TLS too the rejection is a plain-JSON line: the
+                // client hasn't completed the handshake, so there's no
+                // encryption context to use.
                 tokio::spawn(async move {
-                    // Same plain-text rejection over an unencrypted
-                    // TCP stream — the client hasn't completed the
-                    // TLS handshake yet, so there's no encryption
-                    // context to use. They'll see a plain-JSON line
-                    // before the connection drops.
                     let _ = reject_overflow(stream).await;
                 });
+                return;
+            }
+        };
+        tracing::debug!(peer = %peer, tls = is_tls, "Electrum connection accepted");
+        let factory = self.factory.clone();
+        let config = self.config.clone();
+        let conn_shutdown = shutdown.clone();
+        let allow = self.allow.clone();
+        let per_ip_conns = Arc::clone(&self.per_ip);
+        // A PROXY listener's own limits (their PROXY-on defaults); the
+        // others keep the server's.
+        let (rate, client_subs) = if proxy_listener {
+            (self.proxy_rate.clone(), self.proxy_client_subs.clone())
+        } else {
+            (self.rate.clone(), self.client_subs.clone())
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut stream = stream;
+            let (client, _per_ip) = match per_ip {
+                Some(guard) => (ClientAddr::direct(peer.ip()), guard),
+                None => {
+                    let header = match node::proxy_protocol::read_header(&mut stream).await {
+                        Ok(h) => h,
+                        Err(e) => {
+                            warn_proxy_refusal(peer, &e.to_string());
+                            return;
+                        }
+                    };
+                    let client = ClientAddr::proxied(&header, peer.ip());
+                    match per_ip_conns.try_take(&client) {
+                        Some(guard) => (client, guard),
+                        None => {
+                            warn_per_ip_refusal(peer, config.max_conns_per_ip, is_tls);
+                            // Plain JSON before any TLS, as the at-capacity
+                            // rejection.
+                            let err = JsonRpcError::rate_limited(
+                                &format!(
+                                    "this client holds {} connections already",
+                                    config.max_conns_per_ip
+                                ),
+                                1,
+                            );
+                            let _ = reject_with(stream, err).await;
+                            return;
+                        }
+                    }
+                }
+            };
+            let limits = ConnLimits {
+                client,
+                rate: rate.filter(|_| !client.is_local()),
+                broadcast: config.broadcast_limiter.clone(),
+                max_package: config.max_broadcast_package_txs,
+            };
+            let ctx = ConnContext {
+                max_subs_per_conn: config.max_subs_per_conn,
+                client,
+                client_subs: client_subs.filter(|_| !client.is_local()),
+            };
+            let Some(acceptor) = tls else {
+                let (dispatch, notify_rx) = factory(ctx);
+                if let Err(e) =
+                    handle_connection(stream, dispatch, notify_rx, config, limits, conn_shutdown)
+                        .await
+                {
+                    tracing::debug!(peer = %peer, error = %e, "Electrum connection ended");
+                }
+                return;
+            };
+            // Bound the TLS handshake so a half-open client can't sit on a
+            // connection permit forever (review-round-1 M2).
+            let handshake_timeout = config.request_timeout;
+            let tls_stream =
+                match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        tracing::debug!(peer = %peer, error = %e, "TLS handshake failed");
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        // One line per silent socket is a client's to
+                        // drive, so it is budgeted.
+                        static TIMEOUTS: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
+                        if let Some(suppressed) = TIMEOUTS.tick() {
+                            tracing::warn!(
+                                target = "electrum::server",
+                                peer = %peer,
+                                timeout_secs = handshake_timeout.as_secs(),
+                                suppressed,
+                                "TLS handshake timed out — closing connection",
+                            );
+                        }
+                        return;
+                    }
+                };
+            // mTLS post-handshake hooks (audit log + allowlist check) only
+            // run when mTLS is enabled. On a plain-TLS surface there is no
+            // peer cert, so `check_peer_allowed` against any non-empty
+            // allowlist would reject every connection — review C2.
+            // Config-load validation (review C3) already refuses a non-empty
+            // allowlist without mTLS, so this gate is also defense-in-depth.
+            if config.mtls_enabled {
+                let (_, server_conn) = tls_stream.get_ref();
+                if let Some(subject) = tls_config::peer_subject_label(server_conn) {
+                    tracing::info!(
+                        peer = %peer,
+                        subject = %subject,
+                        "Electrum mTLS client accepted",
+                    );
+                }
+                if let Err(rej) = tls_config::check_peer_allowed(server_conn, &allow) {
+                    tracing::warn!(
+                        peer = %peer,
+                        subject = %rej.subject_label,
+                        "Electrum mTLS client rejected by allowlist",
+                    );
+                    return;
+                }
+            }
+            let (dispatch, notify_rx) = factory(ctx);
+            if let Err(e) = handle_connection(
+                tls_stream,
+                dispatch,
+                notify_rx,
+                config,
+                limits,
+                conn_shutdown,
+            )
+            .await
+            {
+                tracing::debug!(peer = %peer, error = %e, "Electrum TLS connection ended");
+            }
+        });
+    }
+}
+
+/// Accept on whichever of `listeners` has a connection first; never ready
+/// when there are none.
+async fn accept_any(listeners: &[TcpListener]) -> io::Result<(TcpStream, SocketAddr)> {
+    if listeners.is_empty() {
+        return std::future::pending().await;
+    }
+    std::future::poll_fn(|cx| {
+        for listener in listeners {
+            if let std::task::Poll::Ready(accept) = listener.poll_accept(cx) {
+                return std::task::Poll::Ready(accept);
             }
         }
-        true
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Log a connection a PROXY protocol listener refused, at most 5 lines a
+/// minute.
+fn warn_proxy_refusal(peer: SocketAddr, why: &str) {
+    static REFUSED: WarnBudget = WarnBudget::new(5, Duration::from_secs(60));
+    if let Some(suppressed) = REFUSED.tick() {
+        tracing::warn!(
+            peer = %peer,
+            suppressed,
+            "Electrum PROXY protocol listener refused a connection: {why}",
+        );
+    }
+}
+
+/// A connection's per-client limits, applied to each request before it is
+/// dispatched.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnLimits {
+    pub(crate) client: ClientAddr,
+    /// `-electrumratelimit`; `None` when off or the client is local.
+    pub(crate) rate: Option<Arc<KeyedRate>>,
+    /// The broadcast limit shared with Esplora.
+    pub(crate) broadcast: Option<Arc<BroadcastLimiter>>,
+    /// `-electrummaxbroadcastpackagetxs`: a package is charged at most this
+    /// many transactions, since a longer one is refused unbroadcast.
+    pub(crate) max_package: usize,
+}
+
+impl ConnLimits {
+    /// No limits, for tests.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self {
+            client: ClientAddr::direct(std::net::Ipv4Addr::LOCALHOST.into()),
+            rate: None,
+            broadcast: None,
+            max_package: crate::config::DEFAULT_MAX_BROADCAST_PACKAGE_TXS,
+        }
+    }
+
+    /// Admit `req`, or the error to answer it with instead. A request is one
+    /// token of `-electrumratelimit`; a broadcast is also one transaction of
+    /// the broadcast limit, a package one per transaction.
+    fn admit(&self, req: &Request) -> Result<(), JsonRpcError> {
+        if let Some(rate) = &self.rate {
+            rate.try_take(self.client.key(), 1.0).map_err(|wait| {
+                JsonRpcError::rate_limited("request rate limit", retry_secs(wait))
+            })?;
+        }
+        if let Some(limiter) = &self.broadcast
+            && let Some(n) = broadcast_count(req, self.max_package)
+        {
+            limiter.check(&self.client, n).map_err(|r| {
+                JsonRpcError::rate_limited(
+                    if r.total {
+                        "broadcast limit for all clients"
+                    } else {
+                        "broadcast limit"
+                    },
+                    retry_secs(r.retry_after),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// The transactions `req` would broadcast, or `None` when it is not a
+/// broadcast. A package's count is its array's length, at least 1 and at
+/// most `max_package`.
+fn broadcast_count(req: &Request, max_package: usize) -> Option<usize> {
+    match req.method.as_str() {
+        "blockchain.transaction.broadcast" => Some(1),
+        "blockchain.transaction.broadcast_package" => {
+            let n = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get(0))
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+            Some(n.clamp(1, max_package.max(1)))
+        }
+        _ => None,
     }
 }
 
@@ -439,6 +867,7 @@ async fn handle_connection<S>(
     dispatch: BoxedDispatch,
     mut notify_rx: mpsc::Receiver<String>,
     config: Arc<ElectrumConfig>,
+    limits: ConnLimits,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), FramingError>
 where
@@ -452,11 +881,25 @@ where
     let max_reply = config.max_reply_bytes;
     // Out only while a request runs on the blocking pool.
     let mut dispatch = Some(dispatch);
+    // Moved on by each complete request line only: a notification written
+    // to the client, or part of a line, leaves it where it is.
+    let idle_timeout = config.idle_timeout.map(node::http_serve::clamp_timeout);
+    let idle = tokio::time::sleep(idle_timeout.unwrap_or_default());
+    tokio::pin!(idle);
 
     loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
+            () = &mut idle, if idle_timeout.is_some() => {
+                tracing::debug!(
+                    target = "electrum::server",
+                    timeout_secs = idle_timeout.unwrap_or_default().as_secs(),
+                    "no request within the idle timeout — closing connection",
+                );
+                let _ = tokio::time::timeout(request_timeout, write_half.shutdown()).await;
+                return Ok(());
+            }
             Some(notif_json) = notify_rx.recv() => {
                 // Bound the write so a stuck reader can't pin the
                 // task indefinitely (review-round-1 M2).
@@ -476,12 +919,9 @@ where
                 }
             }
             line = read_line_bounded(&mut reader, &mut buf, MAX_LINE_BYTES) => {
-                // The read itself isn't deadlined here — slowloris
-                // protection rides on `request_timeout` bounding the
-                // dispatch path below; an idle connection that never
-                // writes a newline is harmless except for occupying
-                // a connection slot, which the total-conn semaphore
-                // already bounds.
+                // The read has no deadline of its own: the idle timeout
+                // above closes a connection that completes no line in time,
+                // however many bytes of one it sends (#1433).
                 let line = match line {
                     Ok(s) => s.to_string(),
                     Err(FramingError::Closed) => return Ok(()),
@@ -498,8 +938,13 @@ where
                 // as long as it took, and the timeout around it could never
                 // fire because the dispatch finished on its first poll.
                 let mut owned = dispatch.take().expect("the dispatch comes back after every request");
+                let job_limits = limits.clone();
+                // Shared with the job, so a request that fails or times out
+                // can still be answered under its own id.
+                let line: Arc<str> = Arc::from(line);
+                let job_line = Arc::clone(&line);
                 let mut job = tokio::task::spawn_blocking(move || {
-                    let resp = process_request(&mut owned, &line, max_batch, max_reply);
+                    let resp = process_request_limited(&mut owned, &job_line, max_batch, max_reply, &job_limits);
                     (owned, resp)
                 });
                 let response = match tokio::time::timeout(request_timeout, &mut job).await {
@@ -509,20 +954,35 @@ where
                     }
                     Ok(Err(e)) => {
                         // A panicking handler takes the connection's state
-                        // (its subscriptions) with it.
+                        // (its subscriptions) with it. The client is still
+                        // told, under its request's id, before the close.
                         tracing::warn!(
                             target = "electrum::server",
                             error = %e,
                             "request handler failed — closing connection",
                         );
+                        if let Some(resp_json) = failed_reply(
+                            &line,
+                            max_batch,
+                            &JsonRpcError::internal("request handler failed"),
+                        ) {
+                            let _ = tokio::time::timeout(request_timeout, async {
+                                write_line(&mut write_half, &resp_json).await?;
+                                write_half.shutdown().await.map_err(FramingError::from)
+                            })
+                            .await;
+                        }
                         return Ok(());
                     }
                     Err(_elapsed) => {
                         let err = JsonRpcError::bad_request(format!(
                             "request timed out after {}s", request_timeout.as_secs()
                         ));
-                        let resp = Response::error(Value::Null, err);
-                        let resp_json = serde_json::to_string(&resp).unwrap_or_default();
+                        // Under the request's own id (each request's, for a
+                        // batch): an error with a null id matches no request,
+                        // so a client drops it as an unsolicited line and
+                        // sees only the close.
+                        let resp_json = failed_reply(&line, max_batch, &err).unwrap_or_default();
                         tracing::warn!(
                             target = "electrum::server",
                             timeout_secs = request_timeout.as_secs(),
@@ -535,7 +995,9 @@ where
                         // timeout therefore cannot run more handlers at once
                         // than `--electrummaxconns`.
                         let _ = tokio::time::timeout(request_timeout, async {
-                            write_line(&mut write_half, &resp_json).await?;
+                            if !resp_json.is_empty() {
+                                write_line(&mut write_half, &resp_json).await?;
+                            }
                             write_half.shutdown().await.map_err(FramingError::from)
                         })
                         .await;
@@ -551,6 +1013,9 @@ where
                         }
                     }
                 };
+                if let Some(timeout) = idle_timeout {
+                    idle.as_mut().reset(tokio::time::Instant::now() + timeout);
+                }
                 let Processed { reply, close } = response;
                 if let Some(resp_json) = reply {
                     match tokio::time::timeout(
@@ -602,19 +1067,28 @@ where
 /// the budget the rest of the batch is not dispatched and the batch is
 /// answered with one `response too large` error (#1413). A single request
 /// is not held to it: its one answer is the largest thing it can make.
-fn process_request(
+///
+/// `limits` admits each request before it is dispatched (see
+/// [`ConnLimits::admit`]); a refused one is answered with the error and not
+/// run, and in a batch the requests beside it still are.
+fn process_request_limited(
     dispatch: &mut BoxedDispatch,
     line: &str,
     max_batch_requests: usize,
     max_reply_bytes: usize,
+    limits: &ConnLimits,
 ) -> Processed {
+    let mut run = |req: Request| match limits.admit(&req) {
+        Ok(()) => dispatch(req),
+        Err(err) => Response::error(req.id.clone().unwrap_or(Value::Null), err),
+    };
     match Requests::parse(line, max_batch_requests) {
         Ok(Requests::Single(req)) => {
             // A notification: not dispatched, not answered.
             if req.id.is_none() {
                 return Processed::default();
             }
-            let resp = dispatch(req);
+            let resp = run(req);
             Processed {
                 reply: serde_json::to_string(&resp).ok(),
                 close: resp.close,
@@ -633,7 +1107,7 @@ fn process_request(
                 if req.id.is_none() {
                     continue;
                 }
-                let resp = dispatch(req);
+                let resp = run(req);
                 close = resp.close;
                 let Ok(part) = serde_json::to_string(&resp) else {
                     return Processed { reply: None, close };
@@ -679,6 +1153,37 @@ fn process_request(
     }
 }
 
+/// The answer to a line whose requests were not answered because their
+/// work failed or ran past the request timeout: `err` under each request's
+/// own id, as the line would have been answered. A single request gets one
+/// error object, a batch an array of one error per request in it, and a
+/// line of notifications only gets nothing. A line that does not parse
+/// cannot get here (its parse error is answered at once), so the null-id
+/// error for it is only a fallback.
+///
+/// The ids are read again from the line rather than kept from the job, so a
+/// request that runs inside its timeout costs nothing extra.
+fn failed_reply(line: &str, max_batch: usize, err: &JsonRpcError) -> Option<String> {
+    match Requests::parse(line, max_batch) {
+        Ok(Requests::Single(req)) => {
+            let id = req.id?;
+            serde_json::to_string(&Response::error(id, err.clone())).ok()
+        }
+        Ok(Requests::Batch(reqs)) => {
+            let answers: Vec<Response> = reqs
+                .into_iter()
+                .filter_map(|req| req.id)
+                .map(|id| Response::error(id, err.clone()))
+                .collect();
+            if answers.is_empty() {
+                return None;
+            }
+            serde_json::to_string(&answers).ok()
+        }
+        Err(_) => serde_json::to_string(&Response::error(Value::Null, err.clone())).ok(),
+    }
+}
+
 /// What one inbound line produced: the line to write back, if any, and
 /// whether the connection closes after it.
 #[derive(Debug, Default, PartialEq)]
@@ -695,11 +1200,16 @@ pub fn render_notification(n: &Notification) -> Result<String, serde_json::Error
     serde_json::to_string(n)
 }
 
-async fn reject_overflow(mut stream: TcpStream) -> io::Result<()> {
+async fn reject_overflow(stream: TcpStream) -> io::Result<()> {
     // Code 1 (bad_request): mirrors electrs's "client overload" wire
     // shape — clients see a structured error and can retry with backoff
     // instead of treating the close as a network failure.
     let err = JsonRpcError::bad_request("server is at connection capacity; please retry shortly");
+    reject_with(stream, err).await
+}
+
+/// Write `err` as one JSON-RPC error line and close.
+async fn reject_with(mut stream: TcpStream, err: JsonRpcError) -> io::Result<()> {
     let resp = Response::error(Value::Null, err);
     if let Ok(s) = serde_json::to_string(&resp) {
         let _ = stream.write_all(s.as_bytes()).await;
@@ -714,9 +1224,29 @@ async fn reject_overflow(mut stream: TcpStream) -> io::Result<()> {
 mod electrumbounds_tests;
 
 #[cfg(test)]
+#[path = "server_proxy_tests.rs"]
+mod proxy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    /// [`process_request_limited`] with no per-client limits.
+    fn process_request(
+        dispatch: &mut BoxedDispatch,
+        line: &str,
+        max_batch_requests: usize,
+        max_reply_bytes: usize,
+    ) -> Processed {
+        process_request_limited(
+            dispatch,
+            line,
+            max_batch_requests,
+            max_reply_bytes,
+            &ConnLimits::none(),
+        )
+    }
 
     /// A notification (no `id`) is not dispatched, alone or in a batch, and
     /// gets no reply; the requests beside it in the batch are dispatched and
@@ -768,7 +1298,7 @@ mod tests {
     use tokio::net::TcpStream;
 
     fn echo_factory() -> ConnectionFactory {
-        Arc::new(|_max_subs: usize| {
+        Arc::new(|_ctx: ConnContext| {
             let (_tx, rx) = mpsc::channel(1);
             let dispatch: BoxedDispatch = Box::new(|req: Request| {
                 Response::success(
@@ -784,7 +1314,7 @@ mod tests {
     /// to the connection's notify_rx every time it's called. Used by
     /// the notification round-trip test below.
     fn notifying_factory() -> ConnectionFactory {
-        Arc::new(|_max_subs: usize| {
+        Arc::new(|_ctx: ConnContext| {
             let (tx, rx) = mpsc::channel(8);
             let tx_for_dispatch = tx.clone();
             let dispatch: BoxedDispatch = Box::new(move |req: Request| {
@@ -804,7 +1334,7 @@ mod tests {
 
     fn fixed_config() -> ElectrumConfig {
         ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             max_conns: 4,
             ..Default::default()
         }
@@ -827,7 +1357,7 @@ mod tests {
     /// Answers `close.me` with a response that closes the connection, and
     /// echoes every other method.
     fn closing_factory() -> ConnectionFactory {
-        Arc::new(|_max_subs: usize| {
+        Arc::new(|_ctx: ConnContext| {
             let (_tx, rx) = mpsc::channel(1);
             let dispatch: BoxedDispatch = Box::new(|req: Request| {
                 let id = req.id.clone().unwrap_or(Value::Null);
@@ -845,7 +1375,7 @@ mod tests {
     /// and the reply holds the responses up to and including it.
     #[test]
     fn a_closing_response_ends_the_batch() {
-        let mut dispatch = (closing_factory())(1).0;
+        let mut dispatch = (closing_factory())(ConnContext::local(1)).0;
         let batch = json!([
             {"id": 1, "method": "a"},
             {"id": 2, "method": "close.me"},
@@ -865,7 +1395,7 @@ mod tests {
     /// Perturbation: return `close: false` from the over-budget branch.
     #[test]
     fn a_closing_answer_over_the_budget_still_closes() {
-        let mut dispatch = (closing_factory())(1).0;
+        let mut dispatch = (closing_factory())(ConnContext::local(1)).0;
         let batch = json!([
             {"id": 1, "method": "a"},
             {"id": 2, "method": "close.me"},
@@ -1086,7 +1616,7 @@ mod tests {
     #[tokio::test]
     async fn at_capacity_rejection_response() {
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             max_conns: 1,
             ..Default::default()
         };
@@ -1141,7 +1671,7 @@ mod tests {
             .unwrap();
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(cert_path),
             tls_key_path: Some(key_path),
@@ -1188,7 +1718,7 @@ mod tests {
     #[tokio::test]
     async fn tls_partial_config_is_a_hard_error() {
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: None, // missing key path too
             tls_key_path: None,
@@ -1315,7 +1845,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1358,7 +1888,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1436,7 +1966,7 @@ mod tests {
         write_file(&ca_path, &good_ca.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1515,7 +2045,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1567,7 +2097,7 @@ mod tests {
         write_file(&ca_path, &ca_cert.pem());
 
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(server_cert_path),
             tls_key_path: Some(server_key_path),
@@ -1628,7 +2158,7 @@ mod tests {
         write_file(&cert_path, &cert.cert.pem());
         write_file(&key_path, &cert.key_pair.serialize_pem());
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_cert_path: Some(cert_path),
             tls_key_path: Some(key_path),
@@ -1648,7 +2178,7 @@ mod tests {
         let ca_path = dir.path().join("ca.pem");
         write_file(&ca_path, "fake");
         let cfg = ElectrumConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: None,
             mtls_enabled: true,
             mtls_client_ca: Some(ca_path),

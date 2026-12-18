@@ -175,3 +175,27 @@ fn submitblock_invalid_child_before_parent_is_not_connected() {
     assert_eq!(best, json!(parent.block_hash().to_string()));
     node.stop();
 }
+
+/// `getrawtransaction` with the hash of a block whose header is known but
+/// whose data is not answers Core's `-1 Block not available`, without the
+/// `(pruned data)` that `getblock` adds (#1427).
+#[test]
+fn getrawtransaction_in_a_header_only_block_is_block_not_available() {
+    let mut node = TestNode::start(&[]);
+    let (parent, _) = two_blocks(&node, 0);
+    assert!(call(&node, "submitheader", vec![json!(hex_of(&parent.header))]).is_null());
+    let txid = parent.txdata[0].compute_txid();
+    let r = node
+        .rpc_call_with_params(
+            "getrawtransaction",
+            vec![
+                json!(txid.to_string()),
+                json!(false),
+                json!(parent.block_hash().to_string()),
+            ],
+        )
+        .expect("node reachable");
+    assert_eq!(r["error"]["code"], -1, "{r}");
+    assert_eq!(r["error"]["message"], "Block not available", "{r}");
+    node.stop();
+}
