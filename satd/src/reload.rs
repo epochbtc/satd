@@ -1102,6 +1102,7 @@ fn field_specs() -> Vec<FieldSpec> {
         restart!("crawltorconcurrency", crawltorconcurrency),
         restart!("crawlrate", crawlrate),
         restart!("crawlliveness", crawlliveness),
+        restart!("crawlreachablefor", crawlreachablefor),
         restart!("crawlmaxage", crawlmaxage),
         restart!("crawlnet", crawlnet),
         restart!("crawlbind", crawlbind),

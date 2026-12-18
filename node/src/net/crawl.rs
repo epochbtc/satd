@@ -183,6 +183,8 @@ pub struct CrawlConfig {
     pub limits: Limits,
     /// `-crawlliveness`, seconds.
     pub liveness_secs: u64,
+    /// `-crawlreachablefor`, seconds; `None` is `liveness_secs`.
+    pub reachable_for_secs: Option<u64>,
     /// `-crawlmaxage`, seconds.
     pub max_age_secs: u64,
     /// `-crawlnet`: the networks the crawl may dial, within those the node
@@ -225,6 +227,7 @@ impl Default for CrawlConfig {
         CrawlConfig {
             limits: Limits::default(),
             liveness_secs: crate::net::crawlbook::DEFAULT_LIVENESS_SECS,
+            reachable_for_secs: None,
             max_age_secs: crate::net::crawlbook::DEFAULT_MAX_AGE_SECS,
             networks: None,
             bind_v4: None,
@@ -317,6 +320,56 @@ pub enum Refusal {
     Netgroup,
     /// The rate allows no new session yet.
     Rate,
+    /// The target's class has its share of its kind of network's sessions
+    /// and the other class has sessions waiting ([`SessionClass`]).
+    Share,
+}
+
+/// Which share of the crawl's capacity a session draws on.
+///
+/// An address that has completed a handshake is due rechecks (liveness, v1
+/// rechecks, closed-early retries, and discoveries again); one never reached
+/// is due discovery. Without a share, a large backlog of never-reached
+/// addresses, due since they were learned, would hold every recheck back
+/// and reached nodes would age out of the reachable set. While both classes
+/// have sessions waiting, each gets half of each kind of network's sessions
+/// ([`Scheduler::try_start_as`]) and the rate's starts alternate between
+/// them ([`Scheduler::turn`]); a class with nothing waiting lends its share
+/// to the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionClass {
+    /// An address that has completed a handshake.
+    Recheck,
+    /// An address never reached.
+    Discovery,
+}
+
+impl SessionClass {
+    pub fn of(reached: bool) -> Self {
+        if reached {
+            SessionClass::Recheck
+        } else {
+            SessionClass::Discovery
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            SessionClass::Recheck => SessionClass::Discovery,
+            SessionClass::Discovery => SessionClass::Recheck,
+        }
+    }
+
+    /// The sessions of a kind of network with `limit` that this class may
+    /// hold while the other has sessions waiting: rechecks half rounded up,
+    /// discovery the rest but at least one.
+    fn share(self, limit: usize) -> usize {
+        let rechecks = limit.div_ceil(2);
+        match self {
+            SessionClass::Recheck => rechecks,
+            SessionClass::Discovery => (limit - rechecks).max(1),
+        }
+    }
 }
 
 /// The sessions open and the rate's budget.
@@ -328,10 +381,14 @@ pub enum Refusal {
 #[derive(Debug)]
 pub struct Scheduler {
     limits: Limits,
-    open: HashMap<PeerAddr, Option<Netgroup>>,
+    open: HashMap<PeerAddr, (Option<Netgroup>, SessionClass)>,
     groups: HashMap<Netgroup, u32>,
     clearnet: usize,
     tor: usize,
+    /// Recheck sessions open: clearnet, then Tor.
+    rechecks: (usize, usize),
+    /// The class of the last session started, for [`Self::turn`].
+    last_started: Option<SessionClass>,
     /// Thousandths of a session.
     tokens: u64,
     last_ms: u64,
@@ -346,6 +403,8 @@ impl Scheduler {
             groups: HashMap::new(),
             clearnet: 0,
             tor: 0,
+            rechecks: (0, 0),
+            last_started: None,
             tokens: u64::from(limits.rate) * 1000,
             last_ms: now_ms,
         }
@@ -388,8 +447,42 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Start a session to `addr` if [`Self::check`] allows it.
+    /// Start a discovery session to `addr` if [`Self::check`] allows it,
+    /// with no recheck waiting.
     pub fn try_start(&mut self, addr: &PeerAddr, now_ms: u64) -> Result<(), Refusal> {
+        self.try_start_as(addr, now_ms, SessionClass::Discovery, false)
+    }
+
+    /// Start a session of `class` to `addr` if [`Self::check`] allows it
+    /// and, while `other_waiting` (the other class has sessions waiting on
+    /// `addr`'s kind of network), `class` holds less than its share of that
+    /// kind's sessions ([`SessionClass`]).
+    pub fn try_start_as(
+        &mut self,
+        addr: &PeerAddr,
+        now_ms: u64,
+        class: SessionClass,
+        other_waiting: bool,
+    ) -> Result<(), Refusal> {
+        if other_waiting && !self.open.contains_key(addr) {
+            let (total, limit) = if addr.is_onion() {
+                (self.tor, self.limits.tor)
+            } else {
+                (self.clearnet, self.limits.clearnet)
+            };
+            let rechecks = if addr.is_onion() {
+                self.rechecks.1
+            } else {
+                self.rechecks.0
+            };
+            let held = match class {
+                SessionClass::Recheck => rechecks,
+                SessionClass::Discovery => total - rechecks,
+            };
+            if total < limit && held >= class.share(limit) {
+                return Err(Refusal::Share);
+            }
+        }
         self.check(addr, now_ms)?;
         self.tokens -= 1000;
         let group = netgroup(addr);
@@ -401,15 +494,43 @@ impl Scheduler {
         } else {
             self.clearnet += 1;
         }
-        self.open.insert(addr.clone(), group);
+        if class == SessionClass::Recheck {
+            *self.recheck_count(addr) += 1;
+        }
+        self.last_started = Some(class);
+        self.open.insert(addr.clone(), (group, class));
         Ok(())
+    }
+
+    fn recheck_count(&mut self, addr: &PeerAddr) -> &mut usize {
+        if addr.is_onion() {
+            &mut self.rechecks.1
+        } else {
+            &mut self.rechecks.0
+        }
+    }
+
+    /// The class whose turn it is to take the rate's next start while both
+    /// have sessions waiting: the one that did not take the last, rechecks
+    /// first.
+    pub fn turn(&self) -> SessionClass {
+        self.last_started
+            .map_or(SessionClass::Recheck, SessionClass::other)
+    }
+
+    /// Recheck sessions open: clearnet, then Tor.
+    pub fn rechecks_open(&self) -> (usize, usize) {
+        self.rechecks
     }
 
     /// The session to `addr` ended.
     pub fn finish(&mut self, addr: &PeerAddr) {
-        let Some(group) = self.open.remove(addr) else {
+        let Some((group, class)) = self.open.remove(addr) else {
             return;
         };
+        if class == SessionClass::Recheck {
+            *self.recheck_count(addr) -= 1;
+        }
         if let Some(g) = group
             && let Some(n) = self.groups.get_mut(&g)
         {

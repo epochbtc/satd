@@ -565,6 +565,9 @@ impl CrawlEntry {
     }
 }
 
+/// Addresses due a session, in the order to dial them, each with its kind.
+pub type DueList = Vec<(PeerAddr, SessionKind)>;
+
 /// The book's tunable bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BookParams {
@@ -574,9 +577,12 @@ pub struct BookParams {
     pub max_age_secs: u64,
     /// New IPv4 addresses admitted per `/24`.
     pub ipv4_per_24: u32,
-    /// How often a reachable address is checked again, and how far back
-    /// the snapshot looks (`-crawlliveness`).
+    /// How often a reachable address is checked again (`-crawlliveness`).
     pub liveness_secs: u64,
+    /// How long after its last completed handshake an address still counts
+    /// as reachable (`-crawlreachablefor`); `None` is
+    /// [`Self::liveness_secs`]. See [`Self::reachable_window`].
+    pub reachable_for_secs: Option<u64>,
     /// Admit loopback and private addresses too, so a regtest crawl can
     /// walk nodes on one host. Only [`Self::for_network`] on regtest sets
     /// it; no option does.
@@ -593,6 +599,13 @@ impl BookParams {
         }
     }
 
+    /// How far back the reachable set looks: an address whose last
+    /// completed handshake is within this many seconds is reachable
+    /// (`-crawlreachablefor`, by default `-crawlliveness`).
+    pub fn reachable_window(&self) -> u64 {
+        self.reachable_for_secs.unwrap_or(self.liveness_secs)
+    }
+
     /// Whether an IP address may enter the book: public unicast, or under
     /// [`Self::allow_local`] any address that names a host.
     pub fn admits_ip(&self, ip: IpAddr) -> bool {
@@ -607,6 +620,7 @@ impl Default for BookParams {
             max_age_secs: DEFAULT_MAX_AGE_SECS,
             ipv4_per_24: DEFAULT_IPV4_PER_24,
             liveness_secs: DEFAULT_LIVENESS_SECS,
+            reachable_for_secs: None,
             allow_local: false,
         }
     }
@@ -1073,7 +1087,7 @@ impl CrawlBook {
         self.due_in_order(now, dialable)
             .into_iter()
             .take(limit)
-            .map(|(_, _, kind, peer)| (peer.clone(), kind))
+            .map(|(_, _, kind, peer, _)| (peer.clone(), kind))
             .collect()
     }
 
@@ -1091,7 +1105,7 @@ impl CrawlBook {
     ) -> Vec<(PeerAddr, SessionKind)> {
         let (mut clear_taken, mut tor_taken) = (0usize, 0usize);
         let mut out = Vec::new();
-        for (_, _, kind, peer) in self.due_in_order(now, dialable) {
+        for (_, _, kind, peer, _) in self.due_in_order(now, dialable) {
             let (taken, limit) = if peer.is_onion() {
                 (&mut tor_taken, tor)
             } else {
@@ -1108,15 +1122,52 @@ impl CrawlBook {
         out
     }
 
+    /// [`Self::next_due_per_network`] for each [`SessionClass`](crate::net::crawl::SessionClass) apart:
+    /// rechecks (addresses that have completed a handshake), then
+    /// discoveries (addresses never reached), each with at most `clearnet`
+    /// clearnet addresses and `tor` onions, in the order of
+    /// [`Self::next_due`]. A backlog of never-reached addresses, due since
+    /// they were learned, cannot fill the list ahead of the rechecks.
+    pub fn next_due_by_class(
+        &self,
+        now: u64,
+        clearnet: usize,
+        tor: usize,
+        dialable: impl Fn(&PeerAddr) -> bool,
+    ) -> (DueList, DueList) {
+        // Taken so far: [recheck, discovery] x [clearnet, tor].
+        let mut taken = [[0usize; 2]; 2];
+        let (mut rechecks, mut discoveries) = (Vec::new(), Vec::new());
+        for (_, _, kind, peer, reached) in self.due_in_order(now, dialable) {
+            let net = usize::from(peer.is_onion());
+            let limit = if peer.is_onion() { tor } else { clearnet };
+            let n = &mut taken[usize::from(!reached)][net];
+            if *n < limit {
+                *n += 1;
+                let out = if reached {
+                    &mut rechecks
+                } else {
+                    &mut discoveries
+                };
+                out.push((peer.clone(), kind));
+            }
+            if taken.iter().all(|c| c[0] >= clearnet && c[1] >= tor) {
+                break;
+            }
+        }
+        (rechecks, discoveries)
+    }
+
     /// Every address due at `now` that `dialable` accepts, in the order to
-    /// dial them (see [`Self::next_due`]).
+    /// dial them (see [`Self::next_due`]), each with whether it has
+    /// completed a handshake.
     fn due_in_order(
         &self,
         now: u64,
         dialable: impl Fn(&PeerAddr) -> bool,
-    ) -> Vec<(bool, u64, SessionKind, &PeerAddr)> {
+    ) -> Vec<(bool, u64, SessionKind, &PeerAddr, bool)> {
         let liveness = self.params.liveness_secs;
-        let mut due: Vec<(bool, u64, SessionKind, &PeerAddr)> = self
+        let mut due: Vec<(bool, u64, SessionKind, &PeerAddr, bool)> = self
             .entries
             .iter()
             .filter_map(|(addr, e)| {
@@ -1127,7 +1178,13 @@ impl CrawlBook {
                 if !dialable(peer) {
                     return None;
                 }
-                Some((e.sources.len() < 2, at, kind, peer))
+                Some((
+                    e.sources.len() < 2,
+                    at,
+                    kind,
+                    peer,
+                    e.last_success.is_some(),
+                ))
             })
             .collect();
         due.sort_unstable();
@@ -1293,9 +1350,10 @@ impl CrawlBook {
     }
 
     /// The reachable set: addresses whose last completed handshake is
-    /// within the liveness window before `now`.
+    /// within the reachable window ([`BookParams::reachable_window`]) before
+    /// `now`.
     pub fn snapshot(&self, now: u64) -> impl Iterator<Item = (&PeerAddr, &CrawlEntry)> {
-        let since = now.saturating_sub(self.params.liveness_secs);
+        let since = now.saturating_sub(self.params.reachable_window());
         self.entries.iter().filter_map(move |(addr, e)| match addr {
             CrawlAddr::Peer(peer) if e.last_success.is_some_and(|s| s >= since) => Some((peer, e)),
             _ => None,

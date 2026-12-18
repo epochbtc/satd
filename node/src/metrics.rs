@@ -1220,7 +1220,7 @@ fn render_crawl(out: &mut String, m: Option<&crate::net::manager::CrawlMetrics>)
     metric_header(
         out,
         "satd_crawl_reachable",
-        "Addresses with a completed crawl handshake within the liveness window, by network.",
+        "Addresses with a completed crawl handshake within the reachable window (-crawlreachablefor), by network.",
         "gauge",
     );
     for (n, c) in DIALLED.iter().zip(a.reachable) {

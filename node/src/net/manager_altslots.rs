@@ -617,7 +617,7 @@ impl PeerManager {
             }
         });
         // The crawl's reachable addresses (a completed handshake within
-        // `-crawlliveness`), copied out under its book's lock and judged
+        // `-crawlreachablefor`), copied out under its book's lock and judged
         // after it: the crawl's sessions wait on that lock. Any address in
         // the book with a crawl session open now, reachable or not, is left
         // out of every draw below, so a trial does not open a second
@@ -632,7 +632,7 @@ impl PeerManager {
         )> = self
             .read_crawl_book(|book, now_secs| {
                 let mut live = Vec::new();
-                let since = now_secs.saturating_sub(book.params().liveness_secs);
+                let since = now_secs.saturating_sub(book.params().reachable_window());
                 for (addr, e) in book.rows() {
                     let crate::net::crawlbook::CrawlAddr::Peer(addr) = addr else {
                         continue;
