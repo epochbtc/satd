@@ -1,7 +1,9 @@
 //! BIP 157 serving off the P2P manager loop, one peer's requests at a time.
 //!
-//! Answering `getcfilters`, `getcfheaders` or `getcfcheckpt` reads up to
-//! 2000 filters, and `getcfheaders` hashes each. That is too much for the
+//! Answering `getcfilters` reads up to 1000 filters, and `getcfheaders` up
+//! to 2000 rows: each block's filter hash where the index holds it, and
+//! otherwise its filter, which it hashes and keeps the hash of
+//! ([`node_filter_index::DIGEST_KEY_TAG`]). That is too much for the
 //! manager's event loop, which every peer's messages pass through, and for
 //! blocking reads on an async worker.
 //!
@@ -33,7 +35,7 @@ use std::time::Duration;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_filter::{CFCheckpt, CFHeaders, CFilter};
-use node_filter_index::FilterIndex;
+use node_filter_index::{FilterDigestRow, FilterIndex};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::chain::state::ChainState;
@@ -497,7 +499,7 @@ impl Worker {
                     read_cfilters(&index, &chain, ty, from, to, CFILTERS_CHUNK_BYTES)
                 }
                 FilterRequestKind::CFHeaders => {
-                    Read::whole(cfheaders(&index, ty, from, to, req.stop_hash))
+                    Read::whole(cfheaders(&index, &chain, ty, from, to, req.stop_hash))
                 }
                 FilterRequestKind::CFCheckpt => {
                     Read::whole(cfcheckpt(&index, ty, to, req.stop_hash))
@@ -682,6 +684,62 @@ impl CheckedIndex {
         }
         self.index.header_at(filter_type, height).ok()
     }
+    /// The double SHA-256 of the filter at `height`: the stored hash of the
+    /// stop block's ancestor there, or else its filter, hashed. A hash
+    /// computed for a block whose filter is known to be that block's is
+    /// added to `learned`, to be kept.
+    fn filter_hash_at(
+        &self,
+        chain_state: &ChainState,
+        filter_type: u8,
+        height: u32,
+        learned: &mut Vec<FilterDigestRow>,
+    ) -> Option<[u8; 32]> {
+        use crate::index::filter::filter_hash;
+        if self.is_gone() {
+            return None;
+        }
+        let block_hash = self.block_hash_at(chain_state, height)?.to_byte_array();
+        if let Ok(Some(hash)) = self.index.filter_hash(filter_type, &block_hash) {
+            return Some(hash);
+        }
+        let mut learn = |filter_hash| {
+            learned.push(FilterDigestRow {
+                filter_type,
+                block_hash,
+                filter_hash,
+            })
+        };
+        if self.ancestry.is_off_chain(height) {
+            // Read by the block's hash: the block's own filter.
+            let (filter, _) = self.off_chain_rows(filter_type, height)?;
+            let hash = filter_hash(&filter);
+            learn(hash);
+            return Some(hash);
+        }
+        // A height row is whichever block is active there, so the block and
+        // its filter are read from one chainstate before the hash is kept
+        // as that block's. Where the chain moved under the read, the reply
+        // is still answered (the read is checked against the stop block's
+        // ancestry afterwards) and nothing is kept.
+        let read = chain_state.coherent_read_once(|| {
+            (
+                chain_state.get_block_hash_by_height(height),
+                self.index.filter_at(filter_type, height).ok(),
+            )
+        });
+        match read {
+            Some((Some(active), Some(filter))) => {
+                let hash = filter_hash(&filter);
+                if active.to_byte_array() == block_hash {
+                    learn(hash);
+                }
+                Some(hash)
+            }
+            Some((_, filter)) => filter.map(|f| filter_hash(&f)),
+            None => self.filter_at(filter_type, height).map(|f| filter_hash(&f)),
+        }
+    }
     /// The hash of the stop block's ancestor at `height`.
     fn block_hash_at(&self, chain_state: &ChainState, height: u32) -> Option<bitcoin::BlockHash> {
         if self.ancestry.is_off_chain(height) {
@@ -727,9 +785,11 @@ fn read_cfilters(
 
 /// The `cfheaders` reply: the filter header before `start_height` (zero for
 /// the genesis block) and the hash of each filter in the range. `None` when
-/// the index lacks a row.
+/// the index lacks a row. Filter hashes it had to compute are kept in the
+/// index, so the next request over the range reads no filters.
 fn cfheaders(
     index: &CheckedIndex,
+    chain_state: &ChainState,
     filter_type: u8,
     start_height: u32,
     stop_height: u32,
@@ -741,12 +801,24 @@ fn cfheaders(
     } else {
         FilterHeader::from_byte_array(index.header_at(filter_type, start_height - 1)?)
     };
-    // The filter hash is not stored, so it is computed from the filter.
     let mut filter_hashes = Vec::with_capacity((stop_height - start_height + 1) as usize);
+    let mut learned = Vec::new();
+    let mut complete = true;
     for h in start_height..=stop_height {
-        let blob = index.filter_at(filter_type, h)?;
-        let hash = bitcoin::hashes::sha256d::Hash::hash(&blob).to_byte_array();
+        let Some(hash) = index.filter_hash_at(chain_state, filter_type, h, &mut learned) else {
+            complete = false;
+            break;
+        };
         filter_hashes.push(FilterHash::from_byte_array(hash));
+    }
+    // Kept whether or not the reply is sent: each row is fixed by its block.
+    if !learned.is_empty()
+        && let Err(e) = index.index.store_filter_hashes(&learned)
+    {
+        tracing::debug!("could not keep {} filter hashes: {e}", learned.len());
+    }
+    if !complete {
+        return None;
     }
     Some(NetworkMessage::CFHeaders(CFHeaders {
         filter_type,
@@ -797,13 +869,195 @@ mod tests {
         )
     }
 
+    /// A regtest chain of `blocks` blocks over genesis.
+    fn chain(blocks: usize) -> ChainState {
+        let (cs, _dir) = crate::chain::state::tests::make_chain_state();
+        let mempool = crate::mempool::pool::Mempool::new(1_000_000, 0);
+        for i in 0..blocks {
+            let block = crate::mining::miner::build_block_to_script(
+                &cs,
+                &mempool,
+                bitcoin::ScriptBuf::new_op_return([i as u8]),
+                None,
+            )
+            .expect("mine regtest block");
+            cs.accept_block(&block).expect("accept block");
+        }
+        cs
+    }
+
+    /// [`Rows`], counting filter reads, and keeping filter hashes by block
+    /// hash as the store does.
+    #[derive(Default)]
+    struct KeepsHashes {
+        filter_reads: std::sync::atomic::AtomicUsize,
+        hashes: parking_lot::Mutex<HashMap<[u8; 32], [u8; 32]>>,
+    }
+
+    impl KeepsHashes {
+        fn filter_reads(&self) -> usize {
+            self.filter_reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl FilterIndex for KeepsHashes {
+        fn filter_at(&self, ty: u8, h: u32) -> Result<Vec<u8>, IndexError> {
+            self.filter_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Rows.filter_at(ty, h)
+        }
+        fn header_at(&self, ty: u8, h: u32) -> Result<[u8; 32], IndexError> {
+            Rows.header_at(ty, h)
+        }
+        fn headers_range(&self, _: u8, _: u32, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn checkpoints_to(&self, _: u8, _: u32) -> Result<Vec<[u8; 32]>, IndexError> {
+            Ok(Vec::new())
+        }
+        fn filter_hash(&self, _: u8, block: &[u8; 32]) -> Result<Option<[u8; 32]>, IndexError> {
+            Ok(self.hashes.lock().get(block).copied())
+        }
+        fn store_filter_hashes(&self, rows: &[FilterDigestRow]) -> Result<(), IndexError> {
+            let mut hashes = self.hashes.lock();
+            for row in rows {
+                hashes.insert(row.block_hash, row.filter_hash);
+            }
+            Ok(())
+        }
+        fn is_complete(&self) -> bool {
+            true
+        }
+    }
+
+    fn hashes_of(msg: Option<NetworkMessage>) -> Vec<[u8; 32]> {
+        let Some(NetworkMessage::CFHeaders(h)) = msg else {
+            panic!("a reply");
+        };
+        h.filter_hashes.iter().map(|f| f.to_byte_array()).collect()
+    }
+
+    /// The first `getcfheaders` over a range reads and hashes each filter,
+    /// as before the hashes were stored, and keeps each hash under its
+    /// block. The next one over the range reads no filter, and sends the
+    /// same hashes.
+    ///
+    /// Perturbation: drop the stored-hash lookup in `filter_hash_at`, and
+    /// the second request reads the filters again.
+    #[test]
+    fn cfheaders_reads_no_filters_once_their_hashes_are_kept() {
+        let chain = chain(6);
+        let index = Arc::new(KeepsHashes::default());
+        let (alive, gone) = watch::channel(());
+        let checked = CheckedIndex {
+            index: index.clone(),
+            gone,
+            ancestry: Default::default(),
+        };
+        // What `cfheaders` sent before the hashes were stored.
+        let old: Vec<[u8; 32]> = (1u32..=6)
+            .map(|h| {
+                bitcoin::hashes::sha256d::Hash::hash(&Rows.filter_at(0, h).unwrap()).to_byte_array()
+            })
+            .collect();
+        let first = hashes_of(cfheaders(&checked, &chain, 0, 1, 6, stop()));
+        assert_eq!(first, old);
+        assert_eq!(index.filter_reads(), 6);
+        // Kept under each height's block.
+        for (h, hash) in (1u32..=6).zip(&old) {
+            let block = chain.get_block_hash_by_height(h).unwrap().to_byte_array();
+            assert_eq!(index.hashes.lock().get(&block), Some(hash), "height {h}");
+        }
+        let second = hashes_of(cfheaders(&checked, &chain, 0, 1, 6, stop()));
+        assert_eq!(second, old);
+        assert_eq!(index.filter_reads(), 6, "no filter read the second time");
+        drop(alive);
+    }
+
+    /// A stored hash is what is sent, not the filter's: the reply does not
+    /// depend on the filter at all once the hash is there.
+    #[test]
+    fn cfheaders_sends_the_stored_hash() {
+        let chain = chain(2);
+        let index = Arc::new(KeepsHashes::default());
+        let b2 = chain.get_block_hash_by_height(2).unwrap().to_byte_array();
+        index.hashes.lock().insert(b2, [0xee; 32]);
+        let (_alive, gone) = watch::channel(());
+        let checked = CheckedIndex {
+            index: index.clone(),
+            gone,
+            ancestry: Default::default(),
+        };
+        let got = hashes_of(cfheaders(&checked, &chain, 0, 1, 2, stop()));
+        assert_eq!(got[1], [0xee; 32]);
+        assert_eq!(index.filter_reads(), 1, "only height 1's filter is read");
+    }
+
+    /// The same against the index over a store: rows written before filter
+    /// hashes were stored (no hash rows) give the `cfheaders` they always
+    /// did, and leave a hash row for each block, after which the filters
+    /// are not read: overwritten, the reply does not change.
+    #[test]
+    fn an_index_without_hash_rows_is_backfilled_on_first_use() {
+        use crate::index::filter::RocksFilterIndex;
+        use crate::storage::db::InMemoryStore;
+        use crate::storage::{Store, StoreBatch};
+        use node_filter_index::{FilterHeaderRow, FilterIndexConfig, FilterKey, FilterRow};
+        let chain = chain(4);
+        let store = Arc::new(InMemoryStore::new());
+        let write = |filter_of: &dyn Fn(u32) -> Vec<u8>| {
+            let mut batch = StoreBatch::default();
+            for height in 0..=4 {
+                let key = FilterKey {
+                    filter_type: 0,
+                    height,
+                };
+                batch.filter_puts.push(FilterRow {
+                    key,
+                    filter: filter_of(height),
+                });
+                batch.filter_header_puts.push(FilterHeaderRow {
+                    key,
+                    header: [height as u8; 32],
+                });
+            }
+            store.write_batch(batch).unwrap();
+        };
+        write(&|h| vec![h as u8; 10 + h as usize]);
+        store.mark_block_filter_index_complete().unwrap();
+        let index = Arc::new(RocksFilterIndex::new(
+            store.clone(),
+            FilterIndexConfig {
+                enabled: true,
+                peer_serve: true,
+            },
+        ));
+        let (_alive, gone) = watch::channel(());
+        let checked = CheckedIndex {
+            index,
+            gone,
+            ancestry: Default::default(),
+        };
+        let old: Vec<[u8; 32]> = (1u32..=4)
+            .map(|h| bitcoin::hashes::sha256d::Hash::hash(&vec![h as u8; 10 + h as usize]))
+            .map(|h| h.to_byte_array())
+            .collect();
+        assert_eq!(hashes_of(cfheaders(&checked, &chain, 0, 1, 4, stop())), old);
+        for (h, hash) in (1u32..=4).zip(&old) {
+            let block = chain.get_block_hash_by_height(h).unwrap().to_byte_array();
+            assert_eq!(store.get_filter_digest(0, &block).as_ref(), Some(hash));
+        }
+        write(&|_| b"not the filter".to_vec());
+        assert_eq!(hashes_of(cfheaders(&checked, &chain, 0, 1, 4, stop())), old);
+    }
+
     /// A read in progress stops at its next row once the peer has gone.
     #[test]
     fn no_rows_are_read_for_a_peer_that_has_gone() {
         let (index, alive) = checked(Rows);
-        assert!(cfheaders(&index, 0, 1, 2, stop()).is_some());
+        assert!(cfheaders(&index, &chain(2), 0, 1, 2, stop()).is_some());
         drop(alive);
-        assert!(cfheaders(&index, 0, 1, 2, stop()).is_none());
+        assert!(cfheaders(&index, &chain(2), 0, 1, 2, stop()).is_none());
         assert!(index.header_at(0, 1).is_none());
     }
 
@@ -865,7 +1119,8 @@ mod tests {
     /// SHA-256 of each filter in it, as BIP 157 defines them.
     #[test]
     fn cfheaders_carries_the_previous_header_and_each_filter_hash() {
-        let Some(NetworkMessage::CFHeaders(h)) = cfheaders(&checked(Rows).0, 0, 3, 6, stop())
+        let Some(NetworkMessage::CFHeaders(h)) =
+            cfheaders(&checked(Rows).0, &chain(6), 0, 3, 6, stop())
         else {
             panic!("a reply");
         };
@@ -884,7 +1139,8 @@ mod tests {
     /// From the genesis block the previous header is all zeros.
     #[test]
     fn cfheaders_from_genesis_starts_from_zero() {
-        let Some(NetworkMessage::CFHeaders(h)) = cfheaders(&checked(Rows).0, 0, 0, 0, stop())
+        let Some(NetworkMessage::CFHeaders(h)) =
+            cfheaders(&checked(Rows).0, &chain(0), 0, 0, 0, stop())
         else {
             panic!("a reply");
         };
@@ -895,7 +1151,7 @@ mod tests {
     /// A row missing from the index sends nothing rather than a short reply.
     #[test]
     fn a_missing_row_sends_no_cfheaders_or_cfcheckpt() {
-        assert!(cfheaders(&checked(MissingFrom(5)).0, 0, 1, 9, stop()).is_none());
+        assert!(cfheaders(&checked(MissingFrom(5)).0, &chain(9), 0, 1, 9, stop()).is_none());
         assert!(cfcheckpt(&checked(MissingFrom(1500)).0, 0, 2500, stop()).is_none());
     }
 

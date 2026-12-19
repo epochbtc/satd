@@ -26,7 +26,7 @@ disconnect during a reorg, so no tombstone debt accumulates over time.
 | `sp_tweaks` | BIP 352 tweaks, one row per block from taproot activation | `height` | 73 B/eligible tx | ~13 GB | ~13 GB |
 | `coins` | the live UTXO set | `txid[32] ‖ vout` | ~29 B varint | ~10 GB | ~10 GB |
 | `block_index` | header and status per block | `block_hash[32]` | ~100 B | ~120 MB | ~120 MB |
-| `block_filter` / `_header` | BIP 158 compact filters | `type ‖ height` | ~30 KB / 37 B | ~30 GB | ~30 GB |
+| `block_filter` / `_header` | BIP 158 compact filters, and in `_header` each filter's hash for `getcfheaders` | `type ‖ height`; hashes `D ‖ type ‖ block_hash[32]` | ~30 KB / 37 B + 66 B | ~30 GB | ~30 GB |
 | **total** | | | | **~826 GB** | **~449 GB** |
 
 **Read the two columns differently.** *Before* is measured: the per-CF SST

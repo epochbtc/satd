@@ -16,6 +16,10 @@ use node_index::SpendingRef;
 type FilterByHash =
     parking_lot::RwLock<std::collections::HashMap<(u8, [u8; 32]), (Vec<u8>, [u8; 32])>>;
 
+/// Filter hashes by filter type and block hash.
+#[cfg(feature = "block-filter-index")]
+type FilterDigests = std::collections::HashMap<(u8, [u8; 32]), [u8; 32]>;
+
 /// In-memory storage backend for testing.
 pub struct InMemoryStore {
     /// Counts `flush_durable` calls. Shared (`Arc`) so tests can keep a
@@ -55,6 +59,9 @@ pub struct InMemoryStore {
     /// Disconnected blocks' filter rows by `(filter_type, block_hash)`.
     #[cfg(feature = "block-filter-index")]
     filter_by_hash: FilterByHash,
+    /// Filter hashes by `(filter_type, block_hash)`.
+    #[cfg(feature = "block-filter-index")]
+    filter_digest: parking_lot::RwLock<FilterDigests>,
     #[cfg(feature = "block-filter-index")]
     filter_complete: parking_lot::RwLock<bool>,
     #[cfg(feature = "block-filter-index")]
@@ -115,6 +122,8 @@ impl InMemoryStore {
             filter: parking_lot::RwLock::new(std::collections::HashMap::new()),
             #[cfg(feature = "block-filter-index")]
             filter_header: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            #[cfg(feature = "block-filter-index")]
+            filter_digest: parking_lot::RwLock::new(std::collections::HashMap::new()),
             #[cfg(feature = "block-filter-index")]
             filter_by_hash: Default::default(),
             // Match the RocksDb default: tests that drive the filter index
@@ -311,6 +320,12 @@ impl Store for InMemoryStore {
                 let mut fb = self.filter_by_hash.write();
                 for row in batch.filter_hash_puts {
                     fb.insert((row.filter_type, row.block_hash), (row.filter, row.header));
+                }
+            }
+            if !batch.filter_digest_puts.is_empty() {
+                let mut fd = self.filter_digest.write();
+                for row in batch.filter_digest_puts {
+                    fd.insert((row.filter_type, row.block_hash), row.filter_hash);
                 }
             }
             if !batch.filter_removes.is_empty() {
@@ -561,6 +576,7 @@ impl Store for InMemoryStore {
             self.filter.write().clear();
             self.filter_header.write().clear();
             self.filter_by_hash.write().clear();
+            self.filter_digest.write().clear();
             *self.filter_complete.write() = true;
         }
         *self.tip.write() = None;
@@ -584,6 +600,7 @@ impl Store for InMemoryStore {
             self.filter.write().clear();
             self.filter_header.write().clear();
             self.filter_by_hash.write().clear();
+            self.filter_digest.write().clear();
             *self.filter_complete.write() = true;
         }
         *self.tip.write() = None;
@@ -848,6 +865,26 @@ impl Store for InMemoryStore {
             .read()
             .get(&(filter_type, *block_hash))
             .cloned()
+    }
+
+    #[cfg(feature = "block-filter-index")]
+    fn get_filter_digest(&self, filter_type: u8, block_hash: &[u8; 32]) -> Option<[u8; 32]> {
+        self.filter_digest
+            .read()
+            .get(&(filter_type, *block_hash))
+            .copied()
+    }
+
+    #[cfg(feature = "block-filter-index")]
+    fn put_filter_digests(
+        &self,
+        rows: &[node_filter_index::FilterDigestRow],
+    ) -> Result<(), StoreError> {
+        let mut fd = self.filter_digest.write();
+        for row in rows {
+            fd.insert((row.filter_type, row.block_hash), row.filter_hash);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "block-filter-index")]

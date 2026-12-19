@@ -9,7 +9,7 @@
 //! filter data would let a downstream client miss outputs and treat
 //! addresses as silent on-chain.
 
-use crate::types::{FilterAndHeader, IndexError};
+use crate::types::{FilterAndHeader, FilterDigestRow, IndexError};
 
 pub trait FilterIndex: Send + Sync {
     /// Get the filter blob for a block at `height`. `filter_type` must
@@ -50,6 +50,27 @@ pub trait FilterIndex: Send + Sync {
     ) -> Result<Option<FilterAndHeader>, IndexError> {
         let _ = (filter_type, block_hash);
         Ok(None)
+    }
+
+    /// The double SHA-256 of `block_hash`'s filter, when the index holds
+    /// it ([`crate::keys::DIGEST_KEY_TAG`]). `Ok(None)` when it does not:
+    /// hash the filter instead, and give the result to
+    /// [`Self::store_filter_hashes`].
+    fn filter_hash(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>, IndexError> {
+        let _ = (filter_type, block_hash);
+        Ok(None)
+    }
+
+    /// Keep filter hashes a reader computed, for rows indexed before the
+    /// hashes were stored. Each must be the hash of the filter of the block
+    /// it names.
+    fn store_filter_hashes(&self, rows: &[FilterDigestRow]) -> Result<(), IndexError> {
+        let _ = rows;
+        Ok(())
     }
 
     /// Completeness gate. Both the RPC and the P2P handler arms check

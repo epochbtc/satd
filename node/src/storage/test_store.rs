@@ -611,6 +611,17 @@ impl Store for ControllableStore {
         self.inner.get_filter_by_hash(filter_type, block_hash)
     }
     #[cfg(feature = "block-filter-index")]
+    fn get_filter_digest(&self, filter_type: u8, block_hash: &[u8; 32]) -> Option<[u8; 32]> {
+        self.inner.get_filter_digest(filter_type, block_hash)
+    }
+    #[cfg(feature = "block-filter-index")]
+    fn put_filter_digests(
+        &self,
+        rows: &[node_filter_index::FilterDigestRow],
+    ) -> Result<(), StoreError> {
+        self.inner.put_filter_digests(rows)
+    }
+    #[cfg(feature = "block-filter-index")]
     fn block_filter_index_complete(&self) -> bool {
         self.inner.block_filter_index_complete()
     }

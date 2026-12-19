@@ -55,6 +55,36 @@ pub fn encode_filter_hash_key(filter_type: u8, block_hash: &[u8; 32]) -> [u8; FI
     out
 }
 
+/// First byte of a filter-hash row, `DIGEST_KEY_TAG || filter_type[1] ||
+/// block_hash[32]`, in `cf_filter_header`: the 32-byte double SHA-256 of
+/// the block's filter, which is what `getcfheaders` sends for it. Core keeps
+/// it next to the header (`DBVal{hash, header, pos}`,
+/// `index/blockfilterindex.cpp`); here it has a row of its own, so the
+/// 32-byte header rows older releases read are left as they are, and a
+/// datadir that holds these rows opens and serves on any release.
+///
+/// Keyed by block hash, not height: a block's filter is fixed by the block
+/// and its ancestry, so the row never goes stale, whatever a reorg or an
+/// older release does to the height rows, and is never removed. Rows are
+/// written as blocks connect, and for blocks indexed before they existed,
+/// the first time a `getcfheaders` reads the filter.
+///
+/// Neither a filter type nor [`HASH_KEY_TAG`], so the key shapes never meet.
+pub const DIGEST_KEY_TAG: u8 = b'D';
+
+/// The key of `block_hash`'s filter-hash row for `filter_type`.
+#[inline]
+pub fn encode_filter_digest_key(
+    filter_type: u8,
+    block_hash: &[u8; 32],
+) -> [u8; FILTER_HASH_KEY_LEN] {
+    let mut out = [0u8; FILTER_HASH_KEY_LEN];
+    out[0] = DIGEST_KEY_TAG;
+    out[1] = filter_type;
+    out[2..].copy_from_slice(block_hash);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FilterKey {
     pub filter_type: u8,
@@ -153,6 +183,22 @@ mod tests {
         assert_eq!(k[1], FILTER_TYPE_BASIC);
         assert_eq!(&k[2..], &hash);
         // Not decodable as a height key, and after every basic height key.
+        assert!(decode_filter_key(&k).is_none());
+        let top = encode_filter_key(&FilterKey {
+            filter_type: FILTER_TYPE_BASIC,
+            height: u32::MAX,
+        });
+        assert!(k.as_slice() > top.as_slice());
+    }
+
+    #[test]
+    fn digest_keys_never_meet_the_other_key_shapes() {
+        let hash = [0xabu8; 32];
+        let k = encode_filter_digest_key(FILTER_TYPE_BASIC, &hash);
+        assert_eq!(k[0], DIGEST_KEY_TAG);
+        assert_eq!(k[1], FILTER_TYPE_BASIC);
+        assert_eq!(&k[2..], &hash);
+        assert_ne!(k, encode_filter_hash_key(FILTER_TYPE_BASIC, &hash));
         assert!(decode_filter_key(&k).is_none());
         let top = encode_filter_key(&FilterKey {
             filter_type: FILTER_TYPE_BASIC,

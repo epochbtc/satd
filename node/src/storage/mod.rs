@@ -207,6 +207,11 @@ pub struct StoreBatch {
     /// are fixed by the block and its ancestry.
     #[cfg(feature = "block-filter-index")]
     pub filter_hash_puts: Vec<node_filter_index::FilterHashRow>,
+    /// Each new filter's hash, under its block's hash
+    /// (`node_filter_index::DIGEST_KEY_TAG`), written beside the filter so
+    /// `getcfheaders` need not read and hash it. Never removed.
+    #[cfg(feature = "block-filter-index")]
+    pub filter_digest_puts: Vec<node_filter_index::FilterDigestRow>,
     /// Persist a filter-index backfill cursor advance atomically with
     /// the filter rows it describes. `None` for non-backfill writes.
     /// Mirrors `backfill_cursor_advance` for the address-index family.
@@ -309,7 +314,8 @@ impl StoreBatch {
         let filter_rows = self.filter_puts.len()
             + self.filter_header_puts.len()
             + self.filter_removes.len()
-            + self.filter_hash_puts.len();
+            + self.filter_hash_puts.len()
+            + self.filter_digest_puts.len();
         #[cfg(not(feature = "block-filter-index"))]
         let filter_rows = 0;
         self.block_index_puts.len()
@@ -531,6 +537,8 @@ impl StoreBatch {
             // Hash-keyed rows are never removed, and two for one block
             // carry the same bytes.
             self.filter_hash_puts.extend(other.filter_hash_puts);
+            // So are filter-hash rows.
+            self.filter_digest_puts.extend(other.filter_digest_puts);
 
             // Filter-index backfill cursor advance: incoming wins.
             // Same shape as the address-index advance — the runner emits
@@ -1365,6 +1373,26 @@ pub trait Store: Send + Sync {
         _block_hash: &[u8; 32],
     ) -> Option<(Vec<u8>, [u8; 32])> {
         None
+    }
+
+    /// The double SHA-256 of `block_hash`'s filter, when stored
+    /// (`StoreBatch::filter_digest_puts`, [`Self::put_filter_digests`]).
+    /// Default: `None`.
+    #[cfg(feature = "block-filter-index")]
+    fn get_filter_digest(&self, _filter_type: u8, _block_hash: &[u8; 32]) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Store filter hashes outside a block's batch: those a reader computed
+    /// for blocks indexed before the hashes were stored. Each row is fixed
+    /// by its block, so it needs no chainstate to go with it. Default: keeps
+    /// nothing, and readers go on hashing the filter.
+    #[cfg(feature = "block-filter-index")]
+    fn put_filter_digests(
+        &self,
+        _rows: &[node_filter_index::FilterDigestRow],
+    ) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// True when the BIP 158 filter index is fully populated for the

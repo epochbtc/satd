@@ -2326,8 +2326,11 @@ impl RocksDbStore {
                 || !batch.filter_header_puts.is_empty()
                 || !batch.filter_removes.is_empty()
                 || !batch.filter_hash_puts.is_empty()
+                || !batch.filter_digest_puts.is_empty()
             {
-                use node_filter_index::{encode_filter_hash_key, encode_filter_key};
+                use node_filter_index::{
+                    encode_filter_digest_key, encode_filter_hash_key, encode_filter_key,
+                };
                 let cf_f = self.cf(CF_FILTER);
                 let cf_fh = self.cf(CF_FILTER_HEADER);
                 // A disconnected block's rows under its hash, in the same
@@ -2338,6 +2341,13 @@ impl RocksDbStore {
                     let key = encode_filter_hash_key(row.filter_type, &row.block_hash);
                     wb.put_cf(&cf_f, key, &row.filter);
                     wb.put_cf(&cf_fh, key, row.header);
+                }
+                // Filter hashes, under their own key shape beside the
+                // 32-byte header rows, which keep their value as older
+                // releases read it.
+                for row in &batch.filter_digest_puts {
+                    let key = encode_filter_digest_key(row.filter_type, &row.block_hash);
+                    wb.put_cf(&cf_fh, key, row.filter_hash);
                 }
                 let mut max_height: Option<u32> = None;
                 for row in &batch.filter_puts {
@@ -3571,6 +3581,40 @@ impl Store for RocksDbStore {
     }
 
     #[cfg(feature = "block-filter-index")]
+    fn get_filter_digest(&self, filter_type: u8, block_hash: &[u8; 32]) -> Option<[u8; 32]> {
+        let key = node_filter_index::encode_filter_digest_key(filter_type, block_hash);
+        let v = self
+            .db
+            .get_pinned_cf(&self.cf(CF_FILTER_HEADER), key)
+            .ok()
+            .flatten()?;
+        v.as_ref().try_into().ok()
+    }
+
+    #[cfg(feature = "block-filter-index")]
+    fn put_filter_digests(
+        &self,
+        rows: &[node_filter_index::FilterDigestRow],
+    ) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // A family being dropped and created again (`-reindex`): there is
+        // nothing to keep the rows in.
+        let Some(cf) = self.db.cf_handle(CF_FILTER_HEADER) else {
+            return Ok(());
+        };
+        let mut wb = WriteBatch::default();
+        for row in rows {
+            let key = node_filter_index::encode_filter_digest_key(row.filter_type, &row.block_hash);
+            wb.put_cf(&cf, key, row.filter_hash);
+        }
+        self.db
+            .write(wb)
+            .map_err(|e| StoreError::Database(format!("write filter hashes: {e}")))
+    }
+
+    #[cfg(feature = "block-filter-index")]
     fn block_filter_index_complete(&self) -> bool {
         // Default false when the marker is missing — under-claim
         // rather than over-claim. Same convention as
@@ -4152,6 +4196,68 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RocksDbStore::open(dir.path(), txindex, 16, false, -1).unwrap();
         (store, dir)
+    }
+
+    /// Filter hashes go in rows of their own beside the header rows, which
+    /// keep the 32-byte value every release reads; a hash row is not taken
+    /// for a disconnected block's rows; and the rows outlast a reopen,
+    /// whether written with a block's batch or afterwards.
+    #[cfg(feature = "block-filter-index")]
+    #[test]
+    fn filter_hashes_sit_beside_the_rows_older_releases_read() {
+        use node_filter_index::{FilterDigestRow, FilterHeaderRow, FilterKey, FilterRow};
+        let dir = tempfile::tempdir().unwrap();
+        let (with_block, later) = ([0x11; 32], [0x22; 32]);
+        {
+            let store = RocksDbStore::open(dir.path(), false, 16, false, -1).unwrap();
+            let key = FilterKey {
+                filter_type: 0,
+                height: 5,
+            };
+            let mut batch = StoreBatch::default();
+            batch.filter_puts.push(FilterRow {
+                key,
+                filter: vec![1, 2, 3],
+            });
+            batch.filter_header_puts.push(FilterHeaderRow {
+                key,
+                header: [0x5a; 32],
+            });
+            batch.filter_digest_puts.push(FilterDigestRow {
+                filter_type: 0,
+                block_hash: with_block,
+                filter_hash: [0xaa; 32],
+            });
+            store.write_batch(batch).unwrap();
+            store
+                .put_filter_digests(&[FilterDigestRow {
+                    filter_type: 0,
+                    block_hash: later,
+                    filter_hash: [0xbb; 32],
+                }])
+                .unwrap();
+        }
+        let store = RocksDbStore::open(dir.path(), false, 16, false, -1).unwrap();
+        assert_eq!(store.get_filter_digest(0, &with_block), Some([0xaa; 32]));
+        assert_eq!(store.get_filter_digest(0, &later), Some([0xbb; 32]));
+        assert_eq!(store.get_filter_digest(0, &[0x33; 32]), None);
+        // The header row, as an older release reads it: 32 bytes under the
+        // height key.
+        let raw = store
+            .db
+            .get_cf(
+                &store.cf(CF_FILTER_HEADER),
+                node_filter_index::encode_filter_key(&FilterKey {
+                    filter_type: 0,
+                    height: 5,
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw, vec![0x5a; 32]);
+        assert_eq!(store.get_filter_header(0, 5), Some([0x5a; 32]));
+        assert_eq!(store.get_filter(0, 5), Some(vec![1, 2, 3]));
+        assert_eq!(store.get_filter_by_hash(0, &with_block), None);
     }
 
     /// An undo row that is there but does not decode is an error from
