@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 
 use crate::chain::Chain;
@@ -103,7 +103,8 @@ pub fn prefetch_block(
     _assumevalid: bool,
     primary_engine: PrimaryEngine,
     chain: Chain,
-    cancel: &AtomicBool,
+    verify_pool: &VerifyPool,
+    cancel: &Arc<AtomicBool>,
 ) -> Option<PreprocessedBlock> {
     // 1. Get block hash and entry. During a chainstate reindex the chain to
     //    replay comes from the plan, not the height→hash index (see
@@ -242,8 +243,10 @@ pub fn prefetch_block(
     // necessarily the same data the prefetch worker used). Shadow dispatch
     // is handled separately by the connect thread via dispatch_shadow().
     //
-    // Uses std::thread::scope (not rayon) to avoid deadlock risk with the
-    // connect thread's rayon pool.
+    // Runs on the prefetcher's shared `VerifyPool` (not rayon, to avoid
+    // deadlock risk with the connect thread's rayon pool), so all workers
+    // together verify on at most the pool's thread count (#1218).
+    let block = Arc::new(block);
     let script_verified_txs: HashSet<usize> = {
         let mut spec_coins: HashMap<(usize, usize), Coin> = HashMap::new();
         for ((tx_idx, input_idx, _), coin_opt) in input_keys.into_iter().zip(coins) {
@@ -252,7 +255,7 @@ pub fn prefetch_block(
             }
         }
 
-        let verifiable: Vec<(usize, &Transaction, Vec<TxOut>)> = block
+        let verifiable: Vec<(usize, Vec<TxOut>)> = block
             .txdata
             .iter()
             .enumerate()
@@ -270,18 +273,23 @@ pub fn prefetch_block(
                         script_pubkey: coin.script_pubkey.clone(),
                     });
                 }
-                Some((tx_idx, tx, prev_outputs))
+                Some((tx_idx, prev_outputs))
             })
             .collect();
 
         verify_speculatively(
-            &verifiable,
+            verify_pool,
+            &block,
+            verifiable,
             primary_engine,
             chain,
             ScriptContext::block(height, hash),
             cancel,
         )
     };
+    // The pool drops its references before the call returns, so this does
+    // not copy the block.
+    let block = Arc::unwrap_or_clone(block);
 
     Some(PreprocessedBlock {
         height,
@@ -299,58 +307,193 @@ pub fn prefetch_block(
     })
 }
 
-/// Verify `verifiable`'s scripts in parallel and return the indexes of the
-/// transactions that passed. A transaction not reached before `cancel` is set
-/// is left out, as a failed one is: the connect thread verifies whatever is
-/// missing from the set, so leaving one out costs time, never correctness.
+/// Verify `verifiable`'s scripts on the shared pool and return the indexes of
+/// the transactions that passed. Each entry is a transaction's index in
+/// `block` and the outputs it spends. A transaction not reached before
+/// `cancel` is set is left out, as a failed one is: the connect thread
+/// verifies whatever is missing from the set, so leaving one out costs time,
+/// never correctness.
 fn verify_speculatively(
-    verifiable: &[(usize, &Transaction, Vec<TxOut>)],
+    pool: &VerifyPool,
+    block: &Arc<Block>,
+    verifiable: Vec<(usize, Vec<TxOut>)>,
     primary_engine: PrimaryEngine,
     chain: Chain,
     at: ScriptContext,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> HashSet<usize> {
-    if verifiable.is_empty() {
-        return HashSet::new();
-    }
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4);
-    let chunk_size = verifiable.len().div_ceil(num_threads);
-    let mut verified = HashSet::new();
     // Use whichever concrete engine the user configured as primary.
     // Prefetch's "OK" result causes the connect thread to skip its
     // own primary verify, so this engine must match the user's
     // authoritative choice — otherwise we'd covertly promote the
     // other engine to authoritative for pre-verified txs.
-    std::thread::scope(|s| {
-        let handles: Vec<_> = verifiable
-            .chunks(chunk_size)
-            .map(|chunk| {
-                s.spawn(move || {
-                    chunk
-                        .iter()
-                        .filter(|(_, tx, prev_outputs)| {
-                            !cancel.load(Ordering::Relaxed)
-                                && match primary_engine {
-                                    PrimaryEngine::Cpp => ConsensusVerifier::new(chain)
-                                        .verify_transaction(tx, prev_outputs, at)
-                                        .is_ok(),
-                                    PrimaryEngine::Rust => RustVerifier::new(chain)
-                                        .verify_transaction(tx, prev_outputs, at)
-                                        .is_ok(),
-                                }
-                        })
-                        .map(|(tx_idx, _, _)| *tx_idx)
-                        .collect::<Vec<_>>()
-                })
+    let verify: VerifyFn = Arc::new(move |tx, prev_outputs| match primary_engine {
+        PrimaryEngine::Cpp => ConsensusVerifier::new(chain)
+            .verify_transaction(tx, prev_outputs, at)
+            .is_ok(),
+        PrimaryEngine::Rust => RustVerifier::new(chain)
+            .verify_transaction(tx, prev_outputs, at)
+            .is_ok(),
+    });
+    pool.verify(block, verifiable, verify, cancel)
+}
+
+/// Verifies one transaction against the outputs it spends; `true` if it passes.
+pub type VerifyFn = Arc<dyn Fn(&Transaction, &[TxOut]) -> bool + Send + Sync>;
+
+/// Threads in the shared verify pool on a machine with `cpus` CPUs: half of
+/// them, so the connect thread's verification keeps the rest.
+fn verify_pool_size(cpus: usize) -> usize {
+    (cpus / 2).max(1)
+}
+
+/// The script-verification threads every prefetch worker shares (#1218).
+///
+/// Each worker used to verify its block on up to eight threads of its own,
+/// so `-prefetchworkers` workers could run eight times that many verify
+/// threads at once and starve the connect thread, which verifies the block
+/// at the tip. Workers now hand their blocks to this pool, and a pool thread
+/// verifies one transaction at a time, so prefetch verifies at most `size`
+/// transactions at once however many workers there are.
+pub struct VerifyPool {
+    jobs: crossbeam_channel::Sender<Arc<BlockJob>>,
+    size: usize,
+}
+
+/// One block's verification, shared by the pool threads working on it.
+struct BlockJob {
+    block: Arc<Block>,
+    items: Vec<(usize, Vec<TxOut>)>,
+    /// The next entry of `items` to claim.
+    next: AtomicUsize,
+    verified: parking_lot::Mutex<Vec<usize>>,
+    verify: VerifyFn,
+    cancel: Arc<AtomicBool>,
+    done: Arc<JobDone>,
+}
+
+/// Counts the pool threads still working on a job; the submitter waits for
+/// zero. Kept apart from `BlockJob` so a thread drops its reference to the
+/// block before it reports, and the submitter gets the block back uncopied.
+struct JobDone {
+    pending: parking_lot::Mutex<usize>,
+    cv: parking_lot::Condvar,
+}
+
+impl JobDone {
+    fn finish_one(&self) {
+        let mut pending = self.pending.lock();
+        *pending -= 1;
+        if *pending == 0 {
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// Reports a pool thread's share of a job as finished when dropped, so a
+/// verifier that panics cannot leave the submitter waiting forever.
+struct FinishGuard(Arc<JobDone>);
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.finish_one();
+    }
+}
+
+impl VerifyPool {
+    /// Start a pool of `size` threads (at least one). The threads exit once
+    /// the pool is dropped and the jobs in hand are done; the handles are
+    /// for joining them.
+    pub fn spawn(size: usize) -> (Arc<Self>, Vec<thread::JoinHandle<()>>) {
+        let size = size.max(1);
+        let (jobs, rx) = crossbeam_channel::unbounded::<Arc<BlockJob>>();
+        let handles = (0..size)
+            .map(|n| {
+                let rx = rx.clone();
+                thread::Builder::new()
+                    .name(format!("prefetch-verify-{n}"))
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            let _finish = FinishGuard(job.done.clone());
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job.run()
+                            }));
+                            // Drop the block before reporting (see `JobDone`).
+                            drop(job);
+                        }
+                    })
+                    .expect("failed to spawn prefetch verify thread")
             })
             .collect();
-        for h in handles {
-            verified.extend(h.join().unwrap());
+        (Arc::new(Self { jobs, size }), handles)
+    }
+
+    /// The pool's thread count: the most transactions it verifies at once.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Verify `items` (transaction index in `block`, spent outputs) with
+    /// `verify` and return the indexes that passed. Blocks until the pool
+    /// threads are done with the job and have dropped their references to
+    /// `block`.
+    fn verify(
+        &self,
+        block: &Arc<Block>,
+        items: Vec<(usize, Vec<TxOut>)>,
+        verify: VerifyFn,
+        cancel: &Arc<AtomicBool>,
+    ) -> HashSet<usize> {
+        if items.is_empty() {
+            return HashSet::new();
         }
-    });
-    verified
+        // Hand the job to as many threads as can share it: each claims
+        // transactions one at a time until none are left.
+        let shares = self.size.min(items.len());
+        let done = Arc::new(JobDone {
+            pending: parking_lot::Mutex::new(shares),
+            cv: parking_lot::Condvar::new(),
+        });
+        let job = Arc::new(BlockJob {
+            block: block.clone(),
+            items,
+            next: AtomicUsize::new(0),
+            verified: parking_lot::Mutex::new(Vec::new()),
+            verify,
+            cancel: cancel.clone(),
+            done: done.clone(),
+        });
+        for _ in 0..shares {
+            if self.jobs.send(job.clone()).is_err() {
+                // No pool thread is left to take it.
+                done.finish_one();
+            }
+        }
+        {
+            let mut pending = done.pending.lock();
+            while *pending > 0 {
+                done.cv.wait(&mut pending);
+            }
+        }
+        job.verified.lock().drain(..).collect()
+    }
+}
+
+impl BlockJob {
+    fn run(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some((tx_idx, prev_outputs)) = self.items.get(i) else {
+                return;
+            };
+            if self.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if (self.verify)(&self.block.txdata[*tx_idx], prev_outputs) {
+                self.verified.lock().push(*tx_idx);
+            }
+        }
+    }
 }
 
 /// Handle returned by `start_prefetcher` to control the background pipeline.
@@ -427,7 +570,17 @@ pub fn start_prefetcher(
     // Work dispatch channel
     let (work_tx, work_rx) = bounded::<u32>(lookahead * 2);
 
-    let mut workers = Vec::with_capacity(num_workers + 1);
+    // One verify pool for every worker, sized to half the CPUs, so prefetch
+    // leaves cores for the connect thread's own verification however many
+    // workers there are (#1218). Its threads join last in `stop`: they exit
+    // once the workers holding the pool have.
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let verify_threads = verify_pool_size(cpus);
+    let (verify_pool, verify_handles) = VerifyPool::spawn(verify_threads);
+
+    let mut workers = Vec::with_capacity(num_workers + 1 + verify_handles.len());
 
     // Spawn worker threads — process heights, insert into shared buffer.
     // Threads are named so /proc/self/task dumps from the stall watchdog
@@ -439,6 +592,7 @@ pub fn start_prefetcher(
         let w_shutdown = shutdown.clone();
         let w_buffer = buffer.clone();
         let w_plan = plan.clone();
+        let w_pool = verify_pool.clone();
 
         workers.push(
             thread::Builder::new()
@@ -456,6 +610,7 @@ pub fn start_prefetcher(
                                     assumevalid,
                                     primary_engine,
                                     chain,
+                                    &w_pool,
                                     &w_shutdown,
                                 ) {
                                     w_buffer.lock().insert(height, pre);
@@ -516,6 +671,8 @@ pub fn start_prefetcher(
             })
             .expect("failed to spawn prefetch-dispatch thread"),
     );
+    drop(verify_pool);
+    workers.extend(verify_handles);
 
     PrefetchHandle {
         shutdown,
@@ -593,13 +750,19 @@ mod tests {
             value: bitcoin::Amount::from_sat(2_000),
             script_pubkey: bitcoin::ScriptBuf::from(vec![0x51]),
         }];
-        let verifiable = vec![(1usize, &tx, spent)];
+        let mut block = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
+        block.txdata.push(tx);
+        let block = Arc::new(block);
+        let verifiable = || vec![(1usize, spent.clone())];
         let network = crate::chain::Chain::Regtest;
+        let (pool, _threads) = VerifyPool::spawn(2);
 
-        let running = AtomicBool::new(false);
+        let running = Arc::new(AtomicBool::new(false));
         assert_eq!(
             verify_speculatively(
-                &verifiable,
+                &pool,
+                &block,
+                verifiable(),
                 PrimaryEngine::Rust,
                 network,
                 ScriptContext::unmined(1),
@@ -608,10 +771,12 @@ mod tests {
             HashSet::from([1]),
             "fixture: the transaction must verify when not cancelled"
         );
-        let stopped = AtomicBool::new(true);
+        let stopped = Arc::new(AtomicBool::new(true));
         assert!(
             verify_speculatively(
-                &verifiable,
+                &pool,
+                &block,
+                verifiable(),
                 PrimaryEngine::Rust,
                 network,
                 ScriptContext::unmined(1),
@@ -619,6 +784,128 @@ mod tests {
             )
             .is_empty(),
             "a cancelled verification must verify nothing"
+        );
+    }
+
+    /// A block of `n` transactions; transaction `i` carries `i` as its
+    /// lock time so an injected verifier can tell them apart.
+    fn numbered_block(n: u32) -> Block {
+        let mut block = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
+        block.txdata = (0..n)
+            .map(|i| Transaction {
+                version: bitcoin::transaction::Version::ONE,
+                lock_time: bitcoin::absolute::LockTime::from_consensus(i),
+                input: vec![],
+                output: vec![],
+            })
+            .collect();
+        block
+    }
+
+    #[test]
+    fn the_verify_pool_leaves_half_the_cpus_to_the_connect_thread() {
+        assert_eq!(verify_pool_size(1), 1);
+        assert_eq!(verify_pool_size(2), 1);
+        assert_eq!(verify_pool_size(3), 1);
+        assert_eq!(verify_pool_size(32), 16);
+    }
+
+    /// However many workers verify at once, the shared pool runs at most
+    /// its size in verifications at a time, so prefetch cannot crowd out the
+    /// connect thread (#1218). Each of 16 workers verifies 12 blocks of 40
+    /// transactions on a pool of 3; the injected verifier records how many
+    /// calls overlap. Every block's result is the set the verifier passes.
+    ///
+    /// Perturbation: have `VerifyPool::spawn` start eight threads per unit of
+    /// `size` (the old per-worker fan-out) and the high-water mark exceeds 3.
+    #[test]
+    fn prefetch_verification_never_exceeds_the_pool_size() {
+        const POOL: usize = 3;
+        const WORKERS: usize = 16;
+        const BLOCKS: usize = 12;
+        const TXS: u32 = 40;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let high_water = Arc::new(AtomicUsize::new(0));
+        let verify: VerifyFn = {
+            let in_flight = in_flight.clone();
+            let high_water = high_water.clone();
+            Arc::new(move |tx, _| {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                high_water.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(std::time::Duration::from_micros(200));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                // Every third transaction fails.
+                tx.lock_time.to_consensus_u32() % 3 != 0
+            })
+        };
+        let expected: HashSet<usize> = (1..TXS as usize).filter(|i| i % 3 != 0).collect();
+
+        let (pool, threads) = VerifyPool::spawn(POOL);
+        assert_eq!(pool.size(), POOL);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let pool = pool.clone();
+                let verify = verify.clone();
+                let cancel = cancel.clone();
+                let expected = expected.clone();
+                thread::spawn(move || {
+                    for _ in 0..BLOCKS {
+                        let block = Arc::new(numbered_block(TXS));
+                        // Index 0 stands for the coinbase and is not submitted.
+                        let items = (1..TXS as usize).map(|i| (i, vec![])).collect();
+                        let verified = pool.verify(&block, items, verify.clone(), &cancel);
+                        assert_eq!(
+                            Arc::strong_count(&block),
+                            1,
+                            "the pool must let go of the block"
+                        );
+                        assert_eq!(verified, expected);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().expect("a worker's results were wrong");
+        }
+        let peak = high_water.load(Ordering::SeqCst);
+        assert!(
+            peak <= POOL,
+            "{peak} verifications ran at once on a pool of {POOL}"
+        );
+        assert_eq!(
+            peak, POOL,
+            "fixture: the workers must keep the whole pool busy"
+        );
+
+        // The pool threads exit once the last reference is dropped.
+        drop(verify);
+        drop(pool);
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    /// A verifier that panics costs only the transactions it had not reached:
+    /// the submitter still returns, and the pool keeps working.
+    #[test]
+    fn a_panicking_verifier_does_not_hang_the_submitter() {
+        let (pool, _threads) = VerifyPool::spawn(2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let block = Arc::new(numbered_block(8));
+        let items = || (1..8usize).map(|i| (i, vec![])).collect::<Vec<_>>();
+        let panics: VerifyFn = Arc::new(|tx, _| {
+            assert!(tx.lock_time.to_consensus_u32() != 4, "verifier bug");
+            true
+        });
+        let verified = pool.verify(&block, items(), panics, &cancel);
+        assert!(!verified.contains(&4));
+        let all: VerifyFn = Arc::new(|_, _| true);
+        assert_eq!(
+            pool.verify(&block, items(), all, &cancel),
+            (1..8usize).collect::<HashSet<_>>(),
+            "the pool must still verify after a panic"
         );
     }
 
