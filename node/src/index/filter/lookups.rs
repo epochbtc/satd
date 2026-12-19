@@ -190,6 +190,35 @@ impl FilterIndex for RocksFilterIndex {
         Ok(self.store.get_filter_by_hash(filter_type, block_hash))
     }
 
+    fn filter_hash(
+        &self,
+        filter_type: u8,
+        block_hash: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>, IndexError> {
+        if !self.config.enabled {
+            return Err(IndexError::Disabled);
+        }
+        if filter_type != FILTER_TYPE_BASIC {
+            return Ok(None);
+        }
+        if !self.serving() {
+            return Err(IndexError::Incomplete);
+        }
+        Ok(self.store.get_filter_digest(filter_type, block_hash))
+    }
+
+    fn store_filter_hashes(
+        &self,
+        rows: &[node_filter_index::FilterDigestRow],
+    ) -> Result<(), IndexError> {
+        if !self.config.enabled {
+            return Err(IndexError::Disabled);
+        }
+        self.store
+            .put_filter_digests(rows)
+            .map_err(|e| IndexError::Storage(e.to_string()))
+    }
+
     fn is_complete(&self) -> bool {
         self.config.enabled && self.serving()
     }
@@ -227,9 +256,9 @@ pub fn block_filter(
 }
 
 /// Compute the BIP 158 filter hash (`sha256d(filter_bytes)`) used to
-/// build a filter header. `getcfheaders` recomputes this on the fly
-/// instead of storing a third CF (see plan §"Filter-hash CF for
-/// getcfheaders recompute").
+/// build a filter header and sent in `cfheaders`. Stored for each block
+/// under its hash (`node_filter_index::DIGEST_KEY_TAG`); computed with
+/// this for blocks indexed before that.
 pub fn filter_hash(filter_bytes: &[u8]) -> [u8; 32] {
     bitcoin::hashes::sha256d::Hash::hash(filter_bytes).to_byte_array()
 }

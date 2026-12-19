@@ -732,7 +732,8 @@ impl CoinCache {
         let has_filter_rows = !batch.filter_puts.is_empty()
             || !batch.filter_header_puts.is_empty()
             || !batch.filter_removes.is_empty()
-            || !batch.filter_hash_puts.is_empty();
+            || !batch.filter_hash_puts.is_empty()
+            || !batch.filter_digest_puts.is_empty();
         #[cfg(not(feature = "block-filter-index"))]
         let has_filter_rows = false;
         let has_data = puts > 0
@@ -1388,7 +1389,8 @@ impl CoinCache {
         let has_filter = !batch.filter_puts.is_empty()
             || !batch.filter_header_puts.is_empty()
             || !batch.filter_removes.is_empty()
-            || !batch.filter_hash_puts.is_empty();
+            || !batch.filter_hash_puts.is_empty()
+            || !batch.filter_digest_puts.is_empty();
         #[cfg(not(feature = "block-filter-index"))]
         let has_filter = false;
         let has_non_coin = !batch.block_index_puts.is_empty()
@@ -1490,6 +1492,8 @@ impl CoinCache {
                     filter_removes: batch.filter_removes,
                     #[cfg(feature = "block-filter-index")]
                     filter_hash_puts: batch.filter_hash_puts,
+                    #[cfg(feature = "block-filter-index")]
+                    filter_digest_puts: batch.filter_digest_puts,
                     #[cfg(feature = "block-filter-index")]
                     filter_backfill_cursor_advance: batch.filter_backfill_cursor_advance,
                     sp_tweak_puts: batch.sp_tweak_puts,
@@ -1623,6 +1627,8 @@ impl CoinCache {
                     filter_removes: batch.filter_removes,
                     #[cfg(feature = "block-filter-index")]
                     filter_hash_puts: batch.filter_hash_puts,
+                    #[cfg(feature = "block-filter-index")]
+                    filter_digest_puts: batch.filter_digest_puts,
                     #[cfg(feature = "block-filter-index")]
                     filter_backfill_cursor_advance: batch.filter_backfill_cursor_advance,
                     sp_tweak_puts: batch.sp_tweak_puts,
@@ -2725,6 +2731,31 @@ impl Store for CoinCache {
         }
         drop(pending);
         self.inner.get_filter_by_hash(filter_type, block_hash)
+    }
+
+    #[cfg(feature = "block-filter-index")]
+    fn get_filter_digest(&self, filter_type: u8, block_hash: &[u8; 32]) -> Option<[u8; 32]> {
+        // A row a connect pushed and the cache has not flushed yet. Never
+        // removed, so a pending row and a flushed one agree.
+        let pending = self.pending_batch.lock();
+        if let Some(row) = pending
+            .filter_digest_puts
+            .iter()
+            .rev()
+            .find(|r| r.filter_type == filter_type && r.block_hash == *block_hash)
+        {
+            return Some(row.filter_hash);
+        }
+        drop(pending);
+        self.inner.get_filter_digest(filter_type, block_hash)
+    }
+
+    #[cfg(feature = "block-filter-index")]
+    fn put_filter_digests(
+        &self,
+        rows: &[node_filter_index::FilterDigestRow],
+    ) -> Result<(), StoreError> {
+        self.inner.put_filter_digests(rows)
     }
 
     #[cfg(feature = "block-filter-index")]

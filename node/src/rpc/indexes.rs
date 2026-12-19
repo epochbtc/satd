@@ -816,6 +816,9 @@ fn filter_start_fresh(
         )
         .map_err(|e| (-32603, format!("genesis filter emit: {e}")))?
         {
+            batch
+                .filter_digest_puts
+                .push(filter::filter_digest_row(&tip_hash, &row));
             batch.filter_puts.push(row);
             batch.filter_header_puts.push(header_row);
         }

@@ -55,7 +55,9 @@ use node_filter_index::cursor::BackfillState;
 
 use crate::chain::state::ChainState;
 use crate::index::filter::backfill::{BackfillError, BackfillHandle};
-use crate::index::filter::emit::{GENESIS_PREV_FILTER_HEADER, build_filter_row_pair};
+use crate::index::filter::emit::{
+    GENESIS_PREV_FILTER_HEADER, build_filter_row_pair, filter_digest_row,
+};
 use crate::storage::{FilterBackfillCursorWrite, Store, StoreBatch, WriteMode};
 
 /// Inter-task command from RPC handlers to the supervisor.
@@ -261,6 +263,9 @@ impl BackfillRunner {
                     )?
                 {
                     next_header = header_row.header;
+                    batch
+                        .filter_digest_puts
+                        .push(filter_digest_row(&hash, &row));
                     batch.filter_puts.push(row);
                     batch.filter_header_puts.push(header_row);
                 }
@@ -546,6 +551,9 @@ impl BackfillRunner {
                 build_filter_row_pair(&self.cfg, 0, &block, &prev_map, &GENESIS_PREV_FILTER_HEADER)
                     .map_err(|e| BackfillError::Chain(format!("genesis filter emit: {e}")))?
             {
+                batch
+                    .filter_digest_puts
+                    .push(filter_digest_row(&block.block_hash(), &row));
                 batch.filter_puts.push(row);
                 batch.filter_header_puts.push(header_row);
             }
@@ -618,6 +626,9 @@ impl BackfillRunner {
                 build_filter_row_pair(&self.cfg, h, &block, &prev_map, &prev_header)
                     .map_err(|e| BackfillError::Chain(format!("filter emit at height {h}: {e}")))?
             {
+                batch
+                    .filter_digest_puts
+                    .push(filter_digest_row(&block.block_hash(), &row));
                 batch.filter_puts.push(row);
                 batch.filter_header_puts.push(header_row);
             }

@@ -59,5 +59,14 @@ pub struct FilterHashRow {
     pub header: [u8; 32],
 }
 
+/// The double SHA-256 of a block's filter, kept under the block's hash. See
+/// [`crate::keys::DIGEST_KEY_TAG`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterDigestRow {
+    pub filter_type: u8,
+    pub block_hash: [u8; 32],
+    pub filter_hash: [u8; 32],
+}
+
 /// A block's filter blob and its filter header, as read together.
 pub type FilterAndHeader = (Vec<u8>, [u8; 32]);

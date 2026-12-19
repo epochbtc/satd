@@ -22,7 +22,7 @@ use bitcoin::bip158::{BlockFilter, Error as Bip158Error};
 use bitcoin::{Block, OutPoint, ScriptBuf};
 
 use node_filter_index::{
-    FILTER_TYPE_BASIC, FilterHeaderRow, FilterIndexConfig, FilterKey, FilterRow,
+    FILTER_TYPE_BASIC, FilterDigestRow, FilterHeaderRow, FilterIndexConfig, FilterKey, FilterRow,
 };
 
 /// Genesis previous-filter-header per BIP 157.
@@ -101,6 +101,18 @@ pub fn build_filter_row_pair(
             header: header_bytes,
         },
     )))
+}
+
+/// The filter-hash row for `row`, the filter of the block `block_hash`:
+/// pushed to `StoreBatch::filter_digest_puts` beside the filter, so
+/// `getcfheaders` reads 32 bytes for the block rather than the filter.
+pub fn filter_digest_row(block_hash: &bitcoin::BlockHash, row: &FilterRow) -> FilterDigestRow {
+    use bitcoin::hashes::{Hash, sha256d};
+    FilterDigestRow {
+        filter_type: row.key.filter_type,
+        block_hash: block_hash.to_byte_array(),
+        filter_hash: sha256d::Hash::hash(&row.filter).to_byte_array(),
+    }
 }
 
 /// Build a removal key for `(FILTER_TYPE_BASIC, height)`. Used by

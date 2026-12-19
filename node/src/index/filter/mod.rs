@@ -24,7 +24,7 @@ pub use backfill::{
     BackfillError, BackfillHandle, PREFLIGHT_REQUIRED_FREE_BYTES, StatusReport, render_status,
 };
 #[cfg(feature = "block-filter-index")]
-pub use emit::{build_filter_row_pair, filter_remove_key};
+pub use emit::{build_filter_row_pair, filter_digest_row, filter_remove_key};
 #[cfg(feature = "block-filter-index")]
 pub use header_chain::{HeaderChainCheck, check_filter_header_chain};
 #[cfg(feature = "block-filter-index")]

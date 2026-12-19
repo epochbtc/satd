@@ -1459,6 +1459,12 @@ fn connect_block_inner(params: &ConnectParams) -> Result<StoreBatch, ConnectErro
         )
         .map_err(|e| ConnectError::FilterIndexEmit(format!("{e}")))?;
         if let Some((row, header_row)) = pair {
+            batch
+                .filter_digest_puts
+                .push(crate::index::filter::filter_digest_row(
+                    &block.block_hash(),
+                    &row,
+                ));
             batch.filter_puts.push(row);
             batch.filter_header_puts.push(header_row);
         }
@@ -4668,6 +4674,15 @@ mod tests {
         assert_eq!(batch.filter_puts[0].key.height, 1);
         assert_eq!(batch.filter_puts[0].key.filter_type, 0u8);
         assert!(!batch.filter_puts[0].filter.is_empty());
+        // The filter's hash, under the block's hash, in the same batch.
+        assert_eq!(
+            batch.filter_digest_puts,
+            vec![node_filter_index::FilterDigestRow {
+                filter_type: 0,
+                block_hash: block.block_hash().to_byte_array(),
+                filter_hash: crate::index::filter::filter_hash(&batch.filter_puts[0].filter),
+            }]
+        );
     }
 
     #[cfg(feature = "block-filter-index")]
