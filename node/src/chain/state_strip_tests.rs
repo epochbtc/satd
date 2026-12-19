@@ -1040,7 +1040,8 @@ fn prefetch(
         false,
         cs.primary_engine(),
         Chain::Regtest,
-        &std::sync::atomic::AtomicBool::new(false),
+        &crate::chain::prefetch::VerifyPool::spawn(1).0,
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )
 }
 

@@ -32,7 +32,9 @@ pipeline that keeps the network, the disk, and the CPU busy at the same time.
   already cached.
 - **Speculative script verification.** Prefetch workers verify scripts ahead of
   connection and mark the transactions they verified. The connect thread does
-  not verify them again. In `assumevalid` mode, the connect step can then go
+  not verify them again. All workers share one verify pool with half as many
+  threads as there are CPUs (at least one), which leaves the other CPUs for
+  the connect step, however large `-prefetchworkers` is. In `assumevalid` mode, the connect step can then go
   straight to applying UTXO changes for the trusted range.
 - **Asynchronous shadow verification.** The second consensus engine (see below)
   runs on its own worker pool, never on the connect path. It adds almost no
