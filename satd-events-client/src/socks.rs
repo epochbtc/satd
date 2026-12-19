@@ -42,6 +42,49 @@ pub(crate) fn parse_proxy(proxy: &str) -> Result<String, String> {
     Ok(rest.to_string())
 }
 
+/// Whether a connection to `endpoint` through `proxy` is encrypted all the
+/// way to the node by Tor, so that a bearer token may go without TLS.
+///
+/// Two things must hold:
+/// - the endpoint is a v3 onion address, which is the service's public key:
+///   only Tor can reach it, and the circuit ends at the holder of the key;
+/// - the proxy is on loopback, because the token is in the clear between
+///   this process and the proxy.
+///
+/// Without a proxy this is never asked: an onion name would then go to DNS,
+/// where any resolver may answer it with an address of its own.
+pub(crate) fn reaches_an_onion_service(endpoint: &str, proxy: &str) -> bool {
+    // `Uri` is what tonic takes the host from, so this judges the host that
+    // is dialled.
+    let onion = endpoint
+        .parse::<Uri>()
+        .is_ok_and(|uri| uri.host().is_some_and(is_v3_onion));
+    onion && parse_proxy(proxy).is_ok_and(|p| is_loopback(&p))
+}
+
+/// `<56 base32 characters>.onion`, with any subdomain labels before it.
+fn is_v3_onion(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host.strip_suffix(".onion")
+        .and_then(|rest| rest.rsplit('.').next())
+        .is_some_and(|key| {
+            key.len() == 56 && key.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+        })
+}
+
+/// Whether a checked `host:port` proxy address is on this machine.
+fn is_loopback(proxy: &str) -> bool {
+    let host = proxy.rsplit_once(':').map_or(proxy, |(host, _)| host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Opens each connection of the channel through the proxy, reconnects
 /// included.
 #[derive(Clone, Debug)]
@@ -88,7 +131,7 @@ impl Service<Uri> for SocksConnector {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_proxy;
+    use super::{is_loopback, parse_proxy};
 
     #[test]
     fn a_proxy_is_host_and_port_with_an_optional_socks5_scheme() {
@@ -113,6 +156,27 @@ mod tests {
             "socks5h://127.0.0.1:9050/x",
         ] {
             assert!(parse_proxy(bad).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn only_a_proxy_on_this_machine_is_loopback() {
+        for p in [
+            "127.0.0.1:9050",
+            "127.1.2.3:9050",
+            "[::1]:9050",
+            "localhost:9150",
+        ] {
+            assert!(is_loopback(&parse_proxy(p).unwrap()), "{p}");
+        }
+        for p in [
+            "10.0.0.5:9050",
+            "0.0.0.0:9050",
+            "[2001:db8::1]:9050",
+            "tor:9050",
+            "localhost.example:9050",
+        ] {
+            assert!(!is_loopback(&parse_proxy(p).unwrap()), "{p}");
         }
     }
 }

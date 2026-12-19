@@ -150,14 +150,16 @@ leaves the machine.
 ```rust
 let client = StreamClient::builder("http://<56 characters>.onion")
     .socks5_proxy("127.0.0.1:9050") // Tor; Tor Browser listens on 9150
-    .insecure_bearer_token(token)
+    .bearer_token(token) // no TLS needed: Tor encrypts the circuit
     .connect()
     .await?;
 ```
 
-Tor encrypts the circuit to an onion service, but the SDK does not know
-that: an `http://` onion endpoint with a token still needs
-`insecure_bearer_token`. An `https://` endpoint with TLS works through the
+Tor encrypts the circuit to an onion service, so `bearer_token` accepts an
+`http://` endpoint when it is a v3 onion address and the proxy is on loopback.
+A proxy on another machine (a Tor container with its own address, for example)
+would get the token in the clear, so that still needs TLS or
+`insecure_bearer_token`, as does any other host name. An `https://` endpoint with TLS works through the
 proxy too, with TLS end to end inside the proxied connection. No proxy
 authentication is sent. `connect_timeout` bounds the connect to the proxy and
 its handshake as well. The method comes with the `socks` feature, on by
