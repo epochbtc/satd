@@ -156,7 +156,10 @@ let client = StreamClient::builder("http://<56 characters>.onion")
 ```
 
 Tor encrypts the circuit to an onion service, so `bearer_token` accepts an
-`http://` endpoint when it is a v3 onion address and the proxy is on loopback.
+`http://` endpoint when it is a v3 onion address and the proxy is a loopback IP
+address (`127.0.0.1`, not `localhost`). The proxy must be Tor, which the SDK
+cannot check: another SOCKS proxy on the machine, such as `ssh -D`, may look the
+onion name up in DNS and send the token to whatever answers.
 A proxy on another machine (a Tor container with its own address, for example)
 would get the token in the clear, so that still needs TLS or
 `insecure_bearer_token`, as does any other host name. An `https://` endpoint with TLS works through the

@@ -51,6 +51,11 @@ pub(crate) fn parse_proxy(proxy: &str) -> Result<String, String> {
 /// - the proxy is on loopback, because the token is in the clear between
 ///   this process and the proxy.
 ///
+/// That the proxy is Tor is the caller's word: SOCKS5 has no way to ask.
+/// Another kind of proxy (`ssh -D`, a VPN client) has no route to an onion
+/// address, but could hand the name to a resolver that answers it, so the
+/// docs of `socks5_proxy` say it must be Tor.
+///
 /// Without a proxy this is never asked: an onion name would then go to DNS,
 /// where any resolver may answer it with an address of its own.
 pub(crate) fn reaches_an_onion_service(endpoint: &str, proxy: &str) -> bool {
@@ -72,17 +77,17 @@ fn is_v3_onion(host: &str) -> bool {
         })
 }
 
-/// Whether a checked `host:port` proxy address is on this machine.
+/// Whether a checked `host:port` proxy address is a loopback IP address.
+/// A name does not count, `localhost` included: what it resolves to is only
+/// known when it is dialled.
 fn is_loopback(proxy: &str) -> bool {
     let host = proxy.rsplit_once(':').map_or(proxy, |(host, _)| host);
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Opens each connection of the channel through the proxy, reconnects
@@ -160,13 +165,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_proxy_on_this_machine_is_loopback() {
-        for p in [
-            "127.0.0.1:9050",
-            "127.1.2.3:9050",
-            "[::1]:9050",
-            "localhost:9150",
-        ] {
+    fn only_a_loopback_ip_address_is_loopback() {
+        for p in ["127.0.0.1:9050", "127.1.2.3:9050", "[::1]:9050"] {
             assert!(is_loopback(&parse_proxy(p).unwrap()), "{p}");
         }
         for p in [
@@ -174,7 +174,7 @@ mod tests {
             "0.0.0.0:9050",
             "[2001:db8::1]:9050",
             "tor:9050",
-            "localhost.example:9050",
+            "localhost:9050",
         ] {
             assert!(!is_loopback(&parse_proxy(p).unwrap()), "{p}");
         }

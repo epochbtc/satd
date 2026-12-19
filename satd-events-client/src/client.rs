@@ -909,8 +909,8 @@ impl StreamClientBuilder {
     /// **The connection must be encrypted.** [`connect`](Self::connect) returns
     /// [`StreamError::InsecureCredential`] for a token combined with a
     /// non-`https://` endpoint rather than putting it on the wire in the clear.
-    /// The exception is an onion service reached through a SOCKS5 proxy on
-    /// this machine (`socks5_proxy`), which Tor encrypts end to end.
+    /// The exception is an onion service reached through Tor's SOCKS5 port on
+    /// this machine (see `socks5_proxy`), which Tor encrypts end to end.
     /// Pair this with [`tls`](Self::tls) or [`tls_ca_pem`](Self::tls_ca_pem),
     /// or use [`insecure_bearer_token`](Self::insecure_bearer_token) to accept
     /// the risk explicitly.
@@ -1054,8 +1054,11 @@ impl StreamClientBuilder {
     /// configured, runs end to end inside the proxied connection.
     ///
     /// [`bearer_token`](Self::bearer_token) accepts an `http://` endpoint
-    /// when it is a v3 onion address and the proxy is on loopback: Tor
-    /// encrypts the circuit to the service. With a proxy on another machine
+    /// when it is a v3 onion address and the proxy is a loopback IP address:
+    /// Tor encrypts the circuit to the service. **The proxy must be Tor**,
+    /// which the SDK cannot check: another SOCKS proxy on this machine
+    /// (`ssh -D`, a VPN client) may look the onion name up in DNS and send
+    /// the token to whatever answers. With a proxy on another machine
     /// the token would cross the network to it in the clear, and with any
     /// other host name it would leave the proxy in the clear, so both still
     /// need TLS or [`insecure_bearer_token`](Self::insecure_bearer_token).
