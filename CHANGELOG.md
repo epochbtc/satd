@@ -12,10 +12,11 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 ## [Unreleased]
 
 - Fee estimation: after a system clock step back with no transaction waiting, new mempool arrivals are no longer discounted, and a warmed-up arrival signal no longer reads cold, until the clock catches up.
+- BIP 157: the block filter index keeps each filter's hash beside its header, so `getcfheaders` no longer reads and hashes up to 2,000 filters per request; hashes for blocks indexed earlier are filled in as they are first served. No reindex.
 - Crawl: rechecks of reached addresses keep half of the crawl's sessions and rate while new addresses wait, so a discovery backlog can no longer age reached nodes out of the reachable set; new `-crawlreachablefor` sets how long a node counts as reachable after its last handshake (default `-crawlliveness`).
 - Crawl: the last completed census survives a restart: `getcrawlinfo`'s `census.last` and `dumpcrawlsnapshot` keep it, if it completed within 24 hours, until the first pass of the new run completes.
 - Crawl: a `-crawlproxy` SOCKS5 reply 0x08 (address type not supported) now counts against that one target, not the proxy, and the crawl book refuses port 0 for IP and onion addresses (dropping any it loads). One such address could stall every clearnet crawl dial for hours.
-- BIP 157: the block filter index keeps each filter's hash beside its header, so `getcfheaders` no longer reads and hashes up to 2,000 filters per request; hashes for blocks indexed earlier are filled in as they are first served. No reindex.
+- IBD: prefetch workers verify scripts on one shared pool of half as many threads as CPUs instead of up to eight threads each, so they no longer run up to eight verify threads per CPU against the connect thread's verification of the block at the tip.
 
 ## Releases
 
