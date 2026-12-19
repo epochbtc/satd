@@ -567,6 +567,17 @@ pub fn start_prefetcher(
     let cursor = Arc::new(AtomicU32::new(start_height));
     let buffer: PrefetchBuffer = Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
+    // `-prefetchworkers=0` turns prefetching off: start no threads, and let
+    // every `take_block` miss.
+    if num_workers == 0 {
+        return PrefetchHandle {
+            shutdown,
+            workers: Vec::new(),
+            cursor,
+            buffer,
+        };
+    }
+
     // Work dispatch channel
     let (work_tx, work_rx) = bounded::<u32>(lookahead * 2);
 
@@ -800,6 +811,33 @@ mod tests {
             })
             .collect();
         block
+    }
+
+    /// `-prefetchworkers=0` is accepted and prefetches nothing, so it must
+    /// not leave an idle verify pool behind.
+    #[test]
+    fn no_prefetch_workers_start_no_threads() {
+        let start = |num_workers| {
+            start_prefetcher(
+                Arc::new(crate::storage::db::InMemoryStore::new()),
+                PathBuf::new(),
+                [0; 8],
+                None,
+                0,
+                num_workers,
+                4,
+                false,
+                PrimaryEngine::Rust,
+                Chain::Regtest,
+            )
+        };
+        let none = start(0);
+        assert!(none.workers.is_empty());
+        assert!(none.take_block(0).is_none());
+        none.stop();
+        let one = start(1);
+        assert!(!one.workers.is_empty());
+        one.stop();
     }
 
     #[test]
