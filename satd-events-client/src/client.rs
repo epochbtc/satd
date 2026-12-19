@@ -906,9 +906,11 @@ impl StreamClientBuilder {
     /// The token is only honored when the server enforces auth
     /// (`-eventsgrpcauth`); a no-auth (loopback-trust) server ignores it.
     ///
-    /// **The endpoint must be encrypted.** [`connect`](Self::connect) returns
+    /// **The connection must be encrypted.** [`connect`](Self::connect) returns
     /// [`StreamError::InsecureCredential`] for a token combined with a
     /// non-`https://` endpoint rather than putting it on the wire in the clear.
+    /// The exception is an onion service reached through Tor's SOCKS5 port on
+    /// this machine (see `socks5_proxy`), which Tor encrypts end to end.
     /// Pair this with [`tls`](Self::tls) or [`tls_ca_pem`](Self::tls_ca_pem),
     /// or use [`insecure_bearer_token`](Self::insecure_bearer_token) to accept
     /// the risk explicitly.
@@ -1040,7 +1042,7 @@ impl StreamClientBuilder {
     /// # async fn f() -> Result<(), satd_events_client::StreamError> {
     /// let client = satd_events_client::StreamClient::builder("http://<56 characters>.onion")
     ///     .socks5_proxy("127.0.0.1:9050")
-    ///     .insecure_bearer_token("<token>")
+    ///     .bearer_token("<token>") // no TLS needed: Tor encrypts the circuit
     ///     .connect()
     ///     .await?;
     /// # Ok(()) }
@@ -1049,11 +1051,20 @@ impl StreamClientBuilder {
     /// The proxy is given the endpoint's host name unresolved, so it does
     /// the lookup (an onion address has no other), and every connection the
     /// client makes, reconnects included, goes through it. TLS, when
-    /// configured, runs end to end inside the proxied connection, and the
-    /// bearer-token rules are unchanged: an `http://` onion endpoint needs
-    /// [`insecure_bearer_token`](Self::insecure_bearer_token), even though Tor
-    /// encrypts the circuit. No proxy authentication is sent. Requires the
-    /// `socks` feature (on by default).
+    /// configured, runs end to end inside the proxied connection.
+    ///
+    /// [`bearer_token`](Self::bearer_token) accepts an `http://` endpoint
+    /// when it is a v3 onion address and the proxy is a loopback IP address:
+    /// Tor encrypts the circuit to the service. **The proxy must be Tor**,
+    /// which the SDK cannot check: another SOCKS proxy on this machine
+    /// (`ssh -D`, a VPN client) may look the onion name up in DNS and send
+    /// the token to whatever answers. With a proxy on another machine
+    /// the token would cross the network to it in the clear, and with any
+    /// other host name it would leave the proxy in the clear, so both still
+    /// need TLS or [`insecure_bearer_token`](Self::insecure_bearer_token).
+    ///
+    /// No proxy authentication is sent. Requires the `socks` feature (on by
+    /// default).
     #[cfg(feature = "socks")]
     #[cfg_attr(docsrs, doc(cfg(feature = "socks")))]
     pub fn socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
@@ -1110,7 +1121,21 @@ impl StreamClientBuilder {
         // diagnosis wins when a caller asked for TLS *and* gave an http:// URL,
         // matching the Go SDK, where the scheme conflict is likewise reported
         // first.
-        if has_token && !self.allow_insecure_token && !endpoint_is_encrypted(&self.endpoint) {
+        //
+        // The one exception is a v3 onion service through a local SOCKS
+        // proxy, which Tor encrypts end to end.
+        #[cfg(feature = "socks")]
+        let over_tor = self
+            .socks5_proxy
+            .as_deref()
+            .is_some_and(|proxy| crate::socks::reaches_an_onion_service(&self.endpoint, proxy));
+        #[cfg(not(feature = "socks"))]
+        let over_tor = false;
+        if has_token
+            && !self.allow_insecure_token
+            && !over_tor
+            && !endpoint_is_encrypted(&self.endpoint)
+        {
             return Err(StreamError::InsecureCredential(insecure_credential_reason(
                 &self.endpoint,
             )));
@@ -2840,6 +2865,110 @@ mod reconnect_tests {
                 .iter()
                 .all(|t| t == &(onion.clone(), 80))
         );
+    }
+
+    /// Tor encrypts the circuit to an onion service, so a token may go there
+    /// without TLS, and it reaches the node.
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn a_bearer_token_goes_to_an_onion_service_without_tls() {
+        let addr = serve(Node::default()).await;
+        let (proxy, asked) = socks5_proxy_to(addr).await;
+        let onion = format!("{}.onion", "a".repeat(56));
+        for endpoint in [
+            format!("http://{onion}"),
+            format!("http://{onion}:50051"),
+            format!("http://node.{}", onion.to_uppercase()),
+        ] {
+            let before = asked.lock().unwrap().len();
+            StreamClient::builder(endpoint.clone())
+                .socks5_proxy(proxy.to_string())
+                .bearer_token("SECRET")
+                .connect_timeout(Duration::from_secs(10))
+                .connect()
+                .await
+                .map(|_| ())
+                .unwrap_or_else(|e| panic!("{endpoint}: {e:?}"));
+            assert!(asked.lock().unwrap().len() > before, "{endpoint}");
+        }
+    }
+
+    /// Everything short of "a v3 onion address through a proxy on this
+    /// machine" would put the token somewhere in the clear, and no connection
+    /// is opened to find out.
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn a_bearer_token_without_tls_is_refused_unless_tor_carries_it() {
+        let key = "a".repeat(56);
+        let addr = serve(Node::default()).await;
+        let (local, asked) = socks5_proxy_to(addr).await;
+        let local = local.to_string();
+        let local = local.as_str();
+        for (endpoint, proxy, why) in [
+            (format!("http://{key}.onion"), None, "no proxy: DNS answers"),
+            (
+                format!("http://{key}.onion"),
+                Some("192.0.2.1:9050"),
+                "proxy on another machine",
+            ),
+            (
+                format!("http://{key}.onion"),
+                Some("tor:9050"),
+                "proxy by a host name",
+            ),
+            (
+                format!("http://{key}.onion"),
+                Some("127.0.0.1.example:9050"),
+                "host name that looks like loopback",
+            ),
+            (
+                "http://node.example:50051".to_string(),
+                Some(local),
+                "clearnet host: the exit sees the token",
+            ),
+            (
+                format!("http://{key}.onion.example"),
+                Some(local),
+                "onion is not the last label",
+            ),
+            (
+                format!("http://{key}.onion@node.example"),
+                Some(local),
+                "onion is only the userinfo",
+            ),
+            (
+                format!("http://node.example/{key}.onion"),
+                Some(local),
+                "onion is only the path",
+            ),
+            (
+                format!("http://{}.onion", "a".repeat(16)),
+                Some(local),
+                "not a v3 address",
+            ),
+            (
+                format!("http://{}1.onion", "a".repeat(55)),
+                Some(local),
+                "1 is not base32",
+            ),
+        ] {
+            let mut builder = StreamClient::builder(endpoint.clone())
+                .bearer_token("SECRET")
+                .connect_timeout(Duration::from_secs(5));
+            if let Some(proxy) = proxy {
+                builder = builder.socks5_proxy(proxy);
+            }
+            let err = builder
+                .connect()
+                .await
+                .map(|_| ())
+                .expect_err("the token must be refused");
+            assert!(
+                matches!(err, StreamError::InsecureCredential(_)),
+                "{why}: {endpoint} via {proxy:?}: got {err:?}"
+            );
+        }
+        assert!(asked.lock().unwrap().is_empty(), "a proxy was dialled");
     }
 
     #[cfg(feature = "socks")]
