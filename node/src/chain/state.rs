@@ -24671,7 +24671,8 @@ pub(crate) mod tests {
             false,
             cs.primary_engine(),
             Chain::Regtest,
-            &std::sync::atomic::AtomicBool::new(false),
+            &crate::chain::prefetch::VerifyPool::spawn(1).0,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
         .expect("the worker must preprocess block 13");
         assert_eq!(pre.hash, h13);
