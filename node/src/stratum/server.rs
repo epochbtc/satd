@@ -1221,15 +1221,33 @@ mod tests {
         admit(&mp, spend(0xB1, 90_000, 2), 10_000);
         let shared = Shared::for_test_with(crate::stratum::v1::session::tests::config(), cs, mp);
         let (_stop, shutdown) = watch::channel(false);
+        // The checker runs on a runtime of its own that nothing drives until
+        // the first job has been read. A watch keeps only its latest value,
+        // so a check that finished first would replace that job with the
+        // coinbase-only one before the test saw it.
+        let checker_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let checker = {
+            let _on_checker_rt = checker_rt.enter();
+            FullChecker::spawn(shared.chain.clone(), shutdown.clone())
+        };
         shared
             .chain
             .template_validity()
-            .install_full_checker(FullChecker::spawn(shared.chain.clone(), shutdown.clone()));
+            .install_full_checker(checker);
         let mut rx = shared.work.subscribe();
-        tokio::spawn(refresh_loop(shared.clone(), None, shutdown));
+        tokio::spawn(refresh_loop(shared.clone(), None, shutdown.clone()));
 
         let first = next_work(&mut rx).await;
         assert_eq!(first.txdata.len(), 1, "the structural check passes it");
+        let mut checker_stop = shutdown;
+        std::thread::spawn(move || {
+            checker_rt.block_on(async move {
+                let _ = checker_stop.changed().await;
+            })
+        });
         let second = next_work(&mut rx).await;
         assert!(
             second.txdata.is_empty(),
