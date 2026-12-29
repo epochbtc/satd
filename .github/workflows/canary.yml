@@ -1028,8 +1028,11 @@ jobs:
             || { echo "sv2-apps $SRI_TAG is not the pinned commit $SRI_COMMIT" >&2; exit 1; }
           # sv2-apps pins its own toolchain in rust-toolchain.toml.
           (cd "$sri/integration-tests" && cargo build --release --locked --bin mining_device)
+          # Ask cargo where it put the binary: from v0.10.0 integration-tests
+          # is a member of a root workspace, so target/ is at the root.
+          target=$(cd "$sri/integration-tests" && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
           mkdir -p sri-bin
-          cp "$sri/integration-tests/target/release/mining_device" sri-bin/
+          cp "$target/release/mining_device" sri-bin/
 
       - name: Upload mining_device
         uses: actions/upload-artifact@v7
