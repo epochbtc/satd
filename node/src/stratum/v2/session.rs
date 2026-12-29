@@ -53,6 +53,10 @@ const VARDIFF_TICK: Duration = Duration::from_secs(10);
 const MAX_SEEN_SHARES: usize = 100_000;
 /// Declared jobs a Job Declaration connection keeps for `PushSolution`.
 const DECLARED_JOB_HISTORY: usize = 8;
+/// How long a declaration waits for the work to reach the chain's tip.
+/// Longer than the refresh loop's tip poll, so a block connected without a
+/// chain event is still caught; short against the JD client's patience.
+const DECLARE_WORK_WAIT: Duration = Duration::from_secs(2);
 /// Bytes of server-assigned extranonce per channel: the connection's four
 /// bytes, then the channel id. Unique across every channel on the node.
 pub const EXTRANONCE_PREFIX_LEN: usize = 8;
@@ -489,7 +493,7 @@ impl Session {
                 )
                 .await;
         };
-        let Some(work) = self.shared.work.borrow().clone() else {
+        let Some(work) = work_on_tip(&self.shared).await else {
             return self
                 .declare_error(
                     request_id,
@@ -1162,5 +1166,71 @@ impl Judged {
             difficulty: job.map(|j| j.difficulty),
             hash_difficulty: None,
         }
+    }
+}
+
+/// The work a `DeclareMiningJob` is checked against. A JD client declares
+/// on its template provider's new tip as soon as a block connects, which can
+/// be before the refresh loop has rebuilt the work; checked against the old
+/// work, the declaration would be refused for committing to the new height.
+/// So wait, up to [`DECLARE_WORK_WAIT`], for work on the chain's tip, and
+/// fall back to whatever work there is.
+async fn work_on_tip(shared: &Shared) -> Option<Arc<Work>> {
+    let (tip, _) = shared.chain.tip_snapshot();
+    let mut rx = shared.work.subscribe();
+    let on_tip = rx.wait_for(|w| w.as_ref().is_none_or(|w| w.prev_hash == tip));
+    if let Ok(Ok(work)) = tokio::time::timeout(DECLARE_WORK_WAIT, on_tip).await {
+        return work.clone();
+    }
+    shared.work.borrow().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stratum::template::tests::work_on_prev;
+
+    const BITS: u32 = 0x207f_ffff;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_declaration_waits_for_work_on_the_new_tip() {
+        let shared = Shared::for_test(crate::stratum::v1::session::tests::config());
+        let (tip, _) = shared.chain.tip_snapshot();
+        // A block has connected but the refresh loop still holds work on the
+        // block before it.
+        shared.work.send_replace(Some(work_on_prev(
+            0,
+            BITS,
+            BlockHash::from_byte_array([7; 32]),
+        )));
+        let waiting = tokio::spawn({
+            let shared = shared.clone();
+            async move { work_on_tip(&shared).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "checked against work on the old tip"
+        );
+        shared.work.send_replace(Some(work_on_prev(0, BITS, tip)));
+        let work = waiting.await.unwrap().expect("work");
+        assert_eq!(work.prev_hash, tip);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_declaration_falls_back_to_the_work_there_is() {
+        let shared = Shared::for_test(crate::stratum::v1::session::tests::config());
+        let old = BlockHash::from_byte_array([7; 32]);
+        shared.work.send_replace(Some(work_on_prev(0, BITS, old)));
+        let started = Instant::now();
+        let work = work_on_tip(&shared).await.expect("work");
+        assert_eq!(work.prev_hash, old);
+        assert!(started.elapsed() >= DECLARE_WORK_WAIT);
+
+        // No work at all (initial block download) answers at once.
+        shared.work.send_replace(None);
+        let started = Instant::now();
+        assert!(work_on_tip(&shared).await.is_none());
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 }

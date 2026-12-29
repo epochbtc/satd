@@ -367,9 +367,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn work_with(n: usize, bits: u32) -> Arc<Work> {
+        work_on_prev(n, bits, BlockHash::from_byte_array([7; 32]))
+    }
+
+    pub(crate) fn work_on_prev(n: usize, bits: u32, prev_hash: BlockHash) -> Arc<Work> {
         let template = BlockTemplate {
             version: 0x2000_0000,
-            prev_hash: BlockHash::from_byte_array([7; 32]),
+            prev_hash,
             height: 1_234,
             bits: CompactTarget::from_consensus(bits),
             cur_time: 1_700_000_000,
