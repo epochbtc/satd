@@ -4,15 +4,17 @@
 
 mod common;
 
+use common::wire::MsgReader;
+
 use bitcoin::BlockHash;
-use bitcoin::consensus::{deserialize, serialize};
+use bitcoin::consensus::serialize;
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_network::VersionMessage;
 use bitcoin::p2p::{Address, Magic, ServiceFlags};
 use common::{TestNode, find_available_port, poll_until, test_timeout};
 use serde_json::json;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,7 @@ const ADDR: &str = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
 /// nothing else, so whatever it learns, the node told it unasked.
 struct Peer {
     stream: TcpStream,
+    reader: MsgReader,
 }
 
 impl Peer {
@@ -41,7 +44,10 @@ impl Peer {
         stream
             .set_write_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        let mut peer = Peer { stream };
+        let mut peer = Peer {
+            stream,
+            reader: MsgReader::default(),
+        };
         peer.send(NetworkMessage::Version(version()));
         let (mut got_version, mut got_verack) = (false, false);
         while !(got_version && got_verack) {
@@ -63,17 +69,10 @@ impl Peer {
             .write_all(&serialize(&RawNetworkMessage::new(Magic::REGTEST, msg)));
     }
 
+    /// A timeout keeps any part of a message already read (see
+    /// [`MsgReader`]).
     fn recv(&mut self, timeout: Duration) -> io::Result<NetworkMessage> {
-        self.stream.set_read_timeout(Some(timeout)).unwrap();
-        let mut header = [0u8; 24];
-        self.stream.read_exact(&mut header)?;
-        let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
-        let mut buf = header.to_vec();
-        buf.resize(24 + len, 0);
-        self.stream.read_exact(&mut buf[24..])?;
-        let raw: RawNetworkMessage = deserialize(&buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        Ok(raw.into_payload())
+        self.reader.recv(&mut self.stream, timeout)
     }
 }
 

@@ -320,24 +320,11 @@ fn test_stop_rpc() {
     let response = node.rpc_call("stop").unwrap();
     assert_eq!(response["result"], "satd stopping");
 
-    // Wait for process to exit
-    let mut attempts = 0;
-    loop {
-        match node.process.try_wait() {
-            Ok(Some(status)) => {
-                assert!(status.success());
-                break;
-            }
-            Ok(None) => {
-                attempts += 1;
-                if attempts > 30 {
-                    panic!("satd did not exit after stop RPC");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => panic!("Error waiting for satd: {}", e),
-        }
-    }
+    let status = node.wait_for_exit("the stop RPC");
+    assert!(
+        status.success(),
+        "satd exited unsuccessfully after stop: {status:?}"
+    );
 
     // Verify cookie file was cleaned up
     let cookie_path = node.datadir.join("regtest").join(".cookie");
@@ -4492,6 +4479,30 @@ fn test_rpc_submitted_tx_relays_to_peer() {
     spend.input[0].witness = witness;
     let raw_hex = hex::encode(bitcoin::consensus::serialize(&spend));
     let spend_txid = spend.compute_txid().to_string();
+
+    // B sent A the IBD maximum `feefilter` on connecting, and sends its real
+    // one only on a tick after it leaves IBD, which reaching height 101 does
+    // not wait for. A transaction A announces under the old filter is dropped
+    // from B's queue, as in Core, and never offered again. So wait until A
+    // holds a filter from B that lets this transaction through.
+    let fee_rate_btc_per_kvb = 1000.0 / spend.vsize() as f64 * 1000.0 / 100_000_000.0;
+    poll_until(
+        || {
+            node_a
+                .rpc_call("getpeerinfo")
+                .ok()
+                .and_then(|v| v["result"].as_array().cloned())
+                .is_some_and(|peers| {
+                    peers.iter().any(|p| {
+                        p["minfeefilter"]
+                            .as_f64()
+                            .is_some_and(|f| f <= fee_rate_btc_per_kvb)
+                    })
+                })
+        },
+        test_timeout(30),
+        "node B never sent node A a feefilter below the spend's fee rate",
+    );
 
     // Broadcast via node A's RPC — the path under test.
     let returned = node_a
@@ -9243,11 +9254,27 @@ fn test_sigterm_stop_joins_the_connector_and_closes_the_database() {
     // lines asserted below are info.
     let mut node = TestNode::start(&["--loglevel=info"]);
     let pid = node.process.id().to_string();
-    let sent = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .expect("run kill");
-    assert!(sent.success(), "kill -TERM {pid} failed");
+    let signal = |name: &str| {
+        let sent = std::process::Command::new("kill")
+            .args([name, &pid])
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill {name} {pid} failed");
+    };
+    // RPC answers well before startup finishes, and a stop signal during
+    // startup ends the process by the signal, as the default action would
+    // (`node::shutdown::exit_by_signal`); this test is about the running
+    // node's stop. Only the wait loop at the end of startup handles SIGUSR1
+    // (one sent earlier is held until then), so once its line is in the log
+    // that loop is running and owns SIGTERM.
+    signal("-USR1");
+    let log = || std::fs::read_to_string(&node.stderr_log).unwrap_or_default();
+    poll_until(
+        || log().contains("SIGUSR1 received"),
+        test_timeout(60),
+        "satd never reached its wait loop",
+    );
+    signal("-TERM");
 
     let deadline = Instant::now() + test_timeout(60);
     let status = loop {
@@ -19039,28 +19066,12 @@ fn test_rpc_tls_stop_rpc_shuts_down_cleanly() {
         .expect("HTTPS stop response JSON");
     assert_eq!(resp["result"], "satd stopping");
 
-    // Wait for the process to exit. Same deadline shape as the plain
-    // `test_stop_rpc` for behavioural parity.
-    let mut attempts = 0;
-    loop {
-        match node.process.try_wait() {
-            Ok(Some(status)) => {
-                assert!(
-                    status.success(),
-                    "satd exited unsuccessfully after stop-over-TLS: {status:?}"
-                );
-                break;
-            }
-            Ok(None) => {
-                attempts += 1;
-                if attempts > 30 {
-                    panic!("satd did not exit after stop RPC issued over TLS");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => panic!("Error waiting for satd: {e}"),
-        }
-    }
+    // The same exit deadline as the plain `test_stop_rpc`.
+    let status = node.wait_for_exit("the stop RPC issued over TLS");
+    assert!(
+        status.success(),
+        "satd exited unsuccessfully after stop-over-TLS: {status:?}"
+    );
 
     // Cookie cleanup happens after `server_handle.stop()`; if it ran,
     // the composite shutdown reached the cleanup step.

@@ -19,6 +19,9 @@ pub mod core_node;
 /// hence the module-level `#![allow(dead_code)]` inside each.
 pub mod grpc_client;
 pub mod sp_send;
+/// Reading P2P messages off a raw test connection without losing a message
+/// to a read timeout.
+pub mod wire;
 pub mod ws_client;
 
 use base64::Engine;
@@ -1023,7 +1026,7 @@ impl TestNode {
         // flushes and writes the clean-shutdown marker; three seconds, the
         // old limit, was less than that took on a crowded machine, and the
         // kill then failed tests that check the marker.
-        let deadline = Instant::now() + test_timeout(30);
+        let deadline = Instant::now() + shutdown_timeout();
         loop {
             match self.process.try_wait() {
                 Ok(Some(_)) => break,
@@ -1043,6 +1046,38 @@ impl TestNode {
             }
         }
     }
+}
+
+impl TestNode {
+    /// Wait for a node that was asked to stop to exit, and return how it
+    /// exited. Panics, after killing it, if it is still running after
+    /// [`shutdown_timeout`]: a stop that never finishes is still a failure,
+    /// but one that finishes late on a loaded machine is not.
+    pub fn wait_for_exit(&mut self, what: &str) -> std::process::ExitStatus {
+        let deadline = Instant::now() + shutdown_timeout();
+        loop {
+            if let Some(status) = self.process.try_wait().expect("wait for satd") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                panic!(
+                    "satd did not exit within {:?} of {what}; log:\n{}",
+                    shutdown_timeout(),
+                    std::fs::read_to_string(&self.stderr_log).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// How long a stopping node gets to exit. Shutdown flushes the chainstate
+/// and joins the RPC, P2P and index tasks, which on a crowded machine takes
+/// well over the few seconds it takes on an idle one.
+pub fn shutdown_timeout() -> Duration {
+    test_timeout(30)
 }
 
 impl Drop for TestNode {
