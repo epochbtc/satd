@@ -53,10 +53,12 @@ const VARDIFF_TICK: Duration = Duration::from_secs(10);
 const MAX_SEEN_SHARES: usize = 100_000;
 /// Declared jobs a Job Declaration connection keeps for `PushSolution`.
 const DECLARED_JOB_HISTORY: usize = 8;
-/// How long a declaration waits for the work to reach the chain's tip.
-/// Longer than the refresh loop's tip poll, so a block connected without a
-/// chain event is still caught; short against the JD client's patience.
-const DECLARE_WORK_WAIT: Duration = Duration::from_secs(2);
+/// How long a declaration or custom job waits for the work to reach the
+/// chain's tip. The refresh loop rebuilds the template over the whole
+/// mempool after a block, which takes well over the 250 ms tip poll on a
+/// loaded node; the wait ends as soon as the work arrives, so the bound
+/// only matters when the rebuild is slow or fails.
+const DECLARE_WORK_WAIT: Duration = Duration::from_secs(10);
 /// Bytes of server-assigned extranonce per channel: the connection's four
 /// bytes, then the channel id. Unique across every channel on the node.
 pub const EXTRANONCE_PREFIX_LEN: usize = 8;
@@ -600,7 +602,8 @@ impl Session {
     async fn set_custom_job(&mut self, payload: &[u8]) -> Result<(), Close> {
         let msg = self.decode(wire::decode_set_custom_mining_job(payload))?;
         let (channel_id, request_id) = (msg.channel_id, msg.request_id);
-        let outcome = self.check_custom_job(&msg);
+        let work = work_on_tip(&self.shared).await;
+        let outcome = self.check_custom_job(&msg, work);
         match outcome {
             Ok(job_id) => {
                 tracing::info!(target: "node::stratum", peer = %self.peer, channel_id, job_id, "Stratum V2 custom mining job set");
@@ -628,7 +631,11 @@ impl Session {
         }
     }
 
-    fn check_custom_job(&mut self, msg: &wire::SetCustomMiningJob) -> Result<u32, jd::Refusal> {
+    fn check_custom_job(
+        &mut self,
+        msg: &wire::SetCustomMiningJob,
+        work: Option<Arc<Work>>,
+    ) -> Result<u32, jd::Refusal> {
         let refuse = |code: &'static str, details: &str| jd::Refusal {
             code,
             details: details.to_string(),
@@ -645,7 +652,7 @@ impl Session {
                 "the token names no declared job",
             )
         })?;
-        let work = self.shared.work.borrow().clone().ok_or_else(|| {
+        let work = work.ok_or_else(|| {
             refuse(
                 "invalid-job-param-value-prev_hash",
                 "the node is not issuing work",
@@ -1169,16 +1176,21 @@ impl Judged {
     }
 }
 
-/// The work a `DeclareMiningJob` is checked against. A JD client declares
-/// on its template provider's new tip as soon as a block connects, which can
-/// be before the refresh loop has rebuilt the work; checked against the old
-/// work, the declaration would be refused for committing to the new height.
-/// So wait, up to [`DECLARE_WORK_WAIT`], for work on the chain's tip, and
-/// fall back to whatever work there is.
+/// The work a `DeclareMiningJob` or `SetCustomMiningJob` is checked
+/// against. A JD client declares on its template provider's new tip as soon
+/// as a block connects, which can be before the refresh loop has rebuilt the
+/// work; checked against the old work, the declaration would be refused for
+/// committing to the new height, and the custom job for its `prev_hash`. So
+/// wait, up to [`DECLARE_WORK_WAIT`], for work on the chain's tip, and fall
+/// back to whatever work there is. The tip is read afresh on every change of
+/// the work, so a second block during the wait does not hold it to the
+/// bound.
 async fn work_on_tip(shared: &Shared) -> Option<Arc<Work>> {
-    let (tip, _) = shared.chain.tip_snapshot();
     let mut rx = shared.work.subscribe();
-    let on_tip = rx.wait_for(|w| w.as_ref().is_none_or(|w| w.prev_hash == tip));
+    let on_tip = rx.wait_for(|w| {
+        w.as_ref()
+            .is_none_or(|w| w.prev_hash == shared.chain.tip_snapshot().0)
+    });
     if let Ok(Ok(work)) = tokio::time::timeout(DECLARE_WORK_WAIT, on_tip).await {
         return work.clone();
     }
@@ -1215,6 +1227,42 @@ mod tests {
         shared.work.send_replace(Some(work_on_prev(0, BITS, tip)));
         let work = waiting.await.unwrap().expect("work");
         assert_eq!(work.prev_hash, tip);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_block_during_the_wait_moves_the_target() {
+        let shared = Shared::for_test(crate::stratum::v1::session::tests::config());
+        let (first, _) = shared.chain.tip_snapshot();
+        shared.work.send_replace(Some(work_on_prev(
+            0,
+            BITS,
+            BlockHash::from_byte_array([7; 32]),
+        )));
+        let waiting = tokio::spawn({
+            let shared = shared.clone();
+            async move { work_on_tip(&shared).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Another block connects before the work for the first one is out.
+        crate::mining::miner::mine_block_to_script(
+            &shared.chain,
+            &shared.mempool,
+            bitcoin::ScriptBuf::new_op_return([]),
+        )
+        .expect("a regtest block");
+        let (second, _) = shared.chain.tip_snapshot();
+        assert_ne!(first, second);
+        shared.work.send_replace(Some(work_on_prev(0, BITS, first)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "settled for work on a tip already gone"
+        );
+        shared
+            .work
+            .send_replace(Some(work_on_prev(0, BITS, second)));
+        let work = waiting.await.unwrap().expect("work");
+        assert_eq!(work.prev_hash, second);
     }
 
     #[tokio::test(start_paused = true)]
