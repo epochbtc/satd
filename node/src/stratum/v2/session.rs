@@ -602,7 +602,15 @@ impl Session {
     async fn set_custom_job(&mut self, payload: &[u8]) -> Result<(), Close> {
         let msg = self.decode(wire::decode_set_custom_mining_job(payload))?;
         let (channel_id, request_id) = (msg.channel_id, msg.request_id);
-        let work = work_on_tip(&self.shared).await;
+        // Wait for work on the tip only for a job that can pass the checks
+        // that do not need it: the wait holds this connection's message
+        // loop, and a job refused for its token or channel should be
+        // answered at once.
+        let work = if self.custom_job_may_pass(&msg) {
+            work_on_tip(&self.shared).await
+        } else {
+            self.shared.work.borrow().clone()
+        };
         let outcome = self.check_custom_job(&msg, work);
         match outcome {
             Ok(job_id) => {
@@ -629,6 +637,19 @@ impl Session {
                 .await
             }
         }
+    }
+
+    /// Whether `msg` passes the checks in [`Self::check_custom_job`] that do
+    /// not depend on the work.
+    fn custom_job_may_pass(&self, msg: &wire::SetCustomMiningJob) -> bool {
+        self.jd
+            .as_ref()
+            .filter(|_| self.work_selection)
+            .is_some_and(|jd| jd.tokens.declared(&msg.token).is_some())
+            && self
+                .channels
+                .get(&msg.channel_id)
+                .is_some_and(|c| c.extended.is_some())
     }
 
     fn check_custom_job(
