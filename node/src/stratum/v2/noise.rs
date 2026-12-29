@@ -249,6 +249,16 @@ pub(crate) mod tests {
         };
         for (msg_type, bit) in [
             (super::super::wire::SET_NEW_PREV_HASH, CHANNEL_MSG_BIT),
+            // SRI's JD client from v0.10.0 drops this reply without the bit,
+            // so it never learns its custom job was accepted.
+            (
+                super::super::wire::SET_CUSTOM_MINING_JOB_SUCCESS,
+                CHANNEL_MSG_BIT,
+            ),
+            (
+                super::super::wire::SET_CUSTOM_MINING_JOB_ERROR,
+                CHANNEL_MSG_BIT,
+            ),
             (super::super::wire::OPEN_STANDARD_MINING_CHANNEL_SUCCESS, 0),
         ] {
             let wire = encode_frame(&mut server, msg_type, &[1, 2, 3]).unwrap();

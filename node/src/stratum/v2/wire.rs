@@ -66,6 +66,9 @@ pub fn is_channel_message(msg_type: u8) -> bool {
             | SUBMIT_SHARES_EXTENDED
             | SUBMIT_SHARES_SUCCESS
             | SUBMIT_SHARES_ERROR
+            | SET_CUSTOM_MINING_JOB
+            | SET_CUSTOM_MINING_JOB_SUCCESS
+            | SET_CUSTOM_MINING_JOB_ERROR
     )
 }
 
@@ -948,18 +951,18 @@ mod tests {
                 SET_CUSTOM_MINING_JOB_ERROR,
                 m::MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR
             );
-            for (t, bit) in [
-                (SET_CUSTOM_MINING_JOB, m::CHANNEL_BIT_SET_CUSTOM_MINING_JOB),
-                (
-                    SET_CUSTOM_MINING_JOB_SUCCESS,
-                    m::CHANNEL_BIT_SET_CUSTOM_MINING_JOB_SUCCESS,
-                ),
-                (
-                    SET_CUSTOM_MINING_JOB_ERROR,
-                    m::CHANNEL_BIT_SET_CUSTOM_MINING_JOB_ERROR,
-                ),
+            // The specification's message-type table (08-Message-Types.md)
+            // sets the channel bit on all three, as does mining_sv2 14, which
+            // SRI's JD client v0.10.0 uses and enforces: it drops a
+            // SetCustomMiningJob.Success without the bit. The mining_sv2 8
+            // pinned here clears it, so these are checked against the
+            // specification, not the crate.
+            for t in [
+                SET_CUSTOM_MINING_JOB,
+                SET_CUSTOM_MINING_JOB_SUCCESS,
+                SET_CUSTOM_MINING_JOB_ERROR,
             ] {
-                assert_eq!(is_channel_message(t), bit, "{t:#04x}");
+                assert!(is_channel_message(t), "{t:#04x}");
             }
         }
 
