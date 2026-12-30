@@ -11,20 +11,11 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 
 ## [Unreleased]
 
-- Fee estimation: after a system clock step back with no transaction waiting, new mempool arrivals are no longer discounted, and a warmed-up arrival signal no longer reads cold, until the clock catches up.
-- BIP 157: the block filter index keeps each filter's hash beside its header, so `getcfheaders` no longer reads and hashes up to 2,000 filters per request; hashes for blocks indexed earlier are filled in as they are first served. No reindex.
-- Crawl: rechecks of reached addresses keep half of the crawl's sessions and rate while new addresses wait, so a discovery backlog can no longer age reached nodes out of the reachable set; new `-crawlreachablefor` sets how long a node counts as reachable after its last handshake (default `-crawlliveness`).
-- Crawl: the last completed census survives a restart: `getcrawlinfo`'s `census.last` and `dumpcrawlsnapshot` keep it, if it completed within 24 hours, until the first pass of the new run completes.
-- Rust SDK: `bearer_token` no longer needs TLS for a v3 onion endpoint reached through Tor with `socks5_proxy` on a loopback address, since Tor encrypts the circuit.
-- Crawl: a `-crawlproxy` SOCKS5 reply 0x08 (address type not supported) now counts against that one target, not the proxy, and the crawl book refuses port 0 for IP and onion addresses (dropping any it loads). One such address could stall every clearnet crawl dial for hours.
-- IBD: prefetch workers verify scripts on one shared pool of half as many threads as CPUs instead of up to eight threads each, so they no longer run up to eight verify threads per CPU against the connect thread's verification of the block at the tip.
-- MCP: `rmcp` 3.13 without its `chrono` feature; the unmaintained `chrono` crate (RUSTSEC-2026-0543) is no longer a dependency.
-- Stratum V2 Job Declaration: `SetCustomMiningJob.Success` and `.Error` carry the `channel_msg` bit, as the specification has them (SRI's JD client v0.10.0 dropped the reply without it); a `DeclareMiningJob` sent just after a block connects is checked against work on the new tip instead of being refused for its height.
-
 ## Releases
 
 | Version | Date | Notes |
 |---|---|---|
+| [0.8.2](docs/release-notes/0.8.2.md) | 2026-12-30 | Bug fixes for 0.8.1. **Stratum V2 Job Declaration works with SRI's JD client v0.10.0** (the `channel_msg` bit on `SetCustomMiningJob` replies, and a declaration just after a new block waits for work on it). The crawl keeps rechecking known nodes under a discovery backlog (`-crawlreachablefor`), keeps its last census across a restart, and no longer stalls on one address's SOCKS5 0x08 or on port 0. `getcfheaders` reads no filters; IBD prefetch shares one verify pool; a clock step back no longer mutes fee-estimate arrivals; the Rust SDK sends a bearer token to an onion service over Tor; `chrono` is gone (RUSTSEC-2026-0543). No reindex. |
 | [0.8.1](docs/release-notes/0.8.1.md) | 2026-12-15 | Follow-up to 0.8.0 for running a node behind a gateway or onion service. **PROXY protocol and per-client limits on Electrum and Esplora**, a `nap:submit` token capability, `sat-cli -rpcurl`/`-rpcbearerfile`, per-token usage counters in `/metrics`, and a local events gRPC listener. **Electrum and Esplora broadcasts from non-loopback clients are now rate limited.** Mempool refuses `tx-size-small` as Core does; `loadtxoutset` refuses a base off the best header chain. |
 | [0.8.0](docs/release-notes/0.8.0.md) | 2026-12-10 | Script verification through `libbitcoinkernel`, about 27x faster on many-input blocks, and **the Rust engine decides by default** (`-consensus=cpp-shadow`, Core's interpreter checking behind it). **A new default fee estimate** from the next two blocks' mempool and the chain's fee history. Opt-in network crawl (`-crawl`, `getcrawlinfo`, `dumpcrawlsnapshot`), testnet5 (BIP 95) with BIP 54 enforced, `-privatebroadcast` as Core v32.1's, and a wide Core-parity pass over P2P, RPC, the mempool and `bitcoin.conf`. Client budgets on Esplora, Electrum and BIP 157 (`-electrumidletimeout`, `-electrummaxconnsperip`), and a bounded per-block Electrum status recompute. Includes every fix in 0.7.1 to 0.7.3. No reindex. `bitcoin.conf` now refuses a line without `=` and a value that does not parse; read the upgrade notes. |
 | [0.7.3](docs/release-notes/0.7.3.md) | 2026-12-09 | Bug fixes for 0.7.2. **`serde_json` 1.0.157** (RUSTSEC-2026-0650). Electrum work bounds per batch and per block; Electrum/Esplora broadcasts apply `sendrawtransaction`'s limits; a reorg's spends never read as unspent; `bitcoin.conf` booleans read as Core's; misbehaving peers discouraged, not banned. No reindex. |
@@ -46,4 +37,4 @@ layout) per [`STABILITY_POLICY.md`](STABILITY_POLICY.md).
 | [0.2.0](docs/release-notes/0.2.0.md) | 2026-05-27 | BIP 324 v2 transport, native TLS, client-side PSBT signing, Core CLI/config-compat gap closed, AssumeUTXO fast-start. **Breaking storage cleanup** — see notes. |
 | [0.1.0](docs/release-notes/0.1.0.md) | 2026-05-08 | First public release: mainnet-validated node, native Esplora/Electrum/cfilters, Core-compatible RPC/CLI, signed reproducible builds. |
 
-[Unreleased]: https://github.com/epochbtc/satd/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/epochbtc/satd/compare/v0.8.2...HEAD
