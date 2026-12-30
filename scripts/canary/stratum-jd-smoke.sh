@@ -35,9 +35,14 @@ JDC_CONTAINER="satd-canary-jd-client-$$"
 CORE_RPC_PORT=18991
 JDC_PORT=18992
 DEVICE_PID=""
-# SRI's published example keys for the JD client's own downstream listener.
+# SRI's published development credentials for the JD client's own downstream
+# listener (miner-apps/jd-client/config-examples in sv2-apps): the development
+# authority's public key, and a static key with a certificate that authority
+# issued for it (valid from 2026-11-09, no expiry). From v0.10.0 a server no
+# longer takes the authority secret key and signs per handshake.
 JDC_PUBLIC_KEY="9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
-JDC_SECRET_KEY="mkDLTBBRxdBv998612qipDYoTK3YUrqLe8uWw7gu3iXbSrn2n"
+JDC_STATIC_KEY="2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
+JDC_CERTIFICATE="11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
 
 core_cli() {
     docker exec "$CORE_CONTAINER" bitcoin-cli -regtest -datadir=/data -rpcport="$CORE_RPC_PORT" "$@"
@@ -104,9 +109,9 @@ cat > "$WORK/jdc-config.toml" <<TOML
 listening_address = "127.0.0.1:$JDC_PORT"
 max_supported_version = 2
 min_supported_version = 2
+static_private_key = "$JDC_STATIC_KEY"
+certificate = "$JDC_CERTIFICATE"
 authority_public_key = "$JDC_PUBLIC_KEY"
-authority_secret_key = "$JDC_SECRET_KEY"
-cert_validity_sec = 3600
 shares_per_minute = 6.0
 share_batch_size = 10
 mode = "FULLTEMPLATE"
@@ -123,7 +128,6 @@ jds_port = ${V2##*:}
 user_identity = "$STRATUM_PAYOUT_ADDR"
 
 [template_provider_type.BitcoinCoreIpc]
-version = 31
 network = "regtest"
 data_dir = "/data"
 fee_threshold = 0
